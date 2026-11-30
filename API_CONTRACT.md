@@ -590,7 +590,7 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
 
 `stream` omitted or false returns `{ "text": "", "sources": [], "notice": "", "truncated": false, "hint": "" }`. Sources and the extra fields appear only when they apply.
 
-`stream: true` is SSE in the same event shape as the Node API, plus agent events the engine emits (`progress`, approval requests, image results). Agent mode requires `stream: true` or the engine returns `400` `{ "error": "Agent mode needs streaming. Update the app." }`.
+`stream: true` is SSE in the same event shape as the Node API, plus agent events the engine emits (`progress`, approval requests, image results). While an Agent stream is waiting, the engine also sends the existing `progress` event (`{"type":"progress","step":"wait","label":"Still working…","state":"active"}`) next to `: heartbeat` comments; clients may ignore this keepalive. Agent mode requires `stream: true` or the engine returns `400` `{ "error": "Agent mode needs streaming. Update the app." }`.
 
 `POST /chat` is the old one-turn route. Body `{ "message": "" }`. Response `{ "reply": "" }`.
 

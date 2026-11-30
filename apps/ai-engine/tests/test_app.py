@@ -172,6 +172,8 @@ def test_heartbeats_while_vertex_waits_for_iterator_or_next_chunk(client, fake, 
     body = response.get_data(as_text=True)
     assert body.count(": heartbeat\n\n") == 3  # Immediate header flush + two 15-second polling intervals.
     assert polls and all(timeout == 15 for timeout in polls)
+    # Wait pings use the existing progress shape and are Agent-mode only (see test_agent.py).
+    assert not any(event.get("step") == "wait" for event in events(response))
     text = [event["delta"] for event in events(response) if event["type"] == "text"]
     assert text == (["First", "Late"] if between_chunks else ["Late"])
     assert events(response)[-1] == {"type": "done"}

@@ -346,7 +346,13 @@ def test_real_sdk_custom_tool_registration_is_an_actual_runtime_caller(monkeypat
     calls=[]
     class Offline(BaseLlm):
         async def generate_content_async(self,llm_request,stream=False):
-            if self.model=='merger':text='There are 3 words.'
+            # A no-split plan now returns None (no forced research). Give a real two-part
+            # plan so ADK still runs and the custom tool can be invoked on the research helper.
+            if self.model=='controller':
+                text=json.dumps({"split": True, "subtasks": [
+                    {"kind": "research", "task": "Count these three words"},
+                    {"kind": "notes", "task": "No notes lookup is needed"}]})
+            elif self.model=='merger':text='There are 3 words.'
             elif any(p.function_response for c in llm_request.contents for p in c.parts or []):
                 calls.append('tool-result-observed')
                 text='word_count returned 3 words'
@@ -356,11 +362,11 @@ def test_real_sdk_custom_tool_registration_is_an_actual_runtime_caller(monkeypat
                 return
             yield LlmResponse(content=types.Content(role='model',parts=[types.Part(text=text)]))
     monkeypatch.setattr(agent_models,'resolve',lambda role,default:Offline(model=role))
-    env=make_env([],notes=False)
+    env=make_env([])  # notes on so the planner runs (research+notes); no forced single research fallback
     env['custom_tools']=configured()
     text,result=agent_adk.run(env,'Count these three words','flash','agent',
         lambda m,t,json_out=False:types.GenerateContentConfig(max_output_tokens=t))
-    assert text=='There are 3 words.' and calls==['tool-result-observed']
+    assert text=='There are 3 words.' and 'tool-result-observed' in calls
     assert any('word_count' in s for s in result.steps)
 
 

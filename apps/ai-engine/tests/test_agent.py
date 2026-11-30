@@ -182,6 +182,27 @@ def test_direct_reply_keeps_multi_turn_history(model):
     assert contents[0]["parts"][0][1] == "My name is Fareed"
 
 
+def test_identity_followup_is_casual_without_llm_router(monkeypatch):
+    import app as engine
+    monkeypatch.setattr(engine, "get_model", lambda system=None: (_ for _ in ()).throw(AssertionError("no LLM router")))
+    history = [{"role": "user", "text": "mera naam Fareed hai"}, {"role": "model", "text": "Hi Fareed"}]
+    for text in ["mera naam kya hai?", "mera naam kya hai", "What's my name?", "what is my name?", "Who am I?"]:
+        assert engine.route_agent([*history, {"role": "user", "text": text}], [], "sys") == "chat", text
+    # Without prior turns, research is still the wrong path: flash can say it does not know yet.
+    assert engine.route_agent([{"role": "user", "text": "mera naam kya hai?"}], [], "sys") == "chat"
+
+
+def test_name_followup_uses_direct_reply_with_history(model):
+    evs = post("mera naam kya hai?", history=[{"role": "user", "text": "mera naam Fareed hai"},
+                                             {"role": "model", "text": "Hi Fareed!"}])
+    assert len(model.calls) == 1 and model.calls[0]["tools"] is None and model.calls[0]["stream"] is True
+    contents = model.calls[0]["contents"]
+    assert [c["role"] for c in contents] == ["user", "model", "user"]
+    assert "Fareed" in contents[0]["parts"][0][1]
+    kinds = [e["type"] for e in evs]
+    assert "sources" not in kinds and kinds[-1] == "done"
+
+
 def test_task_words_run_full_pipeline_with_search(model):
     post("Dua AI ke liye latest AI tools aur feature ideas batao")
     assert [c["tools"] for c in model.calls] == [["TOOLS"], ["GOOGLE_SEARCH"], ["TOOLS"]]
@@ -265,7 +286,7 @@ def test_agent_emits_structured_progress_in_order(model):
     allp = [(e["step"], e["label"], e["state"]) for e in evs if e["type"] == "progress"]
     # Tool chips are marked done when the tool returns; "think" reports each model step.
     assert ("search", "Searching the web", "done") in allp
-    steps = [p for p in allp if p[2] == "active"]
+    steps = [p for p in allp if p[2] == "active" and p[0] != "wait"]
     assert [s[0] for s in steps] == ["plan", "search", "answer"]
     assert steps[0][1] == "Planning\u2026" and steps[1][1] == "Searching the web\u2026"
     assert steps[2][1] == "Writing the answer\u2026" and all(s[2] == "active" for s in steps)
@@ -277,7 +298,9 @@ def test_agent_emits_structured_progress_in_order(model):
 def test_casual_agent_message_has_no_progress(model):
     body = dict(BODY, messages=[{"role": "user", "text": "hi"}])
     evs = events(engine.app.test_client().post("/api/chat", json=body))
-    assert not any(e["type"] == "progress" for e in evs)
+    # Keepalive wait pings are expected; tool/plan chips are not used on the casual path.
+    assert not any(e["type"] == "progress" and e.get("step") != "wait" for e in evs)
+    assert any(e == {"type": "progress", "step": "wait", "label": "Still working\u2026", "state": "active"} for e in evs)
 
 
 class _Err(Exception):

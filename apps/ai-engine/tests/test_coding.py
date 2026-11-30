@@ -411,7 +411,7 @@ def test_coding_reports_read_and_pr_progress(monkeypatch, owner):
     monkeypatch.setattr(agent_tools, "default_tools", lambda github, issues=False: ["TOOLS"])
     monkeypatch.setattr(ca, "default_tool_response", lambda results: ("tool", results))
     evs = post("code likho: add a hello screen to the app")
-    steps = [e["step"] for e in evs if e["type"] == "progress"]
+    steps = [e["step"] for e in evs if e["type"] == "progress" and e.get("step") != "wait"]
     assert steps[0] == "plan" and steps[-2:] == ["approval", "answer"] and "read" in steps
     assert "Waiting for your approval" in [e["label"] for e in evs if e["type"] == "progress"]
 
