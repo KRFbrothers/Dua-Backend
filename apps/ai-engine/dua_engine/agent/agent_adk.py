@@ -763,8 +763,6 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
             subtasks = parse_plan(final_text(run_agent(adk, planner, request_text, 2,
                 on_thought=lambda t: thinking(f"[Plan] {t}"), cancelled=cancelled, observer=shared.trace), "controller"), allowed)
             log(f"[dua-agent] adk plan {time.monotonic() - plan_started:.1f}s")
-        if not subtasks and extensions:
-            subtasks = [{"kind": "research", "task": request_text, "title": "Research"}]
         if not subtasks:
             return None
         log(f"[dua-agent] adk plan: {', '.join(s['kind'] for s in subtasks)}")

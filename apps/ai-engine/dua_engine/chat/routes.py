@@ -231,16 +231,24 @@ def register_chat_routes(app):
             truncated = False
             sent = False
             plain_sources = []
+
+            def keepalive():
+                # Comment keeps older clients and tests alive; Agent mode also sends the existing
+                # progress event shape so Android's data: parser can reset its read timeout.
+                yield ": heartbeat\n\n"
+                if agent:
+                    yield engine.sse(engine.progress_event("wait", "Still working\u2026"))
+
             try:
                 # Flush headers promptly; the worker also covers delays obtaining the iterator itself.
-                yield ": heartbeat\n\n"
+                yield from keepalive()
                 if notice:
                     yield engine.sse({"type": "notice", "message": notice})
                 while True:
                     try:
                         kind, chunk = chunks.get(timeout=engine.HEARTBEAT_SECONDS)
                     except engine.queue.Empty:
-                        yield ": heartbeat\n\n"
+                        yield from keepalive()
                         continue
                     if kind == "error":
                         yield engine.sse({"type": "error", "message": engine.GENERIC_ERROR, "status": 502})
@@ -268,7 +276,7 @@ def register_chat_routes(app):
                         yield engine.sse({"type": "text", "delta": text})
                     else:
                         # Metadata-only chunks must not reset queue polling without emitting any bytes.
-                        yield ": heartbeat\n\n"
+                        yield from keepalive()
                 if not sent and not truncated:
                     yield engine.sse({"type": "error", "message": engine.GENERIC_ERROR, "status": 502})
                     return

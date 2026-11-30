@@ -34,6 +34,7 @@ def test_ok_keeps_draft_and_uses_one_cheap_call():
     text, events, logs = run(critic, reviser)
     assert text == "Delhi is 30C [1]." and not reviser.calls and len(critic.calls) == 1
     assert critic.calls[0][1]["thinking_level"] == "low" and "Delhi 31C" in critic.calls[0][0]
+    assert "Conversation:\n(none)" in critic.calls[0][0]
     assert ("verify", "Checking answer\u2026") in events and ("verify", "Answer checked", "done") in events
     assert "verify: ok" in logs[-1]
 
@@ -75,7 +76,7 @@ def test_tool_loop_runs_verify_only_when_enabled(monkeypatch):
     monkeypatch.setattr(agent_tools, "default_tools", lambda *a, **k: [])
     monkeypatch.setattr(agent_tools, "run", lambda *a, **k: ("draft", agent_tools.AgentRun({})))
     seen = []
-    monkeypatch.setattr(agent_verify, "check", lambda req, draft, ev, src, critic, reviser, *a: seen.append((critic, reviser)) or "fixed")
+    monkeypatch.setattr(agent_verify, "check", lambda req, draft, ev, src, critic, reviser, *a, **k: seen.append((critic, reviser)) or "fixed")
 
     def chunks(flag):
         monkeypatch.setenv("AGENT_VERIFY", flag)
@@ -84,3 +85,33 @@ def test_tool_loop_runs_verify_only_when_enabled(monkeypatch):
         return [ev.text for kind, ev in events if kind == "chunk"]
     assert chunks("0") == ["draft"] and not seen
     assert chunks("1") == ["fixed"] and seen == [("FLASH", "ARGON")]
+
+
+def test_conversation_text_keeps_newest_turns_and_respects_caps():
+    turns = [{"role": "user", "text": "one"}, {"role": "model", "text": "ok"},
+             {"role": "system", "text": "skip"}, {"role": "user", "text": ""},
+             {"role": "user", "text": "two"}, {"role": "model", "text": "ok 2"}]
+    text = agent_verify.conversation_text(turns, turns=2, char_cap=4000)
+    assert text == "user: two\nmodel: ok 2"
+    assert "one" not in text
+    cap = len("user: new-enough")
+    clipped = agent_verify.conversation_text(
+        [{"role": "user", "text": "old"}, {"role": "user", "text": "new-enough"}],
+        turns=6, char_cap=cap)
+    assert clipped == "user: new-enough"
+
+
+def test_conversation_supports_name_claim_in_critic_prompt():
+    history = [{"role": "user", "text": "mera naam Fareed hai"},
+               {"role": "model", "text": "Hi Fareed!"},
+               {"role": "user", "text": "mera naam kya hai?"}]
+    critic = Model(__import__("json").dumps({"ok": True, "issues": []}))
+    reviser = Model("never")
+    events, logs = [], []
+    text = agent_verify.check("mera naam kya hai?", "Aapka naam Fareed hai.", [], [],
+                              critic, reviser, lambda r: r.text, lambda *a: events.append(a),
+                              conversation=history)
+    assert text == "Aapka naam Fareed hai." and not reviser.calls
+    prompt = critic.calls[0][0]
+    assert "mera naam Fareed hai" in prompt and "Conversation:" in prompt
+

@@ -132,6 +132,13 @@ def test_no_split_returns_none_for_old_loop():
     assert agent_adk.run(make_env([]), "hi", "f", "a", cfg, adk=adk, log=lambda m: None) is None
 
 
+def test_no_split_with_extensions_does_not_force_research():
+    env = make_env([])
+    env["documents"] = object()  # turns extensions on (documents / custom tools / ADK_MODELS_JSON)
+    adk, _ = fake_adk('{"split": false}', {})
+    assert agent_adk.run(env, "mera naam kya hai?", "f", "a", cfg, adk=adk, log=lambda m: None) is None
+
+
 def test_adk_error_before_tools_falls_back():
     adk, _ = fake_adk("{}", {}, fail=RuntimeError("adk broke"))
     logs = []

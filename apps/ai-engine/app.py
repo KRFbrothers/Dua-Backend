@@ -560,6 +560,17 @@ _NOTE_WORDS = re.compile(
     r"\b(notes?|remember|recall|yaad\w*|pasand|preferences?|prefer|memory|save\s+(this|it|that|karo|kar\s*do)|"
     r"bhool\w*|forget)\b", re.IGNORECASE)
 
+# Short personal identity follow-ups the current transcript can answer (name / who am I).
+# Checked after _NOTE_WORDS so "What is my preference?" stays on the agent path.
+_IDENTITY_FOLLOWUP = re.compile(
+    r"^(?:"
+    r"(?:mera|meri)\s+naam\s+kya(?:\s+hai[n]?)?\s*"
+    r"|what(?:'s|\s+is)\s+my\s+name(?:\s+again)?\s*"
+    r"|who\s+am\s+i\s*"
+    r"|mera\s+naam\s+(?:batao|bataiye|kya\s+tha)\s*"
+    r")[?!.]*$",
+    re.IGNORECASE)
+
 
 _CODING_WORDS = re.compile(
     r"\b(fix|bug|bugs|crash\w*|implement|refactor|code\s+likho|likho\s+code|pull\s+request|open\s+a\s+pr|"
@@ -606,6 +617,8 @@ def route_agent(messages, attachments, system, observer=None):
         return "code"
     if _TASK_WORDS.search(text) or _NOTE_WORDS.search(text):
         return "agent"
+    if _IDENTITY_FOLLOWUP.match(text):
+        return "chat"
     fallback = "agent" if len(text.split()) > 12 else "chat"
     try:
         model = get_model(system)
@@ -792,7 +805,8 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         text = agent_verify.check(last, text, getattr(run, "evidence", None) or getattr(run, "steps", []), sources,
                                   (ObservedModel(get_model(VERIFY_SYSTEM), env["trace"]) if env.get("trace") else get_model(VERIFY_SYSTEM)),
                                   env["model"], chunk_text,
-                                  lambda step, label, state="active": enqueue("event", progress_event(step, label, state)))
+                                  lambda step, label, state="active": enqueue("event", progress_event(step, label, state)),
+                                  conversation=messages)
     if sources and not enqueue("event", {"type": "sources", "sources": sources}):
         return
     if not enqueue("event", progress_event("answer", "Writing the answer\u2026")):
