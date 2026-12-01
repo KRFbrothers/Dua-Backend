@@ -5,6 +5,7 @@
 //   DELETE /api/members/:userId      -> remove a friend (their own data is not deleted)
 // A friend redeems a code through /api/account/* (inviteCode in the sign-up or sign-in body).
 import { resolveOwner, StorageError } from './storage.mjs';
+import { friendEmails, metadataAvatar, metadataName, ownerEmail } from './account.mjs';
 import { INVITE_DAYS, MAX_MEMBERS, inviteHash, memberStore, newInviteCode, normalizeInviteCode, storeCall } from './members.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -82,4 +83,47 @@ export async function handleInvites(request, { env = process.env, fetcher = fetc
     return reply({ code, invite: { id: data[0].id, createdAt: data[0].created_at, expiresAt: data[0].expires_at, status: 'active' } }, 201);
   }
   return reply({ error: 'Method not allowed.' }, 405);
+}
+
+const ADMIN_PAGE = 200;
+const ADMIN_PAGES = 10;
+
+/**
+ * GET /api/profiles -> { profiles: [{ userId, displayName, avatarUrl, role }] }
+ * The friend circle directory: the owner, DUA_FRIEND_EMAILS friends and invited members, with the
+ * name and photo from their Supabase user metadata. Owner and friends may read it; emails are never
+ * returned, and accounts outside the circle are never listed.
+ */
+export async function handleProfiles(request, { env = process.env, fetcher = fetch } = {}) {
+  if (request.method !== 'GET') return reply({ error: 'Method not allowed.' }, 405);
+  try {
+    await resolveOwner(request, { env, fetcher, feature: 'the friend circle', allowFriends: true });
+  } catch (error) {
+    return reply({ error: error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.' }, error.status || 503);
+  }
+  const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
+  if (!store) return reply({ error: 'The friend circle needs SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
+  const call = (path) => storeCall(store, path, { fetcher, signal: request.signal });
+  const owner = ownerEmail(env.DUA_ALLOWED_EMAIL);
+  const listed = friendEmails(env.DUA_FRIEND_EMAILS, owner || '');
+  const members = await call(`/rest/v1/dua_members?select=user_id&limit=${MAX_MEMBERS}`);
+  if (!members.response.ok || !Array.isArray(members.data)) return failed();
+  const memberIds = new Set(members.data.map(row => String(row.user_id).toLowerCase()));
+  const profiles = [];
+  for (let page = 1; page <= ADMIN_PAGES; page++) {
+    const { response, data } = await call(`/auth/v1/admin/users?page=${page}&per_page=${ADMIN_PAGE}`);
+    const users = Array.isArray(data?.users) ? data.users : null;
+    if (!response.ok || !users) return failed();
+    for (const user of users) {
+      if (typeof user?.id !== 'string' || !UUID.test(user.id)) continue;
+      const email = String(user.email || '').toLowerCase();
+      const role = owner && email === owner ? 'owner'
+        : memberIds.has(user.id.toLowerCase()) || listed.has(email) ? 'friend' : null;
+      if (!role) continue;
+      profiles.push({ userId: user.id.toLowerCase(), displayName: metadataName(user.user_metadata), avatarUrl: metadataAvatar(user.user_metadata), role });
+    }
+    if (users.length < ADMIN_PAGE) break;
+  }
+  profiles.sort((a, b) => (a.role === b.role ? a.displayName.localeCompare(b.displayName) : a.role === 'owner' ? -1 : 1));
+  return reply({ profiles });
 }

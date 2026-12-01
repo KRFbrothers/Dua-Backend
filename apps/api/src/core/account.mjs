@@ -56,9 +56,9 @@ export function readCookies(header){
 }
 function cookies(req){return readCookies(req.headers.get('cookie'));}
 // Greeting/profile name: the Google account name (full_name, then name) wins; an older saved display_name is the fallback.
-function metadataName(metadata){for(const key of ['full_name','name','display_name']){const value=metadata?.[key];if(typeof value==='string'&&value.trim())return value.trim().slice(0,80);}return '';}
+export function metadataName(metadata){for(const key of ['full_name','name','display_name']){const value=metadata?.[key];if(typeof value==='string'&&value.trim())return value.trim().slice(0,80);}return '';}
 // Google profile photo (Supabase stores it as avatar_url / picture); https only.
-function metadataAvatar(metadata){for(const key of ['avatar_url','picture']){const value=metadata?.[key];if(typeof value==='string'&&/^https:\/\/\S+$/.test(value.trim())&&value.length<=2048)return value.trim();}return '';}
+export function metadataAvatar(metadata){for(const key of ['avatar_url','picture']){const value=metadata?.[key];if(typeof value==='string'&&/^https:\/\/\S+$/.test(value.trim())&&value.length<=2048)return value.trim();}return '';}
 function publicUser(user){if(!user||typeof user.id!=='string'||! /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.id))throw Error('Invalid account response');return {id:user.id,email:typeof user.email==='string'?user.email:'',displayName:metadataName(user.user_metadata),avatarUrl:metadataAvatar(user.user_metadata),phoneNumber:typeof user.user_metadata?.dua_phone_number==='string'&&/^\+[1-9][0-9]{6,14}$/.test(user.user_metadata.dua_phone_number)?user.user_metadata.dua_phone_number:''};}
 function sessionCookies(session,clear=false){return [cookieNames.access,cookieNames.refresh].map((name,index)=>`${name}=${clear?'':index===0?session.access_token:session.refresh_token}; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=${clear?0:index===0?Math.min(86400,Math.max(60,session.expires_in||3600)):2592000}`);}
 // A listed web origin never receives the refresh token in a response body. It gets it in this
@@ -226,6 +226,20 @@ export async function handleAccount(req,env={}){
    const updated=publicUser(result.data);
    if(updated.id!==user.id||!await memberAllowed(updated)||updated.phoneNumber!==phoneNumber)throw Error('Invalid phone update response');
    return json({phoneUpdated:true,ownerId:user.id,user:updated});
+  }
+  if(url.pathname==='/api/account/profile'){
+   // The display name the friend circle sees (Supabase user_metadata.full_name). Owner and friends.
+   if(req.method!=='PUT')return json({error:'Method not allowed.'},405);
+   if(body.expectedAccountId!==user.id)return json({error:'Account changed. Review the current account before editing your name.'},409);
+   if(Object.keys(body).some(key=>!['displayName','expectedAccountId'].includes(key)))return json({error:'Only the display name can be updated here.'},400);
+   if(typeof body.displayName!=='string'||body.displayName.length>200||/[\u0000-\u001f\u007f]/.test(body.displayName))return json({error:'Use a name of 1\u201360 characters.'},400);
+   const displayName=body.displayName.normalize('NFC').replace(/\s+/g,' ').trim();
+   if(!displayName||displayName.length>60)return json({error:'Use a name of 1\u201360 characters.'},400);
+   const result=await request('/auth/v1/user','PUT',{data:{full_name:displayName}},token);
+   if(!result.response.ok)return json({error:'Name could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
+   const updated=publicUser(result.data);
+   if(updated.id!==user.id||!await memberAllowed(updated)||updated.displayName!==displayName)throw Error('Invalid profile update response');
+   return json({profileUpdated:true,user:updated});
   }
   if(url.pathname==='/api/account/password'&&req.method==='PUT'){
    const limited=limitAuth(body);if(limited)return limited;

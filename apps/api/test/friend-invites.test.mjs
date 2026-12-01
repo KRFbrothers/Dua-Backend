@@ -14,7 +14,7 @@ const FRIEND_ID = '22222222-2222-4333-8444-555555555555';
 const env = { ...filesEnv, DUA_FRIEND_EMAILS: '' };
 
 /** tokens: bearer -> { id, email }. Records every call. */
-function supabase(tokens = {}) {
+function supabase(tokens = {}, extraUsers = []) {
   const invites = [];
   const members = [];
   const calls = [];
@@ -28,9 +28,19 @@ function supabase(tokens = {}) {
     calls.push({ url: url.href, method, auth: headers.get('authorization'), body });
     const bearer = headers.get('authorization')?.slice(7);
     const q = name => url.searchParams.get(name);
-    const user = account => ({ id: account.id, email: account.email, email_confirmed_at: '2026-12-01T00:00:00Z' });
+    const user = account => ({ id: account.id, email: account.email, email_confirmed_at: '2026-12-01T00:00:00Z', user_metadata: account.metadata || {} });
     const session = account => json({ access_token: 'tok-' + account.id.slice(0, 8), refresh_token: 'refresh-x', expires_in: 3600, user: user(account) });
-    if (url.pathname === '/auth/v1/user') return byToken[bearer] ? json(user(byToken[bearer])) : json({ msg: 'bad jwt' }, 401);
+    if (url.pathname === '/auth/v1/user') {
+      const account = byToken[bearer];
+      if (!account) return json({ msg: 'bad jwt' }, 401);
+      if (method === 'PUT') account.metadata = { ...(account.metadata || {}), ...body.data };
+      return json(user(account));
+    }
+    if (url.pathname === '/auth/v1/admin/users') {
+      assert.equal(headers.get('authorization'), 'Bearer ' + SERVICE, 'the user directory uses the service key');
+      const all = [...new Map(Object.values(byToken).concat(extraUsers).map(account => [account.id, account])).values()];
+      return json({ users: q('page') === '1' ? all.map(user) : [] });
+    }
     if (url.pathname === '/auth/v1/settings') return json({ external: { email: true }, mailer_autoconfirm: false });
     if (url.pathname === '/auth/v1/signup') return json({ id: body.email === 'friend@example.com' ? FRIEND_ID : '33333333-2222-4333-8444-555555555555', email: body.email, email_confirmed_at: null });
     if (url.pathname === '/auth/v1/token' && q('grant_type') === 'id_token') return session({ id: FRIEND_ID, email: 'friend@example.com' });
@@ -176,4 +186,34 @@ test('a revoked invite cannot be used, and the circle stops at the member limit'
   for (let i = 0; i < MAX_MEMBERS; i++) db.members.push({ user_id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, email: `f${i}@example.com` });
   const full = await handleService(api('POST', '/api/invites'), { env, fetcher: db.fetcher });
   assert.equal(full.status, 409);
+});
+
+test('everyone in the circle can set a name and read the circle directory; strangers are not listed', async () => {
+  const friend = { id: FRIEND_ID, email: 'friend@example.com', metadata: { picture: 'https://example.com/friend.png' } };
+  const stranger = { id: '99999999-2222-4333-8444-555555555555', email: 'stranger@example.com', metadata: { full_name: 'Stranger' } };
+  const db = supabase({ 'friend-token': friend }, [stranger]);
+  db.members.push({ user_id: FRIEND_ID, email: 'friend@example.com' });
+
+  const put = (token, body) => handleService(api('PUT', '/api/account/profile', { token, body }), { env, fetcher: db.fetcher });
+  assert.equal((await put('friend-token', { displayName: '  Ali   Khan ', expectedAccountId: FRIEND_ID })).status, 200);
+  assert.equal(friend.metadata.full_name, 'Ali Khan');
+  assert.equal((await put('owner-token', { displayName: 'Fareed', expectedAccountId: OWNER_ID })).status, 200);
+  for (const body of [{ displayName: '', expectedAccountId: FRIEND_ID }, { displayName: 'x'.repeat(61), expectedAccountId: FRIEND_ID },
+    { displayName: 'a\u0007b', expectedAccountId: FRIEND_ID }, { displayName: 'Ali', expectedAccountId: OWNER_ID }, { displayName: 'Ali', email: 'x', expectedAccountId: FRIEND_ID }]) {
+    assert.ok([400, 409].includes((await put('friend-token', body)).status), JSON.stringify(body));
+  }
+
+  const read = await handleService(api('GET', '/api/profiles', { token: 'friend-token' }), { env, fetcher: db.fetcher });
+  assert.equal(read.status, 200);
+  const { profiles } = await read.json();
+  assert.deepEqual(profiles, [
+    { userId: OWNER_ID, displayName: 'Fareed', avatarUrl: '', role: 'owner' },
+    { userId: FRIEND_ID, displayName: 'Ali Khan', avatarUrl: 'https://example.com/friend.png', role: 'friend' },
+  ]);
+  assert.equal(JSON.stringify(profiles).includes('@'), false, 'emails are never returned');
+
+  // A removed member and a stranger cannot read it.
+  db.members.length = 0;
+  assert.equal((await handleService(api('GET', '/api/profiles', { token: 'friend-token' }), { env, fetcher: db.fetcher })).status, 403);
+  assert.equal((await handleService(api('GET', '/api/profiles', { token: '' }), { env, fetcher: db.fetcher })).status, 401);
 });
