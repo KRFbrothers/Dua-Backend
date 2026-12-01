@@ -8,11 +8,17 @@
 // and only after this handler checked the caller owns the group (or is leaving it) and the person is
 // in the friend circle. Owner-only actions (pin, delete, agents) keep the explicit owner filter.
 //
+// DMs (migration 202612030001) are two-person groups on the same tables: kind 'dm', the pair in
+// dm_user_a/dm_user_b, the starter as owner and the other person as the one member. A token cannot
+// create a DM row (restrictive insert policy), so POST /dms creates it with the service key after
+// checking the other person is in the friend circle. One DM per pair; asking again returns it.
+//
 // Messages are only read here. PR D saves them from /api/chat; an insert trigger keeps each
 // conversation's last_message_at and last_message_preview current.
 //
-//   GET    /api/conversations?q=&limit=&offset=         -> { conversations, limit, offset, hasMore }
+//   GET    /api/conversations?q=&kind=&limit=&offset=   -> { conversations, limit, offset, hasMore }
 //   POST   /api/conversations  { id?, title?, agentId? } -> 201 { conversation }
+//   POST   /api/conversations/dms  { userId }            -> 201 or 200 { conversation }  (friend circle)
 //   GET    /api/conversations/:id/messages?limit=&before= -> { messages, hasMore }
 //   POST   /api/conversations/:id/messages  { content }  -> 201 { message }    (owner and members)
 //   GET    /api/conversations/:id/members                 -> { ownerId, members } (owner and members)
@@ -37,14 +43,27 @@ const MAX_BODY = 16 * 1024;
 const MAX_QUERY = 100;
 const LIST = { default: 50, max: 100, maxOffset: 10000 };
 const MESSAGES = { default: 200, max: 500 };
-const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at';
+const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at,kind,dm_user_a,dm_user_b';
 const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at,sender_id';
 const MAX_GROUP_MESSAGE = 4000;
 const MAX_GROUP_MEMBERS = 20;
+const DM_TITLE = 'Direct message';
+const KINDS = ['chat', 'dm'];
 const FEATURE = 'Conversations';
 
+/** For a DM, the other person of the pair; null for every other conversation. */
+const dmPeer = (row, me) => {
+  if (row.kind !== 'dm') return null;
+  const self = String(me).toLowerCase();
+  const a = String(row.dm_user_a || '').toLowerCase();
+  const b = String(row.dm_user_b || '').toLowerCase();
+  return self === a ? b || null : self === b ? a || null : null;
+};
 const presentConversation = (row, me) => ({
   id: row.id,
+  // 'dm' for a two-person DM, 'chat' for private chats and groups.
+  kind: row.kind === 'dm' ? 'dm' : 'chat',
+  peerId: dmPeer(row, me),
   ownerId: row.owner_id ?? null,
   // false for a group someone else shared with this account.
   mine: !row.owner_id || String(row.owner_id).toLowerCase() === String(me).toLowerCase(),
@@ -134,11 +153,12 @@ export async function handleConversations(request, { env = process.env, fetcher 
   const id = parts[2] || '';
   const action = parts[3] || '';
   const subId = parts[4] || '';
-  if (parts.length >= 3 && !UUID.test(id)) return noStore('Not found.', 404);
+  const dmCreate = parts.length === 3 && id === 'dms';
+  if (parts.length >= 3 && !dmCreate && !UUID.test(id)) return noStore('Not found.', 404);
   if (parts.length === 4 && !['messages', 'pin', 'agents', 'members'].includes(action)) return noStore('Not found.', 404);
   if (parts.length === 5 && !((action === 'agents' && AGENT_ID.test(subId)) || (action === 'members' && UUID.test(subId)))) return noStore('Not found.', 404);
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
-    parts.length === 3 ? ['DELETE'] :
+    parts.length === 3 ? (dmCreate ? ['POST'] : ['DELETE']) :
     parts.length === 4 ? (action === 'messages' ? ['GET', 'POST'] : action === 'pin' ? ['PUT'] : ['GET', 'POST']) :
     ['DELETE'];
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
@@ -177,7 +197,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
       if (limit === null) return noStore('Invalid limit.', 400);
       const offset = integerParam(params, 'offset', 0, 0, LIST.maxOffset);
       if (offset === null) return noStore('Invalid offset.', 400);
-      const search = pattern ? `&title=ilike.${encodeURIComponent(pattern)}` : '';
+      const kind = params.get('kind');
+      if (kind !== null && !KINDS.includes(kind)) return noStore('Invalid kind.', 400);
+      const search = (pattern ? `&title=ilike.${encodeURIComponent(pattern)}` : '') + (kind ? `&kind=eq.${kind}` : '');
       // Groups this account was added to (RLS shows only its own membership rows here). The filter
       // stays explicit: its own conversations, or exactly those groups. RLS still decides every row.
       const memberships = await db('dua_conversation_members',
@@ -221,9 +243,53 @@ export async function handleConversations(request, { env = process.env, fetcher 
       return ok({ conversation: presentConversation(stored, owner.user.id) }, 201);
     }
 
+    if (dmCreate) {
+      const { data, response: invalid } = await readBody(request);
+      if (invalid) return invalid;
+      const peer = isObject(data) && typeof data.userId === 'string' && UUID.test(data.userId) ? data.userId.toLowerCase() : '';
+      if (!peer) return noStore('Invalid userId.', 400);
+      const me = owner.user.id.toLowerCase();
+      if (peer === me) return noStore('You cannot start a DM with yourself.', 400);
+      const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
+      if (!store) return noStore('DMs need SUPABASE_SERVICE_ROLE_KEY on the server.', 503);
+      const admin = (path, init = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...init });
+      const circle = await loadCircleProfiles(store, env, { fetcher, signal: request.signal });
+      if (!circle) return noStore('The friend circle is temporarily unavailable. Retry.', 502);
+      if (!circle.some(person => person.userId === peer)) return noStore('You can only message people in your friend circle.', 403);
+      const [a, b] = [me, peer].sort();
+      const findPair = async () => {
+        const found = await admin(`/rest/v1/dua_conversations?select=${CONVERSATION_COLUMNS}&kind=eq.dm&dm_user_a=eq.${a}&dm_user_b=eq.${b}&limit=1`);
+        if (!found.response.ok || !Array.isArray(found.data)) throw noStore('DMs are temporarily unavailable. Retry.', 502);
+        return found.data[0] || null;
+      };
+      let row = await findPair();
+      let created = false;
+      if (!row) {
+        // The pair is unique in the database, so two people starting the same DM at once get one row.
+        const inserted = await admin(`/rest/v1/dua_conversations?select=${CONVERSATION_COLUMNS}&on_conflict=dm_user_a,dm_user_b`, {
+          method: 'POST', prefer: 'resolution=ignore-duplicates,return=representation',
+          body: { owner_id: me, kind: 'dm', dm_user_a: a, dm_user_b: b, title: DM_TITLE },
+        });
+        if (!inserted.response.ok) return noStore('DMs are temporarily unavailable. Retry.', 502);
+        row = Array.isArray(inserted.data) ? inserted.data[0] || null : null;
+        created = Boolean(row);
+        row ??= await findPair();
+        if (!row) return noStore('DMs did not confirm the save.', 502);
+      }
+      // The member is whoever of the pair is not the owner. Upserting it every time also restores a
+      // member row that was removed (for example when that person left the circle and came back).
+      const memberId = String(row.owner_id).toLowerCase() === a ? b : a;
+      const added = await admin('/rest/v1/dua_conversation_members?on_conflict=conversation_id,user_id', {
+        method: 'POST', prefer: 'resolution=ignore-duplicates,return=minimal',
+        body: { conversation_id: String(row.id).toLowerCase(), user_id: memberId },
+      });
+      if (!added.response.ok) return noStore('DMs are temporarily unavailable. Retry.', 502);
+      return ok({ conversation: presentConversation(row, me) }, created ? 201 : 200);
+    }
+
     // A conversation this account can see: its own, or a group it is a member of (RLS).
     const visibleConversation = async () => {
-      const found = await db('dua_conversations', `?select=id,owner_id&id=eq.${encodeURIComponent(id.toLowerCase())}&limit=1`, { method: 'GET' });
+      const found = await db('dua_conversations', `?select=id,owner_id,kind&id=eq.${encodeURIComponent(id.toLowerCase())}&limit=1`, { method: 'GET' });
       if (!found.ok) throw upstreamFailure(found.status);
       const rows = await rowsOf(found);
       if (!rows) throw noStore(`${FEATURE} returned an invalid list.`, 502);
@@ -261,6 +327,8 @@ export async function handleConversations(request, { env = process.env, fetcher 
         if (!rows) return noStore(`${FEATURE} returned an invalid list.`, 502);
         return ok({ ownerId: conversation.owner_id, members: rows.map(row => ({ userId: row.user_id, addedAt: row.added_at })) });
       }
+      // A DM always has exactly its two people: nobody is added, removed or leaves.
+      if (conversation.kind === 'dm') return noStore('A DM always has exactly two people.', 409);
       const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
       if (!store) return noStore('Groups need SUPABASE_SERVICE_ROLE_KEY on the server.', 503);
       const admin = (path, init = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...init });
@@ -325,11 +393,12 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (action === 'agents') {
-      const found = await db('dua_conversations', `?select=id&${conversationFilter}&limit=1`, { method: 'GET' });
+      const found = await db('dua_conversations', `?select=id,kind&${conversationFilter}&limit=1`, { method: 'GET' });
       if (!found.ok) return upstreamFailure(found.status);
       const conversation = await rowsOf(found);
       if (!conversation) return noStore(`${FEATURE} returned an invalid list.`, 502);
       if (!conversation.length) return noStore('That conversation was not found.', 404);
+      if (conversation[0].kind === 'dm' && request.method === 'POST') return noStore('Agents cannot be added to a DM.', 409);
 
       if (parts.length === 4 && request.method === 'GET') {
         const response = await db('dua_conversation_agents',
@@ -534,7 +603,7 @@ export async function prepareConversationChat(request, data, { env = process.env
   const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
   const conversationFilter = `id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
 
-  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,agent_id&${conversationFilter}&limit=1`, {
+  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,agent_id,kind&${conversationFilter}&limit=1`, {
     method: 'GET',
     headers,
     redirect: 'error',
@@ -550,6 +619,8 @@ export async function prepareConversationChat(request, data, { env = process.env
     throw Object.assign(new Error('That conversation was not found.'), { status: 404 });
   }
   const conv = convRows[0];
+  // A DM is between two people only; AI replies there wait for the Phase 5 quota decision.
+  if (conv.kind === 'dm') throw Object.assign(new Error('AI replies are not available in a DM.'), { status: 409 });
   const requestedAgentId = data.agent_id || data.agentId || null;
   const primaryFallbackAgentId = requestedAgentId || conv.agent_id || 'dua-work';
 

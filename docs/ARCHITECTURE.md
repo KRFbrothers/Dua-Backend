@@ -187,7 +187,8 @@ The owner can admit a friend circle of at most 20 accounts: `DUA_FRIEND_EMAILS` 
 (`dua_invites`, `dua_members`, migration `202612010001`). Friends reach chat and their own data only;
 owner features stay owner-only (`AGENTS.md` 4.8). Shared groups (`dua_conversation_members`, migration
 `202612020001`) are the one cross-account read: a member sees a group's conversation, messages and member
-list through additive RLS policies. This is still not a workspace model: no organisation, no team and no
+list through additive RLS policies. DMs (migration `202612030001`) are two-person groups on the same
+tables, marked `kind = 'dm'`, one per pair of people. This is still not a workspace model: no organisation, no team and no
 billing.
 
 ---

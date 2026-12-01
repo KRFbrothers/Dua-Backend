@@ -174,8 +174,10 @@ test('conversations: create, list, pin and delete round-trip with the documented
   assert.equal(created.status, 201);
   assert.equal(created.headers.get('cache-control'), 'no-store');
   const { conversation } = await created.json();
-  assert.deepEqual(Object.keys(conversation).sort(), ['agentId', 'createdAt', 'id', 'lastMessageAt', 'lastMessagePreview', 'mine', 'ownerId', 'pinned', 'title']);
+  assert.deepEqual(Object.keys(conversation).sort(), ['agentId', 'createdAt', 'id', 'kind', 'lastMessageAt', 'lastMessagePreview', 'mine', 'ownerId', 'peerId', 'pinned', 'title']);
   assert.equal(conversation.mine, true);
+  assert.equal(conversation.kind, 'chat');
+  assert.equal(conversation.peerId, null);
   assert.equal(conversation.title, 'Trip plan');
   assert.equal(conversation.agentId, 'dua-work');
   assert.equal(conversation.pinned, false);
