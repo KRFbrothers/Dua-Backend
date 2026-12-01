@@ -582,9 +582,14 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
   "web": false,
   "code": false,
   "openrouter": null,
-  "resumeRun": null
+  "resumeRun": null,
+  "conversation_id": null
 }
 ```
+
+`conversation_id` (or `conversationId`) is optional. When present and non-empty it must be a UUID (`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`), otherwise the engine returns `400` `{ "error": "Invalid conversation_id." }`. The engine does not check that the conversation exists and does not write `dua_messages`.
+
+**Scoped memory injection.** On every `POST /api/chat` with an owner bearer token, the engine reads the owner's 10 newest `dua_memories` rows itself (no Node hop): `scope` `global` plus `group:<conversation_id>` when a valid id is sent, otherwise `global` only. It uses the owner's token plus the anon/publishable key (`SUPABASE_PUBLISHABLE_KEY`, else `SUPABASE_ANON_KEY`), so RLS keeps it owner-only; the service-role key is never used. Rows use the same lines as Node (`- [global|thread (category)] title: summary`), capped at 4000 characters, and are added as a separate system block after the client `memory` (so the `memory` size limit is unchanged); Agent mode also exposes them to the `recall` tool. Missing Supabase config, a non-200 reply, a body over 1 MB, a network error or the 5 second timeout all skip the block and the chat continues normally. The request and response shapes do not change.
 
 `model` may be `Dua`, `ChatGPT`, `Gemini`, `Claude`, `Grok`, or `Kimi`. The engine answers with Gemini. Other names add `notice`.
 
