@@ -86,5 +86,5 @@ test('a friend cannot use Build mode, projects, cloud reply saving or the GitHub
     body: JSON.stringify({ action: 'get-tree', repository: 'KRFbrothers/Dua-ai' }) }), { env, fetcher });
   assert.equal(connector.status, 403);
   assert.match((await connector.json()).error, /only for the owner account/);
-  assert.equal(fetcher.calls.some(call => call.url.startsWith('https://api.github.com')), false);
+  assert.equal(fetcher.calls.some(call => new URL(call.url).hostname === 'api.github.com'), false);
 });
