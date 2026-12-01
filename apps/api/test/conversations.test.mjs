@@ -397,7 +397,8 @@ test('Android Bearer + X-Dua-Native requests work; missing, foreign or expired s
   assert.equal((await handleService(call('GET', '/api/conversations', undefined, { token: '' }), { env, fetcher })).status, 401);
   const foreign = router(db.routes, { email: 'someone@else.com' });
   assert.equal((await handleService(call('GET', '/api/conversations'), { env, fetcher: foreign })).status, 403);
-  assert.equal(foreign.find(SUPA + '/rest/v1/').length, 0);
+  // The only database call allowed is the friend-circle membership lookup (dua_members); no data table is read.
+  assert.deepEqual(foreign.find(SUPA + '/rest/v1/').map(call => call.url.split('?')[0]), [SUPA + '/rest/v1/dua_members']);
   assert.equal((await handleService(call('GET', '/api/conversations'), { env: { ...env, DUA_ALLOWED_EMAIL: '' }, fetcher })).status, 503);
 });
 
