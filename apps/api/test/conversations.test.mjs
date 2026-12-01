@@ -174,7 +174,8 @@ test('conversations: create, list, pin and delete round-trip with the documented
   assert.equal(created.status, 201);
   assert.equal(created.headers.get('cache-control'), 'no-store');
   const { conversation } = await created.json();
-  assert.deepEqual(Object.keys(conversation).sort(), ['agentId', 'createdAt', 'id', 'lastMessageAt', 'lastMessagePreview', 'pinned', 'title']);
+  assert.deepEqual(Object.keys(conversation).sort(), ['agentId', 'createdAt', 'id', 'lastMessageAt', 'lastMessagePreview', 'mine', 'ownerId', 'pinned', 'title']);
+  assert.equal(conversation.mine, true);
   assert.equal(conversation.title, 'Trip plan');
   assert.equal(conversation.agentId, 'dua-work');
   assert.equal(conversation.pinned, false);
@@ -325,7 +326,7 @@ test('messages: owner-checked, oldest-first pages with a before cursor and hasMo
   const body = await page.json();
   assert.deepEqual(body.messages.map(m => m.content), ['m4', 'm5']);
   assert.equal(body.hasMore, true);
-  assert.deepEqual(Object.keys(body.messages[0]).sort(), ['agentId', 'content', 'conversationId', 'createdAt', 'id', 'model', 'role', 'tokenCount', 'usage']);
+  assert.deepEqual(Object.keys(body.messages[0]).sort(), ['agentId', 'content', 'conversationId', 'createdAt', 'id', 'model', 'role', 'senderId', 'tokenCount', 'usage']);
   assert.equal(body.messages[0].tokenCount, null);
 
   const older = await (await handleService(call('GET', `/api/conversations/${C1}/messages?limit=2&before=${encodeURIComponent(body.messages[0].createdAt)}`), { env, fetcher })).json();
@@ -339,7 +340,7 @@ test('messages: owner-checked, oldest-first pages with a before cursor and hasMo
   assert.equal(query.get('order'), 'created_at.desc,id.desc');
   // before-only requests are byte-identical to the pre-beforeId shape.
   assert.equal(fetcher.find(SUPA + '/rest/v1/dua_messages').at(-1).url,
-    `${SUPA}/rest/v1/dua_messages?select=id,conversation_id,agent_id,role,content,model,token_count,usage,created_at&conversation_id=eq.${C1}&owner_id=eq.${UID}&created_at=lt.${encodeURIComponent(rows[1].created_at)}&order=created_at.desc,id.desc&limit=3`);
+    `${SUPA}/rest/v1/dua_messages?select=id,conversation_id,agent_id,role,content,model,token_count,usage,created_at,sender_id&conversation_id=eq.${C1}&owner_id=eq.${UID}&created_at=lt.${encodeURIComponent(rows[1].created_at)}&order=created_at.desc,id.desc&limit=3`);
 
   const other = await handleService(call('GET', `/api/conversations/${C2}/messages`), { env, fetcher });
   assert.equal(other.status, 404);
@@ -357,7 +358,8 @@ test('non-UUID ids and unknown paths are 404; wrong methods are 405', async () =
     assert.equal((await handleService(call(method, path), { env, fetcher })).status, 404, path);
   }
   const wrong = [['PUT', '/api/conversations'], ['DELETE', '/api/conversations'], ['GET', `/api/conversations/${C1}`],
-    ['POST', `/api/conversations/${C1}/messages`], ['GET', `/api/conversations/${C1}/pin`], ['POST', `/api/conversations/${C1}/pin`]];
+    ['PUT', `/api/conversations/${C1}/messages`], ['GET', `/api/conversations/${C1}/pin`], ['POST', `/api/conversations/${C1}/pin`],
+    ['PUT', `/api/conversations/${C1}/members`], ['GET', `/api/conversations/${C1}/members/${C2}`]];
   for (const [method, path] of wrong) {
     const response = await handleService(call(method, path, method === 'GET' ? undefined : {}), { env, fetcher });
     assert.equal(response.status, 405, `${method} ${path}`);

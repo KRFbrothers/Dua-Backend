@@ -58,6 +58,7 @@ function supabase(tokens = {}, extraUsers = []) {
       if (q('email')) rows = rows.filter(m => m.email === q('email').slice(3));
       return json(rows);
     }
+    if (table === 'dua_conversation_members') return json([]);
     if (table === 'dua_invites') {
       if (method === 'POST') { const row = { id: crypto.randomUUID(), created_at: new Date().toISOString(), used_at: null, revoked_at: null, ...body }; invites.push(row); return json([row], 201); }
       if (method === 'PATCH') { const row = invites.find(i => i.id === q('id').slice(3) && !i.used_at && !i.revoked_at); if (row) Object.assign(row, body); return json(row ? [row] : []); }

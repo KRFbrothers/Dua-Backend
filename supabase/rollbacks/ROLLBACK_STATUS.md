@@ -7,12 +7,13 @@ directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
 `supabase/rollbacks/` for every migration. `AGENTS.md` 4.11 also records the current fact:
-31 migrations exist, six have a rollback file (`202611280001_dua_function_history.rollback.sql`,
+32 migrations exist, seven have a rollback file (`202611280001_dua_function_history.rollback.sql`,
 `202611280002_dua_quota_rpc_dispatch.rollback.sql`,
 `202611280003_dua_task_links_event_backfill.rollback.sql`,
 `202611280004_dua_task_lineage_event_backfill.rollback.sql`,
-`202611280005_dua_memories_scope_history.rollback.sql` and
-`202612010001_dua_friend_invites.rollback.sql`).
+`202611280005_dua_memories_scope_history.rollback.sql`,
+`202612010001_dua_friend_invites.rollback.sql` and
+`202612020001_dua_conversation_members.rollback.sql`).
 This file is the record of that gap, one row per migration, so the next schema change can be
 judged against a known baseline instead of a guess.
 
@@ -20,11 +21,11 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 31 |
-| Rollback possible (YES) | 25 |
+| Total migrations | 32 |
+| Rollback possible (YES) | 26 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 6 |
+| Rollback file present | 7 |
 
 Read the counts as: 24 files can be undone with a written down script, 6 cannot be undone
 without losing data or without re-applying an earlier migration's function bodies. None is
@@ -40,7 +41,7 @@ No migration file was edited, renamed or deleted to produce this document.
 
 Forward migrations stay in `supabase/migrations/` and are the only `.sql` files there.
 Rollback scripts live in `supabase/rollbacks/` with the same timestamp and a `.rollback.sql`
-suffix. The six files that exist today are listed above. There is no `down/` directory and
+suffix. The seven files that exist today are listed above. There is no `down/` directory and
 no `supabase migration` down step in any workflow. Apply a rollback by hand against staging.
 Do not use `supabase db push` to run one.
 
@@ -88,6 +89,7 @@ into `supabase/rollbacks/`.
 | 29 | `202611280004_dua_task_lineage_event_backfill.sql` | Backfills the five Orhan task lineage values (`parent_task_id`, `root_task_id`, `continue_thread_id`, `attempt`, `idempotency_key`) into `dua_task_events.detail` for every task that already carries at least one of them, so the columns added by file 25 become a cache over the event stream | YES | `supabase/rollbacks/202611280004_dua_task_lineage_event_backfill.rollback.sql`, hand written: drop the append-only trigger, delete only the rows carrying the `202611280004_dua_task_lineage_event_backfill` marker, then recreate the trigger | Data loss: none. The five values still live in `dua_orhan_tasks`, which this file only read. The rollback deletes only its own backfilled rows, so events written by the API and the `202611280003` backfill are untouched. |
 | 30 | `202611280005_dua_memories_scope_history.sql` | Creates `dua_memories_scope_history`, an append-only table that records the old and new `scope` and `source_conversation_id` of every `dua_memories` row, plus the `dua_memories_scope_record` trigger, the `dua_memories_scope_history_immutable` guard and a baseline row per existing memory. This is the forward fix for file 18, so the two columns become a cache over the history | YES | `supabase/rollbacks/202611280005_dua_memories_scope_history.rollback.sql`, hand written because no existing function body changes: drop the `dua_memories_scope_record` trigger, drop the append-only trigger, drop both functions, then drop the table | Data loss: the recorded history is deleted, which is the point of the rollback. `dua_memories` is never touched, so every current `scope` and `source_conversation_id` value stays. What is lost is the ability to recover a scope after file 18's columns are dropped. |
 | 31 | `202612010001_dua_friend_invites.sql` | Creates `dua_invites` (hashed one-time friend invite codes) and `dua_members` (invited friends), both service_role only, plus the service_role-only `dua_redeem_invite` RPC | YES | `supabase/rollbacks/202612010001_dua_friend_invites.rollback.sql`, hand written because no existing function body changes: drop the RPC, then both tables | Data loss: every invite and invited-member row is deleted, so invited friends lose access until re-invited. Their own conversations, agents and memories are not touched. |
+| 32 | `202612020001_dua_conversation_members.sql` | Shared groups: creates `dua_conversation_members` (writes service_role only), adds `dua_messages.sender_id`, the `dua_is_conversation_member` helper and four additive member policies (read the conversation, its messages and its member list, insert a `user` message as yourself). Owner policies are untouched | YES | `supabase/rollbacks/202612020001_dua_conversation_members.rollback.sql`, hand written: drop the four policies, the table, the helper and the `sender_id` column | Data loss: every group membership and every message's `sender_id` is deleted. Message text stays, owned by the group owner, so members lose access to groups they did not create. |
 
 ## The six that cannot be rolled back
 
