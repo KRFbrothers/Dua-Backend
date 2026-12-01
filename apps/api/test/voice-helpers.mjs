@@ -29,7 +29,7 @@ export function voiceRequest(action, body, { method = 'POST', token = 'user-toke
 export { SUPA, UID };
 
 /**
- * Live voice fakes: the Phase 4 RPCs (a small in-memory model of the SQL) and xAI client secrets.
+ * Live voice fakes: the Phase 4 RPCs (a small in-memory model of the SQL) and Gemini Live ephemeral tokens.
  * Options: used/limit state, rpcMissing, secret (handler override). Returns the router with `.state`.
  */
 export function liveWorld({ usedSeconds = 0, rpcMissing = false, secret, email } = {}) {
@@ -58,8 +58,8 @@ export function liveWorld({ usedSeconds = 0, rpcMissing = false, secret, email }
     }],
     [SUPA + '/rest/v1/rpc/dua_read_voice_usage', () => rpcMissing ? missing()
       : Response.json({ usedSeconds: state.usedSeconds, activeSeconds: [...state.sessions.values()].filter(s => !s.ended).reduce((sum, s) => sum + s.reserved, 0), resetAt })],
-    ['https://api.x.ai/v1/realtime/client_secrets', (url, init, call) => secret ? secret(url, init, call)
-      : Response.json({ value: 'xai-realtime-client-secret-test', expires_at: 1791500000 })],
+    ['https://generativelanguage.googleapis.com/v1beta/auth_tokens', (url, init, call) => secret ? secret(url, init, call)
+      : Response.json({ name: 'auth_tokens/gemini-live-ephemeral-test', uses: 1 })],
   ] });
   fetcher.state = state;
   return fetcher;
