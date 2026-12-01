@@ -178,7 +178,8 @@ test('a different account is refused with 403', async () => {
   const fetcher = router([], { email: 'someone-else@example.com' });
   const response = await handleService(call('GET', '/api/memories'), { env, fetcher });
   assert.equal(response.status, 403);
-  assert.equal(fetcher.find(SUPA + '/rest/v1/').length, 0);
+  // The only database call allowed is the friend-circle membership lookup (dua_members); no data table is read.
+  assert.deepEqual(fetcher.find(SUPA + '/rest/v1/').map(call => call.url.split('?')[0]), [SUPA + '/rest/v1/dua_members']);
 });
 
 test('unknown paths, bad ids and wrong methods are 404/405, not a database call', async () => {

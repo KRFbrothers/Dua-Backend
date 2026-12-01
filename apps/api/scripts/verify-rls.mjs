@@ -12,6 +12,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_device_tokens', 'dua_notifications',
   // Phase 3: append-only task event log and the worker registry.
   'dua_task_events', 'dua_workers',
+  // Friend circle invites (202612010001): service_role only, no owner column.
+  'dua_invites', 'dua_members',
   // Function definition history: infrastructure only, service_role access.
   'dua_function_history',
   // Append-only memory scope history, written only by a security definer trigger.
