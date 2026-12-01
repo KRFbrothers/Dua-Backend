@@ -61,7 +61,9 @@ exists under `apps/api/src/core/`. Do not copy that list into new code.
 returns 503. Never make that check optional to pass a test. `DUA_FRIEND_EMAILS` (at most `MAX_FRIENDS`
 in `account.mjs`) admits friends only where `resolveOwner` is called with `allowFriends: true` and in
 `guardChatAccess` without `ownerOnly`; every other route stays owner-only. Never add `allowFriends` to a
-route that reads the owner's files, projects, GitHub, cloud snapshot or workflows.
+route that reads the owner's files, projects, GitHub, cloud snapshot or workflows. Invited friends
+(`dua_members`, `members.mjs`) pass the same two gates; `dua_invites` and `dua_members` stay service_role
+only, and only the owner reaches `/api/invites` and `/api/members` (`invites.mjs`).
 **4.9 Status values stay in sync:** the mapping, the migration comment, this rule and the
 `## Task Requirements` list all change in one PR.
 **4.10 Never weaken a test to make it pass,** and never claim a check passed that you did not run. Fix
@@ -70,12 +72,13 @@ to turn a number green. No linter exists here, so never write "lint passed".
 **4.11 Never edit an applied migration, and every schema change ships a rollback file.** Migrations in
 `supabase/migrations/` are immutable once merged: fix forward with a new numbered file. The named
 rollback lives in `supabase/rollbacks/` so `supabase db push` never applies it. No rollback, not done.
-`FACT:` 30 migrations exist, five have a rollback file
+`FACT:` 31 migrations exist, six have a rollback file
 (`202611280001_dua_function_history.rollback.sql`,
 `202611280002_dua_quota_rpc_dispatch.rollback.sql`,
 `202611280003_dua_task_links_event_backfill.rollback.sql`,
-`202611280004_dua_task_lineage_event_backfill.rollback.sql` and
-`202611280005_dua_memories_scope_history.rollback.sql`).
+`202611280004_dua_task_lineage_event_backfill.rollback.sql`,
+`202611280005_dua_memories_scope_history.rollback.sql` and
+`202612010001_dua_friend_invites.rollback.sql`).
 **4.12 Staging only for database work.** Never point a local run, test or script at production.
 **4.13 Never push to `main`.** Push a branch, open a PR, wait for `Project checks` green. Merge,
 `supabase db push` and Cloud Run deploy each need an explicit owner yes in the PR thread, every time.

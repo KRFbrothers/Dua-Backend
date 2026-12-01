@@ -18,6 +18,7 @@ import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
 import { handleConversations } from '../core/conversations.mjs';
 import { handleAgentsSkills } from '../core/agents-skills.mjs';
 import { handleNotifications } from '../core/notifications.mjs';
+import { handleInvites } from '../core/invites.mjs';
 import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
 import { handleHealth } from '../core/health.mjs';
 import { switchResponse, killSwitches, PAUSED } from '../core/kill-switches.mjs';
@@ -99,6 +100,8 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Agents and skills: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleAgentsSkills.
  if(path==='/api/agents'||path.startsWith('/api/agents/')||path==='/api/skills'||path.startsWith('/api/skills/'))return handleAgentsSkills(request,{env,fetcher});
  // Device tokens and notifications: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleNotifications.
+ // Friend circle invites and members: owner-only, service key, checked inside handleInvites.
+ if(path==='/api/invites'||path.startsWith('/api/invites/')||path.startsWith('/api/members/'))return handleInvites(request,{env,fetcher});
  if(path.startsWith('/api/devices')||path==='/api/notifications'||path.startsWith('/api/notifications/'))return handleNotifications(request,{env,fetcher});
  if(['/api/chat','/api/search','/api/connectors/github'].includes(path)) {
   if(request.method!=='POST')return Response.json({error:'Method not allowed.'},{status:405,headers:{'Cache-Control':'no-store'}});

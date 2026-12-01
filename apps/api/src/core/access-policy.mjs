@@ -1,4 +1,5 @@
 import { friendEmails, handleAccount } from './account.mjs';
+import { isInvitedMember, memberStore } from './members.mjs';
 import { chatRateLimiter } from './request-rate-limit.mjs';
 
 const json = (body, status, headers = new Headers()) => {
@@ -62,7 +63,8 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
   }
   // The owner, or a friend named in DUA_FRIEND_EMAILS; the per-account minute and daily limits below apply to both.
   const email = details.user.email.toLowerCase();
-  const member = !owner || email === owner || friendEmails(env.friendEmails ?? env.DUA_FRIEND_EMAILS, owner).has(email);
+  const member = !owner || email === owner || friendEmails(env.friendEmails ?? env.DUA_FRIEND_EMAILS, owner).has(email)
+    || await isInvitedMember(memberStore({ url: settings.url, serviceRoleKey: env.serviceRoleKey ?? env.SUPABASE_SERVICE_ROLE_KEY, fetcher }), details.user.id, { signal: request.signal });
   if (!member) console.warn('[dua-access] AI request from non-allowed account rejected (403).');
   if (!member) return denied('Only the configured personal account can use online AI.', 403);
   // 'friend' only when an owner lock is set and the account is a DUA_FRIEND_EMAILS friend.

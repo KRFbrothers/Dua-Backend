@@ -2,6 +2,7 @@
 // access token, so the bucket's row-level security policies (supabase/migrations/202610080001_dua_files_storage.sql)
 // decide access. No service-role key is needed or used here.
 import { handleAccount, readCookies, friendEmails } from './account.mjs';
+import { isInvitedMember, memberStore } from './members.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { envInteger } from './adapters.mjs';
 
@@ -54,7 +55,9 @@ export async function resolveOwner(request, { env = {}, fetcher = fetch, feature
   if (!details.user) throw new StorageError(`Session expired. Sign in again to use ${feature}.`, 401);
   const email = String(details.user.email).toLowerCase();
   if (email === owner) return { user: details.user, token, role: 'owner' };
-  if (allowFriends && friendEmails(env.DUA_FRIEND_EMAILS, owner).has(email)) return { user: details.user, token, role: 'friend' };
+  if (allowFriends && (friendEmails(env.DUA_FRIEND_EMAILS, owner).has(email)
+    || await isInvitedMember(memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher }), details.user.id, { signal: request.signal })))
+    return { user: details.user, token, role: 'friend' };
   throw new StorageError(`Only the configured personal account can use ${feature}.`, 403);
 }
 
