@@ -35,6 +35,11 @@ def auth(monkeypatch):
     calls = []
 
     def verify(request, timeout):
+        if request.full_url.startswith("https://project.supabase.co/rest/v1/dua_memories?"):
+            # /api/chat also reads scoped dua_memories through the same no-redirect opener (owner token + anon key).
+            assert request.get_header("Authorization") == "Bearer owner.token"
+            assert request.get_header("Apikey") == "public-anon-key"
+            return AuthResponse(raw=b"[]")
         calls.append(request)
         assert request.full_url == "https://project.supabase.co/auth/v1/user"
         assert request.get_header("Authorization") == "Bearer owner.token"

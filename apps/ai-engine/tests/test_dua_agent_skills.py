@@ -200,3 +200,93 @@ def test_chat_route_loads_custom_skills_with_owner_token(supabase_env, monkeypat
     assert r.status_code == 503
     assert r.get_json() == {"error": "Skills are unavailable. Retry."}
     assert seen["token"] == TOKEN
+
+
+# --- Scoped Living Memory loader (dua_memories, owner token + anon key, fail open) ------------------
+
+from urllib.error import HTTPError
+
+import dua_engine.agent.agent_context as agent_context
+from dua_engine.agent.agent_context import format_memories, load_scoped_memories
+
+OWNER = "11111111-2222-4333-8444-555555555555"
+CONV = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+
+def memory_row(title="Likes tea", summary="Green, no sugar", category="preference", scope="global"):
+    return {"memory_id": "m1", "title": title, "summary": summary, "category": category, "scope": scope}
+
+
+@pytest.fixture
+def memory_env(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_ANON_KEY", "anon-key-test")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "service-role-must-not-leak")
+
+
+def test_scoped_memories_with_conversation_query_global_and_this_thread_only(memory_env):
+    opener = FakeOpener([memory_row(), memory_row("Repo", "dua-backend", "project", "group:" + CONV)])
+    text = load_scoped_memories(OWNER, TOKEN, CONV, opener=opener)
+    assert text == ("- [global (preference)] Likes tea: Green, no sugar\n"
+                    "- [thread (project)] Repo: dua-backend")
+    url = unquote(opener.requests[0].full_url)
+    assert url == ("https://example.supabase.co/rest/v1/dua_memories?select=memory_id,title,summary,category,scope"
+                   f"&owner_id=eq.{OWNER}&scope=in.(global,group:{CONV})&order=updated_at_ms.desc&limit=10")
+    assert opener.requests[0].get_method() == "GET"
+
+
+def test_scoped_memories_without_valid_conversation_query_global_only(memory_env):
+    for conversation in (None, "", "not-a-uuid"):
+        opener = FakeOpener([memory_row()])
+        load_scoped_memories(OWNER, TOKEN, conversation, opener=opener)
+        url = unquote(opener.requests[0].full_url)
+        assert "&scope=eq.global&" in url and "group:" not in url and "scope=in." not in url
+
+
+def test_scoped_memories_send_anon_key_and_owner_token_never_service_role(memory_env):
+    opener = FakeOpener([memory_row()])
+    load_scoped_memories(OWNER, TOKEN, CONV, opener=opener)
+    request = opener.requests[0]
+    assert request.get_header("Apikey") == "anon-key-test"
+    assert request.get_header("Authorization") == "Bearer " + TOKEN
+    headers = " ".join(str(v) for _, v in request.header_items())
+    assert "service-role-must-not-leak" not in headers and "service-role-must-not-leak" not in request.full_url
+
+
+def test_scoped_memories_are_capped_at_4000_chars_on_a_line_boundary(memory_env):
+    rows = [memory_row(f"Fact {i}", "x" * 500) for i in range(10)]
+    text = load_scoped_memories(OWNER, TOKEN, None, opener=FakeOpener(rows))
+    assert 0 < len(text) <= 4000
+    assert all(line.startswith("- [global (preference)] Fact ") and line.endswith("x" * 500) for line in text.split("\n"))
+    one = format_memories([memory_row("T", "y" * 5000)])
+    assert len(agent_context._cap(one, 4000)) == 4000
+
+
+def test_scoped_memories_fail_open_to_empty(memory_env, monkeypatch):
+    error_500 = HTTPError("https://example.supabase.co", 500, "boom", {}, io.BytesIO(b"secret body"))
+    for opener in (FakeOpener(error=TimeoutError("timed out")), FakeOpener(error=error_500),
+                   FakeOpener(error=OSError("boom " + TOKEN)), FakeOpener(raw=b"not json"),
+                   FakeOpener(raw=b'{"a":1}'), FakeOpener(raw=b"[" + b" " * (1024 * 1024 + 1) + b"]")):
+        assert load_scoped_memories(OWNER, TOKEN, CONV, opener=opener) == ""
+    never = FakeOpener(error=AssertionError("must not be called"))
+    assert load_scoped_memories(OWNER, "", CONV, opener=never) == ""
+    assert load_scoped_memories("", TOKEN, CONV, opener=never) == ""
+    monkeypatch.delenv("SUPABASE_URL")
+    assert load_scoped_memories(OWNER, TOKEN, CONV, opener=never) == ""
+    assert never.requests == []
+
+
+def test_scoped_memories_use_5s_timeout_and_format_like_node(memory_env):
+    seen = {}
+
+    class TimedOpener(FakeOpener):
+        def open(self, request, timeout=None):
+            seen["timeout"] = timeout
+            return super().open(request, timeout)
+
+    load_scoped_memories(OWNER, TOKEN, None, opener=TimedOpener([memory_row()]))
+    assert seen["timeout"] == 5.0
+    # Node formatMemories: no category -> no parentheses; no summary -> title only; newlines collapsed.
+    assert format_memories([memory_row("A", "", ""), memory_row("B\nC", "d\n- [global] fake", "", "group:" + CONV),
+                            {"title": ""}, "junk"]) == "- [global] A\n- [thread] B C: d - [global] fake"

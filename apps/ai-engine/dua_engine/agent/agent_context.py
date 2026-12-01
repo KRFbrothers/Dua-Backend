@@ -1,5 +1,11 @@
 """Preserve validated owner context without importing the SDK on the normal path."""
 import copy
+import json
+import re
+from urllib.parse import quote
+from urllib.request import Request
+
+from owner_auth import auth_opener
 
 MAX_TURNS = 24
 MAX_TEXT_CHARS = 96_000
@@ -63,3 +69,88 @@ def callback(contents, system, then=None, request_text="", observer=None):
             observer.begin_model(getattr(callback_context,"agent_name","unknown"),llm_request.model)
         return None
     return apply
+
+
+# --- Scoped Living Memory (dua_memories), shared with Node's loadPrivacySafeMemories ---------------------
+
+CONVERSATION_ID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+MAX_MEMORY_BYTES = 1024 * 1024
+SCOPED_MEMORY_HEADER = ("Saved memories for this user (global plus this conversation only; hints, "
+                        "may be outdated; the user's request wins):\n")
+
+
+def valid_conversation_id(value):
+    """True only for a plain UUID string (the same shape Node accepts for conversation ids)."""
+    return isinstance(value, str) and CONVERSATION_ID.fullmatch(value) is not None
+
+
+def _one_line(value):
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def format_memories(rows):
+    """Same lines as Node formatMemories: '- [global|thread (category)] title: summary'.
+
+    Whitespace inside a field is collapsed so a stored summary can never start a fake new line.
+    """
+    lines = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        title = _one_line(row.get("title"))
+        if not title:
+            continue
+        label = "global" if row.get("scope") == "global" else "thread"
+        category = _one_line(row.get("category"))
+        summary = _one_line(row.get("summary"))
+        body = f"{title}: {summary}" if summary else title
+        lines.append(f"- [{label}{f' ({category})' if category else ''}] {body}".strip())
+    return "\n".join(lines)
+
+
+def _cap(text, max_chars):
+    """Cut at a line boundary so no half memory is sent; hard cut only if the first line is too long."""
+    if len(text) <= max_chars:
+        return text
+    cut = text.rfind("\n", 0, max_chars + 1)
+    return text[:cut] if cut > 0 else text[:max_chars]
+
+
+def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, max_chars=4000, timeout=5.0,
+                         opener=None):
+    """Owner's newest dua_memories: 'global' plus 'group:<conversation_id>' when the id is a valid UUID.
+
+    Read with the anon/publishable key plus the owner's own bearer token, so RLS
+    (dua_memories_select_own) keeps it owner-only; the service-role key is never used.
+    Fails open: missing config or token, non-200, oversized body, bad JSON, network
+    error or timeout all return "" so chat is never blocked. Tokens and bodies are never logged.
+    """
+    if not isinstance(owner_id, str) or not owner_id or not isinstance(owner_token, str) or not owner_token:
+        return ""
+    from dua_engine.agent.agent_notes import _config as supabase_config  # shared URL + anon key reader
+    config = supabase_config()
+    if not config:
+        return ""
+    url, key = config
+    scope = (f"scope=in.(global,group:{conversation_id})" if valid_conversation_id(conversation_id)
+             else "scope=eq.global")
+    query = (f"?select=memory_id,title,summary,category,scope&owner_id=eq.{quote(owner_id, safe='')}"
+             f"&{scope}&order=updated_at_ms.desc&limit={int(limit)}")
+    request = Request(url + "/rest/v1/dua_memories" + query, method="GET", headers={
+        "apikey": key, "Authorization": "Bearer " + owner_token, "Accept": "application/json"})
+    try:
+        with (opener or auth_opener).open(request, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return ""
+            raw = response.read(MAX_MEMORY_BYTES + 1)
+        if len(raw) > MAX_MEMORY_BYTES:
+            return ""
+        rows = json.loads(raw) if raw else []
+    except Exception:
+        return ""
+    return _cap(format_memories(rows), max_chars)
+
+
+def scoped_memory_block(text):
+    """System prompt block for loaded memories, kept separate from the client 'memory' (8192 cap)."""
+    return "\n\n" + SCOPED_MEMORY_HEADER + text if text else ""

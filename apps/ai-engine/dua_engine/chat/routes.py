@@ -40,6 +40,15 @@ def register_chat_routes(app):
                 return engine.no_store(jsonify({"error": "Invalid task ID."}), 400)
             except Exception:
                 return engine.no_store(jsonify({"error": "Task storage is unavailable."}), 503)
+        conversation_id = data.get("conversation_id")
+        if conversation_id is None:
+            conversation_id = data.get("conversationId")
+        if conversation_id is not None and conversation_id != "":
+            import dua_engine.agent.agent_context as agent_context
+            if not agent_context.valid_conversation_id(conversation_id):
+                return engine.no_store(jsonify({"error": "Invalid conversation_id."}), 400)
+        else:
+            conversation_id = None
         if data.get("persistence") is not None:
             return jsonify({"error": "Server reply saving is not available on the Google Cloud engine."}), 400
         if data.get("model") is not None and data.get("model") not in engine.APP_MODELS:
@@ -121,6 +130,13 @@ def register_chat_routes(app):
                 return jsonify({"error": engine.GENERIC_ERROR}), 502
             if tools:
                 chat_config["tools"] = tools
+        # Scoped Living Memory (global + group:<conversation_id>), read with the owner's token under RLS.
+        # A separate system block, so the client "memory" 8192 cap is untouched; fails open to "" within the timeout.
+        scoped_memory = ""
+        if getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
+            import dua_engine.agent.agent_context as agent_context
+            scoped_memory = agent_context.load_scoped_memories(g.owner_id, g.owner_token, conversation_id)
+            system += agent_context.scoped_memory_block(scoped_memory)
         include_code = not agent and not use_free and bool(data.get("code")) and engine.CHAT_CODE_EXECUTION == "1"
         # Plain chat only: Agent (route_agent + tool loop) and OpenRouter free models keep their own models.
         chat_model = None if agent or use_free else engine.get_chat_model(system, data)
@@ -156,7 +172,8 @@ def register_chat_routes(app):
 
         def _trim_adk_request(raw):
             clean = {}
-            for k in ("messages", "attachments", "memory", "personality", "model", "allowedTools"):
+            for k in ("messages", "attachments", "memory", "personality", "model", "allowedTools",
+                      "conversation_id", "conversationId"):
                 if k not in raw:
                     continue
                 if k == "attachments" and isinstance(raw[k], list):
@@ -168,7 +185,8 @@ def register_chat_routes(app):
             return clean
 
         owner = {"id": getattr(g, "owner_id", None), "token": getattr(g, "owner_token", ""),
-                 "memory": data.get("memory") if isinstance(data.get("memory"), str) else "",
+                 "memory": "\n\n".join(part for part in (
+                     data.get("memory") if isinstance(data.get("memory"), str) else "", scoped_memory) if part),
                  "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
                  "adk_request": _trim_adk_request(data)}

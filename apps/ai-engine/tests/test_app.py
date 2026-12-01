@@ -278,3 +278,114 @@ def test_invalid_system_instruction_is_rejected(client, fake, value):
     response = client.post('/api/chat', json={'messages': HISTORY, 'systemInstruction': value})
     assert response.status_code == 400
     assert not fake.calls
+
+
+# --- Scoped Living Memory on /api/chat (conversation_id + dua_memories, mocked Supabase) ---------------
+
+import io as _io
+from urllib.error import HTTPError as _HTTPError
+from urllib.parse import unquote as _unquote
+
+import dua_engine.agent.agent_context as agent_context
+
+CONV_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+OWNER_HEADERS = {"Authorization": "Bearer owner-token-xyz"}
+MEMORY_ROWS = [{"memory_id": "m1", "title": "Name", "summary": "Fareed", "category": "fact", "scope": "global"},
+               {"memory_id": "m2", "title": "Repo", "summary": "dua-backend", "category": "project", "scope": "group:" + CONV_ID}]
+MEMORY_TEXT = "- [global (fact)] Name: Fareed\n- [thread (project)] Repo: dua-backend"
+
+
+class MemoryOpener:
+    def __init__(self, rows=None, error=None):
+        self.rows, self.error, self.requests = rows or [], error, []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        if self.error:
+            raise self.error
+        return _io.BytesIO(json.dumps(self.rows).encode())
+
+
+@pytest.fixture
+def memories(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "service-role-must-not-leak")
+    opener = MemoryOpener(MEMORY_ROWS)
+    monkeypatch.setattr(agent_context, "auth_opener", opener)
+    return opener
+
+
+@pytest.mark.parametrize("field", ["conversation_id", "conversationId"])
+@pytest.mark.parametrize("value", ["not-a-uuid", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee", 123, ["x"], CONV_ID + "\n"])
+def test_invalid_conversation_id_is_400_before_any_call(client, fake, memories, field, value):
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={"model": "Dua", "messages": HISTORY, field: value})
+    assert r.status_code == 400 and r.get_json() == {"error": "Invalid conversation_id."}
+    assert not fake.calls and memories.requests == []
+
+
+def test_valid_conversation_id_injects_scoped_memories_as_a_separate_system_block(client, fake, memories):
+    r = client.post("/api/chat", headers=OWNER_HEADERS,
+                    json={"model": "Dua", "messages": HISTORY, "memory": "likes tea", "conversation_id": CONV_ID})
+    assert r.status_code == 200
+    url = _unquote(memories.requests[0].full_url)
+    assert f"scope=in.(global,group:{CONV_ID})" in url and "owner_id=eq.verified-owner" in url
+    assert memories.requests[0].get_header("Authorization") == "Bearer owner-token-xyz"
+    assert memories.requests[0].get_header("Apikey") == "sb_publishable_test"
+    assert "service-role-must-not-leak" not in str(memories.requests[0].header_items())
+    system = fake.systems[-1]
+    assert agent_context.SCOPED_MEMORY_HEADER + MEMORY_TEXT in system
+    assert system.index("likes tea") < system.index(agent_context.SCOPED_MEMORY_HEADER)
+
+
+def test_missing_conversation_id_reads_global_memories_only(client, fake, memories):
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={"model": "Dua", "messages": HISTORY, "conversationId": ""})
+    assert r.status_code == 200
+    url = _unquote(memories.requests[0].full_url)
+    assert "scope=eq.global" in url and "group:" not in url
+
+
+def test_scoped_memories_do_not_count_against_the_client_memory_limit(client, fake, memories):
+    memories.rows = [{"title": f"Fact {i}", "summary": "z" * 390, "category": "", "scope": "global"} for i in range(10)]
+    client_memory = "m" * engine.MAX_MEMORY_CHARS
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={"model": "Dua", "messages": HISTORY, "memory": client_memory})
+    assert r.status_code == 200
+    assert client_memory in fake.systems[-1] and "- [global] Fact 0: " in fake.systems[-1]
+
+
+def test_no_owner_token_skips_the_memory_read(client, fake, memories):
+    r = client.post("/api/chat", json={"model": "Dua", "messages": HISTORY, "conversation_id": CONV_ID})
+    assert r.status_code == 200 and memories.requests == []
+    assert agent_context.SCOPED_MEMORY_HEADER not in fake.systems[-1]
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timed out"),
+                                   _HTTPError("https://example.supabase.co", 500, "boom", {}, _io.BytesIO(b""))])
+def test_supabase_timeout_or_500_falls_back_without_breaking_chat(client, fake, memories, error):
+    memories.error = error
+    r = client.post("/api/chat", headers=OWNER_HEADERS,
+                    json={"model": "Dua", "messages": HISTORY, "stream": True, "conversation_id": CONV_ID})
+    assert r.status_code == 200
+    assert events(r) == [{"type": "text", "delta": "Hello"}, {"type": "text", "delta": " there"}, {"type": "done"}]
+    assert agent_context.SCOPED_MEMORY_HEADER not in fake.systems[-1]
+
+
+def test_agent_mode_gets_the_block_in_system_and_owner_memory_for_recall(client, fake, memories, monkeypatch):
+    seen = {}
+
+    def agent_producer(messages, attachments, system, owner, cancelled=None):
+        seen["system"], seen["owner"] = system, owner
+        def run(enqueue):
+            enqueue("event", {"type": "text", "delta": "Fareed"})
+            enqueue("done")
+        return run
+
+    monkeypatch.setattr(engine, "agent_producer", agent_producer)
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "memory": "likes tea",
+        "conversationId": CONV_ID})
+    assert r.status_code == 200 and events(r)[-1] == {"type": "done"}
+    # The same `system` feeds the casual reply, the fallback tool loop and ADK (adk_system).
+    assert agent_context.SCOPED_MEMORY_HEADER + MEMORY_TEXT in seen["system"]
+    assert seen["owner"]["memory"] == "likes tea\n\n" + MEMORY_TEXT
+    assert seen["owner"]["adk_request"]["conversationId"] == CONV_ID
