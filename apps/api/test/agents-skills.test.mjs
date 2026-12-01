@@ -562,15 +562,15 @@ test('Phase 4C: Proactive Agents — Validation & 404s for nonexistent agents or
 });
 
 // Skill catalog (migration 202612050001): shared read-only rows, read with the user's token + anon key.
-function catalogRoute(rows) {
+function catalogRoute(rows, table = 'dua_skill_catalog') {
   const writes = [];
-  const route = [url => url.startsWith(`${SUPA}/rest/v1/dua_skill_catalog`), (url, init) => {
+  const route = [url => url.startsWith(`${SUPA}/rest/v1/${table}`), (url, init) => {
     const headers = new Headers(init.headers);
     if (headers.get('apikey') !== env.SUPABASE_ANON_KEY || headers.get('authorization') !== 'Bearer user-token')
       return Response.json({ message: 'catalog must be read with the user token and the anon key' }, { status: 401 });
     if ((init.method || 'GET') !== 'GET') {
       writes.push(init.method);
-      return Response.json({ message: 'permission denied for table dua_skill_catalog' }, { status: 403 });
+      return Response.json({ message: `permission denied for table ${table}` }, { status: 403 });
     }
     const query = new URL(url).searchParams;
     let list = [...rows];
@@ -578,7 +578,7 @@ function catalogRoute(rows) {
     if (query.has('category')) list = list.filter(row => row.category === query.get('category').replace(/^eq\./, ''));
     if (query.has('search_tsv')) {
       const words = query.get('search_tsv').replace(/^wfts\(english\)\./, '').toLowerCase().split(/\s+/).filter(Boolean);
-      list = list.filter(row => words.every(word => `${row.slug} ${row.title} ${row.description}`.toLowerCase().includes(word)));
+      list = list.filter(row => words.every(word => `${row.slug} ${row.title ?? row.name} ${row.description}`.toLowerCase().includes(word)));
     }
     list.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
     const total = list.length;
@@ -737,4 +737,126 @@ test('skill catalog answers 503 when the dua_skill_catalog migration is not appl
   const res = await handleService(call('GET', '/api/skills/catalog'), { env, fetcher });
   assert.equal(res.status, 503);
   assert.match((await res.json()).error, /dua_skill_catalog migration/);
+});
+
+// Agent catalog (migration 202612060001): same shared read-only pattern, installs into dua_agents.
+const AGENT_CATALOG = [
+  { slug: 'launch-planner', name: 'Launch Planner', description: 'Plans a product launch with dates, owners and risks.', category: 'productivity', mode: 'reasoning', version: '1.1.0', system_prompt: 'You plan launches.', source_url: null, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-02T00:00:00Z' },
+  { slug: 'code-reviewer-pro', name: 'Code Reviewer Pro', description: 'Reviews a diff for bugs and risky changes.', category: 'engineering', mode: 'auto', version: '1.0.0', system_prompt: 'You review code.', source_url: 'https://example.com/cr', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' },
+  { slug: 'budget-coach', name: 'Budget Coach', description: 'Builds a monthly budget from income and expenses.', category: 'finance', mode: 'auto', version: '1.0.0', system_prompt: 'You coach budgets.', source_url: null, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' },
+];
+
+function agentCatalogSetup(rows = AGENT_CATALOG) {
+  const db = database();
+  const catalog = catalogRoute(rows, 'dua_agent_catalog');
+  const fetcher = router([catalog.route, ...db.routes]);
+  return { db, catalog, fetcher };
+}
+
+test('GET /api/agents/catalog pages metadata with q, category, limit and offset and an installed flag for the caller only', async () => {
+  const { db, fetcher } = agentCatalogSetup();
+  db.agents.push({ id: 'budget-coach', owner_id: UID, name: 'Budget Coach', description: '', mode: 'auto', system_prompt: 'x', pinned: false, is_official: false });
+  db.agents.push({ id: 'launch-planner', owner_id: OTHER, name: 'Other person', description: '', mode: 'auto', system_prompt: 'x', pinned: false, is_official: false });
+
+  const res = await handleService(call('GET', '/api/agents/catalog'), { env, fetcher });
+  assert.equal(res.status, 200);
+  const page = await res.json();
+  assert.equal(page.total, 3);
+  assert.equal(page.limit, 25);
+  assert.deepEqual(page.categories, ['productivity', 'engineering', 'design', 'content', 'marketing', 'sales', 'finance', 'research', 'education', 'support', 'life']);
+  assert.deepEqual(page.agents.map(a => a.slug), ['budget-coach', 'code-reviewer-pro', 'launch-planner']);
+  assert.deepEqual(page.agents.map(a => a.installed), [true, false, false]);
+  for (const agent of page.agents) {
+    assert.deepEqual(Object.keys(agent).sort(), ['category', 'description', 'installed', 'mode', 'name', 'slug', 'version']);
+  }
+  const listCall = fetcher.find(`${SUPA}/rest/v1/dua_agent_catalog`)[0];
+  assert.doesNotMatch(decodeURIComponent(listCall.url), /system_prompt/);
+  assert.equal(listCall.headers.get('prefer'), 'count=exact');
+
+  const searched = await (await handleService(call('GET', '/api/agents/catalog?q=' + encodeURIComponent('launch!! ')), { env, fetcher })).json();
+  assert.deepEqual(searched.agents.map(a => a.slug), ['launch-planner']);
+  const searchUrl = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agent_catalog`).at(-1).url);
+  assert.equal(searchUrl.searchParams.get('search_tsv'), 'wfts(english).launch');
+
+  const eng = await (await handleService(call('GET', '/api/agents/catalog?category=Engineering'), { env, fetcher })).json();
+  assert.deepEqual(eng.agents.map(a => a.slug), ['code-reviewer-pro']);
+  const paged = await (await handleService(call('GET', '/api/agents/catalog?limit=1&offset=2'), { env, fetcher })).json();
+  assert.deepEqual(paged.agents.map(a => a.slug), ['launch-planner']);
+  assert.equal((await (await handleService(call('GET', '/api/agents/catalog?limit=999'), { env, fetcher })).json()).limit, 50);
+  const past = await (await handleService(call('GET', '/api/agents/catalog?offset=40'), { env, fetcher })).json();
+  assert.deepEqual(past.agents, []);
+  assert.equal(past.total, 3);
+
+  assert.equal((await handleService(call('GET', '/api/agents/catalog?category=document'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('GET', '/api/agents/catalog?limit=x'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('POST', '/api/agents/catalog', {}), { env, fetcher })).status, 405);
+  assert.equal((await handleService(call('GET', '/api/agents/catalog', undefined, { token: null }), { env, fetcher })).status, 401);
+});
+
+test('GET /api/agents/catalog/:slug returns the system prompt for the preview, 404 unknown, 400 invalid', async () => {
+  const { fetcher } = agentCatalogSetup();
+  const res = await handleService(call('GET', '/api/agents/catalog/code-reviewer-pro'), { env, fetcher });
+  assert.equal(res.status, 200);
+  const { agent } = await res.json();
+  assert.equal(agent.systemPrompt, 'You review code.');
+  assert.equal(agent.sourceUrl, 'https://example.com/cr');
+  assert.equal(agent.installed, false);
+  assert.equal((await handleService(call('GET', '/api/agents/catalog/nope'), { env, fetcher })).status, 404);
+  assert.equal((await handleService(call('GET', '/api/agents/catalog/Bad%20Slug'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('GET', '/api/agents/catalog/code-reviewer-pro/extra'), { env, fetcher })).status, 404);
+});
+
+test('POST /api/agents/install copies a catalog agent into the caller dua_agents with the user token, keeps pinned on reinstall', async () => {
+  const { db, catalog, fetcher } = agentCatalogSetup();
+  const res = await handleService(call('POST', '/api/agents/install', { slug: 'launch-planner' }), { env, fetcher });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.installed, true);
+  assert.equal(data.version, '1.1.0');
+  assert.equal(data.agent.id, 'launch-planner');
+  assert.equal(data.agent.name, 'Launch Planner');
+  assert.equal(data.agent.mode, 'reasoning');
+  assert.equal(data.agent.systemPrompt, 'You plan launches.');
+  assert.equal(data.agent.isOfficial, false);
+  assert.equal(db.agents.length, 1);
+  assert.equal(db.agents[0].owner_id, UID);
+
+  for (const req of fetcher.calls.filter(c => c.url.startsWith(`${SUPA}/rest/v1/`))) {
+    assert.equal(req.headers.get('apikey'), env.SUPABASE_ANON_KEY);
+    assert.equal(req.headers.get('authorization'), 'Bearer user-token');
+  }
+  const upsert = fetcher.calls.find(c => c.method === 'POST' && c.url.startsWith(`${SUPA}/rest/v1/dua_agents`));
+  assert.match(upsert.url, /on_conflict=id,owner_id/);
+  assert.match(upsert.headers.get('prefer'), /resolution=merge-duplicates/);
+  assert.equal('pinned' in JSON.parse(upsert.body), false, 'install must not reset pinned');
+  assert.deepEqual(catalog.writes, [], 'install must never write the shared catalog');
+
+  // Listed in GET /api/agents as a custom agent, and as installed in the catalog.
+  const mine = await (await handleService(call('GET', '/api/agents'), { env, fetcher })).json();
+  assert.ok(mine.agents.some(a => a.id === 'launch-planner' && a.isOfficial === false));
+  const list = await (await handleService(call('GET', '/api/agents/catalog?q=launch'), { env, fetcher })).json();
+  assert.equal(list.agents[0].installed, true);
+
+  // Reinstall refreshes the prompt but keeps the user's pin.
+  db.agents[0].pinned = true;
+  db.agents[0].system_prompt = 'edited';
+  assert.equal((await handleService(call('POST', '/api/agents/install', { slug: 'launch-planner' }), { env, fetcher })).status, 200);
+  assert.equal(db.agents.length, 1);
+  assert.equal(db.agents[0].pinned, true);
+  assert.equal(db.agents[0].system_prompt, 'You plan launches.');
+
+  assert.equal((await handleService(call('POST', '/api/agents/install', { slug: 'missing-agent' }), { env, fetcher })).status, 404);
+  assert.equal((await handleService(call('POST', '/api/agents/install', { slug: 'Bad Slug' }), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('POST', '/api/agents/install', {}), { env, fetcher })).status, 400);
+  for (const reserved of ['dua-work', 'dua-agent', 'catalog', 'install'])
+    assert.equal((await handleService(call('POST', '/api/agents/install', { slug: reserved }), { env, fetcher })).status, 409, reserved);
+  assert.equal((await handleService(call('GET', '/api/agents/install'), { env, fetcher })).status, 405);
+});
+
+test('agent catalog answers 503 when the dua_agent_catalog migration is not applied', async () => {
+  const db = database();
+  const fetcher = router(db.routes);
+  const res = await handleService(call('GET', '/api/agents/catalog'), { env, fetcher });
+  assert.equal(res.status, 503);
+  assert.match((await res.json()).error, /dua_agent_catalog migration/);
 });

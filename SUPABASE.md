@@ -196,6 +196,22 @@ on conflict (slug) do update set title = excluded.title, description = excluded.
 
 Rollback: `supabase/rollbacks/202612050001_dua_skill_catalog.rollback.sql` drops the table (and with it the indexes and policy). Installed copies in `dua_agent_skills` stay.
 
+## 1j. Agent catalog (`dua_agent_catalog`)
+
+Apply `supabase/migrations/202612060001_dua_agent_catalog.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. It follows the skill catalog (1i) exactly:
+
+- creates `public.dua_agent_catalog` keyed by `slug` (`^[a-z0-9][a-z0-9-]{0,63}$`, never `catalog`, `install`, `generate-prompt`, `dua-work` or `dua-agent`) with `name` (1 to 100), `description` (1 to 500), `category` (one of `productivity`, `engineering`, `design`, `content`, `marketing`, `sales`, `finance`, `research`, `education`, `support`, `life`), `mode` (`auto`, `agent`, `reasoning` or `build`), `version` (default `1.0.0`), `system_prompt` (1 to 20,000), optional `source_url`, timestamps, and a stored generated `search_tsv` over slug, name and description;
+- adds a GIN index on `search_tsv` and a B-tree index on `(category, slug)`;
+- turns on RLS with one policy, `for select to authenticated using (true)`. `authenticated` has a `select` grant only and `anon` has nothing.
+
+The table starts empty. `supabase/seeds/agent_catalog_starter.sql` holds 12 optional starter agents: paste it into the SQL Editor after the migration (it only upserts rows and is safe to run again), or add your own rows the same way.
+
+`dua-api` reads it with the signed-in user's token and the anon key (`/api/agents/catalog`, see [API_CONTRACT.md](API_CONTRACT.md)). Install copies a row into the caller's own `dua_agents` through its existing owner policies.
+
+**Deploy order:** apply this migration, then deploy `dua-api`. Before that the agent catalog routes answer `503`.
+
+Rollback: `supabase/rollbacks/202612060001_dua_agent_catalog.rollback.sql` drops the table (and with it the indexes and policy). Installed copies in `dua_agents` stay.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
