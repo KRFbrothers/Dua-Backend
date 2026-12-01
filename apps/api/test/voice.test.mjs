@@ -142,7 +142,25 @@ test('/api/config advertises voice for new apps', async () => {
   assert.equal(data.voice.version, 1);
   assert.deepEqual(data.voice.tts.providers.map(p => p.id), ['xai', 'gemini']);
   assert.ok(data.imagine && data.files, 'existing fields unchanged');
+  assert.equal(data.voice.live.provider, 'gemini');
+  assert.equal(data.voice.live.enabled, true);
+  assert.equal(data.voice.live.vision.enabled, true);
+  assert.doesNotMatch(JSON.stringify(data), /test-gemini-key|test-grok-key/);
   // F-03: full setup detail is owner-only; the owner session is verified against /auth/v1/user.
   const setup = await (await handleService(new Request('https://dua.test/api/setup', { headers: { authorization: 'Bearer user-token' } }), { env: withGemini, fetcher: voiceWorld() })).json();
   assert.match(setup.groups.find(g => g.id === 'voice').limitations[0], /Grok \(28 voices\), Gemini \(30 voices\)/);
+});
+
+test('live voice gate follows GEMINI_API_KEY, not GROK_API_KEY', async () => {
+  assert.equal(voiceConfiguration({ ...voiceEnv, GROK_API_KEY: '' }).live.enabled, true);
+  const noGemini = voiceConfiguration({ ...voiceEnv, GEMINI_API_KEY: '' });
+  assert.equal(noGemini.live.enabled, false);
+  assert.match(noGemini.live.reason, /GEMINI_API_KEY/);
+  assert.doesNotMatch(noGemini.live.reason, /GROK/);
+  assert.equal(noGemini.tts.enabled, true, 'Grok reply voices are unchanged');
+  const off = await handleService(voiceRequest('session', {}), { env: { ...voiceEnv, GEMINI_API_KEY: '' }, fetcher: voiceWorld() });
+  assert.equal(off.status, 503);
+  assert.match((await off.json()).error, /GEMINI_API_KEY/);
+  const setup = await (await handleService(new Request('https://dua.test/api/setup', { headers: { authorization: 'Bearer user-token' } }), { env: voiceEnv, fetcher: voiceWorld() })).json();
+  assert.ok(setup.groups.find(g => g.id === 'voice').requires.some(item => /GEMINI_API_KEY and the Phase 4 migration/.test(item)));
 });

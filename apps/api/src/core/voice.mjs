@@ -2,6 +2,8 @@
 //   POST /api/voice/audio {text, provider?, voice?, language?, speed?} -> audio bytes (audio/mpeg or audio/wav)
 //        Apps chunk long replies (≤ provider maxCharacters per request) and cache each chunk on the device.
 //        Older apps send only {text}: ElevenLabs when configured, otherwise Grok voice (both MP3, as those apps expect).
+//   POST /api/voice/session {mode?, voice?, language?, speed?, memory?, context?} -> Gemini Live ephemeral token + session settings.
+//        Live voice is gated on GEMINI_API_KEY (liveConfiguration in voice-live.mjs); GROK_API_KEY is only used for Grok reply voices.
 // Keys stay on this server. Every route requires the signed-in owner (Supabase sign-in + DUA_ALLOWED_EMAIL).
 import { readJsonLimited } from './limited-json.mjs';
 import { liveConfiguration, validateSessionRequest, startLiveSession, endLiveSession, readLiveUsage } from './voice-live.mjs';
