@@ -20,6 +20,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_function_history',
   // Append-only memory scope history, written only by a security definer trigger.
   'dua_memories_scope_history',
+  // Skill catalog (202612050001): shared read-only for authenticated, anon gets nothing.
+  'dua_skill_catalog',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {
