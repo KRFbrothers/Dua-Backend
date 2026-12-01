@@ -228,7 +228,7 @@ text stays in git history and in [`audits/2026-11-27-rls-and-roadmap-audit.md`](
 | 0 | Owner's own phone tests (token refresh, Home chat saving, group creation) | Owner |
 | 1 | Friend accounts: `DUA_FRIEND_EMAILS`, invite codes, daily cap per friend, names and photos | Shipped (PRs #80 to #83) |
 | 2 | Shared groups: members table, RLS, sender on every message, add, remove, leave | Shipped (PR #84, Android #192) |
-| 3 | DMs: a two-person group on the Phase 2 tables | Next |
+| 3 | DMs: a two-person group on the Phase 2 tables | Built, waiting for owner review (migration `202612030001`) |
 | 4 | New-message alerts: polling first, then FCM push on Android | Planned |
 | 5 | Agents with friends: an @mentioned agent answers in a group for everyone; decide whose quota pays | Planned |
 
