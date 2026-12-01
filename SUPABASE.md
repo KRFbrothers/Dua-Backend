@@ -212,6 +212,21 @@ The table starts empty. `supabase/seeds/agent_catalog_starter.sql` holds 12 opti
 
 Rollback: `supabase/rollbacks/202612060001_dua_agent_catalog.rollback.sql` drops the table (and with it the indexes and policy). Installed copies in `dua_agents` stay.
 
+## 1k. Artifacts v2 (`dua_artifacts` kind, saved, chat link)
+
+Apply `supabase/migrations/202612070001_dua_artifacts_v2.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. It:
+
+- adds `kind` (`website`, `document`, `image`, `code`, `data` or `other`, default `other`, backfilled once from the old free-text `type`), `saved` (default `false`), `source` (`manual` or `chat`), `conversation_id` and `agent_id` to `public.dua_artifacts`;
+- ties `conversation_id` to the same owner's chat with a composite foreign key on `(conversation_id, owner_id)`, so a token cannot link another account's chat, and `on delete set null (conversation_id)` keeps the artifact when the chat is deleted;
+- adds two partial indexes (saved rows, rows with a chat);
+- replaces `public.dua_artifacts_prune()` so the newest-200 cap only counts and removes unsaved rows.
+
+RLS is unchanged: the owner-only policies from `202611140002_dua_artifacts_memories.sql` cover the new columns.
+
+**Deploy order:** apply this migration, then deploy `dua-api` and `dua-ai-engine`. Before the migration the new API fails to create or update artifacts, and chat auto-save quietly saves nothing.
+
+Rollback: `supabase/rollbacks/202612070001_dua_artifacts_v2.rollback.sql` drops the five columns, their constraints and indexes, and restores the previous prune. Titles, urls and versions stay; bookmarks, kinds and chat links are lost.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:

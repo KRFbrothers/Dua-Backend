@@ -209,8 +209,9 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/artifacts` | none | `{ "artifacts": [ artifact ] }`, newest first |
-| `POST /api/artifacts` | `{ "id"?: "art_...", "title": "", "type"?: "", "timestamp"?: "", "sizeBytes"?: 0, "url"?: "" }` | `201` `{ "artifact": artifact }` |
+| `GET /api/artifacts` | optional query `saved=true\|false`, `kind=website\|document\|image\|code\|data\|other\|all`, `conversation_id=<uuid>`, `q=<title text>` (max 200 chars, matched literally); any other value is `400` | `{ "artifacts": [ artifact ] }`, newest first, at most 200 |
+| `POST /api/artifacts` | `{ "id"?: "art_...", "title": "", "type"?: "", "timestamp"?: "", "sizeBytes"?: 0, "url"?: "", "kind"?: "", "saved"?: false, "conversationId"?: "<uuid>", "agentId"?: "<slug>" }` | `201` `{ "artifact": artifact }`. `kind` defaults from `type`; `source` is always `manual` |
+| `PUT /api/artifacts/:id` | at least one of `{ "title"?: "", "saved"?: true, "kind"?: "" }` | `200` `{ "artifact": artifact }`; `400` for an empty or invalid body, `404` when the caller has no such artifact. A rename or kind change moves it to the top; `saved` does not |
 | `DELETE /api/artifacts/:id` | none | `204`, `404` when not found |
 | `GET /api/artifacts/:id/versions` | none | `{ "versions": [ version ] }`, newest `versionNum` first |
 | `POST /api/artifacts/:id/revise` | `{ "instruction": "Make the header bold and add intro" }` | `201` `{ "artifact": artifact, "version": version }`. Automatically revisions content via AI or fallback and increments `versionNum` |
@@ -223,7 +224,12 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
     "type": "Webpage",
     "timestamp": "Today",
     "sizeBytes": 2411724,
-    "url": "https://static.teamily.ai/sites/demo/q3-deck/index.html"
+    "url": "https://static.teamily.ai/sites/demo/q3-deck/index.html",
+    "kind": "website",
+    "saved": false,
+    "source": "manual",
+    "conversationId": null,
+    "agentId": null
   },
   "version": {
     "id": "uuid",
@@ -235,6 +241,24 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
   }
 }
 ```
+
+#### Artifacts v2 (kind, Saved, chat auto-save)
+
+Needs `supabase/migrations/202612070001_dua_artifacts_v2.sql`. Apply it before deploying this API: a create or `PUT` before the migration fails, and a list still reads old rows.
+
+- `kind` is one of `website`, `document`, `image`, `code`, `data`, `other`. A row from before the migration (or a create with only `type`) gets its kind from `type` by the same rules as the migration backfill (`kindFromType` in `apps/api/src/core/artifact-autosave.mjs`).
+- `saved` is the owner's bookmark. Saved artifacts are never removed by the 200-row cap.
+- `source` is `manual` (created through `POST /api/artifacts`) or `chat` (auto-saved). `conversationId` and `agentId` say which chat and agent made it; `conversationId` must be the caller's own chat and becomes `null` when that chat is deleted.
+
+**Chat auto-save.** After a chat reply is stored, the Node API (`POST /api/chat` with a `conversation_id`) and the Python engine (agent chat with a `conversation_id`) look for one artifact in the reply and, when found, write it as a new `source: "chat"` artifact plus version `1` in `dua_artifact_versions` (`GET /api/artifacts/:id/versions` returns the content). Both use the owner's token and the anon key. The reply the app sees is never changed or delayed, and a failed save is silent. What counts, first match wins:
+
+1. a fenced ` ```html ` (or unlabelled) block of at least 200 chars that holds `<!doctype html>`, `<html>` or `<body>`: `kind: "website"`, title from `<title>` or `<h1>`;
+2. a fenced block that is one `<svg>...</svg>`: `kind: "image"`;
+3. exactly one markdown image `![alt](https://...)` outside code: `kind: "image"`, `url` set to that link (http/https only, no credentials);
+4. a fenced ` ```markdown ` / ` ```md ` block of at least 400 chars: `kind: "document"`;
+5. the whole reply, when it is 1,500 to 200,000 chars and has at least 3 `#`/`##`/`###` headings: `kind: "document"`.
+
+Anything over 200,000 chars is not saved. A title falls back to the user's first line (80 chars). Set `DISABLE_ARTIFACT_AUTOSAVE=1` on either service to turn it off. Content lives in `dua_artifact_versions.content`; Supabase Storage for artifact files is not used yet.
 
 ### Memories (Phase 3 — Universal Living Memory)
 

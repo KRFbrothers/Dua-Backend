@@ -188,6 +188,142 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
         return False
 
 
+# Artifacts v2: the same rules as apps/api/src/core/artifact-autosave.mjs (detectArtifact). Change both together.
+ARTIFACT_KIND_LABELS = {"website": "Website", "document": "Document", "image": "Image"}
+ARTIFACT_MAX_CONTENT = 200_000
+_ARTIFACT_MIN_HTML = 200
+_ARTIFACT_MIN_MARKDOWN_BLOCK = 400
+_ARTIFACT_MIN_DOCUMENT = 1500
+_ARTIFACT_MIN_HEADINGS = 3
+_FENCE = re.compile(r"```([A-Za-z0-9_+-]*)[^\n]*\n([\s\S]*?)\n```")
+_AGENT_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _clip(value, limit):
+    one_line = re.sub(r"\s+", " ", str(value or "")).strip()
+    return one_line[:limit - 1].rstrip() + "\u2026" if len(one_line) > limit else one_line
+
+
+def _strip_tags(value):
+    return re.sub(r"<[^>]*>", " ", str(value or ""))
+
+
+def _fallback_title(user_text, kind):
+    first = next((line.strip() for line in str(user_text or "").split("\n") if line.strip()), "")
+    return _clip(first, 80) or ARTIFACT_KIND_LABELS[kind] + " from chat"
+
+
+def _safe_image_url(value):
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc or parts.username or parts.password:
+        return None
+    return value if len(value) <= 2048 else None
+
+
+def detect_chat_artifact(assistant_text, user_text=""):
+    """The one artifact in an assistant reply as {kind, type, title, content, url}, or None.
+
+    Order: full HTML page, SVG image, a reply with exactly one linked image, a markdown block, then
+    the whole reply when it reads as a long document. Pure: no I/O.
+    """
+    text = assistant_text if isinstance(assistant_text, str) else ""
+    if not text.strip():
+        return None
+    blocks = [(m.group(1).lower(), m.group(2)) for m in _FENCE.finditer(text)]
+
+    for lang, body in blocks:
+        if lang in ("html", "htm", "") and len(body) >= _ARTIFACT_MIN_HTML and re.search(
+                r"<(!doctype html|html[\s>]|body[\s>])", body, re.I):
+            if len(body) > ARTIFACT_MAX_CONTENT:
+                return None
+            named = re.search(r"<title[^>]*>([\s\S]*?)</title>", body, re.I) or re.search(r"<h1[^>]*>([\s\S]*?)</h1>", body, re.I)
+            title = _clip(_strip_tags(named.group(1) if named else ""), 120) or _fallback_title(user_text, "website")
+            return {"kind": "website", "type": "Website", "title": title, "content": body, "url": None}
+
+    for lang, body in blocks:
+        if lang in ("svg", "xml", "") and re.match(r"^\s*<svg[\s>]", body, re.I) and re.search(r"</svg>\s*$", body, re.I):
+            if len(body) > ARTIFACT_MAX_CONTENT:
+                return None
+            named = re.search(r"<title[^>]*>([\s\S]*?)</title>", body, re.I)
+            title = _clip(_strip_tags(named.group(1) if named else ""), 120) or _fallback_title(user_text, "image")
+            return {"kind": "image", "type": "Image", "title": title, "content": body, "url": None}
+
+    outside_code = re.sub(r"```[\s\S]*?```", "", text)
+    images = list(re.finditer(r'!\[([^\]\n]{0,200})\]\((\S+?)(?:\s+"[^"\n]*")?\)', outside_code))
+    if len(images) == 1:
+        url = _safe_image_url(images[0].group(2))
+        if url:
+            alt = images[0].group(1)
+            return {"kind": "image", "type": "Image", "title": _clip(alt, 120) or _fallback_title(user_text, "image"),
+                    "content": "![" + alt + "](" + url + ")", "url": url}
+
+    for lang, body in blocks:
+        if lang in ("markdown", "md") and len(body) >= _ARTIFACT_MIN_MARKDOWN_BLOCK:
+            if len(body) > ARTIFACT_MAX_CONTENT:
+                return None
+            heading = re.search(r"^#{1,3}\s+(.+)$", body, re.M)
+            title = _clip(heading.group(1) if heading else "", 120) or _fallback_title(user_text, "document")
+            return {"kind": "document", "type": "Document", "title": title, "content": body, "url": None}
+
+    headings = re.findall(r"^#{1,3}\s+\S.*$", outside_code, re.M)
+    if _ARTIFACT_MIN_DOCUMENT <= len(text) <= ARTIFACT_MAX_CONTENT and len(headings) >= _ARTIFACT_MIN_HEADINGS:
+        title = _clip(re.sub(r"[*_`]", "", re.sub(r"^#{1,3}\s+", "", headings[0])), 120) or _fallback_title(user_text, "document")
+        return {"kind": "document", "type": "Document", "title": title, "content": text, "url": None}
+    return None
+
+
+def save_chat_artifact(owner_id, owner_token, conversation_id, assistant_text, user_text="", agent_id=None,
+                       timeout=5.0, opener=None):
+    """Saves the reply's artifact (if any) as one dua_artifacts row (source 'chat') plus version 1.
+
+    Same key rules as save_conversation_message: anon key plus the owner's bearer token (RLS), never the
+    service-role key. Never raises. Returns the new artifact id, or None when nothing was saved.
+    DISABLE_ARTIFACT_AUTOSAVE=1 turns it off.
+    """
+    import os
+    import time
+    import uuid
+    if os.environ.get("DISABLE_ARTIFACT_AUTOSAVE") == "1":
+        return None
+    if not isinstance(owner_id, str) or not owner_id or not isinstance(owner_token, str) or not owner_token:
+        return None
+    found = detect_chat_artifact(assistant_text, user_text)
+    if not found:
+        return None
+    from dua_engine.agent.agent_notes import _config as supabase_config
+    config = supabase_config()
+    if not config:
+        return None
+    url, key = config
+    now = int(time.time() * 1000)
+    artifact_id = "art_" + uuid.uuid4().hex[:20]
+    content = found["content"]
+    row = {
+        "owner_id": owner_id, "artifact_id": artifact_id, "title": found["title"][:200], "type": found["type"],
+        "timestamp": "Just now", "size_bytes": len(content.encode("utf-8")), "url": found["url"],
+        "created_at_ms": now, "updated_at_ms": now, "kind": found["kind"], "saved": False, "source": "chat",
+        "conversation_id": conversation_id.lower() if valid_conversation_id(conversation_id) else None,
+        "agent_id": agent_id if isinstance(agent_id, str) and _AGENT_SLUG.match(agent_id) else None,
+    }
+    headers = {"apikey": key, "Authorization": "Bearer " + owner_token, "Content-Type": "application/json",
+               "Prefer": "return=minimal"}
+    version = {"owner_id": owner_id, "artifact_id": artifact_id, "version_num": 1, "content": content,
+               "prompt_note": "Saved from chat"}
+    try:
+        for table, body in (("dua_artifacts", row), ("dua_artifact_versions", version)):
+            request = Request(url + "/rest/v1/" + table, data=json.dumps(body).encode(), method="POST", headers=headers)
+            with (opener or auth_opener).open(request, timeout=timeout) as response:
+                if getattr(response, "status", 201) not in (200, 201, 204):
+                    return None
+        return artifact_id
+    except Exception:
+        return None
+
+
 def last_user_text(messages):
     """Text of the newest user turn in an /api/chat `messages` list, or "" when there is none."""
     for message in reversed(messages if isinstance(messages, list) else []):
