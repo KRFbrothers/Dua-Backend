@@ -31,6 +31,9 @@ export function ownerLockProblem(env = process.env) {
 }
 
 /** Optional owner policy and durable request count; this is not a token or billing cap. */
+/** Daily AI requests a friend gets when DUA_FRIEND_DAILY_REQUEST_LIMIT is not set. */
+export const FRIEND_DAILY_DEFAULT = 50;
+
 export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher || fetch, rateLimiter = chatRateLimiter, ownerOnly = false } = {}) {
   const owner = String(env.allowedEmail || env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase();
   const loginValue = String(env.requireLogin ?? env.DUA_REQUIRE_LOGIN ?? '').trim().toLowerCase();
@@ -75,7 +78,16 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
     headers.set('Retry-After', String(burst.retryAfterSeconds));
     return denied('Too many requests. Wait before trying again.', 429, { retryAfterSeconds: burst.retryAfterSeconds });
   }
-  if (!hasLimit) return { allowed: true, user: details.user, role, headers };
+  // Friends always have a daily cap (DUA_FRIEND_DAILY_REQUEST_LIMIT, default FRIEND_DAILY_DEFAULT), because
+  // every friend request is paid from the owner's provider keys. The owner keeps DUA_DAILY_REQUEST_LIMIT (optional).
+  let dailyLimit = hasLimit ? limit : null;
+  if (role === 'friend') {
+    const rawFriend = env.friendDailyRequests ?? env.DUA_FRIEND_DAILY_REQUEST_LIMIT;
+    const friendText = rawFriend === undefined || rawFriend === null || String(rawFriend).trim() === '' ? String(FRIEND_DAILY_DEFAULT) : String(rawFriend).trim();
+    if (!/^[1-9][0-9]*$/.test(friendText) || Number(friendText) > 100000) return denied('Friend daily request limit setup is invalid.', 503);
+    dailyLimit = Number(friendText);
+  }
+  if (dailyLimit === null) return { allowed: true, user: details.user, role, headers };
 
   const serviceKey = adminKey(env.serviceRoleKey || env.SUPABASE_SERVICE_ROLE_KEY);
   if (!serviceKey) return denied('Daily request usage setup requires its server admin key and migration.', 503);
@@ -83,19 +95,19 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
     const response = await fetcher(String(settings.url).replace(/\/$/, '') + '/rest/v1/rpc/dua_consume_daily_request', {
       method: 'POST',
       headers: { apikey: serviceKey, Authorization: 'Bearer ' + serviceKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ account_id: details.user.id, daily_limit: limit }),
+      body: JSON.stringify({ account_id: details.user.id, daily_limit: dailyLimit }),
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]), redirect: 'error'
     });
     if (!response.ok) return denied('Daily request usage storage is unavailable. Retry after checking setup.', 503);
     const usage = await response.json();
     if (typeof usage?.allowed !== 'boolean' || !Number.isSafeInteger(usage.used) || usage.used < 0 || !Number.isSafeInteger(usage.resetAt) || usage.resetAt <= 0) throw Error('Invalid usage response');
-    headers.set('X-Dua-Requests-Remaining', String(Math.max(0, limit - usage.used)));
+    headers.set('X-Dua-Requests-Remaining', String(Math.max(0, dailyLimit - usage.used)));
     if (!usage.allowed) {
       const retryAfterSeconds = Math.max(1, usage.resetAt - Math.floor(Date.now() / 1000));
       headers.set('Retry-After', String(retryAfterSeconds));
       return denied('Daily request limit reached. It resets at midnight UTC.', 429, { retryAfterSeconds });
     }
-    return { allowed: true, user: details.user, role, headers, usage: { used: usage.used, limit, resetAt: usage.resetAt } };
+    return { allowed: true, user: details.user, role, headers, usage: { used: usage.used, limit: dailyLimit, resetAt: usage.resetAt } };
   } catch {
     return denied('Daily request usage storage is unavailable. Retry after checking setup.', 503);
   }
