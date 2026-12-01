@@ -58,6 +58,8 @@ Starter skills cannot be deleted, but can be enabled or disabled via `PUT /api/s
 
 `Authorization: Bearer <supabase access token>` on every owner route. Account sign-in is the call that creates that token.
 
+Friend circle: an account listed in `DUA_FRIEND_EMAILS` can sign in and call `/api/account/*`, `POST /api/chat`, `/api/search`, `/api/conversations*`, `/api/agents*`, `/api/skills*`, `/api/artifacts*`, `/api/memories*`, `/api/notifications*` and `/api/devices*` with its own data. On `POST /api/chat` a friend gets `403` for `mode: "build"`, `projectId` or `persistence`. Every other route, and the Python engine, answers `403` to a friend.
+
 User object:
 
 ```json

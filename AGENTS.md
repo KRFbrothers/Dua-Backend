@@ -58,7 +58,10 @@ skills per agent, with no fixed catalogue size. `FACT:` the code lags.
 truth; `deploy-cloudrun.sh` materializes it into the container at build time, so no committed copy
 exists under `apps/api/src/core/`. Do not copy that list into new code.
 **4.8 Owner lock fails closed.** Production refuses to start without a valid `DUA_ALLOWED_EMAIL` and
-returns 503. Never make that check optional to pass a test.
+returns 503. Never make that check optional to pass a test. `DUA_FRIEND_EMAILS` (at most `MAX_FRIENDS`
+in `account.mjs`) admits friends only where `resolveOwner` is called with `allowFriends: true` and in
+`guardChatAccess` without `ownerOnly`; every other route stays owner-only. Never add `allowFriends` to a
+route that reads the owner's files, projects, GitHub, cloud snapshot or workflows.
 **4.9 Status values stay in sync:** the mapping, the migration comment, this rule and the
 `## Task Requirements` list all change in one PR.
 **4.10 Never weaken a test to make it pass,** and never claim a check passed that you did not run. Fix

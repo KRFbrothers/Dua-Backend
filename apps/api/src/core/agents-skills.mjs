@@ -176,7 +176,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'agents' ? 'Agents' : 'Skills' });
+    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'agents' ? 'Agents' : 'Skills', allowFriends: true });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }

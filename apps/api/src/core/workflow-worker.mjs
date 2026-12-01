@@ -49,7 +49,7 @@ async function executeStep(step, previous, owner, { env, fetcher, signal, trigge
   // client-defined workflows still fail when a chosen tool is missing.
   const allowedTools = triggerRun ? step.allowedTools.filter(t => catalog.tools.includes(t)) : step.allowedTools;
   if (allowedTools.some(t => !catalog.tools.includes(t))) throw new WorkflowError('Selected agent tools are unavailable on the engine.', 422);
-  const access = await guardChatAccess(owner.request, { env: { ...env, DUA_REQUIRE_LOGIN: '1' }, fetcher });
+  const access = await guardChatAccess(owner.request, { env: { ...env, DUA_REQUIRE_LOGIN: '1' }, fetcher, ownerOnly: true });
   if (!access.allowed) throw new WorkflowError('Workflow step refused by owner quota or access policy.', access.response.status);
   const persona = await agentPersona(step, owner, { env, fetcher, signal });
   const systemInstruction = [persona, step.instructions].filter(t => typeof t === 'string' && t.trim()).join('\n\n').slice(0, 20000);
