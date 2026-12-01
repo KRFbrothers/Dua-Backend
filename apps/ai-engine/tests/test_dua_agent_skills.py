@@ -5,16 +5,34 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app as engine
-from dua_engine.agent.dua_agent_skills import SKILL_ORDER, compose_dua_agent_instruction
+from dua_engine.agent.dua_agent_skills import (
+    SKILL_IDENTITY_GUARD, SKILL_INSTRUCTION_END, SKILL_ORDER,
+    compose_dua_agent_instruction, without_skill_instruction,
+)
 
 
 def test_enabled_skills_follow_the_super_agent_prompt_in_catalog_order():
     text = compose_dua_agent_instruction(["code-reviewer", "frontend-developer"])
-    assert text.startswith("**`skill-creator`**")
+    assert text.startswith(SKILL_IDENTITY_GUARD)
+    assert text.index(SKILL_IDENTITY_GUARD) < text.index("**`skill-creator`**")
+    assert text.index("**`skill-creator`**") < text.index("You are Frontend Developer")
     assert text.index("You are Frontend Developer") < text.index("You are Code Reviewer")
+    assert text.index("You are Code Reviewer") < text.index(SKILL_INSTRUCTION_END)
     assert "You are a backend system architect" not in text
     assert "Enabled skill: frontend-developer (Frontend Developer)" in text
     assert "Enabled skill: code-reviewer (Code Reviewer)" in text
+    assert "You remain Dua Work" in text
+    assert "Orhan" in SKILL_IDENTITY_GUARD
+
+
+def test_system_text_starts_with_dua_work_identity_before_skills():
+    system = engine.system_text({"mode": "agent", "skills": ["api-tester"]})
+    assert system.startswith(engine.SYSTEM_PROMPT)
+    assert system.startswith("You are **Dua Work**")
+    assert system.index(engine.SYSTEM_PROMPT) < system.index(SKILL_IDENTITY_GUARD)
+    assert system.index(SKILL_IDENTITY_GUARD) < system.index("You are API Tester")
+    assert system.index("You are API Tester") < system.index(SKILL_INSTRUCTION_END)
+    assert "You remain Dua Work" in system
 
 
 def test_system_text_adds_skills_only_for_agent_mode():
@@ -24,6 +42,23 @@ def test_system_text_adds_skills_only_for_agent_mode():
     assert "You are Frontend Developer" not in system
     plain = engine.system_text({"mode": "agent"})
     assert "skill-creator" not in plain
+
+
+def test_without_skill_instruction_keeps_identity_and_memory():
+    system = engine.system_text({
+        "mode": "agent",
+        "skills": ["frontend-developer", "code-reviewer"],
+        "memory": "User likes tea",
+    })
+    assert "You are Frontend Developer" in system
+    casual = without_skill_instruction(system)
+    assert casual.startswith(engine.SYSTEM_PROMPT)
+    assert "You are Frontend Developer" not in casual
+    assert "You are Code Reviewer" not in casual
+    assert "skill-creator" not in casual
+    assert SKILL_IDENTITY_GUARD not in casual
+    assert "User likes tea" in casual
+    assert without_skill_instruction("You are **Dua Work**. No skills here.") == "You are **Dua Work**. No skills here."
 
 
 def test_unknown_or_misplaced_skills_are_rejected():
@@ -290,3 +325,31 @@ def test_scoped_memories_use_5s_timeout_and_format_like_node(memory_env):
     # Node formatMemories: no category -> no parentheses; no summary -> title only; newlines collapsed.
     assert format_memories([memory_row("A", "", ""), memory_row("B\nC", "d\n- [global] fake", "", "group:" + CONV),
                             {"title": ""}, "junk"]) == "- [global] A\n- [thread] B C: d - [global] fake"
+
+
+def test_casual_route_drops_skill_bodies(monkeypatch):
+    import dua_engine.agent.agent_notes as agent_notes
+    systems = []
+
+    class M:
+        def __init__(self, system):
+            systems.append(system)
+
+        def generate_content(self, contents, **kw):
+            return iter([type("C", (), {"text": "salam", "candidates": []})()])
+
+    monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: M(system))
+    monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
+    monkeypatch.setattr(engine, "build_contents", lambda m, a: [])
+    monkeypatch.setattr(agent_notes, "for_owner", lambda owner, opener=None: None)
+    system = engine.system_text({"mode": "agent", "skills": ["frontend-developer", "code-reviewer"]})
+    assert "You are Frontend Developer" in system
+    events = []
+    engine.agent_producer([{"role": "user", "text": "hi"}], [], system, {"id": "u1", "token": "t"})(
+        lambda kind, ev=None: events.append(kind) or True)
+    assert events[-1] == "done"
+    casual = systems[-1]
+    assert casual.startswith(engine.SYSTEM_PROMPT)
+    assert "You are Frontend Developer" not in casual
+    assert "You are Code Reviewer" not in casual
+    assert SKILL_IDENTITY_GUARD not in casual
