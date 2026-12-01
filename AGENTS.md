@@ -8,14 +8,18 @@ lines, so a stale number opened the wrong paragraph. A name survives that. Label
 `FACT` (verified in the file), `ASSUMPTION` (your guess) or `Not found in code`. Never present an
 assumption as a fact.
 
+**Goal.** Dua Gen AI is a private app for the owner and a friend circle of at most 20 people. It is not on
+the Play Store, has no billing and no public sign-up. Build for that size: no workspaces, payments,
+multi-region or 1000-user scale work unless the owner asks for it.
+
 ## 1. Shape
 
 `apps/api/` is a bare `node:http` ESM server, Cloud Run `dua-api`, entry `src/server/server.mjs`.
 `apps/ai-engine/` is Flask plus Google ADK, Cloud Run `dua-ai-engine`, served by `wsgi.py`.
 `supabase/` holds numbered SQL in `supabase/migrations/`. `packages/contracts/` holds one file. Android
-is elsewhere (`KRFbrothers/teamily-android-ui`). Neither process serves a website. There is no build
+is elsewhere (`KRFbrothers/Dua-Android-UI`). Neither process serves a website. There is no build
 step, no linter, no formatter, no type checker: never claim one passed. `archive/` and `apps/android/`
-are named in files but do not exist.
+are named in older files but do not exist.
 
 ## 2. Commands
 
@@ -23,7 +27,8 @@ In `apps/api`: `npm ci --ignore-scripts --no-audit --no-fund`, `npm test`, `npm 
 `npm start`. From the root: `python -m pytest -q apps/ai-engine/tests`. `npm run verify:rls` needs live
 Supabase and never runs in CI. Node floor `24` (`.nvmrc`, `engines` in `apps/api/package.json`); deps
 are `unpdf` and `cfb` only. CI is `.github/workflows/checks.yml`, workflow `Project checks`, two jobs,
-no secret scan, no audit, no lint. `FACT:` `google-adk` is `2.14.1` in `requirements.txt` and
+no secret scan, no audit, no lint. `build.yml` (`Build`) and `duplicate-files.yml` also run on every PR,
+and CodeQL runs from GitHub's default setup (no workflow file). `FACT:` `google-adk` is `2.14.1` in `requirements.txt` and
 `requirements-lock.txt`, and CI installs the lock.
 
 ## 3. Secrets
@@ -35,14 +40,15 @@ reported and rotated, never scrubbed locally. The service-role key never leaves 
 ## 4. Rules
 
 **4.1 Read-only by default.** Change nothing until the task asks, then the smallest safe change.
-**4.2 Ambiguous task: ask, do not guess.** 4 concrete options plus one marked `(Recommended)`, and one
-line on what the wrong pick costs. Never build the wrong thing and report it as done.
+**4.2 Ambiguous task: ask, do not guess.** One short question, 2 to 4 concrete options with one marked
+`(Recommended)`, and one line on what the wrong pick costs. Ask only when the answer changes the work.
+Never build the wrong thing and report it as done.
 **4.3 One phase, then stop.** Report it, stop for review, state what you did not do. If a command
 fails, retry with a fix at most 3 times, then stop with the exact command, error and what changed.
-**4.4 Never delete, archive instead.** Move to `archive/` with original path, new path, date, reason,
-references checked and restoration notes, after checking imports, routes, tests, build and deploy
-config and docs. Search for an existing equivalent first: no duplicate route, table, prompt or skill
-list.
+**4.4 Delete only with a reason and the owner's yes.** Git history is the archive; there is no
+`archive/` folder. Before removing a file, route, table or prompt, check imports, routes, tests, deploy
+config and docs, and say in the PR what was removed and why. Search for an existing equivalent first:
+no duplicate route, table, prompt or skill list.
 **4.5 Preserve public APIs and naming.** `/api/orhan/*` and `dua_orhan_tasks` are kept for Android, so
 renaming them is breaking. `Dua Gen AI` is the platform, `Dua` chat and control plane, `Dua Work`
 execution and coding. `Orhan` is legacy internal only, never user facing.
@@ -82,14 +88,22 @@ rollback lives in `supabase/rollbacks/` so `supabase db push` never applies it. 
 `202611280005_dua_memories_scope_history.rollback.sql`,
 `202612010001_dua_friend_invites.rollback.sql` and
 `202612020001_dua_conversation_members.rollback.sql`).
-**4.12 Staging only for database work.** Never point a local run, test or script at production.
+**4.12 Database work is tested locally, applied by the owner.** There is one Supabase project and no
+staging copy. Run every migration and its rollback on a throwaway local Postgres first (the rollback
+twice), never point a local run, test or script at the real project, and leave applying it to the owner:
+one file at a time, pasted into the Supabase SQL Editor. Do not use `supabase db push`: earlier files were
+applied in the SQL Editor, so the CLI history table may not list them (`SUPABASE.md`).
 **4.13 Never push to `main`.** Push a branch, open a PR, wait for `Project checks` green. Merge,
-`supabase db push` and Cloud Run deploy each need an explicit owner yes in the PR thread, every time.
-Merging does not deploy.
+applying a migration and Cloud Run deploy each need an explicit owner yes, every time. Merging does not
+deploy. Order: the migration first, then the Node deploy; code that reads a new table or column fails
+until the migration is in.
 **4.14 Every PR carries a short Hinglish summary:** 3 to 6 lines on what changed, why, what you ran,
 what you could not run and the risk, so the owner can decide without the diff.
 **4.15 Every claim carries a file path** plus a function or heading. No bare assertion, no invented
 behaviour, no invented test result.
+**4.16 Privacy across accounts.** Any change that lets one account reach another's rows (friend circle,
+groups, sharing) ships a test where a non-member gets nothing: a fake-RLS case under `apps/api/test`,
+and for a migration a local Postgres run with an owner, a member and a stranger.
 
 ## Initial Control-Plane Actions
 
@@ -143,5 +157,4 @@ check you could not run.
 
 A 5 skill starter set is still in the code against 4.7. Rollback scripts live in
 `supabase/rollbacks/` and are tracked by `supabase/rollbacks/ROLLBACK_STATUS.md`.
-`apps/android/` and `archive/` are referenced but absent.
 No linter, formatter or type checker exists.

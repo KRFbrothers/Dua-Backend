@@ -19,7 +19,7 @@ Two services, one database, one client.
 | `dua-api` | Node 24, bare `node:http`, ESM, no framework | `apps/api/` |
 | `dua-ai-engine` | Python, Flask plus Google ADK | `apps/ai-engine/` |
 | Database | Supabase Postgres with row level security | `supabase/migrations/` |
-| Client | Android app, separate repository | `KRFbrothers/teamily-android-ui` |
+| Client | Android app, separate repository | `KRFbrothers/Dua-Android-UI` |
 
 Neither service serves a website. There is no build step, no linter, no formatter and no type
 checker in this repository. The two test suites are the only automated checks.
@@ -183,9 +183,12 @@ One owner per deployment, set by `DUA_ALLOWED_EMAIL`. In production `dua-api` re
 without a valid owner email, and `access-policy.mjs` fails closed with 503 rather than allowing open
 access. Every other account gets 403.
 
-This is a single-owner lock, not a workspace model. There is no organisation, no team, no shared
-resource and no cross-account sharing. RLS is still enforced per row, so a second account in the same
-project sees nothing, but the product does not offer a second account.
+The owner can admit a friend circle of at most 20 accounts: `DUA_FRIEND_EMAILS` or one-time invite codes
+(`dua_invites`, `dua_members`, migration `202612010001`). Friends reach chat and their own data only;
+owner features stay owner-only (`AGENTS.md` 4.8). Shared groups (`dua_conversation_members`, migration
+`202612020001`) are the one cross-account read: a member sees a group's conversation, messages and member
+list through additive RLS policies. This is still not a workspace model: no organisation, no team and no
+billing.
 
 ---
 
