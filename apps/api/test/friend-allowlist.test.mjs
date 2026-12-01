@@ -88,3 +88,36 @@ test('a friend cannot use Build mode, projects, cloud reply saving or the GitHub
   assert.match((await connector.json()).error, /only for the owner account/);
   assert.equal(fetcher.calls.some(call => new URL(call.url).hostname === 'api.github.com'), false);
 });
+
+test('a friend always has a daily cap (default 50); the owner has none unless DUA_DAILY_REQUEST_LIMIT is set', async () => {
+  const quota = [];
+  const counting = email => router([[url => url.endsWith('/rest/v1/rpc/dua_consume_daily_request'), (url, init) => {
+    const body = JSON.parse(init.body);
+    quota.push(body);
+    return Response.json({ allowed: body.daily_limit > 1, used: 2, resetAt: Math.floor(Date.now() / 1000) + 3600 });
+  }]], { email });
+  const env = { ...friendsEnv, DUA_REQUIRE_LOGIN: '1' };
+
+  const owner = await guardChatAccess(bearer('/api/chat'), { env, fetcher: counting(OWNER), rateLimiter: new RequestRateLimiter() });
+  assert.equal(owner.allowed, true);
+  assert.equal(quota.length, 0, 'the owner is not counted without DUA_DAILY_REQUEST_LIMIT');
+
+  const friend = await guardChatAccess(bearer('/api/chat'), { env, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
+  assert.equal(friend.allowed, true);
+  assert.equal(quota.at(-1).daily_limit, 50);
+  assert.equal(friend.headers.get('X-Dua-Requests-Remaining'), '48');
+
+  await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_FRIEND_DAILY_REQUEST_LIMIT: ' 5 ' }, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
+  assert.equal(quota.at(-1).daily_limit, 5);
+
+  const full = await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_FRIEND_DAILY_REQUEST_LIMIT: '1' }, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
+  assert.equal(full.response.status, 429);
+  assert.match((await full.response.json()).error, /Daily request limit reached/);
+
+  for (const bad of ['0', '-3', 'many', '100001']) {
+    const before = quota.length;
+    const refused = await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_FRIEND_DAILY_REQUEST_LIMIT: bad }, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
+    assert.equal(refused.response.status, 503, bad);
+    assert.equal(quota.length, before, 'an invalid setting never reaches the quota RPC');
+  }
+});
