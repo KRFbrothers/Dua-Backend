@@ -35,7 +35,10 @@ function database() {
   const filter = (rows, query, owner) => rows.filter(row => {
     if (row.owner_id !== owner) return false;
     for (const name of ['id', 'owner_id', 'agent_id']) {
-      if (query.has(name) && row[name] !== eq(query, name)) return false;
+      const value = query.get(name);
+      if (value?.startsWith('in.(')) {
+        if (!value.slice(4, -1).split(',').includes(row[name])) return false;
+      } else if (query.has(name) && row[name] !== eq(query, name)) return false;
     }
     return true;
   });
@@ -556,4 +559,182 @@ test('Phase 4C: Proactive Agents — Validation & 404s for nonexistent agents or
   const fakeId = '00000000-0000-0000-0000-000000000000';
   const badRun = await handleService(call('POST', `/api/agents/dua-work/triggers/${fakeId}/run`), { env, fetcher });
   assert.equal(badRun.status, 404);
+});
+
+// Skill catalog (migration 202612050001): shared read-only rows, read with the user's token + anon key.
+function catalogRoute(rows) {
+  const writes = [];
+  const route = [url => url.startsWith(`${SUPA}/rest/v1/dua_skill_catalog`), (url, init) => {
+    const headers = new Headers(init.headers);
+    if (headers.get('apikey') !== env.SUPABASE_ANON_KEY || headers.get('authorization') !== 'Bearer user-token')
+      return Response.json({ message: 'catalog must be read with the user token and the anon key' }, { status: 401 });
+    if ((init.method || 'GET') !== 'GET') {
+      writes.push(init.method);
+      return Response.json({ message: 'permission denied for table dua_skill_catalog' }, { status: 403 });
+    }
+    const query = new URL(url).searchParams;
+    let list = [...rows];
+    if (query.has('slug')) list = list.filter(row => row.slug === query.get('slug').replace(/^eq\./, ''));
+    if (query.has('category')) list = list.filter(row => row.category === query.get('category').replace(/^eq\./, ''));
+    if (query.has('search_tsv')) {
+      const words = query.get('search_tsv').replace(/^wfts\(english\)\./, '').toLowerCase().split(/\s+/).filter(Boolean);
+      list = list.filter(row => words.every(word => `${row.slug} ${row.title} ${row.description}`.toLowerCase().includes(word)));
+    }
+    list.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+    const total = list.length;
+    const offset = Number(query.get('offset') || 0);
+    const limit = Number(query.get('limit') || total);
+    const fields = (query.get('select') || '*').split(',');
+    const page = list.slice(offset, offset + limit).map(row => fields[0] === '*' ? row : Object.fromEntries(fields.map(field => [field, row[field]])));
+    const range = page.length ? `${offset}-${offset + page.length - 1}/${total}` : `*/${total}`;
+    return Response.json(page, { headers: { 'content-range': range } });
+  }];
+  return { route, writes };
+}
+
+const CATALOG = [
+  { slug: 'pdf-summarizer', title: 'PDF Summarizer', description: 'Summarize long PDF documents into key points.', category: 'document', version: '1.2.0', body_md: '# PDF Summarizer\n\nRead the PDF and list the key points.', source_url: 'https://example.com/pdf', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-02T00:00:00Z' },
+  { slug: 'sql-tuner', title: 'SQL Tuner', description: 'Tune slow Postgres queries and indexes.', category: 'development', version: '1.0.0', body_md: '# SQL Tuner\n\nExplain, then index.', source_url: null, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' },
+  { slug: 'meeting-notes', title: 'Meeting Notes', description: 'Turn a meeting transcript into notes and action items.', category: 'productivity', version: '2.0.0', body_md: '# Meeting Notes', source_url: null, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' },
+  { slug: 'invoice-drafter', title: 'Invoice Drafter', description: 'Draft a clean invoice document from a list of items.', category: 'document', version: '1.0.0', body_md: '# Invoice', source_url: null, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' },
+];
+
+function catalogSetup() {
+  const db = database();
+  const catalog = catalogRoute(CATALOG);
+  const fetcher = router([catalog.route, ...db.routes]);
+  return { db, catalog, fetcher };
+}
+
+test('GET /api/skills/catalog pages lightweight metadata with q, category, limit and offset and an accurate installed flag', async () => {
+  const { db, fetcher } = catalogSetup();
+  db.skills.push({ id: 'pdf-summarizer', owner_id: UID, agent_id: 'dua-agent', title: 'PDF Summarizer', summary: '', body: 'x', enabled: true });
+  db.skills.push({ id: 'meeting-notes', owner_id: OTHER, agent_id: 'dua-agent', title: 'Other person', summary: '', body: 'x', enabled: true });
+
+  const all = await handleService(call('GET', '/api/skills/catalog'), { env, fetcher });
+  assert.equal(all.status, 200);
+  const page = await all.json();
+  assert.equal(page.total, 4);
+  assert.equal(page.limit, 25);
+  assert.equal(page.offset, 0);
+  assert.deepEqual(page.categories, ['productivity', 'development', 'creative', 'business', 'document', 'communication', 'research', 'automation']);
+  assert.deepEqual(page.skills.map(s => s.slug), ['invoice-drafter', 'meeting-notes', 'pdf-summarizer', 'sql-tuner']);
+  for (const skill of page.skills) {
+    assert.deepEqual(Object.keys(skill).sort(), ['category', 'description', 'installed', 'slug', 'title', 'version']);
+    assert.equal('bodyMd' in skill || 'body_md' in skill, false);
+  }
+  // Only the caller's own row counts: another account's meeting-notes copy does not.
+  assert.deepEqual(page.skills.map(s => s.installed), [false, false, true, false]);
+  const listCall = fetcher.find(`${SUPA}/rest/v1/dua_skill_catalog`)[0];
+  assert.doesNotMatch(decodeURIComponent(listCall.url), /body_md/);
+  assert.equal(listCall.headers.get('prefer'), 'count=exact');
+
+  const searched = await (await handleService(call('GET', '/api/skills/catalog?q=' + encodeURIComponent('  summarize; PDF)  ')), { env, fetcher })).json();
+  assert.deepEqual(searched.skills.map(s => s.slug), ['pdf-summarizer']);
+  assert.equal(searched.skills[0].installed, true);
+  assert.equal(searched.total, 1);
+  const searchUrl = new URL(fetcher.find(`${SUPA}/rest/v1/dua_skill_catalog`).at(-1).url);
+  assert.equal(searchUrl.searchParams.get('search_tsv'), 'wfts(english).summarize PDF');
+
+  const docs = await (await handleService(call('GET', '/api/skills/catalog?category=Document&limit=1&offset=1'), { env, fetcher })).json();
+  assert.equal(docs.total, 2);
+  assert.equal(docs.limit, 1);
+  assert.equal(docs.offset, 1);
+  assert.deepEqual(docs.skills.map(s => s.slug), ['pdf-summarizer']);
+
+  const capped = await (await handleService(call('GET', '/api/skills/catalog?limit=500'), { env, fetcher })).json();
+  assert.equal(capped.limit, 50);
+
+  const empty = await (await handleService(call('GET', '/api/skills/catalog?offset=40'), { env, fetcher })).json();
+  assert.deepEqual(empty.skills, []);
+  assert.equal(empty.total, 4);
+
+  assert.equal((await handleService(call('GET', '/api/skills/catalog?category=gaming'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('GET', '/api/skills/catalog?limit=abc'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('GET', '/api/skills/catalog?offset=-1'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('POST', '/api/skills/catalog', {}), { env, fetcher })).status, 405);
+  assert.equal((await handleService(call('GET', '/api/skills/catalog', undefined, { token: null }), { env, fetcher })).status, 401);
+});
+
+test('GET /api/skills/catalog/:slug returns the full bodyMd, 404 for an unknown slug and 400 for an invalid one', async () => {
+  const { db, fetcher } = catalogSetup();
+  const res = await handleService(call('GET', '/api/skills/catalog/pdf-summarizer'), { env, fetcher });
+  assert.equal(res.status, 200);
+  const { skill } = await res.json();
+  assert.equal(skill.bodyMd, CATALOG[0].body_md);
+  assert.equal(skill.version, '1.2.0');
+  assert.equal(skill.category, 'document');
+  assert.equal(skill.sourceUrl, 'https://example.com/pdf');
+  assert.equal(skill.installed, false);
+
+  db.skills.push({ id: 'sql-tuner', owner_id: UID, agent_id: 'dua-agent', title: 'SQL Tuner', summary: '', body: 'x', enabled: true });
+  const installed = await (await handleService(call('GET', '/api/skills/catalog/sql-tuner'), { env, fetcher })).json();
+  assert.equal(installed.skill.installed, true);
+  assert.equal(installed.skill.sourceUrl, null);
+
+  assert.equal((await handleService(call('GET', '/api/skills/catalog/does-not-exist'), { env, fetcher })).status, 404);
+  assert.equal((await handleService(call('GET', '/api/skills/catalog/Bad%20Slug'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('GET', '/api/skills/catalog/-leading-dash'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('GET', '/api/skills/catalog/pdf-summarizer/extra'), { env, fetcher })).status, 404);
+});
+
+test('POST /api/skills/install copies a catalog skill into the caller dua_agent_skills with the user token and anon key', async () => {
+  const { db, catalog, fetcher } = catalogSetup();
+  const res = await handleService(call('POST', '/api/skills/install', { slug: 'pdf-summarizer' }), { env, fetcher });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.installed, true);
+  assert.equal(data.version, '1.2.0');
+  assert.equal(data.skill.id, 'pdf-summarizer');
+  assert.equal(data.skill.enabled, true);
+  assert.equal(data.skill.body, CATALOG[0].body_md);
+  assert.equal(data.skill.summary, CATALOG[0].description);
+  assert.equal(db.skills.length, 1);
+  assert.equal(db.skills[0].owner_id, UID);
+
+  for (const req of fetcher.calls.filter(c => c.url.startsWith(`${SUPA}/rest/v1/`))) {
+    assert.equal(req.headers.get('apikey'), env.SUPABASE_ANON_KEY);
+    assert.equal(req.headers.get('authorization'), 'Bearer user-token');
+    assert.notEqual(req.headers.get('apikey'), env.SUPABASE_SERVICE_ROLE_KEY);
+  }
+  const upsert = fetcher.calls.find(c => c.method === 'POST' && c.url.startsWith(`${SUPA}/rest/v1/dua_agent_skills`));
+  assert.match(upsert.url, /on_conflict=id,owner_id/);
+  assert.match(upsert.headers.get('prefer'), /resolution=merge-duplicates/);
+  assert.deepEqual(catalog.writes, [], 'install must never write the shared catalog');
+
+  // Now listed as installed, and shows up in GET /api/skills as a custom skill chat can use.
+  const list = await (await handleService(call('GET', '/api/skills/catalog?q=pdf'), { env, fetcher })).json();
+  assert.equal(list.skills[0].installed, true);
+  const mine = await (await handleService(call('GET', '/api/skills'), { env, fetcher })).json();
+  assert.ok(mine.skills.some(s => s.id === 'pdf-summarizer' && s.isStarter === false && s.enabled));
+
+  // Installing again after a disable re-enables the same row instead of failing.
+  db.skills[0].enabled = false;
+  const again = await handleService(call('POST', '/api/skills/install', { slug: 'pdf-summarizer' }), { env, fetcher });
+  assert.equal(again.status, 200);
+  assert.equal(db.skills.length, 1);
+  assert.equal(db.skills[0].enabled, true);
+
+  assert.equal((await handleService(call('POST', '/api/skills/install', { slug: 'missing-skill' }), { env, fetcher })).status, 404);
+  assert.equal((await handleService(call('POST', '/api/skills/install', { slug: 'Bad Slug' }), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('POST', '/api/skills/install', {}), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('POST', '/api/skills/install', { slug: getStarterSkills()[0].id }), { env, fetcher })).status, 409);
+  assert.equal((await handleService(call('GET', '/api/skills/install'), { env, fetcher })).status, 405);
+});
+
+test('POST /api/skills/install trims a 120 character catalog title to the 100 character dua_agent_skills limit', async () => {
+  const db = database();
+  const long = { ...CATALOG[1], slug: 'long-title', title: 'T'.repeat(120) };
+  const fetcher = router([catalogRoute([long]).route, ...db.routes]);
+  const res = await handleService(call('POST', '/api/skills/install', { slug: 'long-title' }), { env, fetcher });
+  assert.equal(res.status, 200);
+  assert.equal(db.skills[0].title.length, 100);
+});
+
+test('skill catalog answers 503 when the dua_skill_catalog migration is not applied', async () => {
+  const db = database();
+  const fetcher = router(db.routes); // no catalog route: the generic fake answers 404 for unknown tables
+  const res = await handleService(call('GET', '/api/skills/catalog'), { env, fetcher });
+  assert.equal(res.status, 503);
+  assert.match((await res.json()).error, /dua_skill_catalog migration/);
 });

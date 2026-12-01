@@ -333,6 +333,29 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 }
 ```
 
+#### Skill catalog (browse, search, preview, install)
+
+A shared, read-only catalog (`dua_skill_catalog`, migration `202612050001`) that every signed-in account (owner and friends) can browse and install from. Reads and installs use the caller's token and the anon key only, never the service-role key. Nobody can write the catalog through the API; the owner fills it in the Supabase SQL Editor. `catalog` and `install` are reserved path words, so `GET /api/skills/catalog` and `POST /api/skills/install` are never treated as a skill id. Until the migration is applied these routes answer `503`.
+
+| Method and path | Request | Response |
+|---|---|---|
+| `GET /api/skills/catalog` | query `q`?, `category`?, `limit`? (default `25`, max `50`, larger values are capped), `offset`? (default `0`) | `{ "skills": [ catalogItem ], "total": 123, "limit": 25, "offset": 0, "categories": [ "productivity", ... ] }`. Ordered by `slug`. `q` is reduced to letters, digits and spaces (max 100 characters) and matched with English full-text search over slug, title and description. An unknown `category`, or a non-numeric `limit`/`offset`, is `400`. An `offset` past the end returns an empty `skills` list with the real `total`. The list never carries `bodyMd` |
+| `GET /api/skills/catalog/:slug` | none | `{ "skill": catalogItem + { "bodyMd": "...", "sourceUrl": null, "createdAt": "ISO-8601", "updatedAt": "ISO-8601" } }` for the Markdown preview. An invalid slug is `400`, an unknown one `404` |
+| `POST /api/skills/install` | `{ "slug": "pdf-summarizer" }` | `200` `{ "installed": true, "version": "1.2.0", "skill": skill }`. Copies the entry into the caller's own `dua_agent_skills` row (`id` = slug, `title` = first 100 characters of the catalog title, `summary` = description, `body` = `bodyMd`, `enabled: true`), so the id works in `skills` on chat right away and the engine's 120,000 character composed-prompt limit still applies. Installing again refreshes that row to the catalog's current text and re-enables it, and overwrites an own custom skill that has the same id. An invalid slug is `400`, an unknown one `404`, a starter skill id `409` |
+
+`installed` is `true` when the caller has a `dua_agent_skills` row with that slug (enabled or disabled). Uninstall is the existing `DELETE /api/skills/:id`.
+
+```json
+{
+  "slug": "pdf-summarizer",
+  "title": "PDF Summarizer",
+  "description": "Summarize long PDF documents into key points.",
+  "category": "document",
+  "version": "1.2.0",
+  "installed": false
+}
+```
+
 #### Agent Instructions (Phase 4C — Proactive Agents)
 
 Owner-only instructions for autonomous and proactive agent behavior (`dua_agent_instructions`). `:id` is the agent slug (official or custom), `:instructionId` is a UUID.

@@ -52,6 +52,11 @@ export const SELECT_ONLY_TABLES = Object.freeze([
 // dua_invites and dua_members are the friend circle: service_role only, keyed by user_id, not owner_id.
 export const UNOWNED_TABLES = Object.freeze(['dua_workers', 'dua_workflow_deliveries', 'dua_function_history', 'dua_invites', 'dua_members', 'dua_conversation_members']);
 
+// Tables with no owner_id that every signed-in user may read but nobody may write with a token.
+// dua_skill_catalog (202612050001) is the shared skill catalog: one select policy for authenticated,
+// no write grant. R1..R4 check that A can read it and cannot insert, update or delete it.
+export const SHARED_READ_ONLY_TABLES = Object.freeze(['dua_skill_catalog']);
+
 // Tables where the owner cannot delete or update through PostgREST, so S3/S4 are not applicable.
 // dua_messages and dua_task_events are append-only by design (select + insert policies only).
 const APPEND_ONLY = new Set(['dua_messages', 'dua_task_events']);
@@ -215,7 +220,7 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
     // C0: RLS must be on. A table with policies but RLS disabled exposes every row to everyone.
     // PostgREST cannot read pg_class, so this is inferred: an anon read that returns rows means
     // the table is readable without a token, which is a leak regardless of the policy text.
-    for (const table of [...OWNED_TABLES, ...SELECT_ONLY_TABLES, ...RPC_ONLY_TABLES]) {
+    for (const table of [...OWNED_TABLES, ...SELECT_ONLY_TABLES, ...RPC_ONLY_TABLES, ...SHARED_READ_ONLY_TABLES]) {
       const anon = await rest(fetcher, config, `/rest/v1/${table}?select=*&limit=1`);
       if (anon.status === 200 && Array.isArray(anon.rows) && anon.rows.length > 0)
         add(table, 'C0 anon read', 'no rows without a token', `${anon.rows.length} row(s)`, false, 'RLS may be disabled or a policy allows anon.');
@@ -329,6 +334,35 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
       const s2Rows = Array.isArray(s2.rows) ? s2.rows.length : null;
       add(table, 'S2 B reads A row', '0 rows', s2.status === 200 ? `${s2Rows} row(s)` : `HTTP ${s2.status}`, s2.status === 200 && s2Rows === 0,
         s2.status === 200 && s2Rows > 0 ? 'LEAK: B can read A data.' : undefined);
+    }
+
+    // R1..R4 for shared read-only tables: a signed-in user reads, but every write is refused or
+    // touches zero rows. Nothing is seeded, so the checks pass on an empty catalog too.
+    for (const table of SHARED_READ_ONLY_TABLES) {
+      const r1 = await rest(fetcher, config, `/rest/v1/${table}?select=*&limit=1`, { token: userA.token });
+      add(table, 'R1 A reads shared rows', '200', `HTTP ${r1.status}`, r1.status === 200,
+        r1.status !== 200 ? 'Signed-in users cannot read the shared table. Check the select policy and grant.' : undefined);
+
+      const r2 = await rest(fetcher, config, `/rest/v1/${table}`, {
+        token: userA.token, method: 'POST', body: { slug: `rls-${runId}`, title: 'rls', description: 'rls', body_md: 'rls' }, prefer: 'return=minimal',
+      });
+      const r2Denied = r2.status === 401 || r2.status === 403;
+      add(table, 'R2 A inserts shared row', '401 or 403', `HTTP ${r2.status}`, r2Denied,
+        !r2Denied && r2.status >= 200 && r2.status < 300 ? 'LEAK: a token can write the shared table.' : undefined);
+
+      const r3 = await rest(fetcher, config, `/rest/v1/${table}?slug=neq.__none__`, {
+        token: userA.token, method: 'PATCH', body: { title: 'rls-cross-tenant' }, prefer: 'return=representation',
+      });
+      const r3Rows = Array.isArray(r3.rows) ? r3.rows.length : 0;
+      add(table, 'R3 A updates shared rows', '0 rows', `HTTP ${r3.status}, ${r3Rows} row(s)`, r3Rows === 0,
+        r3Rows > 0 ? 'LEAK: a token can change the shared table.' : undefined);
+
+      const r4 = await rest(fetcher, config, `/rest/v1/${table}?slug=eq.rls-${runId}`, {
+        token: userA.token, method: 'DELETE', prefer: 'return=representation',
+      });
+      const r4Rows = Array.isArray(r4.rows) ? r4.rows.length : 0;
+      add(table, 'R4 A deletes shared rows', '0 rows', `HTTP ${r4.status}, ${r4Rows} row(s)`, r4Rows === 0,
+        r4Rows > 0 ? 'LEAK: a token can delete from the shared table.' : undefined);
     }
 
     // Z checks for the five owner_id tables that have no policies. Access is meant to go through

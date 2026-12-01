@@ -46,7 +46,7 @@ After that approval, the sequence is:
 
 Use Node 24+ from `apps/api/` with `SUPABASE_URL` and `SUPABASE_ANON_KEY` (or `SUPABASE_PUBLISHABLE_KEY`) exported, then run `npm run verify:rls`. For an ignored local `.env` instead, run `node --env-file-if-exists=.env scripts/verify-rls.mjs`. Do not use a user access token, secret key or service-role key. The URL must be the project root, not `/rest/v1/`. Missing credentials print a helpful SKIP and exit 0; configuration, network and unverified access results exit 1. The script never prints keys or returned row contents.
 
-The default table list is every table created by `supabase/migrations/` (24 tables: `dua_cloud_snapshots`, `dua_daily_usage`, `dua_imagine_usage`, `dua_voice_usage`, `dua_voice_sessions`, `agent_notes`, `dua_workflow_runs`, `dua_workflow_executions`, `dua_workflow_credentials`, `dua_workflow_automation`, `dua_workflow_deliveries`, `dua_orhan_tasks`, `dua_artifacts`, `dua_memories`, `dua_conversations`, `dua_messages`, `dua_agents`, `dua_agent_skills`, `dua_conversation_agents`, `dua_artifact_versions`, `dua_agent_instructions`, `dua_agent_triggers`, `dua_device_tokens`, `dua_notifications`). Running `npm run verify:rls` with no arguments checks all of them:
+The default table list is every table created by `supabase/migrations/` (24 tables: `dua_cloud_snapshots`, `dua_daily_usage`, `dua_imagine_usage`, `dua_voice_usage`, `dua_voice_sessions`, `agent_notes`, `dua_workflow_runs`, `dua_workflow_executions`, `dua_workflow_credentials`, `dua_workflow_automation`, `dua_workflow_deliveries`, `dua_orhan_tasks`, `dua_artifacts`, `dua_memories`, `dua_conversations`, `dua_messages`, `dua_agents`, `dua_agent_skills`, `dua_conversation_agents`, `dua_artifact_versions`, `dua_agent_instructions`, `dua_agent_triggers`, `dua_device_tokens`, `dua_notifications`; later migrations add more, such as the shared read-only `dua_skill_catalog`, and `DEFAULT_TABLES` in `scripts/verify-rls.mjs` is the full list). Running `npm run verify:rls` with no arguments checks all of them:
 
 ```sh
 cd apps/api
@@ -171,6 +171,30 @@ Apply `supabase/migrations/202611280001_dua_function_history.sql` after `2026112
 
 Rollback: `supabase/rollbacks/202611280001_dua_function_history.rollback.sql` drops the helper, the indexes and the table. It deletes every captured definition, so export the table first if a body is still needed.
 
+
+## 1i. Skill catalog (`dua_skill_catalog`)
+
+Apply `supabase/migrations/202612050001_dua_skill_catalog.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. It:
+
+- creates `public.dua_skill_catalog` keyed by `slug` (`^[a-z0-9][a-z0-9-]{0,63}$`) with `title` (1 to 120), `description` (1 to 500), `category` (one of `productivity`, `development`, `creative`, `business`, `document`, `communication`, `research`, `automation`), `version` (default `1.0.0`), `body_md` (1 to 50,000), optional `source_url`, timestamps, and a stored generated `search_tsv` over slug, title and description;
+- adds a GIN index on `search_tsv` and a B-tree index on `(category, slug)`, so search and category paging stay fast from 50 to 5,000+ rows;
+- turns on RLS with one policy, `for select to authenticated using (true)`. `authenticated` has a `select` grant only and `anon` has nothing, so no token can insert, update or delete a catalog row.
+
+The table starts empty. The owner adds or edits rows in the SQL Editor, for example:
+
+```sql
+insert into public.dua_skill_catalog (slug, title, description, category, version, body_md)
+values ('pdf-summarizer', 'PDF Summarizer', 'Summarize long PDF documents.', 'document', '1.0.0', '# PDF Summarizer
+...')
+on conflict (slug) do update set title = excluded.title, description = excluded.description,
+  category = excluded.category, version = excluded.version, body_md = excluded.body_md, updated_at = now();
+```
+
+`dua-api` reads it with the signed-in user's token and the anon key (`/api/skills/catalog`, see [API_CONTRACT.md](API_CONTRACT.md)). Install copies a row into the caller's own `dua_agent_skills` through its existing owner policies, so a later catalog edit reaches a user only when they install again.
+
+**Deploy order:** apply this migration, then deploy `dua-api`. Before that the catalog routes answer `503`.
+
+Rollback: `supabase/rollbacks/202612050001_dua_skill_catalog.rollback.sql` drops the table (and with it the indexes and policy). Installed copies in `dua_agent_skills` stay.
 
 ## 2. Configure the shared backend
 

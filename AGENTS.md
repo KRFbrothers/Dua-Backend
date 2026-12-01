@@ -80,15 +80,16 @@ to turn a number green. No linter exists here, so never write "lint passed".
 **4.11 Never edit an applied migration, and every schema change ships a rollback file.** Migrations in
 `supabase/migrations/` are immutable once merged: fix forward with a new numbered file. The named
 rollback lives in `supabase/rollbacks/` so `supabase db push` never applies it. No rollback, not done.
-`FACT:` 33 migrations exist, eight have a rollback file
+`FACT:` 34 migrations exist, nine have a rollback file
 (`202611280001_dua_function_history.rollback.sql`,
 `202611280002_dua_quota_rpc_dispatch.rollback.sql`,
 `202611280003_dua_task_links_event_backfill.rollback.sql`,
 `202611280004_dua_task_lineage_event_backfill.rollback.sql`,
 `202611280005_dua_memories_scope_history.rollback.sql`,
 `202612010001_dua_friend_invites.rollback.sql`,
-`202612020001_dua_conversation_members.rollback.sql` and
-`202612030001_dua_direct_messages.rollback.sql`).
+`202612020001_dua_conversation_members.rollback.sql`,
+`202612030001_dua_direct_messages.rollback.sql` and
+`202612050001_dua_skill_catalog.rollback.sql`).
 **4.12 Database work is tested locally, applied by the owner.** There is one Supabase project and no
 staging copy. Run every migration and its rollback on a throwaway local Postgres first (the rollback
 twice), never point a local run, test or script at the real project, and leave applying it to the owner:

@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import {
   verifyCrossTenant, main,
-  OWNED_TABLES, SELECT_ONLY_TABLES, RPC_ONLY_TABLES, UNOWNED_TABLES,
+  OWNED_TABLES, SELECT_ONLY_TABLES, RPC_ONLY_TABLES, UNOWNED_TABLES, SHARED_READ_ONLY_TABLES,
 } from '../scripts/verify-rls-cross-tenant.mjs';
 
 const MIGRATIONS = fileURLToPath(new URL('../../../supabase/migrations/', import.meta.url));
@@ -23,7 +23,7 @@ test('every table in the migrations is classified exactly once', async () => {
   for (const match of sql.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?([a-z_][a-z0-9_]*)/gi))
     created.add(match[1].toLowerCase());
 
-  const classified = [...OWNED_TABLES, ...SELECT_ONLY_TABLES, ...RPC_ONLY_TABLES, ...UNOWNED_TABLES];
+  const classified = [...OWNED_TABLES, ...SELECT_ONLY_TABLES, ...RPC_ONLY_TABLES, ...UNOWNED_TABLES, ...SHARED_READ_ONLY_TABLES];
   assert.equal(new Set(classified).size, classified.length, 'a table is listed in two groups');
 
   const missing = [...created].filter(t => !classified.includes(t)).sort();
@@ -47,6 +47,21 @@ test('the select-only group has a select policy and no insert policy', async () 
     const base = `create\\s+policy\\s+[a-z0-9_]+\\s+on\\s+(?:public\\.)?${table}\\s+for\\s+`;
     assert.match(sql, new RegExp(base + 'select', 'i'), `${table} has no select policy`);
     assert.doesNotMatch(sql, new RegExp(base + 'insert', 'i'), `${table} has an insert policy, so it belongs in OWNED_TABLES`);
+  }
+});
+
+test('the shared read-only group has one select policy for authenticated, no write policy and no owner_id', async () => {
+  const sql = await migrationSql();
+  for (const table of SHARED_READ_ONLY_TABLES) {
+    const base = `create\\s+policy\\s+[a-z0-9_]+\\s+on\\s+(?:public\\.)?${table}\\s+for\\s+`;
+    assert.match(sql, new RegExp(base + 'select\\s+to\\s+authenticated\\s+using\\s*\\(\\s*true\\s*\\)', 'i'), `${table} has no authenticated select policy`);
+    for (const verb of ['insert', 'update', 'delete', 'all'])
+      assert.doesNotMatch(sql, new RegExp(base + verb, 'i'), `${table} has a ${verb} policy, so it is not read-only`);
+    assert.doesNotMatch(sql, new RegExp(`grant\\s+[^;]*(insert|update|delete)[^;]*on\\s+(?:table\\s+)?(?:public\\.)?${table}\\s+to\\s+[^;]*(authenticated|anon)`, 'i'),
+      `${table} grants a write to authenticated or anon`);
+    const block = sql.match(new RegExp(`create\\s+table\\s+(?:if\\s+not\\s+exists\\s+)?(?:public\\.)?${table}\\s*\\(([\\s\\S]*?)\\n\\);`, 'i'));
+    assert.ok(block, `${table} not found in the migrations`);
+    assert.doesNotMatch(block[1], /owner_id/, `${table} has an owner_id column, so it is not shared`);
   }
 });
 
