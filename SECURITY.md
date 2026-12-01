@@ -28,8 +28,8 @@ We will acknowledge reports within 48 hours and aim to provide an update within 
 - Verify GitHub dependency graph, Dependabot alerts and update PR settings in repository/org settings; they are not configured by the checked-in CI workflow.
 
 ### Code Review & Branch Protection
-- Configure branch protection/rulesets to require review and the `Project checks` status before merging to `main`.
-- Branch protection, required reviews/checks and force-push rules are GitHub-hosted settings and must be verified by a repository administrator.
+- Branch protection depends on the GitHub plan; check what the repository's plan allows before relying on it.
+- Until it is on, the rule in `AGENTS.md` 4.13 is the gate: every merge waits for `Project checks` green and an explicit owner yes.
 
 ### Privacy & Data Handling
 
@@ -81,8 +81,8 @@ We will acknowledge reports within 48 hours and aim to provide an update within 
 
 ## Updates & Notifications
 
-Security updates to this policy are made on a rolling basis. Critical changes are announced in the repository's discussions and via GitHub Releases.
+Security updates to this policy are made in pull requests to this repository; read the commit history of `SECURITY.md` for changes.
 
 ---
 
-*Last Updated: 2026-10-06*
+*Last Updated: 2026-12-01*

@@ -87,8 +87,10 @@ match, and it refuses to run when `DUA_ALLOWED_EMAIL` is set. It deletes its two
 
 - Migrations are immutable. Never edit a file in `supabase/migrations/` that is already merged.
 - A change is a new numbered file in `supabase/migrations/`, plus a rollback file in `supabase/rollbacks/`.
-  `supabase db push` applies every `.sql` file in `supabase/migrations/`, so a rollback must not sit there.
-- `supabase db push` needs an explicit owner yes, every time.
+  The rollback never sits in `supabase/migrations/`, which holds forward files only.
+- Test the migration, and the rollback twice, on a throwaway local Postgres. There is no staging project.
+- The owner applies it, one file at a time, in the Supabase SQL Editor, with an explicit yes every time.
+  Do not use `supabase db push`: earlier files were applied in the SQL Editor (`SUPABASE.md`).
 - A new table needs `enable row level security`, an owner-scoped policy for each verb it allows, and
   a line in `SUPABASE.md`.
 - If you add a table, add it to `DEFAULT_TABLES` in `apps/api/scripts/verify-rls.mjs`. A test fails
@@ -121,10 +123,10 @@ Review looks for:
 Three actions need an explicit owner yes, every time, in the pull request thread:
 
 1. Merge to `main`.
-2. `supabase db push`.
+2. Applying a migration in the Supabase SQL Editor.
 3. A Cloud Run deploy of `dua-api` or `dua-ai-engine`.
 
-Deploys are manual. There is no deploy workflow.
+Deploys are manual. There is no deploy workflow. Apply the migration before the deploy that reads it.
 
 ---
 

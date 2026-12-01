@@ -42,7 +42,7 @@ The existing backend is upgraded directly:
 - Existing files and folders are edited or refactored.
 - Existing services and utilities are reused.
 - Duplicate files, folders, routes and implementations are not created.
-- Unused code is moved to `archive/` instead of being permanently deleted.
+- Unused code is deleted in a reviewed pull request with the owner's approval; git history keeps it.
 - Imports, routes, tests, scripts and deployment references are updated after changes.
 - Changes should be made on a separate branch or pull request before merging.
 
@@ -93,25 +93,17 @@ Before changing code:
 
 After changing code:
 
-1. Run formatting and lint checks.
-2. Run type checks if available.
-3. Run relevant unit and integration tests.
-4. Run the build.
-5. Review the final diff.
-6. Document any limitation or untested area.
+1. Run the relevant tests (`npm test` in `apps/api`, `python -m pytest -q apps/ai-engine/tests`).
+2. Review the final diff.
+3. Document any limitation or untested area.
 
-## Archive Policy
+There is no linter, formatter, type checker or build step, so none of those can be run or claimed.
 
-Nothing is permanently deleted without explicit approval.
+## Removing code
 
-When code is no longer active:
-
-- Move it to `archive/`.
-- Record its original path and reason for moving it.
-- Check imports, routes, tests, scripts and deployment references.
-- Ensure active production code does not import it.
-
-The archive is preserved for review and possible restoration. It is not part of the active runtime.
+Nothing is deleted without the owner's approval. Before removing code, check imports, routes, tests,
+scripts and deployment references, and say in the pull request what was removed and why. Git history
+keeps every removed file, so there is no `archive/` folder.
 
 ## Security
 
@@ -150,7 +142,7 @@ A change is ready for review when:
 |---|---|---|
 | `apps/api/` | Node.js 24 HTTP API (`dua-api` on Cloud Run) | `cd apps/api && npm ci && npm test` |
 | `apps/ai-engine/` | Python Flask/ADK engine (`dua-ai-engine` on Cloud Run) | `python -m pytest -q apps/ai-engine/tests` (from the repository root) |
-| `supabase/` | Supabase CLI workspace and SQL migrations | see `SUPABASE.md`; never `db push` without owner approval |
+| `supabase/` | Supabase CLI workspace and SQL migrations | see `SUPABASE.md`; the owner applies migrations in the SQL Editor, never `db push` |
 | `packages/contracts/` | Shared kill-switch contract read by both services' tests | covered by the two test suites above |
 
 No formatter, linter, type checker or separate build step is configured in this repository yet; the test suites above are the checks CI runs. Deploys are manual and need owner approval.
