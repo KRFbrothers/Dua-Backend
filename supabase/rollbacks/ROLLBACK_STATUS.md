@@ -7,7 +7,7 @@ directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
 `supabase/rollbacks/` for every migration. `AGENTS.md` 4.11 also records the current fact:
-35 migrations exist, ten have a rollback file (`202611280001_dua_function_history.rollback.sql`,
+36 migrations exist, eleven have a rollback file (`202611280001_dua_function_history.rollback.sql`,
 `202611280002_dua_quota_rpc_dispatch.rollback.sql`,
 `202611280003_dua_task_links_event_backfill.rollback.sql`,
 `202611280004_dua_task_lineage_event_backfill.rollback.sql`,
@@ -15,8 +15,9 @@ directory would run as a forward migration or collide on the shared timestamp.
 `202612010001_dua_friend_invites.rollback.sql`,
 `202612020001_dua_conversation_members.rollback.sql`,
 `202612030001_dua_direct_messages.rollback.sql`,
-`202612050001_dua_skill_catalog.rollback.sql` and
-`202612060001_dua_agent_catalog.rollback.sql`).
+`202612050001_dua_skill_catalog.rollback.sql`,
+`202612060001_dua_agent_catalog.rollback.sql` and
+`202612070001_dua_artifacts_v2.rollback.sql`).
 This file is the record of that gap, one row per migration, so the next schema change can be
 judged against a known baseline instead of a guess.
 
@@ -24,11 +25,11 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 35 |
-| Rollback possible (YES) | 29 |
+| Total migrations | 36 |
+| Rollback possible (YES) | 30 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 10 |
+| Rollback file present | 11 |
 
 Read the counts as: 29 files can be undone with a written down script, 6 cannot be undone
 without losing data or without re-applying an earlier migration's function bodies. None is
@@ -96,6 +97,7 @@ into `supabase/rollbacks/`.
 | 33 | `202612030001_dua_direct_messages.sql` | DMs: adds `dua_conversations.kind` (`chat` or `dm`) and the pair `dm_user_a`/`dm_user_b` with a check and a unique pair constraint, a restrictive insert policy so a token creates only `chat` rows, and the `dua_conversation_members_dm_guard` trigger so a DM's only member is the other person | YES | `supabase/rollbacks/202612030001_dua_direct_messages.rollback.sql`, hand written: drop the trigger, its function, the policy, both constraints and the three columns | Data loss: only the DM marker. Every DM stays as a two-person group with its messages, but the one-DM-per-pair rule is gone and its starter could add more people. |
 | 34 | `202612050001_dua_skill_catalog.sql` | Skill catalog: creates the shared read-only `dua_skill_catalog` (slug key, generated `search_tsv` with a GIN index, a `(category, slug)` index) with RLS on and one `select to authenticated using (true)` policy; no write grant for `authenticated` or `anon` | YES | `supabase/rollbacks/202612050001_dua_skill_catalog.rollback.sql`, hand written: `drop table if exists public.dua_skill_catalog cascade` | Data loss: every catalog row is deleted. Skills users already installed are copies in their own `dua_agent_skills` rows and keep working; only browsing, preview and new installs stop. |
 | 35 | `202612060001_dua_agent_catalog.sql` | Agent catalog: creates the shared read-only `dua_agent_catalog` (slug key that refuses reserved path words and the official id, generated `search_tsv` with a GIN index, a `(category, slug)` index) with RLS on and one `select to authenticated using (true)` policy; no write grant for `authenticated` or `anon` | YES | `supabase/rollbacks/202612060001_dua_agent_catalog.rollback.sql`, hand written: `drop table if exists public.dua_agent_catalog cascade` | Data loss: every catalog row is deleted. Agents users already installed are copies in their own `dua_agents` rows and keep working; only browsing, preview and new installs stop. |
+| 36 | `202612070001_dua_artifacts_v2.sql` | Artifacts v2: adds `kind` (six fixed values, backfilled from `type`), `saved`, `source` (`manual` or `chat`), `conversation_id` (composite FK to the same owner's `dua_conversations`, `on delete set null (conversation_id)`) and `agent_id` to `dua_artifacts`, two partial indexes, and replaces `dua_artifacts_prune()` so the 200-row cap skips saved rows | YES | `supabase/rollbacks/202612070001_dua_artifacts_v2.rollback.sql`, hand written: drop the two indexes, four constraints and five columns, then re-apply the previous prune body from file 14 | Data loss: the Saved bookmark, kind and chat/agent link of every artifact. Titles, urls and every version in `dua_artifact_versions` stay. After rollback the old prune can remove formerly saved rows past 200. |
 
 ## The six that cannot be rolled back
 
@@ -147,6 +149,7 @@ order, with these extra constraints:
 - File 23 before files 9, 10 and 11, because it replaced their function bodies.
 - File 11 before file 9, because `dua_workflow_deliveries` references `dua_workflow_executions`.
 - File 18 before file 14, because it alters `dua_memories`.
+- File 36 before files 14 and 16, because it alters `dua_artifacts` and references `dua_conversations`.
 - File 4 last among the storage files, and only after the bucket is empty.
 
 ## What this document does not do

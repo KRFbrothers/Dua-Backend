@@ -29,6 +29,7 @@
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } from './artifacts-memories.mjs';
+import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
 import { LEGACY_CONVERSATION_AGENT_ID, OFFICIAL_AGENTS } from './agents-skills.mjs';
 import { memberStore, storeCall } from './members.mjs';
 import { loadCircleProfiles } from './invites.mjs';
@@ -764,6 +765,16 @@ export async function prepareConversationChat(request, data, { env = process.env
         userText: userContent,
         assistantText: text,
         conversationId,
+        owner,
+        env,
+        fetcher,
+      });
+      // Artifacts v2: a page, image or long document in this reply goes into the owner's library.
+      triggerArtifactAutoSave({
+        assistantText: text,
+        userText: userContent,
+        conversationId,
+        agentId: rowAgentId,
         owner,
         env,
         fetcher,

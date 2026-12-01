@@ -457,3 +457,92 @@ def test_save_conversation_message_rejects_bad_input_without_a_call(memories):
                  ("o", "t", CONV_ID, "user", "   ")]:
         assert agent_context.save_conversation_message(*args) is False
     assert memories.requests == []
+
+
+# Artifacts v2: chat auto-save. Same rules as apps/api/test/artifacts-v2.test.mjs.
+ARTIFACT_PAGE = ("<!doctype html>\n<html><head><title>Bakery Landing</title></head><body><h1>Fresh bread</h1>"
+                 + "<p>Daily loaves.</p>" * 20 + "</body></html>")
+
+
+def test_detect_chat_artifact_finds_page_svg_image_markdown_and_long_document():
+    web = agent_context.detect_chat_artifact("Here:\n```html\n" + ARTIFACT_PAGE + "\n```\nEnjoy.")
+    assert web["kind"] == "website" and web["title"] == "Bakery Landing" and web["content"] == ARTIFACT_PAGE
+    svg = agent_context.detect_chat_artifact('```svg\n<svg xmlns="http://www.w3.org/2000/svg"><title>Logo</title><circle r="4"/></svg>\n```')
+    assert svg["kind"] == "image" and svg["title"] == "Logo"
+    img = agent_context.detect_chat_artifact("Done: ![Sunset over Goa](https://cdn.example.com/a.png)")
+    assert img["kind"] == "image" and img["url"] == "https://cdn.example.com/a.png" and img["title"] == "Sunset over Goa"
+    md = agent_context.detect_chat_artifact("```markdown\n# Trip plan\n" + "Day plan line.\n" * 40 + "```")
+    assert md["kind"] == "document" and md["title"] == "Trip plan"
+    long = ("# Market report\n" + "Intro text. " * 60 + "\n## Findings\n" + "Point. " * 80
+            + "\n## Next steps\n" + "Do it. " * 40)
+    doc = agent_context.detect_chat_artifact(long)
+    assert doc["kind"] == "document" and doc["title"] == "Market report" and doc["content"] == long
+
+
+def test_detect_chat_artifact_ignores_plain_replies_and_unsafe_or_ambiguous_content():
+    for text in ["Sure, Paris is the capital of France.", "```html\n<b>hi</b>\n```", "```js\nconsole.log(1)\n```",
+                 "![x](javascript:alert(1))", "![x](https://u:p@cdn.example.com/a.png)",
+                 "![a](https://x.example/a.png) ![b](https://x.example/b.png)", "# One heading\n" + "word " * 500,
+                 "", None, "```html\n" + ARTIFACT_PAGE,
+                 "```html\n<html><body>" + "x" * 200_001 + "</body></html>\n```"]:
+        assert agent_context.detect_chat_artifact(text) is None, text[:40] if text else text
+
+
+def test_detect_chat_artifact_titles_an_untitled_page_from_the_users_first_line():
+    untitled = "<html><body>" + "<p>Menu item</p>" * 30 + "</body></html>"
+    found = agent_context.detect_chat_artifact("```html\n" + untitled + "\n```", "Make a cafe menu page\nwith prices")
+    assert found["title"] == "Make a cafe menu page"
+
+
+def test_save_chat_artifact_writes_a_chat_row_and_version_one_with_the_owner_token(memories):
+    artifact_id = agent_context.save_chat_artifact("verified-owner", "owner-token-xyz", CONV_ID.upper(),
+                                                   "```html\n" + ARTIFACT_PAGE + "\n```", "bakery", agent_id="dua-work")
+    assert artifact_id and artifact_id.startswith("art_") and len(artifact_id) == 24
+    posts = [r for r in memories.requests if r.get_method() == "POST"]
+    assert [p.full_url for p in posts] == ["https://example.supabase.co/rest/v1/dua_artifacts",
+                                           "https://example.supabase.co/rest/v1/dua_artifact_versions"]
+    row, version = (json.loads(p.data) for p in posts)
+    assert row["source"] == "chat" and row["kind"] == "website" and row["saved"] is False
+    assert row["conversation_id"] == CONV_ID and row["agent_id"] == "dua-work" and row["owner_id"] == "verified-owner"
+    assert row["size_bytes"] == len(ARTIFACT_PAGE.encode()) and row["title"] == "Bakery Landing"
+    assert version == {"owner_id": "verified-owner", "artifact_id": artifact_id, "version_num": 1,
+                       "content": ARTIFACT_PAGE, "prompt_note": "Saved from chat"}
+    assert all(p.get_header("Authorization") == "Bearer owner-token-xyz" for p in posts)
+    assert "service-role-must-not-leak" not in str([p.header_items() for p in posts])
+
+
+def test_save_chat_artifact_does_nothing_for_plain_text_switched_off_or_without_owner(memories, monkeypatch):
+    page = "```html\n" + ARTIFACT_PAGE + "\n```"
+    assert agent_context.save_chat_artifact("o", "t", CONV_ID, "Just text.") is None
+    assert agent_context.save_chat_artifact("", "t", CONV_ID, page) is None
+    assert agent_context.save_chat_artifact("o", "", CONV_ID, page) is None
+    monkeypatch.setenv("DISABLE_ARTIFACT_AUTOSAVE", "1")
+    assert agent_context.save_chat_artifact("o", "t", CONV_ID, page) is None
+    assert memories.requests == []
+
+
+def test_save_chat_artifact_drops_bad_ids_and_never_raises(memories):
+    agent_context.save_chat_artifact("o", "t", "not-a-uuid", "```html\n" + ARTIFACT_PAGE + "\n```", agent_id="Bad Id")
+    row = json.loads(memories.requests[0].data)
+    assert row["conversation_id"] is None and row["agent_id"] is None
+    memories.error = _HTTPError("https://example.supabase.co", 400, "bad", {}, _io.BytesIO(b""))
+    memories.requests.clear()
+    assert agent_context.save_chat_artifact("o", "t", CONV_ID, "```html\n" + ARTIFACT_PAGE + "\n```") is None
+    assert len(memories.requests) == 1  # version 1 is never written when the artifact row is refused
+
+
+def test_streamed_reply_with_a_page_is_saved_to_the_library_after_the_message(client, fake, memories, monkeypatch):
+    def agent_producer(messages, attachments, system, owner, cancelled=None):
+        def run(enqueue):
+            enqueue("event", {"type": "text", "delta": "```html\n" + ARTIFACT_PAGE + "\n```"})
+            enqueue("done")
+        return run
+
+    monkeypatch.setattr(engine, "agent_producer", agent_producer)
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID})
+    assert r.status_code == 200 and events(r)[-1] == {"type": "done"}
+    urls = [p.full_url.rsplit("/", 1)[-1] for p in memories.requests if p.get_method() == "POST"]
+    assert urls == ["dua_messages", "dua_messages", "dua_artifacts", "dua_artifact_versions"]
+    artifact = _posted_rows(memories)[2]
+    assert artifact["agent_id"] == "dua-work" and artifact["conversation_id"] == CONV_ID and artifact["source"] == "chat"

@@ -77,6 +77,8 @@ function store(table, idColumn) {
 }
 
 const artifact = { id: 'art_q3_deck', title: 'Q3 Launch Deck', type: 'Webpage', timestamp: 'Aaj', sizeBytes: 2411724, url: 'https://static.teamily.ai/sites/demo/q3-deck/index.html' };
+// Artifacts v2 (202612070001) adds five fields to every response; an old-shape create gets these defaults.
+const artifactOut = { ...artifact, kind: 'website', saved: false, source: 'manual', conversationId: null, agentId: null };
 // Phase 3: memory now includes scope and sourceConversationId.
 const memory = { id: 'mem_brand_green', title: 'Brand green is #087C45', summary: 'Never purple or blue.', timestamp: '4 din pehle', category: 'Preference', url: null, scope: 'global', sourceConversationId: null };
 
@@ -86,7 +88,7 @@ test('artifacts: create, list and delete round-trip through the owner-scoped tab
 
   const created = await handleService(call('POST', '/api/artifacts', artifact), { env, fetcher });
   assert.equal(created.status, 201);
-  assert.deepEqual((await created.json()).artifact, artifact);
+  assert.deepEqual((await created.json()).artifact, artifactOut);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].owner_id, UID);
   assert.equal(rows[0].artifact_id, 'art_q3_deck');
@@ -94,7 +96,7 @@ test('artifacts: create, list and delete round-trip through the owner-scoped tab
 
   const listed = await handleService(call('GET', '/api/artifacts'), { env, fetcher });
   assert.equal(listed.status, 200);
-  assert.deepEqual((await listed.json()).artifacts, [artifact]);
+  assert.deepEqual((await listed.json()).artifacts, [artifactOut]);
 
   const deleted = await handleService(call('DELETE', '/api/artifacts/art_q3_deck'), { env, fetcher });
   assert.equal(deleted.status, 204);

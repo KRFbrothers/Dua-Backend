@@ -18,6 +18,7 @@
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { searchPattern } from './conversations.mjs';
+import { ARTIFACT_KINDS, kindFromType } from './artifact-autosave.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -65,6 +66,12 @@ const RESOURCES = {
       timestamp: row.timestamp || '',
       sizeBytes: Number(row.size_bytes) || 0,
       url: row.url || null,
+      // Artifacts v2 (202612070001). A row read before that migration has none of these columns.
+      kind: ARTIFACT_KINDS.includes(row.kind) ? row.kind : kindFromType(row.type),
+      saved: row.saved === true,
+      source: row.source === 'chat' ? 'chat' : 'manual',
+      conversationId: row.conversation_id || null,
+      agentId: row.agent_id || null,
     }),
   },
   memories: {
@@ -108,6 +115,29 @@ function link(value) {
   return parsed.toString();
 }
 
+const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/**
+ * The Artifacts v2 fields of a create request: kind (defaults from `type`), saved, conversationId,
+ * agentId. Source is always 'manual' here; only the chat auto-save writes 'chat'.
+ */
+function artifactExtras(data, type) {
+  const fields = { source: 'manual' };
+  if (data.kind === undefined || data.kind === null || data.kind === '') fields.kind = kindFromType(type);
+  else if (typeof data.kind === 'string' && ARTIFACT_KINDS.includes(data.kind)) fields.kind = data.kind;
+  else return { error: 'Invalid kind.' };
+  if (data.saved === undefined || data.saved === null) fields.saved = false;
+  else if (typeof data.saved === 'boolean') fields.saved = data.saved;
+  else return { error: 'Invalid saved.' };
+  if (data.conversationId === undefined || data.conversationId === null || data.conversationId === '') fields.conversation_id = null;
+  else if (typeof data.conversationId === 'string' && UUID_REGEX.test(data.conversationId)) fields.conversation_id = data.conversationId;
+  else return { error: 'Invalid conversationId.' };
+  if (data.agentId === undefined || data.agentId === null || data.agentId === '') fields.agent_id = null;
+  else if (typeof data.agentId === 'string' && AGENT_ID.test(data.agentId)) fields.agent_id = data.agentId;
+  else return { error: 'Invalid agentId.' };
+  return { fields };
+}
+
 /** Builds the row to insert from the request body, or returns an error message. */
 function rowFrom(resource, data, ownerId, now) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { error: 'Invalid request.' };
@@ -128,6 +158,11 @@ function rowFrom(resource, data, ownerId, now) {
     const value = link(data.url);
     if (value === undefined) return { error: 'Invalid url.' };
     row.url = value;
+  }
+  if (resource.table === 'dua_artifacts') {
+    const extras = artifactExtras(data, row.type);
+    if (extras.error) return extras;
+    Object.assign(row, extras.fields);
   }
   if (resource.table === 'dua_memories') {
     if (data.scope !== undefined && data.scope !== null) {
@@ -163,6 +198,7 @@ function upstreamFailure(status) {
  *
  *   GET    /api/artifacts            -> { artifacts: [...] }
  *   POST   /api/artifacts            -> { artifact: {...} }   (201)
+ *   PUT    /api/artifacts/:id        -> { artifact: {...} }   (200, rename / saved / kind)
  *   DELETE /api/artifacts/:id        -> 204
  *   GET    /api/memories             -> { memories: [...] }   (supports ?scope= and ?conversation_id=)
  *   POST   /api/memories             -> { memory: {...} }     (201)
@@ -179,7 +215,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   if (parts.length === 4 && (parts[1] !== 'artifacts' || !['versions', 'revise'].includes(action))) return noStore('Not found.', 404);
 
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
-    parts.length === 3 ? (resource.table === 'dua_memories' ? ['DELETE', 'PUT'] : ['DELETE']) :
+    parts.length === 3 ? ['DELETE', 'PUT'] :
     (action === 'versions' ? ['GET'] : ['POST']);
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
@@ -341,6 +377,27 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
     if (request.method === 'GET') {
       const url = new URL(request.url);
       let filter = `order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
+      if (resource.table === 'dua_artifacts') {
+        const savedParam = url.searchParams.get('saved');
+        const kindParam = url.searchParams.get('kind');
+        const convParam = url.searchParams.get('conversation_id') || url.searchParams.get('conversationId');
+        const pattern = searchPattern(url.searchParams.get('q'));
+        if (pattern === null) return noStore('Invalid q.', 400);
+        if (savedParam !== null) {
+          if (savedParam !== 'true' && savedParam !== 'false') return noStore('Invalid saved.', 400);
+          filter += `&saved=is.${savedParam}`;
+        }
+        if (kindParam !== null && kindParam !== '' && kindParam !== 'all') {
+          if (!ARTIFACT_KINDS.includes(kindParam)) return noStore('Invalid kind.', 400);
+          filter += `&kind=eq.${kindParam}`;
+        }
+        if (convParam) {
+          if (!UUID_REGEX.test(convParam)) return noStore('Invalid conversation_id.', 400);
+          filter += `&conversation_id=eq.${convParam}`;
+        }
+        // A plain (not or=) filter takes the value literally, so it is only URL-encoded.
+        if (pattern) filter += `&title=ilike.${encodeURIComponent(pattern)}`;
+      }
       if (resource.table === 'dua_memories') {
         const scopeParam = url.searchParams.get('scope');
         const convParam = url.searchParams.get('conversation_id') || url.searchParams.get('conversationId');
@@ -394,6 +451,8 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       try { data = await readJsonLimited(request, MAX_BODY); }
       catch (error) { return noStore(error.status === 413 ? 'This item is too large.' : 'Invalid request.', error.status || 400); }
       if (!data || typeof data !== 'object' || Array.isArray(data)) return noStore('Invalid request.', 400);
+
+      if (resource.table === 'dua_artifacts') return await updateArtifact(db, resource, id, owner.user.id, data);
 
       const patch = { updated_at_ms: Date.now() };
       if (data.scope !== undefined) {
@@ -457,6 +516,38 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
     if (error instanceof Response) return error;
     return noStore(`${resource.feature} is temporarily unavailable. Retry.`, 502);
   }
+}
+
+/**
+ * PUT /api/artifacts/:id: rename, bookmark (saved) or change kind. At least one field is required.
+ * Renaming or re-kinding moves the artifact to the top (updated_at_ms); toggling saved does not.
+ */
+async function updateArtifact(db, resource, id, ownerId, data) {
+  const patch = {};
+  if (data.title !== undefined) {
+    const titleVal = text(data.title, 200, true);
+    if (titleVal === null) return noStore('Invalid title.', 400);
+    patch.title = titleVal;
+  }
+  if (data.kind !== undefined) {
+    if (typeof data.kind !== 'string' || !ARTIFACT_KINDS.includes(data.kind)) return noStore('Invalid kind.', 400);
+    patch.kind = data.kind;
+  }
+  if (data.saved !== undefined) {
+    if (typeof data.saved !== 'boolean') return noStore('Invalid saved.', 400);
+    patch.saved = data.saved;
+  }
+  if (Object.keys(patch).length === 0) return noStore('Nothing to update.', 400);
+  if (patch.title !== undefined || patch.kind !== undefined) patch.updated_at_ms = Date.now();
+  const response = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(ownerId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+    body: JSON.stringify(patch),
+  });
+  if (!response.ok) return upstreamFailure(response.status);
+  const updated = await response.json().catch(() => []);
+  if (!Array.isArray(updated) || updated.length === 0) return noStore('That item was not found.', 404);
+  return ok({ artifact: resource.present(updated[0]) });
 }
 
 /**

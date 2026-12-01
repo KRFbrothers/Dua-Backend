@@ -201,10 +201,14 @@ def register_chat_routes(app):
             if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id, "user",
                                                        agent_context.last_user_text(data.get("messages"))):
                 reply_agent = "dua-work" if agent else None
+                save_user_text = agent_context.last_user_text(data.get("messages"))
 
                 def save_reply(text):
-                    agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
-                                                            "assistant", text, agent_id=reply_agent)
+                    if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
+                                                               "assistant", text, agent_id=reply_agent):
+                        # Artifacts v2: a page, image or long document in the reply goes into the library.
+                        agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
+                                                         save_user_text, agent_id=reply_agent)
 
         def events():
             chunks = engine.queue.Queue(maxsize=16)
