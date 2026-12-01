@@ -22,6 +22,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_memories_scope_history',
   // Skill catalog (202612050001): shared read-only for authenticated, anon gets nothing.
   'dua_skill_catalog',
+  // Agent catalog (202612060001): shared read-only for authenticated, anon gets nothing.
+  'dua_agent_catalog',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {
@@ -46,7 +48,7 @@ export async function verifyRls({ env = process.env, fetcher = fetch, tables = D
   let config;
   try { config = configuration(env); } catch (error) { return { ok: false, skipped: false, reason: error.message, checks: [] }; }
   if (!config) return { ok: true, skipped: true, reason: 'SKIP: set SUPABASE_URL and SUPABASE_ANON_KEY (or SUPABASE_PUBLISHABLE_KEY) to verify anonymous access.', checks: [] };
-  if (!Array.isArray(tables) || !tables.length || tables.length > 32 || new Set(tables).size !== tables.length || tables.some(t => !/^[a-z_][a-z0-9_]{0,62}$/.test(t)))
+  if (!Array.isArray(tables) || !tables.length || tables.length > 64 || new Set(tables).size !== tables.length || tables.some(t => !/^[a-z_][a-z0-9_]{0,62}$/.test(t)))
     return { ok: false, skipped: false, reason: 'Choose valid, unique public table names with --tables=name,name.', checks: [] };
   const request = (path, init = {}) => fetcher(config.url + path, {
     ...init, headers: { apikey: config.key, ...init.headers }, redirect: 'error', signal: AbortSignal.timeout(10000)

@@ -134,10 +134,11 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
   const resource = parts[1]; // 'agents' | 'skills'
   const sub = parts[2] || '';
 
-  // Skill catalog routes: /api/skills/catalog, /api/skills/catalog/:slug, /api/skills/install.
-  // 'catalog' and 'install' are reserved words here, so they shadow a custom skill with that id.
-  const catalogRoute = resource === 'skills' && sub === 'catalog' && (parts.length === 3 || parts.length === 4);
-  const installRoute = resource === 'skills' && sub === 'install' && parts.length === 3;
+  // Catalog routes: /api/skills/catalog, /api/skills/catalog/:slug, /api/skills/install, and the same
+  // three under /api/agents. 'catalog' and 'install' are reserved words here, so they shadow a custom
+  // skill or agent with that id (the agent catalog migration also refuses those slugs).
+  const catalogRoute = sub === 'catalog' && (parts.length === 3 || parts.length === 4);
+  const installRoute = sub === 'install' && parts.length === 3;
 
   if (resource === 'skills' && parts.length > 3 && !catalogRoute) {
     return noStore('Not found.', 404);
@@ -209,6 +210,10 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
   };
 
   try {
+    if (resource === 'agents' && (catalogRoute || installRoute)) {
+      return await handleAgentCatalog(request, { url, parts, db, rowsOf, ownerFilter, owner });
+    }
+
     if (resource === 'agents') {
       // GET /api/agents
       if (parts.length === 2 && request.method === 'GET') {
@@ -1025,6 +1030,138 @@ async function handleSkillCatalog(request, { url, parts, db, rowsOf, ownerFilter
   const stored = (await rowsOf(response))?.[0];
   if (!stored) return noStore('Skills did not confirm the install.', 502);
   return ok({ installed: true, version: entry.version, skill: presentSkill(stored, false) });
+}
+
+// Agent catalog (dua_agent_catalog, migration 202612060001): a shared read-only list of ready-made
+// agents every signed-in user can browse. Same rules as the skill catalog above: the caller's token plus
+// the anon key, never a service key. Installing copies the entry into the caller's own dua_agents row,
+// so POST /api/conversations { agentId: slug } and /api/chat accept it like any custom agent.
+export const AGENT_CATALOG_CATEGORIES = Object.freeze([
+  'productivity', 'engineering', 'design', 'content', 'marketing', 'sales', 'finance', 'research', 'education', 'support', 'life',
+]);
+const AGENT_CATALOG_LIST_FIELDS = 'slug,name,description,category,mode,version';
+const AGENT_CATALOG_DETAIL_FIELDS = 'slug,name,description,category,mode,version,system_prompt,source_url,created_at,updated_at';
+const RESERVED_AGENT_SLUGS = new Set(['catalog', 'install', 'generate-prompt', LEGACY_CONVERSATION_AGENT_ID]);
+
+function agentCatalogFailure(status) {
+  if (status === 404) return noStore('Agent catalog is not set up. Apply the dua_agent_catalog migration.', 503);
+  return upstreamFailure(status, 'Agent catalog');
+}
+
+const presentAgentCatalogItem = (row, installed) => ({
+  slug: row.slug,
+  name: row.name,
+  description: row.description,
+  category: row.category,
+  mode: row.mode || 'auto',
+  version: row.version,
+  installed,
+});
+
+async function handleAgentCatalog(request, { url, parts, db, rowsOf, ownerFilter, owner }) {
+  const installedIds = async slugs => {
+    if (!slugs.length) return new Set();
+    const response = await db('dua_agents', `?select=id&${ownerFilter}&id=in.(${slugs.map(encodeURIComponent).join(',')})`, { method: 'GET' });
+    if (!response.ok) throw upstreamFailure(response.status, 'Agents');
+    const rows = await rowsOf(response);
+    if (!rows) throw noStore('Agents returned an invalid list.', 502);
+    return new Set(rows.map(row => row.id));
+  };
+  const findEntry = async slug => db('dua_agent_catalog', `?select=${AGENT_CATALOG_DETAIL_FIELDS}&slug=eq.${encodeURIComponent(slug)}&limit=1`, { method: 'GET' });
+
+  // GET /api/agents/catalog?q=&category=&limit=&offset=
+  if (parts[2] === 'catalog' && parts.length === 3) {
+    const query = sanitizeCatalogQuery(url.searchParams.get('q'));
+    const rawCategory = url.searchParams.get('category');
+    const category = rawCategory ? rawCategory.trim().toLowerCase() : '';
+    if (category && !AGENT_CATALOG_CATEGORIES.includes(category)) return noStore('Invalid category.', 400);
+    const requestedLimit = pageNumber(url.searchParams.get('limit'), CATALOG_DEFAULT_LIMIT);
+    const offset = pageNumber(url.searchParams.get('offset'), 0);
+    if (!Number.isInteger(requestedLimit) || !Number.isInteger(offset) || offset > CATALOG_MAX_OFFSET) {
+      return noStore('Invalid limit or offset.', 400);
+    }
+    const limit = Math.min(Math.max(requestedLimit, 1), CATALOG_MAX_LIMIT);
+
+    let filters = '';
+    if (category) filters += `&category=eq.${encodeURIComponent(category)}`;
+    if (query) filters += `&search_tsv=wfts(english).${encodeURIComponent(query)}`;
+    const response = await db('dua_agent_catalog', `?select=${AGENT_CATALOG_LIST_FIELDS}${filters}&order=slug.asc&limit=${limit}&offset=${offset}`, {
+      method: 'GET',
+      headers: { Prefer: 'count=exact' },
+    });
+    const totalHeader = /\/(\d+)$/.exec(response.headers.get('content-range') || '');
+    if (response.status === 416) {
+      return ok({ agents: [], total: totalHeader ? Number(totalHeader[1]) : 0, limit, offset, categories: AGENT_CATALOG_CATEGORIES });
+    }
+    if (!response.ok) return agentCatalogFailure(response.status);
+    const rows = await rowsOf(response);
+    if (!rows) return noStore('Agent catalog returned an invalid list.', 502);
+    const installed = await installedIds(rows.map(row => row.slug).filter(slug => SLUG_REGEX.test(slug)));
+    return ok({
+      agents: rows.map(row => presentAgentCatalogItem(row, installed.has(row.slug))),
+      total: totalHeader ? Number(totalHeader[1]) : offset + rows.length,
+      limit,
+      offset,
+      categories: AGENT_CATALOG_CATEGORIES,
+    });
+  }
+
+  // GET /api/agents/catalog/:slug
+  if (parts[2] === 'catalog' && parts.length === 4) {
+    const slug = parts[3];
+    if (!SLUG_REGEX.test(slug)) return noStore('Invalid slug.', 400);
+    const response = await findEntry(slug);
+    if (!response.ok) return agentCatalogFailure(response.status);
+    const row = (await rowsOf(response))?.[0];
+    if (!row) return noStore('That catalog agent was not found.', 404);
+    const installed = await installedIds([slug]);
+    return ok({
+      agent: {
+        ...presentAgentCatalogItem(row, installed.has(slug)),
+        systemPrompt: row.system_prompt,
+        sourceUrl: row.source_url ?? null,
+        createdAt: row.created_at || null,
+        updatedAt: row.updated_at || null,
+      },
+    });
+  }
+
+  // POST /api/agents/install { slug }
+  const { data, response: invalid } = await readBody(request);
+  if (invalid) return invalid;
+  if (!isObject(data)) return noStore('Invalid request.', 400);
+  const slug = typeof data.slug === 'string' ? data.slug.trim() : '';
+  if (!SLUG_REGEX.test(slug)) return noStore('Invalid slug.', 400);
+  if (OFFICIAL_AGENTS.some(agent => agent.id === slug) || RESERVED_AGENT_SLUGS.has(slug)) {
+    return noStore('That slug is reserved and cannot be installed.', 409);
+  }
+
+  const found = await findEntry(slug);
+  if (!found.ok) return agentCatalogFailure(found.status);
+  const entry = (await rowsOf(found))?.[0];
+  if (!entry) return noStore('That catalog agent was not found.', 404);
+
+  // Upsert on (id, owner_id): installing again refreshes name, description, mode and prompt to the
+  // catalog's current version. pinned, model and created_at are left out, so an existing row keeps them.
+  const row = {
+    id: slug,
+    owner_id: owner.user.id,
+    name: String(entry.name).slice(0, 100).trim() || slug,
+    description: String(entry.description || '').slice(0, 500),
+    mode: MODES.has(entry.mode) ? entry.mode : 'auto',
+    system_prompt: String(entry.system_prompt || '').slice(0, 20000),
+    is_official: false,
+    updated_at: new Date().toISOString(),
+  };
+  const response = await db('dua_agents', '?select=*&on_conflict=id,owner_id', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=representation' },
+    body: JSON.stringify(row),
+  });
+  if (!response.ok) return upstreamFailure(response.status, 'Agents');
+  const stored = (await rowsOf(response))?.[0];
+  if (!stored) return noStore('Agents did not confirm the install.', 502);
+  return ok({ installed: true, version: entry.version, agent: presentAgent(stored) });
 }
 
 /** AI generator for agent system prompts in Node using configured provider. */

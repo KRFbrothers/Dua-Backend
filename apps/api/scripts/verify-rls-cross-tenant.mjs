@@ -55,7 +55,13 @@ export const UNOWNED_TABLES = Object.freeze(['dua_workers', 'dua_workflow_delive
 // Tables with no owner_id that every signed-in user may read but nobody may write with a token.
 // dua_skill_catalog (202612050001) is the shared skill catalog: one select policy for authenticated,
 // no write grant. R1..R4 check that A can read it and cannot insert, update or delete it.
-export const SHARED_READ_ONLY_TABLES = Object.freeze(['dua_skill_catalog']);
+// dua_agent_catalog (202612060001) is the shared agent catalog with the same rules.
+// A row with every required column, so a refused insert is refused by policy, not by a missing column.
+const SHARED_READ_ONLY_ROW = Object.freeze({
+  dua_skill_catalog: runId => ({ slug: `rls-${runId}`, title: 'rls', description: 'rls', body_md: 'rls' }),
+  dua_agent_catalog: runId => ({ slug: `rls-${runId}`, name: 'rls', description: 'rls', system_prompt: 'rls' }),
+});
+export const SHARED_READ_ONLY_TABLES = Object.freeze(['dua_skill_catalog', 'dua_agent_catalog']);
 
 // Tables where the owner cannot delete or update through PostgREST, so S3/S4 are not applicable.
 // dua_messages and dua_task_events are append-only by design (select + insert policies only).
@@ -344,14 +350,14 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
         r1.status !== 200 ? 'Signed-in users cannot read the shared table. Check the select policy and grant.' : undefined);
 
       const r2 = await rest(fetcher, config, `/rest/v1/${table}`, {
-        token: userA.token, method: 'POST', body: { slug: `rls-${runId}`, title: 'rls', description: 'rls', body_md: 'rls' }, prefer: 'return=minimal',
+        token: userA.token, method: 'POST', body: SHARED_READ_ONLY_ROW[table](runId), prefer: 'return=minimal',
       });
       const r2Denied = r2.status === 401 || r2.status === 403;
       add(table, 'R2 A inserts shared row', '401 or 403', `HTTP ${r2.status}`, r2Denied,
         !r2Denied && r2.status >= 200 && r2.status < 300 ? 'LEAK: a token can write the shared table.' : undefined);
 
       const r3 = await rest(fetcher, config, `/rest/v1/${table}?slug=neq.__none__`, {
-        token: userA.token, method: 'PATCH', body: { title: 'rls-cross-tenant' }, prefer: 'return=representation',
+        token: userA.token, method: 'PATCH', body: { description: 'rls-cross-tenant' }, prefer: 'return=representation',
       });
       const r3Rows = Array.isArray(r3.rows) ? r3.rows.length : 0;
       add(table, 'R3 A updates shared rows', '0 rows', `HTTP ${r3.status}, ${r3Rows} row(s)`, r3Rows === 0,

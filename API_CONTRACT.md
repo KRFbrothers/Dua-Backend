@@ -356,6 +356,32 @@ A shared, read-only catalog (`dua_skill_catalog`, migration `202612050001`) that
 }
 ```
 
+#### Agent catalog (browse, search, preview, start a chat)
+
+A shared, read-only catalog of ready-made agents (`dua_agent_catalog`, migration `202612060001`) that every signed-in account (owner and friends) can browse and install from. Same rules as the skill catalog: the caller's token and the anon key only, no writes through the API, the owner fills it in the Supabase SQL Editor (`supabase/seeds/agent_catalog_starter.sql` has 12 optional starters). `catalog` and `install` are reserved path words, so `GET /api/agents/catalog` and `POST /api/agents/install` are never treated as an agent id. Until the migration is applied these routes answer `503`.
+
+| Method and path | Request | Response |
+|---|---|---|
+| `GET /api/agents/catalog` | query `q`?, `category`?, `limit`? (default `25`, max `50`, larger values are capped), `offset`? (default `0`) | `{ "agents": [ agentCatalogItem ], "total": 12, "limit": 25, "offset": 0, "categories": [ "productivity", "engineering", "design", "content", "marketing", "sales", "finance", "research", "education", "support", "life" ] }`. Ordered by `slug`. `q` is reduced to letters, digits and spaces (max 100 characters) and matched with English full-text search over slug, name and description. An unknown `category`, or a non-numeric `limit`/`offset`, is `400`. An `offset` past the end returns an empty `agents` list with the real `total`. The list never carries `systemPrompt` |
+| `GET /api/agents/catalog/:slug` | none | `{ "agent": agentCatalogItem + { "systemPrompt": "...", "sourceUrl": null, "createdAt": "ISO-8601", "updatedAt": "ISO-8601" } }` for the preview. An invalid slug is `400`, an unknown one `404` |
+| `POST /api/agents/install` | `{ "slug": "code-reviewer" }` | `200` `{ "installed": true, "version": "1.0.0", "agent": agent }` (the `agent` shape from Agents above). Copies the entry into the caller's own `dua_agents` row (`id` = slug, `name`, `description`, `mode`, `systemPrompt`, `isOfficial: false`). Installing again refreshes those four fields to the catalog's current text, keeps `pinned` and `model`, and overwrites an own custom agent that has the same id. An invalid slug is `400`, an unknown one `404`, `dua-work`, `dua-agent`, `catalog`, `install` or `generate-prompt` is `409` |
+
+`installed` is `true` when the caller has a `dua_agents` row with that slug. Uninstall is the existing `DELETE /api/agents/:id`.
+
+**The "Chat" button:** call `POST /api/agents/install`, then `POST /api/conversations { "agentId": "<slug>", "title": "<name>" }`, then open that conversation. `/api/chat` loads the agent's `systemPrompt` from `dua_agents`, like any custom agent.
+
+```json
+{
+  "slug": "code-reviewer",
+  "name": "Code Reviewer",
+  "description": "Reviews a diff or a file for real bugs, security risks and missing tests, most severe first.",
+  "category": "engineering",
+  "mode": "reasoning",
+  "version": "1.0.0",
+  "installed": false
+}
+```
+
 #### Agent Instructions (Phase 4C — Proactive Agents)
 
 Owner-only instructions for autonomous and proactive agent behavior (`dua_agent_instructions`). `:id` is the agent slug (official or custom), `:instructionId` is a UUID.
