@@ -151,6 +151,52 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
     return _cap(format_memories(rows), max_chars)
 
 
+MAX_MESSAGE_CHARS = 200000  # dua_messages.content check (char_length <= 200000)
+
+
+def save_conversation_message(owner_id, owner_token, conversation_id, role, content, agent_id=None,
+                              timeout=5.0, opener=None):
+    """Insert one dua_messages row for the owner's conversation. Returns True when the row was stored.
+
+    Written with the anon/publishable key plus the owner's own bearer token, so RLS
+    (dua_messages_insert_own) only accepts the owner's own rows, and the (conversation_id, owner_id)
+    foreign key rejects a conversation this owner does not have; the service-role key is never used.
+    Never raises: missing config or token, an invalid id, a refused insert, a network error or the
+    timeout all return False, so a storage problem can never break the chat. Tokens and bodies are
+    never logged.
+    """
+    if (not isinstance(owner_id, str) or not owner_id or not isinstance(owner_token, str) or not owner_token
+            or not valid_conversation_id(conversation_id) or role not in ("user", "assistant")
+            or not isinstance(content, str) or not content.strip()):
+        return False
+    from dua_engine.agent.agent_notes import _config as supabase_config  # shared URL + anon key reader
+    config = supabase_config()
+    if not config:
+        return False
+    url, key = config
+    row = {"owner_id": owner_id, "conversation_id": conversation_id.lower(), "role": role,
+           "content": content[:MAX_MESSAGE_CHARS]}
+    if isinstance(agent_id, str) and agent_id:
+        row["agent_id"] = agent_id
+    request = Request(url + "/rest/v1/dua_messages", data=json.dumps(row).encode(), method="POST", headers={
+        "apikey": key, "Authorization": "Bearer " + owner_token, "Content-Type": "application/json",
+        "Prefer": "return=minimal"})
+    try:
+        with (opener or auth_opener).open(request, timeout=timeout) as response:
+            return getattr(response, "status", 201) in (200, 201, 204)
+    except Exception:
+        return False
+
+
+def last_user_text(messages):
+    """Text of the newest user turn in an /api/chat `messages` list, or "" when there is none."""
+    for message in reversed(messages if isinstance(messages, list) else []):
+        if isinstance(message, dict) and message.get("role") == "user":
+            text = message.get("text")
+            return text if isinstance(text, str) else ""
+    return ""
+
+
 def scoped_memory_block(text):
     """System prompt block for loaded memories, kept separate from the client 'memory' (8192 cap)."""
     return "\n\n" + SCOPED_MEMORY_HEADER + text if text else ""

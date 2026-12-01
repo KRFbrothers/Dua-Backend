@@ -191,6 +191,21 @@ def register_chat_routes(app):
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
                  "adk_request": _trim_adk_request(data)}
 
+        # Save this turn in the owner's conversation (dua_messages) when the app sent a conversation_id:
+        # the user turn now, the reply after "done", like Node's /api/chat. Fails open (a storage problem
+        # never breaks chat), needs the owner's token (RLS), and a resumed run is not saved twice.
+        save_reply = None
+        if conversation_id and resume_id is None and getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
+            import dua_engine.agent.agent_context as agent_context
+            save_owner = (g.owner_id, g.owner_token)
+            if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id, "user",
+                                                       agent_context.last_user_text(data.get("messages"))):
+                reply_agent = "dua-work" if agent else None
+
+                def save_reply(text):
+                    agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
+                                                            "assistant", text, agent_id=reply_agent)
+
         def events():
             chunks = engine.queue.Queue(maxsize=16)
             stopped = engine.threading.Event()
@@ -249,6 +264,7 @@ def register_chat_routes(app):
             truncated = False
             sent = False
             plain_sources = []
+            reply_parts = []
 
             def keepalive():
                 # Comment keeps older clients and tests alive; Agent mode also sends the existing
@@ -280,6 +296,8 @@ def register_chat_routes(app):
                         break
                     if kind == "event":
                         sent = sent or chunk.get("type") == "text"
+                        if chunk.get("type") == "text" and isinstance(chunk.get("delta"), str):
+                            reply_parts.append(chunk["delta"])
                         yield engine.sse(chunk)
                         continue
                     truncated = truncated or engine.finish_truncated(chunk)
@@ -291,6 +309,7 @@ def register_chat_routes(app):
                     text = engine.chat_chunk_text(chunk, include_code) if not agent and not use_free else engine.chunk_text(chunk)
                     if text:
                         sent = True
+                        reply_parts.append(text)
                         yield engine.sse({"type": "text", "delta": text})
                     else:
                         # Metadata-only chunks must not reset queue polling without emitting any bytes.
@@ -300,11 +319,16 @@ def register_chat_routes(app):
                     return
                 if plain_sources:
                     yield engine.sse({"type": "sources", "sources": plain_sources})
-                    yield engine.sse({"type": "text", "delta": engine.sources_footer(plain_sources)})
+                    footer = engine.sources_footer(plain_sources)
+                    reply_parts.append(footer)
+                    yield engine.sse({"type": "text", "delta": footer})
                 if truncated:
                     yield engine.sse({"type": "notice", "message": engine.CONTINUE_HINT,
                                "truncated": True, "hint": engine.CONTINUE_HINT})
                 yield engine.sse({"type": "done", **({"truncated": True} if truncated else {})})
+                # After "done", so saving never delays or changes the reply the app shows.
+                if save_reply is not None:
+                    save_reply("".join(reply_parts))
             finally:
                 # On client disconnect (GeneratorExit at a yield) or normal end: stop enqueuing, close the iterator on its
                 # owning worker, and tell the Agent loop to stop calling the model and tools (stopped.is_set).

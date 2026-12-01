@@ -389,3 +389,71 @@ def test_agent_mode_gets_the_block_in_system_and_owner_memory_for_recall(client,
     assert agent_context.SCOPED_MEMORY_HEADER + MEMORY_TEXT in seen["system"]
     assert seen["owner"]["memory"] == "likes tea\n\n" + MEMORY_TEXT
     assert seen["owner"]["adk_request"]["conversationId"] == CONV_ID
+
+
+# --- Saving engine turns in dua_messages (conversation_id + owner token, mocked Supabase) ---------------
+
+def _posted_rows(opener):
+    return [json.loads(r.data) for r in opener.requests if r.get_method() == "POST"]
+
+
+def test_streamed_reply_with_conversation_id_saves_user_turn_then_full_reply(client, fake, memories):
+    r = client.post("/api/chat", headers=OWNER_HEADERS,
+                    json={"model": "Dua", "messages": HISTORY, "stream": True, "conversation_id": CONV_ID})
+    assert r.status_code == 200
+    # The reply the app sees is unchanged.
+    assert events(r) == [{"type": "text", "delta": "Hello"}, {"type": "text", "delta": " there"}, {"type": "done"}]
+    rows = _posted_rows(memories)
+    assert rows == [
+        {"owner_id": "verified-owner", "conversation_id": CONV_ID, "role": "user", "content": "My name?"},
+        {"owner_id": "verified-owner", "conversation_id": CONV_ID, "role": "assistant", "content": "Hello there"},
+    ]
+    posts = [r for r in memories.requests if r.get_method() == "POST"]
+    assert all(p.full_url == "https://example.supabase.co/rest/v1/dua_messages" for p in posts)
+    assert all(p.get_header("Authorization") == "Bearer owner-token-xyz" for p in posts)
+    assert "service-role-must-not-leak" not in str([p.header_items() for p in posts])
+
+
+def test_agent_reply_is_saved_with_the_dua_work_agent_id(client, fake, memories, monkeypatch):
+    def agent_producer(messages, attachments, system, owner, cancelled=None):
+        def run(enqueue):
+            enqueue("event", {"type": "text", "delta": "Fareed"})
+            enqueue("done")
+        return run
+
+    monkeypatch.setattr(engine, "agent_producer", agent_producer)
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID})
+    assert r.status_code == 200 and events(r)[-1] == {"type": "done"}
+    assert _posted_rows(memories)[-1] == {"owner_id": "verified-owner", "conversation_id": CONV_ID,
+                                          "role": "assistant", "content": "Fareed", "agent_id": "dua-work"}
+
+
+def test_without_conversation_id_or_owner_token_nothing_is_saved(client, fake, memories):
+    client.post("/api/chat", headers=OWNER_HEADERS, json={"model": "Dua", "messages": HISTORY, "stream": True}).get_data()
+    client.post("/api/chat", json={"model": "Dua", "messages": HISTORY, "stream": True,
+                                   "conversation_id": CONV_ID}).get_data()
+    assert _posted_rows(memories) == []
+
+
+def test_non_stream_reply_is_not_saved(client, fake, memories):
+    r = client.post("/api/chat", headers=OWNER_HEADERS,
+                    json={"model": "Dua", "messages": HISTORY, "conversation_id": CONV_ID})
+    assert r.status_code == 200 and _posted_rows(memories) == []
+
+
+def test_a_refused_user_turn_skips_the_reply_save_and_chat_still_answers(client, fake, memories):
+    memories.error = _HTTPError("https://example.supabase.co", 409, "conflict", {}, _io.BytesIO(b""))
+    r = client.post("/api/chat", headers=OWNER_HEADERS,
+                    json={"model": "Dua", "messages": HISTORY, "stream": True, "conversation_id": CONV_ID})
+    assert events(r) == [{"type": "text", "delta": "Hello"}, {"type": "text", "delta": " there"}, {"type": "done"}]
+    # Every Supabase call failed; the reply save was never attempted after the refused user turn.
+    assert len([q for q in memories.requests if q.get_method() == "POST"]) == 1
+
+
+def test_save_conversation_message_rejects_bad_input_without_a_call(memories):
+    for args in [("", "t", CONV_ID, "user", "hi"), ("o", "", CONV_ID, "user", "hi"),
+                 ("o", "t", "not-a-uuid", "user", "hi"), ("o", "t", CONV_ID, "system", "hi"),
+                 ("o", "t", CONV_ID, "user", "   ")]:
+        assert agent_context.save_conversation_message(*args) is False
+    assert memories.requests == []
