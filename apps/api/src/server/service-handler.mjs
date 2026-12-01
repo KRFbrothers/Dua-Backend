@@ -18,7 +18,7 @@ import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
 import { handleConversations } from '../core/conversations.mjs';
 import { handleAgentsSkills } from '../core/agents-skills.mjs';
 import { handleNotifications } from '../core/notifications.mjs';
-import { handleInvites } from '../core/invites.mjs';
+import { handleInvites, handleProfiles } from '../core/invites.mjs';
 import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
 import { handleHealth } from '../core/health.mjs';
 import { switchResponse, killSwitches, PAUSED } from '../core/kill-switches.mjs';
@@ -81,7 +81,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(path==='/api/setup')return handleSetup(request,{env,fetcher});
  if(path==='/api/config')return handleChat(request,{env,fetcher});
  // Account and cloud routes: owner-locked by DUA_ALLOWED_EMAIL inside handleAccount (session, features and logout stay open).
- if(path==='/api/auth/reset-password'||path==='/api/cloud'||path==='/api/cloud/chat'||/^\/api\/account\/(session|refresh|logout|features|google-token|email-login|email-signup|password|reset-password|phone|delete)$/.test(path)) {
+ if(path==='/api/auth/reset-password'||path==='/api/cloud'||path==='/api/cloud/chat'||/^\/api\/account\/(session|refresh|logout|features|google-token|email-login|email-signup|password|reset-password|phone|profile|delete)$/.test(path)) {
   const handler=path==='/api/cloud'&&request.method==='GET'?handleCloudRead:handleAccount;
   return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,friendEmails:env.DUA_FRIEND_EMAILS,webOrigins:env.WEB_ORIGINS,fetcher});
  }
@@ -102,6 +102,8 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Device tokens and notifications: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleNotifications.
  // Friend circle invites and members: owner-only, service key, checked inside handleInvites.
  if(path==='/api/invites'||path.startsWith('/api/invites/')||path.startsWith('/api/members/'))return handleInvites(request,{env,fetcher});
+ // Friend circle directory (names and photos of the owner and friends): owner and friends, checked inside handleProfiles.
+ if(path==='/api/profiles')return handleProfiles(request,{env,fetcher});
  if(path.startsWith('/api/devices')||path==='/api/notifications'||path.startsWith('/api/notifications/'))return handleNotifications(request,{env,fetcher});
  if(['/api/chat','/api/search','/api/connectors/github'].includes(path)) {
   if(request.method!=='POST')return Response.json({error:'Method not allowed.'},{status:405,headers:{'Cache-Control':'no-store'}});
