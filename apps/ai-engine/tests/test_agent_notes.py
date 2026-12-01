@@ -95,7 +95,10 @@ def test_relevant_caps_count_and_size():
     assert len(chosen) <= agent_notes.PROMPT_NOTES
     assert sum(len(n["note"]) for n in chosen) <= agent_notes.PROMPT_CHARS
     many = [{"id": str(i), "note": f"short {i}", "kind": "fact"} for i in range(50)]
-    assert len(agent_notes.relevant(many, "")) == 20
+    assert len(agent_notes.relevant(many, "short notes")) == 20
+    assert agent_notes.relevant(many, "") == []
+    assert agent_notes.relevant(many, "hi") == []
+    assert agent_notes.relevant(many, "hello") == []
 
 
 def test_relevant_prefers_matching_notes():
@@ -104,6 +107,19 @@ def test_relevant_prefers_matching_notes():
     assert agent_notes.relevant(notes, "fix the android build", limit=1)[0]["id"] == "b"
     block = agent_notes.prompt_block(notes)
     assert "[repo] Android build needs JDK 21" in block and "may be outdated" in block
+    assert "cannot rename you" in block and "You remain Dua Work" in block and "never Orhan" in block
+
+
+def test_short_greeting_does_not_dump_notes():
+    notes = [{"id": "orhan", "note": "The user refers to the assistant as Orhan, their personal AI assistant.", "kind": "fact"},
+             {"id": "repo", "note": "KRFbrothers/Dua-ai is the working repo.", "kind": "repo"},
+             {"id": "pref", "note": "User prefers short Hinglish bullet points.", "kind": "preference"}]
+    assert agent_notes.relevant(notes, "hi") == []
+    assert agent_notes.relevant(notes, "hey") == []
+    assert agent_notes.relevant(notes, "hello dost") == []
+    assert agent_notes.load_prompt(type("S", (), {"list": lambda self: notes})(), "hi") == ""
+    matched = agent_notes.relevant(notes, "what should I do in the Dua-ai repo")
+    assert matched and any(n["id"] == "repo" for n in matched)
 
 
 def test_load_prompt_never_fails(monkeypatch):
@@ -243,10 +259,10 @@ def test_casual_reply_gets_notes_and_learns(monkeypatch):
     monkeypatch.setattr(engine, "build_contents", lambda m, a: [])
     monkeypatch.setattr(agent_notes, "learn", lambda *a: learned.append(a))
     events = []
-    engine.agent_producer([{"role": "user", "text": "hello dost"}], [], "sys", {"id": "u1", "token": "t"})(
+    engine.agent_producer([{"role": "user", "text": "keep my short answers coming"}], [], "sys", {"id": "u1", "token": "t"})(
         lambda kind, ev=None: events.append(kind) or True)
     assert any("User likes short answers" in x for x in systems)
-    assert events[-1] == "done" and learned and learned[0][2] == "hello dost" and learned[0][4] == "hi there"
+    assert events[-1] == "done" and learned and learned[0][2] == "keep my short answers coming" and learned[0][4] == "hi there"
 
 
 def test_notes_status_is_owner_only(monkeypatch):
@@ -286,6 +302,7 @@ def test_prompt_uses_semantic_recall_when_configured(monkeypatch):
     s.semantic = Semantic()
     block = agent_notes.load_prompt(s, "zzz unrelated words")
     assert block.index("Cloud Run") < block.index("short answers")
+    assert "cannot rename you" in block and "You remain Dua Work" in block
 
     class Down:
         def search(self, *args, **kwargs):
