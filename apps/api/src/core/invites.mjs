@@ -34,6 +34,9 @@ export async function handleInvites(request, { env = process.env, fetcher = fetc
   if (parts[1] === 'members') {
     if (request.method !== 'DELETE' || !id) return reply({ error: 'Method not allowed.' }, 405);
     if (!UUID.test(id)) return reply({ error: 'Choose a valid member.' }, 400);
+    // Leaving the circle also leaves every shared group, so a removed friend's token cannot read them.
+    const groups = await call(`/rest/v1/dua_conversation_members?user_id=eq.${id.toLowerCase()}`, { method: 'DELETE' });
+    if (!groups.response.ok) return failed();
     const { response, data } = await call(`/rest/v1/dua_members?user_id=eq.${id.toLowerCase()}`, { method: 'DELETE', prefer: 'return=representation' });
     if (!response.ok) return failed();
     if (!Array.isArray(data) || !data.length) return reply({ error: 'Member not found.' }, 404);
@@ -103,17 +106,28 @@ export async function handleProfiles(request, { env = process.env, fetcher = fet
   }
   const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
   if (!store) return reply({ error: 'The friend circle needs SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
-  const call = (path) => storeCall(store, path, { fetcher, signal: request.signal });
+  const profiles = await loadCircleProfiles(store, env, { fetcher, signal: request.signal });
+  if (!profiles) return failed();
+  profiles.sort((a, b) => (a.role === b.role ? a.displayName.localeCompare(b.displayName) : a.role === 'owner' ? -1 : 1));
+  return reply({ profiles });
+}
+
+/**
+ * The friend circle with names and photos: the owner, DUA_FRIEND_EMAILS friends and dua_members,
+ * read with the service key from Supabase Auth. Null when the store cannot be read.
+ */
+export async function loadCircleProfiles(store, env, { fetcher, signal } = {}) {
+  const call = (path) => storeCall(store, path, { fetcher, signal });
   const owner = ownerEmail(env.DUA_ALLOWED_EMAIL);
   const listed = friendEmails(env.DUA_FRIEND_EMAILS, owner || '');
   const members = await call(`/rest/v1/dua_members?select=user_id&limit=${MAX_MEMBERS}`);
-  if (!members.response.ok || !Array.isArray(members.data)) return failed();
+  if (!members.response.ok || !Array.isArray(members.data)) return null;
   const memberIds = new Set(members.data.map(row => String(row.user_id).toLowerCase()));
   const profiles = [];
   for (let page = 1; page <= ADMIN_PAGES; page++) {
     const { response, data } = await call(`/auth/v1/admin/users?page=${page}&per_page=${ADMIN_PAGE}`);
     const users = Array.isArray(data?.users) ? data.users : null;
-    if (!response.ok || !users) return failed();
+    if (!response.ok || !users) return null;
     for (const user of users) {
       if (typeof user?.id !== 'string' || !UUID.test(user.id)) continue;
       const email = String(user.email || '').toLowerCase();
@@ -124,6 +138,5 @@ export async function handleProfiles(request, { env = process.env, fetcher = fet
     }
     if (users.length < ADMIN_PAGE) break;
   }
-  profiles.sort((a, b) => (a.role === b.role ? a.displayName.localeCompare(b.displayName) : a.role === 'owner' ? -1 : 1));
-  return reply({ profiles });
+  return profiles;
 }

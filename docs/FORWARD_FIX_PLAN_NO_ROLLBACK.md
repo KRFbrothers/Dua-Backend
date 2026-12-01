@@ -1,6 +1,6 @@
 # Forward fix plan for the six migrations that cannot be rolled back
 
-`supabase/rollbacks/ROLLBACK_STATUS.md` records 31 migrations, 25 rollback-able and 6 not.
+`supabase/rollbacks/ROLLBACK_STATUS.md` records 32 migrations, 26 rollback-able and 6 not.
 This file is the plan for those 6. All six forward fixes have since shipped, so this file is now
 the record of what was done and why, not a to-do list. The six original files are still marked
 NO in `ROLLBACK_STATUS.md`, and that is correct: a forward fix does not make the original file

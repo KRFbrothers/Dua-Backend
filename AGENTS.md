@@ -74,13 +74,14 @@ to turn a number green. No linter exists here, so never write "lint passed".
 **4.11 Never edit an applied migration, and every schema change ships a rollback file.** Migrations in
 `supabase/migrations/` are immutable once merged: fix forward with a new numbered file. The named
 rollback lives in `supabase/rollbacks/` so `supabase db push` never applies it. No rollback, not done.
-`FACT:` 31 migrations exist, six have a rollback file
+`FACT:` 32 migrations exist, seven have a rollback file
 (`202611280001_dua_function_history.rollback.sql`,
 `202611280002_dua_quota_rpc_dispatch.rollback.sql`,
 `202611280003_dua_task_links_event_backfill.rollback.sql`,
 `202611280004_dua_task_lineage_event_backfill.rollback.sql`,
-`202611280005_dua_memories_scope_history.rollback.sql` and
-`202612010001_dua_friend_invites.rollback.sql`).
+`202611280005_dua_memories_scope_history.rollback.sql`,
+`202612010001_dua_friend_invites.rollback.sql` and
+`202612020001_dua_conversation_members.rollback.sql`).
 **4.12 Staging only for database work.** Never point a local run, test or script at production.
 **4.13 Never push to `main`.** Push a branch, open a PR, wait for `Project checks` green. Merge,
 `supabase db push` and Cloud Run deploy each need an explicit owner yes in the PR thread, every time.

@@ -14,6 +14,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_task_events', 'dua_workers',
   // Friend circle invites (202612010001): service_role only, no owner column.
   'dua_invites', 'dua_members',
+  // Shared groups (202612020001): members read, writes service_role only; keyed by user_id.
+  'dua_conversation_members',
   // Function definition history: infrastructure only, service_role access.
   'dua_function_history',
   // Append-only memory scope history, written only by a security definer trigger.
