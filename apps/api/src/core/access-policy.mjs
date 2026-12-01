@@ -1,4 +1,4 @@
-import { handleAccount } from './account.mjs';
+import { friendEmails, handleAccount } from './account.mjs';
 import { chatRateLimiter } from './request-rate-limit.mjs';
 
 const json = (body, status, headers = new Headers()) => {
@@ -30,7 +30,7 @@ export function ownerLockProblem(env = process.env) {
 }
 
 /** Optional owner policy and durable request count; this is not a token or billing cap. */
-export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher || fetch, rateLimiter = chatRateLimiter } = {}) {
+export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher || fetch, rateLimiter = chatRateLimiter, ownerOnly = false } = {}) {
   const owner = String(env.allowedEmail || env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase();
   const loginValue = String(env.requireLogin ?? env.DUA_REQUIRE_LOGIN ?? '').trim().toLowerCase();
   const requireLogin = loginValue === 'true' || loginValue === '1';
@@ -60,14 +60,20 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
     console.warn('[dua-access] Unauthenticated AI request rejected (401).');
     return denied('Authentication required. Sign in from Profile before using online AI.', 401);
   }
-  if (owner && details.user.email.toLowerCase() !== owner) console.warn('[dua-access] AI request from non-allowed account rejected (403).');
-  if (owner && details.user.email.toLowerCase() !== owner) return denied('Only the configured personal account can use online AI.', 403);
+  // The owner, or a friend named in DUA_FRIEND_EMAILS; the per-account minute and daily limits below apply to both.
+  const email = details.user.email.toLowerCase();
+  const member = !owner || email === owner || friendEmails(env.friendEmails ?? env.DUA_FRIEND_EMAILS, owner).has(email);
+  if (!member) console.warn('[dua-access] AI request from non-allowed account rejected (403).');
+  if (!member) return denied('Only the configured personal account can use online AI.', 403);
+  // 'friend' only when an owner lock is set and the account is a DUA_FRIEND_EMAILS friend.
+  const role = owner && email !== owner ? 'friend' : 'owner';
+  if (ownerOnly && role === 'friend') return denied('This feature is only for the owner account.', 403);
   const burst = rateLimiter.consume(JSON.stringify([settings.url, details.user.id]), minuteLimit);
   if (!burst.allowed) {
     headers.set('Retry-After', String(burst.retryAfterSeconds));
     return denied('Too many requests. Wait before trying again.', 429, { retryAfterSeconds: burst.retryAfterSeconds });
   }
-  if (!hasLimit) return { allowed: true, user: details.user, headers };
+  if (!hasLimit) return { allowed: true, user: details.user, role, headers };
 
   const serviceKey = adminKey(env.serviceRoleKey || env.SUPABASE_SERVICE_ROLE_KEY);
   if (!serviceKey) return denied('Daily request usage setup requires its server admin key and migration.', 503);
@@ -87,7 +93,7 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
       headers.set('Retry-After', String(retryAfterSeconds));
       return denied('Daily request limit reached. It resets at midnight UTC.', 429, { retryAfterSeconds });
     }
-    return { allowed: true, user: details.user, headers, usage: { used: usage.used, limit, resetAt: usage.resetAt } };
+    return { allowed: true, user: details.user, role, headers, usage: { used: usage.used, limit, resetAt: usage.resetAt } };
   } catch {
     return denied('Daily request usage storage is unavailable. Retry after checking setup.', 503);
   }

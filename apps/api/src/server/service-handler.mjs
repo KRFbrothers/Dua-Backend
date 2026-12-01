@@ -82,7 +82,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Account and cloud routes: owner-locked by DUA_ALLOWED_EMAIL inside handleAccount (session, features and logout stay open).
  if(path==='/api/auth/reset-password'||path==='/api/cloud'||path==='/api/cloud/chat'||/^\/api\/account\/(session|refresh|logout|features|google-token|email-login|email-signup|password|reset-password|phone|delete)$/.test(path)) {
   const handler=path==='/api/cloud'&&request.method==='GET'?handleCloudRead:handleAccount;
-  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,webOrigins:env.WEB_ORIGINS,fetcher});
+  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,friendEmails:env.DUA_FRIEND_EMAILS,webOrigins:env.WEB_ORIGINS,fetcher});
  }
  // Stored files: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), checked inside handleFiles.
  if(path.startsWith('/api/files/'))return handleFiles(request,{env,fetcher});
@@ -104,9 +104,10 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
   if(request.method!=='POST')return Response.json({error:'Method not allowed.'},{status:405,headers:{'Cache-Control':'no-store'}});
   const advanced=path==='/api/connectors/github';
   if(advanced&&!env.DUA_ALLOWED_EMAIL)return Response.json({error:'Set the allowed personal account email before enabling shared integrations.'},{status:503,headers:{'Cache-Control':'no-store'}});
-  const access=await guardChatAccess(request,{env:advanced?{...env,DUA_REQUIRE_LOGIN:'1'}:env,fetcher});
+  // The GitHub connector uses the owner's token: owner only. Chat and search also admit DUA_FRIEND_EMAILS friends.
+  const access=await guardChatAccess(request,{env:advanced?{...env,DUA_REQUIRE_LOGIN:'1'}:env,fetcher,ownerOnly:advanced});
   if(!access.allowed)return access.response;
-  const response=path==='/api/chat'?await handleChat(request,{env,fetcher,deadlineAt}):path==='/api/search'?await handleSearch(request,{env,fetcher}):await handleAdvanced(request,{env,fetcher,authorized:true});
+  const response=path==='/api/chat'?await handleChat(request,{env,fetcher,deadlineAt,role:access.role}):path==='/api/search'?await handleSearch(request,{env,fetcher}):await handleAdvanced(request,{env,fetcher,authorized:true});
   // Keep renewed HttpOnly sessions returned by the access guard.
   if(access.headers){const headers=new Headers(access.headers);for(const [key,value] of headers)if(!['set-cookie','content-type','cache-control'].includes(key))response.headers.set(key,value);for(const cookie of headers.getSetCookie())response.headers.append('Set-Cookie',cookie);}
   return response;

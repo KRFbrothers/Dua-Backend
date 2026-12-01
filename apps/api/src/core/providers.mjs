@@ -243,7 +243,7 @@ function pausedVoice(config, switches) {
   return { ...config, tts: { enabled: false, reason: PAUSED.voice, providers: [], defaultProvider: null }, live: { ...config.live, enabled: false, reason: PAUSED.voice } };
 }
 
-export async function handleChat(request, { env = process.env, fetcher = fetch, pageReader, deadlineAt } = {}) {
+export async function handleChat(request, { env = process.env, fetcher = fetch, pageReader, deadlineAt, role } = {}) {
   const startedAt = Date.now();
   const url = new URL(request.url);
   if (url.pathname === '/api/config' && request.method === 'GET') {
@@ -265,6 +265,11 @@ export async function handleChat(request, { env = process.env, fetcher = fetch, 
   catch (error) { if (request.signal.aborted) return json({ error: 'Request stopped.' }, 504); return json({ error: error.status === 413 ? 'Message history is too large.' : 'Invalid request.' }, error.status === 413 ? 413 : 400); }
   const invalid = validateChat(data);
   if (invalid) return json({ error: invalid[0] }, invalid[1]);
+  // A DUA_FRIEND_EMAILS friend chats with their own data only: Build mode reads the owner's GitHub
+  // repositories, and projects and cloud reply saving use the owner's snapshot.
+  if (role === 'friend' && (data.mode === 'build' || data.projectId !== undefined || data.persistence)) {
+    return json({ error: 'Build mode, projects and cloud saving are only for the owner account.' }, 403);
+  }
   let prepared;
   if (data.persistence) {
     try { prepared = await prepareReplySave(request, data, { env, fetcher }); }

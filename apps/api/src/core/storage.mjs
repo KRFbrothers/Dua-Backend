@@ -1,7 +1,7 @@
 // Supabase Storage REST calls for the private `dua-files` bucket. Every call uses the owner's own
 // access token, so the bucket's row-level security policies (supabase/migrations/202610080001_dua_files_storage.sql)
 // decide access. No service-role key is needed or used here.
-import { handleAccount, readCookies } from './account.mjs';
+import { handleAccount, readCookies, friendEmails } from './account.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { envInteger } from './adapters.mjs';
 
@@ -37,9 +37,11 @@ export function userToken(request) {
 
 /**
  * Stored files are an owner-only feature: requires Supabase sign-in and DUA_ALLOWED_EMAIL.
- * Returns {user, token} or throws StorageError with a user-facing message.
+ * With `allowFriends`, an account named in DUA_FRIEND_EMAILS is accepted too (role 'friend'); use it
+ * only for features whose rows are the caller's own under RLS (conversations, memories, agents...).
+ * Returns {user, token, role} or throws StorageError with a user-facing message.
  */
-export async function resolveOwner(request, { env = {}, fetcher = fetch, feature = 'stored files' } = {}) {
+export async function resolveOwner(request, { env = {}, fetcher = fetch, feature = 'stored files', allowFriends = false } = {}) {
   const owner = String(env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase();
   if (!owner) throw new StorageError(`Set DUA_ALLOWED_EMAIL (your personal account) before enabling ${feature}.`, 503);
   const token = userToken(request);
@@ -50,8 +52,10 @@ export async function resolveOwner(request, { env = {}, fetcher = fetch, feature
   try { details = await session.json(); } catch { throw new StorageError('Account verification is unavailable. Retry.', 503); }
   if (!session.ok || !details?.configured) throw new StorageError('Account verification is unavailable. Retry.', 503);
   if (!details.user) throw new StorageError(`Session expired. Sign in again to use ${feature}.`, 401);
-  if (String(details.user.email).toLowerCase() !== owner) throw new StorageError(`Only the configured personal account can use ${feature}.`, 403);
-  return { user: details.user, token };
+  const email = String(details.user.email).toLowerCase();
+  if (email === owner) return { user: details.user, token, role: 'owner' };
+  if (allowFriends && friendEmails(env.DUA_FRIEND_EMAILS, owner).has(email)) return { user: details.user, token, role: 'friend' };
+  throw new StorageError(`Only the configured personal account can use ${feature}.`, 403);
 }
 
 const encodePath = path => path.split('/').map(encodeURIComponent).join('/');

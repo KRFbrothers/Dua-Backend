@@ -185,7 +185,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource.feature });
+    owner = await resolveOwner(request, { env, fetcher, feature: resource.feature, allowFriends: true });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }

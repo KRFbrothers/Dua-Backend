@@ -129,7 +129,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
+    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE , allowFriends: true });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }
@@ -416,7 +416,7 @@ export async function prepareConversationChat(request, data, { env = process.env
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
+    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE , allowFriends: true });
   } catch (error) {
     throw Object.assign(
       new Error(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.'),

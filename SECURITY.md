@@ -49,6 +49,7 @@ We will acknowledge reports within 48 hours and aim to provide an update within 
 
 #### Owner Lock and Storage Verification
 - Production access depends on both `DUA_REQUIRE_LOGIN=1` and the exact `DUA_ALLOWED_EMAIL` value. Login-required mode alone does not make the server owner-only.
+- `DUA_FRIEND_EMAILS` (optional, at most 20) lets named friends sign in and use AI chat, conversations, agents, artifacts, memories and notifications. Each friend reaches only their own rows through Supabase RLS (`owner_id = auth.uid()`). Files, storage, projects, cloud snapshots, Build mode, the GitHub connector, Imagine, voice, workflows and the Python engine stay owner-only. Remove an email from the list to revoke access on the next request.
 - Stored-file paths are account-scoped and must be checked against the verified Supabase user before signing, opening, deleting, or re-attaching a file.
 - A private `dua-files` bucket, RLS policies, signed-link expiry, and account deletion cleanup require live staging verification; repository tests cannot prove deployed project settings.
 

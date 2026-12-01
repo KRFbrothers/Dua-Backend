@@ -64,7 +64,7 @@ export async function handleNotifications(request, { env = process.env, fetcher 
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'devices' ? 'Devices' : 'Notifications' });
+    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'devices' ? 'Devices' : 'Notifications', allowFriends: true });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }
