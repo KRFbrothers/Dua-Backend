@@ -262,13 +262,15 @@ Anything over 200,000 chars is not saved. A title falls back to the user's first
 
 ### Memories (Phase 3 — Universal Living Memory)
 
-Owner-only persistent memory (`dua_memories`). The API uses the owner's token and the anon key only. Every response is `Cache-Control: no-store`; errors are `{ "error": "..." }`. `:id` matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (anything else is `404`), wrong methods are `405`, bodies limited to 16 KB.
+Owner-only persistent memory (`dua_memories`). The API uses the owner's token and the anon key only. Every response is `Cache-Control: no-store`; errors are `{ "error": "..." }`. `:id` matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (anything else is `404`), wrong methods are `405`, bodies limited to 96 KB (a memory page body is up to 20000 characters).
+
+**Memory pages (migration `202612080001_dua_memory_pages.sql`):** every memory also has a markdown `body` (up to 20000 characters, trimmed, `""` by default), `tags` (an array of up to 10 tags; each is trimmed, 1 to 30 characters, starts with a letter or digit and holds only letters, combining marks, digits, space, `_`, `.` and `-`; duplicates that differ only in case are dropped, the first spelling wins; anything else is `400` `Invalid tags.`) and a `topic` (up to 40 characters, trimmed, inner spaces collapsed, `""` means no topic yet). Every response also carries `createdAtMs` and `updatedAtMs` (the row's server times, epoch milliseconds), so the app can mark new and updated pages. A memory with a non-empty `body` is never removed by the newest-200 cap. Until that migration is applied, `POST` and `PUT` answer `502` (the columns do not exist yet), `GET /api/memories/topics` answers `502`, and chat auto-capture saves nothing.
 
 **Scope:** Every memory has a `scope` field:
 - `"global"` — visible in every conversation and standalone `/api/chat` for this owner.
 - `"group:<conversation_id>"` — visible **only** in the named conversation thread. Never leaked into other threads.
 
-**Auto-extraction:** After each assistant reply inside a `conversation_id` chat, the server non-blockingly extracts up to 2 durable facts/preferences from the turn and saves them as `global` or `group:<conversation_id>` memories. The extraction is silent on failure.
+**Auto-extraction:** After each assistant reply inside a `conversation_id` chat, the server non-blockingly extracts up to 2 durable facts/preferences from the turn and saves them as `global` or `group:<conversation_id>` memories. Each one also gets a `topic` the model picks; the owner's 20 most used existing topics are offered to it first so it reuses them. A topic that looks like a secret is stored as `""`. The extraction is silent on failure.
 
 **Two separate stores, by design:** `dua_memories` is the app's user-visible, user-approved Memory (this API, the Memory screen, `/api/chat` context injection). The Python engine's `agent_notes` table holds the Dua Agent's own self-learning notes, used by the engine's agent tools (plus its `/api/agent/notes/reindex` and `/api/agent/notes/status` maintenance routes); it is not served or merged by these Memory endpoints. Neither store reads or writes the other.
 
@@ -276,9 +278,10 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/memories` | `?scope=global\|group:<uuid>` or `?conversation_id=<uuid>` (optional filters), plus optional `?q=` (up to 100 characters, matched literally in `title` or `summary`, case-insensitive; longer is `400` `Invalid q.`) | `{ "memories": [ memory ] }`, newest first |
-| `POST /api/memories` | `{ "id"?: "mem_...", "title": "", "summary"?: "", "timestamp"?: "", "category"?: "", "url"?: null, "scope"?: "global" }` | `201` `{ "memory": memory }` |
-| `PUT /api/memories/:id` | `{ "scope"?: "global"\|"group:<uuid>", "sourceConversationId"?: null\|"uuid", "title"?: "", "summary"?: "", "category"?: "", "url"?: null }` | `{ "memory": memory }`. Toggles scope and updates fields. `404` when not found |
+| `GET /api/memories` | `?scope=global\|group:<uuid>` or `?conversation_id=<uuid>` (optional filters), plus optional `?q=` (up to 100 characters, matched literally in `title` or `summary`, case-insensitive; longer is `400` `Invalid q.`), `?topic=` (exact topic; empty lists memories with no topic; untrimmed or over 40 characters is `400` `Invalid topic.`) and `?tag=` (memories carrying that exact tag; off the tag rule is `400` `Invalid tag.`) | `{ "memories": [ memory ] }`, newest first |
+| `GET /api/memories/topics` | none | `{ "topics": [ { "topic": "Dua App", "count": 2 } ] }`: the caller's memories counted per topic, most first, then by name; `""` counts memories with no topic. `POST` is `405`; `PUT` and `DELETE` on this path still address a memory whose id is `topics` |
+| `POST /api/memories` | `{ "id"?: "mem_...", "title": "", "summary"?: "", "timestamp"?: "", "category"?: "", "url"?: null, "scope"?: "global", "body"?: "", "tags"?: [], "topic"?: "" }` | `201` `{ "memory": memory }` |
+| `PUT /api/memories/:id` | `{ "scope"?: "global"\|"group:<uuid>", "sourceConversationId"?: null\|"uuid", "title"?: "", "summary"?: "", "category"?: "", "url"?: null, "body"?: "", "tags"?: [], "topic"?: "" }` | `{ "memory": memory }`. Toggles scope and updates fields; `tags` replaces the whole list (`null` is `400`). `404` when not found |
 | `DELETE /api/memories/:id` | none | `204`, `404` when not found |
 
 ```json
@@ -291,7 +294,12 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
     "category": "Preference",
     "url": null,
     "scope": "global",
-    "sourceConversationId": null
+    "sourceConversationId": null,
+    "body": "## Colours\n\n- Green #087C45 for every primary button",
+    "tags": ["brand", "android"],
+    "topic": "Dua App",
+    "createdAtMs": 1796160000000,
+    "updatedAtMs": 1796163600000
   }
 }
 ```
