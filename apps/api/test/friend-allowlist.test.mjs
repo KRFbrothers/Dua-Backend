@@ -13,6 +13,8 @@ import { mockFetch } from './helpers.mjs';
 const OWNER = 'owner@example.com';
 const FRIEND = 'friend@example.com';
 const friendsEnv = { ...filesEnv, DUA_FRIEND_EMAILS: ` ${FRIEND.toUpperCase()}, second@example.com;bad-email ` };
+// A friend's chat request is counted against the friend daily cap, so friend chat fixtures answer the quota RPC.
+const withQuota = email => router([[url => url.endsWith('/rest/v1/rpc/dua_consume_daily_request'), () => Response.json({ allowed: true, used: 1, resetAt: Math.floor(Date.now() / 1000) + 3600 })]], { email });
 const bearer = path => new Request('https://dua.test' + path, { headers: { authorization: 'Bearer user-token' } });
 
 test('friendEmails trims, lowercases, drops invalid entries and the owner, and caps the list', () => {
@@ -55,7 +57,7 @@ test('email login lets a listed friend through and still refuses a stranger befo
 test('chat access admits a friend with role friend, and ownerOnly refuses the friend', async () => {
   const env = { ...friendsEnv, DUA_REQUIRE_LOGIN: '1' };
   const request = () => bearer('/api/chat');
-  const friend = await guardChatAccess(request(), { env, fetcher: router([], { email: FRIEND }), rateLimiter: new RequestRateLimiter() });
+  const friend = await guardChatAccess(request(), { env, fetcher: withQuota(FRIEND), rateLimiter: new RequestRateLimiter() });
   assert.equal(friend.allowed, true);
   assert.equal(friend.role, 'friend');
   const owner = await guardChatAccess(request(), { env, fetcher: router([]), rateLimiter: new RequestRateLimiter() });
@@ -74,11 +76,12 @@ test('a friend cannot use Build mode, projects, cloud reply saving or the GitHub
     { ...message, mode: 'build', repository: 'KRFbrothers/Dua-ai' },
     { ...message, projectId: '11111111-2222-4333-8444-555555555555', context: { id: '11111111-2222-4333-8444-555555555555' } },
   ]) {
-    const fetcher = router([], { email: FRIEND });
+    const fetcher = withQuota(FRIEND);
     const response = await handleService(authedChat(body), { env, fetcher });
     assert.equal(response.status, 403, JSON.stringify(body));
     assert.match((await response.json()).error, /only for the owner account/);
-    assert.equal(fetcher.calls.filter(call => !call.url.startsWith(SUPA + '/auth/')).length, 0, 'nothing past sign-in is called');
+    // Only sign-in and the friend daily-cap RPC run; no data table, project or GitHub call.
+    assert.deepEqual(fetcher.calls.filter(call => !call.url.startsWith(SUPA + '/auth/')).map(call => call.url), [SUPA + '/rest/v1/rpc/dua_consume_daily_request']);
   }
   const fetcher = router([], { email: FRIEND });
   const connector = await handleService(new Request('https://dua.test/api/connectors/github', { method: 'POST',
