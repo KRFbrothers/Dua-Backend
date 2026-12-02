@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { readJsonLimited } from './limited-json.mjs';
 import { envInteger } from './adapters.mjs';
 import { ownsPath } from './file-types.mjs';
+import { saveFileArtifacts } from './artifact-autosave.mjs';
 import { storageConfig, resolveOwner, signDownload, downloadSigned, uploadObject, StorageError } from './storage.mjs';
 import { DEFAULT_MODELS, PROVIDER_NAMES, ImagineError, xaiImageRequest, geminiImageRequest, xaiVideoRequest, xaiVideoStatusRequest,
   parseXaiImages, parseGeminiImages, parseXaiVideoStatus, callProvider, downloadMedia, sniffImageType } from './imagine-providers.mjs';
@@ -191,6 +192,8 @@ async function imageAction(body, ctx) {
     if (error instanceof StorageError) throw new ImagineError(`Images were created but could not be saved: ${error.message}`, error.status);
     throw error;
   }
+  // Space library (202612110001): each saved image becomes an image artifact. Best effort; the reply never waits on a failure.
+  await saveFileArtifacts({ files: images, title: request.prompt, owner: { user: ctx.user, token: ctx.token }, env: ctx.env, fetcher: ctx.io.fetcher });
   const notices = [];
   if (used !== request.provider) notices.push(`${PROVIDER_NAMES[request.provider]} was unavailable, so ${PROVIDER_NAMES[used]} made ${images.length === 1 ? 'this image' : 'these images'}.`);
   if (images.length < request.n) notices.push(`${images.length} of ${request.n} images were created; the provider filtered or skipped the rest.`);

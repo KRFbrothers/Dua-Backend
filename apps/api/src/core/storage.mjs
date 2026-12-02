@@ -105,6 +105,25 @@ export async function signDownload(config, token, path, expiresIn, { fetcher, si
   return url.href;
 }
 
+/**
+ * Signed download URLs for several objects in one call (`POST /object/sign/:bucket` with `paths`).
+ * Returns a Map path -> url; a path Storage refused or did not return is left out.
+ */
+export async function signDownloads(config, token, paths, expiresIn, { fetcher, signal } = {}) {
+  const out = new Map();
+  if (!paths.length) return out;
+  const data = await call(config, token, `/object/sign/${encodeURIComponent(config.bucket)}`, { body: { expiresIn, paths }, fetcher, signal });
+  if (!Array.isArray(data)) return out;
+  const origin = new URL(config.url).origin;
+  for (const item of data) {
+    const relative = typeof item?.signedURL === 'string' ? item.signedURL : typeof item?.signedUrl === 'string' ? item.signedUrl : '';
+    if (item?.error || !relative || !paths.includes(item.path)) continue;
+    const url = new URL(config.url + '/storage/v1' + (relative.startsWith('/') ? relative : '/' + relative));
+    if (url.origin === origin && url.searchParams.get('token')) out.set(item.path, url.href);
+  }
+  return out;
+}
+
 /** Lists up to 10,000 objects; exact-usage callers must reject a larger inventory. */
 export async function listOwnerFiles(config, token, userId, { fetcher, signal, requireComplete = false } = {}) {
   const files = [];

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
-import { detectArtifact, kindFromType, triggerArtifactAutoSave, ARTIFACT_KINDS } from '../src/core/artifact-autosave.mjs';
+import { detectArtifact, kindFromType, triggerArtifactAutoSave, ARTIFACT_KINDS, artifactPreview, saveFileArtifacts, PREVIEW_MAX } from '../src/core/artifact-autosave.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 
 const env = filesEnv;
@@ -26,6 +26,7 @@ function artifactsTable(seed = []) {
     if (method === 'GET') {
       // RLS stand-in: the fake only ever answers the caller's rows.
       let list = rows.filter(row => row.owner_id === UID);
+      if (q.get('artifact_id')) list = list.filter(row => row.artifact_id === q.get('artifact_id').replace('eq.', ''));
       if (q.get('saved')) list = list.filter(row => String(row.saved === true) === q.get('saved').replace('is.', ''));
       if (q.get('kind')) list = list.filter(row => row.kind === q.get('kind').replace('eq.', ''));
       if (q.get('conversation_id')) list = list.filter(row => row.conversation_id === q.get('conversation_id').replace('eq.', ''));
@@ -302,4 +303,134 @@ test('a stored chat reply with a page is auto-saved to the library, linked to it
   assert.equal(saved.json.conversation_id, CONV);
   assert.equal(saved.json.agent_id, 'ui-critic');
   assert.equal(saved.headers.get('authorization'), 'Bearer user-token');
+});
+
+// Artifact files and previews (202612110001).
+
+const IMG = `${UID}/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.png`;
+const PDF = `${UID}/bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee.pdf`;
+
+test('artifactPreview keeps readable text only, capped at 280 characters', () => {
+  assert.equal(artifactPreview('<html><style>a{color:red}</style><body><h1>Hi &amp; bye</h1><p>Para</p></body></html>'), 'Hi & bye Para');
+  assert.equal(artifactPreview('# Title\n\n- **bold** [link](https://x.test) ![pic](https://y.test/a.png)'), 'Title bold link');
+  assert.equal(artifactPreview('<svg><circle r="1"/></svg>'), '');
+  assert.equal(artifactPreview('<p>a &amp;lt;b&amp;gt; c</p>'), 'a &lt;b&gt; c', 'decoded once, never twice');
+  const long = artifactPreview('word '.repeat(200));
+  assert.equal(long.length, PREVIEW_MAX);
+  assert.ok(long.endsWith('…'));
+});
+
+test('a create with a stored file keeps it only in the caller\'s own folder', async () => {
+  const table = artifactsTable();
+  const fetcher = router(table.routes);
+  const ok = await handleService(call('POST', '/api/artifacts', { id: 'art_pdf', title: 'Brief', type: 'Document', filePath: PDF, mimeType: 'application/pdf' }), { env, fetcher });
+  assert.equal(ok.status, 201);
+  const body = await ok.json();
+  assert.equal(body.artifact.filePath, PDF);
+  assert.equal(body.artifact.mimeType, 'application/pdf');
+  assert.equal(table.rows[0].file_path, PDF);
+
+  const foreign = await handleService(call('POST', '/api/artifacts', { id: 'art_x', title: 'X', type: 'Image', filePath: `${OTHER}/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.png`, mimeType: 'image/png' }), { env, fetcher });
+  assert.equal(foreign.status, 400);
+  const wrongType = await handleService(call('POST', '/api/artifacts', { id: 'art_y', title: 'Y', type: 'Image', filePath: IMG, mimeType: 'image/gif' }), { env, fetcher });
+  assert.equal(wrongType.status, 400);
+  const plain = await handleService(call('POST', '/api/artifacts', { id: 'art_z', title: 'Z', type: 'Document' }), { env, fetcher });
+  assert.equal(plain.status, 201);
+  assert.equal('file_path' in table.rows.at(-1), false, 'a create without a file sends no file columns');
+});
+
+test('the list signs stored images in one batch and uses an image link as its own thumbnail', async () => {
+  const table = artifactsTable([
+    { owner_id: UID, artifact_id: 'a_img', title: 'Cat', type: 'Image', kind: 'image', file_path: IMG, mime_type: 'image/png', updated_at_ms: 3 },
+    { owner_id: UID, artifact_id: 'a_pdf', title: 'Brief', type: 'Document', kind: 'document', file_path: PDF, mime_type: 'application/pdf', preview: 'Short brief', updated_at_ms: 2 },
+    { owner_id: UID, artifact_id: 'a_link', title: 'Dog', type: 'Image', kind: 'image', url: 'https://img.test/dog.png', updated_at_ms: 1 },
+  ]);
+  const fetcher = router([
+    [(url, init) => url === `${SUPA}/storage/v1/object/sign/dua-files` && init.method === 'POST', (url, init) => Response.json(
+      JSON.parse(init.body).paths.map(path => ({ path, signedURL: `/object/sign/dua-files/${path}?token=t-${path.length}` })))],
+    ...table.routes,
+  ]);
+  const res = await handleService(call('GET', '/api/artifacts'), { env, fetcher });
+  assert.equal(res.status, 200);
+  const list = (await res.json()).artifacts;
+  const byId = Object.fromEntries(list.map(item => [item.id, item]));
+  assert.ok(byId.a_img.thumbnailUrl.startsWith(`${SUPA}/storage/v1/object/sign/dua-files/${IMG}?token=`));
+  assert.equal(byId.a_pdf.thumbnailUrl, null, 'only images get a thumbnail');
+  assert.equal(byId.a_pdf.preview, 'Short brief');
+  assert.equal(byId.a_link.thumbnailUrl, 'https://img.test/dog.png');
+  const signs = fetcher.find(`${SUPA}/storage/v1/object/sign`);
+  assert.equal(signs.length, 1);
+  assert.deepEqual(signs[0].json.paths, [IMG]);
+  assert.equal(signs[0].headers.get('authorization'), 'Bearer user-token');
+});
+
+test('a Storage failure leaves thumbnails empty but the list still loads', async () => {
+  const table = artifactsTable([{ owner_id: UID, artifact_id: 'a_img', title: 'Cat', type: 'Image', kind: 'image', file_path: IMG, mime_type: 'image/png', updated_at_ms: 1 }]);
+  const fetcher = router([
+    [`${SUPA}/storage/v1/object/sign`, () => Response.json({ error: 'boom' }, { status: 500 })],
+    ...table.routes,
+  ]);
+  const res = await handleService(call('GET', '/api/artifacts'), { env, fetcher });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).artifacts[0].thumbnailUrl, null);
+});
+
+test('GET /api/artifacts/:id/file signs the stored file for ten minutes, and 404s without one', async () => {
+  const table = artifactsTable([
+    { owner_id: UID, artifact_id: 'a_pdf', title: 'Brief', type: 'Document', kind: 'document', file_path: PDF, mime_type: 'application/pdf', updated_at_ms: 1 },
+    { owner_id: UID, artifact_id: 'a_doc', title: 'Notes', type: 'Document', kind: 'document', updated_at_ms: 1 },
+  ]);
+  const fetcher = router([
+    [(url, init) => url.startsWith(`${SUPA}/storage/v1/object/sign/dua-files/`) && init.method === 'POST', url => Response.json({ signedURL: `/object/sign/dua-files/${PDF}?token=one` })],
+    ...table.routes,
+  ]);
+  const res = await handleService(call('GET', '/api/artifacts/a_pdf/file'), { env, fetcher });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.mimeType, 'application/pdf');
+  assert.equal(body.expiresIn, 600);
+  assert.ok(body.url.endsWith('?token=one'));
+  assert.equal(fetcher.find(`${SUPA}/storage/v1/object/sign/dua-files/`)[0].json.expiresIn, 600);
+
+  assert.equal((await handleService(call('GET', '/api/artifacts/a_doc/file'), { env, fetcher })).status, 404);
+  assert.equal((await handleService(call('POST', '/api/artifacts/a_pdf/file'), { env, fetcher })).status, 405);
+});
+
+test('saveFileArtifacts writes one image artifact per stored image in the owner\'s folder', async () => {
+  const fetcher = router([[`${SUPA}/rest/v1/dua_artifacts`, () => new Response(null, { status: 201 })]]);
+  const saved = await saveFileArtifacts({
+    files: [
+      { path: IMG, mimeType: 'image/png', size: 1234 },
+      { path: `${OTHER}/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.png`, mimeType: 'image/png', size: 1 },
+      { path: `${UID}/cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee.mp4`, mimeType: 'video/mp4', size: 1 },
+    ],
+    title: '  A cat\n on a sofa ',
+    owner: { user: { id: UID }, token: 'user-token' },
+    env,
+    fetcher,
+  });
+  assert.equal(saved, 1);
+  const [post] = fetcher.find(`${SUPA}/rest/v1/dua_artifacts`);
+  assert.equal(post.headers.get('authorization'), 'Bearer user-token');
+  assert.equal(post.json.length, 1);
+  assert.equal(post.json[0].file_path, IMG);
+  assert.equal(post.json[0].mime_type, 'image/png');
+  assert.equal(post.json[0].kind, 'image');
+  assert.equal(post.json[0].title, 'A cat on a sofa');
+  assert.equal(post.json[0].size_bytes, 1234);
+});
+
+test('saveFileArtifacts never throws when the database refuses', async () => {
+  const fetcher = async () => { throw new Error('down'); };
+  assert.equal(await saveFileArtifacts({ files: [{ path: IMG, mimeType: 'image/png' }], title: 'x', owner: { user: { id: UID }, token: 't' }, env, fetcher }), 0);
+});
+
+test('a chat auto-save stores a preview of the content', async () => {
+  const seen = [];
+  const fetcher = async (url, init) => { seen.push(JSON.parse(init.body)); return new Response(null, { status: 201 }); };
+  triggerArtifactAutoSave({ assistantText: '```html\n' + page + '\n```', owner: { user: { id: UID }, token: 'user-token' }, env, fetcher });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(typeof seen[0].preview, 'string');
+  assert.ok(seen[0].preview.length > 0 && seen[0].preview.length <= PREVIEW_MAX);
+  assert.equal(seen[0].preview.includes('<'), false);
 });

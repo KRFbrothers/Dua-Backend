@@ -39,6 +39,27 @@ function clip(value, max) {
   return oneLine.length > max ? oneLine.slice(0, max - 1).trimEnd() + '…' : oneLine;
 }
 
+export const PREVIEW_MAX = 280;
+
+/**
+ * Up to PREVIEW_MAX characters of plain text for the library card (202612110001 `preview`):
+ * tags, fences, markdown marks and image links are dropped and whitespace is collapsed.
+ * Empty when nothing readable is left (an SVG, a bare image link).
+ */
+export function artifactPreview(content) {
+  const text = String(content || '')
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    // &amp; is decoded last, so "&amp;lt;" stays the literal text "&lt;" instead of becoming "<".
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/```[^\n]*/g, ' ')
+    .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+\.)\s+/gm, '')
+    .replace(/[*_`~|]/g, '');
+  return clip(text, PREVIEW_MAX);
+}
+
 function stripTags(value) {
   return String(value || '').replace(/<[^>]*>/g, ' ');
 }
@@ -154,6 +175,7 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
         source: 'chat',
         conversation_id: typeof conversationId === 'string' && UUID.test(conversationId) ? conversationId : null,
         agent_id: typeof agentId === 'string' && AGENT_ID.test(agentId) ? agentId : null,
+        preview: artifactPreview(found.content) || null,
       };
       const saved = await fetcher(`${base}/rest/v1/dua_artifacts`, {
         method: 'POST', headers, body: JSON.stringify(row), redirect: 'error', signal: AbortSignal.timeout(10000),
@@ -170,4 +192,50 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
       // Background save never throws.
     }
   });
+}
+
+/**
+ * Saves stored files (Imagine results) as image artifacts with their `file_path` (202612110001).
+ * Same rules as the chat auto-save: the owner's token and the anon key, best effort, never throws.
+ * Awaited by the caller only so a test can see the writes; a failure is swallowed.
+ * `files` is [{ path, mimeType, size }]; `title` is the user's prompt.
+ */
+export async function saveFileArtifacts({ files, title, owner, env = process.env, fetcher = fetch }) {
+  if (env.DISABLE_ARTIFACT_AUTOSAVE === '1' || !owner?.user?.id || !owner?.token || !Array.isArray(files)) return 0;
+  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
+  const key = String(env.SUPABASE_ANON_KEY || '');
+  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return 0;
+  const folder = String(owner.user.id).toLowerCase() + '/';
+  const now = Date.now();
+  const rows = files
+    .filter(file => typeof file?.path === 'string' && file.path.startsWith(folder) && /^image\/(png|jpeg|webp)$/.test(file.mimeType))
+    .map((file, index) => ({
+      owner_id: owner.user.id,
+      artifact_id: 'art_' + crypto.randomUUID().replace(/-/g, '').slice(0, 20),
+      title: clip(title, 120) || 'Image',
+      type: ARTIFACT_KIND_LABELS.image,
+      timestamp: 'Just now',
+      size_bytes: Number.isSafeInteger(file.size) && file.size > 0 ? file.size : 0,
+      url: null,
+      created_at_ms: now + index,
+      updated_at_ms: now + index,
+      kind: 'image',
+      saved: false,
+      source: 'chat',
+      file_path: file.path,
+      mime_type: file.mimeType,
+    }));
+  if (!rows.length) return 0;
+  try {
+    const response = await fetcher(`${base}/rest/v1/dua_artifacts`, {
+      method: 'POST',
+      headers: { apikey: key, Authorization: `Bearer ${owner.token}`, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+      body: JSON.stringify(rows),
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    });
+    return response.ok ? rows.length : 0;
+  } catch {
+    return 0;
+  }
 }

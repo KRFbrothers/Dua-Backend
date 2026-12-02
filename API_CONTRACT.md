@@ -217,6 +217,7 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
 | `DELETE /api/artifacts/:id` | none | `204`, `404` when not found |
 | `GET /api/artifacts/:id/versions` | none | `{ "versions": [ version ] }`, newest `versionNum` first |
 | `POST /api/artifacts/:id/revise` | `{ "instruction": "Make the header bold and add intro" }` | `201` `{ "artifact": artifact, "version": version }`. Automatically revisions content via AI or fallback and increments `versionNum` |
+| `GET /api/artifacts/:id/file` | none | `{ "url": "https://...", "mimeType": "", "expiresIn": 600 }`, a signed link to the artifact's stored file; `404` when it has none or the caller has no such artifact |
 
 ```json
 {
@@ -231,7 +232,11 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
     "saved": false,
     "source": "manual",
     "conversationId": null,
-    "agentId": null
+    "agentId": null,
+    "filePath": null,
+    "mimeType": null,
+    "preview": "",
+    "thumbnailUrl": null
   },
   "version": {
     "id": "uuid",
@@ -243,6 +248,16 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
   }
 }
 ```
+
+#### Artifact files and previews
+
+Needs `supabase/migrations/202612110001_dua_artifact_files.sql`. Apply it before deploying this API: chat auto-save and revise write `preview`, and an auto-save before the migration saves nothing.
+
+- `filePath` and `mimeType`: an object in the private `dua-files` bucket that is this artifact's file. `POST /api/artifacts` accepts both together; the path must be in the caller's own folder (`<user id>/<uuid>.<ext>`, the shape `/api/files` returns) and `mimeType` a stored-file type that matches the extension, else `400`. A create without them sends no file columns.
+- `preview`: up to 280 characters of plain text from the newest version (tags, fences and markdown marks removed). Written by chat auto-save (Node and engine) and by revise; `""` when there is none.
+- `thumbnailUrl`: only on `GET /api/artifacts`. For an image with a stored file it is a signed link valid for one hour (one batch request to Storage per list); for an image with an http(s) `url` it is that `url`; otherwise `null`. A Storage failure leaves it `null` and the list still loads. Single-item responses always carry `null`.
+- Imagine: every image `POST /api/imagine/image` (Node) stores is also saved as an `image` artifact (`source: "chat"`, title from the prompt, `filePath` set), with the owner's token, best effort. The engine's Imagine route does not do this.
+- Files are owner-only. A group member reading a shared artifact (`/api/artifacts/:id/view`) gets `filePath` and `preview` but cannot sign the file. Deleting an artifact leaves its file in the bucket.
 
 #### Artifacts v2 (kind, Saved, chat auto-save)
 

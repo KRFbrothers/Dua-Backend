@@ -228,6 +228,25 @@ def _clip(value, limit):
     return one_line[:limit - 1].rstrip() + "\u2026" if len(one_line) > limit else one_line
 
 
+ARTIFACT_PREVIEW_MAX = 280
+
+
+def artifact_preview(content):
+    """Plain text for the library card (202612110001 `preview`). Mirrors artifactPreview in
+    apps/api/src/core/artifact-autosave.mjs: tags, fences, markdown marks and image links dropped."""
+    text = str(content or "")
+    text = re.sub(r"<(script|style)[\s\S]*?</\1>", " ", text, flags=re.I)
+    text = re.sub(r"<[^>]*>", " ", text)
+    # &amp; is decoded last, so "&amp;lt;" stays the literal text "&lt;" instead of becoming "<".
+    text = text.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"```[^\n]*", " ", text)
+    text = re.sub(r"^\s{0,3}(#{1,6}|>|[-*+]|\d+\.)\s+", "", text, flags=re.M)
+    text = re.sub(r"[*_`~|]", "", text)
+    return _clip(text, ARTIFACT_PREVIEW_MAX)
+
+
 def _strip_tags(value):
     return re.sub(r"<[^>]*>", " ", str(value or ""))
 
@@ -332,6 +351,7 @@ def save_chat_artifact(owner_id, owner_token, conversation_id, assistant_text, u
         "created_at_ms": now, "updated_at_ms": now, "kind": found["kind"], "saved": False, "source": "chat",
         "conversation_id": conversation_id.lower() if valid_conversation_id(conversation_id) else None,
         "agent_id": agent_id if isinstance(agent_id, str) and _AGENT_SLUG.match(agent_id) else None,
+        "preview": artifact_preview(content) or None,
     }
     headers = {"apikey": key, "Authorization": "Bearer " + owner_token, "Content-Type": "application/json",
                "Prefer": "return=minimal"}

@@ -272,6 +272,20 @@ Removing a share, or the sharer or the reader leaving the group, ends read acces
 
 Rollback: `supabase/rollbacks/202612100001_dua_artifact_shares.rollback.sql` drops the two select policies, both tables and the helper. Every share and comment is lost; artifacts become owner-only again.
 
+## 1o. Artifact files and previews (`dua_artifacts` columns)
+
+Apply `supabase/migrations/202612110001_dua_artifact_files.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. It adds three nullable columns to `public.dua_artifacts`:
+
+- `file_path`: an object in the existing private `dua-files` bucket, which must sit in the owner's own folder (a check constraint repeats the bucket's folder rule);
+- `mime_type`: that file's type, set together with `file_path` or both null;
+- `preview`: up to 300 characters of card text.
+
+No new bucket and no Storage policy change: `dua-files` from `202610080001_dua_files_storage.sql` must already exist. RLS on `dua_artifacts` is unchanged.
+
+**Deploy order:** apply this migration, then deploy `dua-api` and `dua-ai-engine`. Before the migration the new chat auto-save and revise fail to save (the column is missing), so do not deploy first.
+
+Rollback: `supabase/rollbacks/202612110001_dua_artifact_files.rollback.sql` drops the three columns and their checks. Files stay in the bucket; the links from artifacts and every preview are lost.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
