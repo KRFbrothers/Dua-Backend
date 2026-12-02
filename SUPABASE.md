@@ -227,6 +227,20 @@ RLS is unchanged: the owner-only policies from `202611140002_dua_artifacts_memor
 
 Rollback: `supabase/rollbacks/202612070001_dua_artifacts_v2.rollback.sql` drops the five columns, their constraints and indexes, and restores the previous prune. Titles, urls and versions stay; bookmarks, kinds and chat links are lost.
 
+## 1l. Memory pages (`dua_memories` body, tags, topic)
+
+Apply `supabase/migrations/202612080001_dua_memory_pages.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. It:
+
+- adds `body` (markdown, up to 20000 characters, default `''`), `tags` (`text[]`, at most 10, default `'{}'`) and `topic` (up to 40 characters, trimmed, default `''`) to `public.dua_memories`; old rows keep an empty body, no tags and no topic;
+- adds the index `dua_memories_owner_topic` on `(owner_id, topic, updated_at_ms desc)` for the topic chips and the topic filter;
+- replaces `public.dua_memories_prune()` so the newest-200 cap only counts and removes memories with an empty body: a page the owner wrote is never pruned.
+
+RLS is unchanged: the owner-only policies from `202611140002_dua_artifacts_memories.sql` cover the new columns. `dua_memories_scope_history` is untouched; its trigger only fires on `scope` and `source_conversation_id`. The per-tag rule (characters, length) is checked by the API, not the database.
+
+**Deploy order:** apply this migration, then deploy `dua-api`. Before the migration the new API fails to create or edit memories (`502`) and chat auto-capture quietly saves nothing.
+
+Rollback: `supabase/rollbacks/202612080001_dua_memory_pages.rollback.sql` drops the three columns, their constraints and the index, and restores the previous prune. Titles, summaries, scopes and the scope history stay; page bodies, tags and topics are lost.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:

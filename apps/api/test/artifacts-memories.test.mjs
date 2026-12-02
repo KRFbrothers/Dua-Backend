@@ -81,6 +81,10 @@ const artifact = { id: 'art_q3_deck', title: 'Q3 Launch Deck', type: 'Webpage', 
 const artifactOut = { ...artifact, kind: 'website', saved: false, source: 'manual', conversationId: null, agentId: null };
 // Phase 3: memory now includes scope and sourceConversationId.
 const memory = { id: 'mem_brand_green', title: 'Brand green is #087C45', summary: 'Never purple or blue.', timestamp: '4 din pehle', category: 'Preference', url: null, scope: 'global', sourceConversationId: null };
+// Memory pages (202612080001) add body, tags, topic and the two row times to every response; an
+// old-shape create gets these defaults. The times are the server clock, so `withoutTimes` drops them.
+const memoryOut = { ...memory, body: '', tags: [], topic: '' };
+const withoutTimes = ({ createdAtMs, updatedAtMs, ...rest }) => rest;
 
 test('artifacts: create, list and delete round-trip through the owner-scoped table', async () => {
   const { rows, routes } = store('dua_artifacts', 'artifact_id');
@@ -110,12 +114,14 @@ test('memories: create, list and delete round-trip, and a null url stays null', 
   const created = await handleService(call('POST', '/api/memories', memory), { env, fetcher });
   assert.equal(created.status, 201);
   const saved = (await created.json()).memory;
-  assert.deepEqual(saved, memory);
+  assert.deepEqual(withoutTimes(saved), memoryOut);
+  assert.equal(typeof saved.createdAtMs, 'number');
+  assert.equal(saved.updatedAtMs, saved.createdAtMs);
   assert.equal(saved.url, null);
   assert.equal(rows[0].memory_id, 'mem_brand_green');
 
   const listed = await handleService(call('GET', '/api/memories'), { env, fetcher });
-  assert.deepEqual((await listed.json()).memories, [memory]);
+  assert.deepEqual((await listed.json()).memories, [saved]);
 
   assert.equal((await handleService(call('DELETE', '/api/memories/mem_brand_green'), { env, fetcher })).status, 204);
   assert.equal(rows.length, 0);

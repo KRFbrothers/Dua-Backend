@@ -15,6 +15,9 @@
 // - Privacy-safe retrieval: loads memories for 'global' OR current 'group:<conversation_id>' only.
 // - Scope toggle: PUT /api/memories/:id to modify scope or properties.
 // - Background auto-extraction: extracts durable facts from chat turns non-blockingly.
+//
+// Memory pages (202612080001): a memory also carries a markdown `body`, up to 10 `tags` and one
+// `topic`. GET /api/memories/topics counts the owner's memories per topic for the topic chips.
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { searchPattern } from './conversations.mjs';
@@ -29,6 +32,14 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const SCOPE_REGEX = /^(global|group:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
 export const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const MAX_BODY = 16 * 1024;
+// A memory page body is up to MEMORY_BODY_MAX characters, so its request may be larger than MAX_BODY.
+const MEMORY_MAX_REQUEST = 96 * 1024;
+export const MEMORY_BODY_MAX = 20000;
+export const MEMORY_TAGS_MAX = 10;
+export const MEMORY_TOPIC_MAX = 40;
+// One tag: 1 to 30 characters, starting with a letter or digit; then letters (with their combining
+// marks, so Hindi and other Indic scripts work), digits, space, `_`, `.`, `-`.
+const TAG = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} _.-]{0,29}$/u;
 const LIST_LIMIT = 200;
 
 const SECRET_PATTERNS = [
@@ -79,7 +90,8 @@ const RESOURCES = {
     idColumn: 'memory_id',
     itemKey: 'memory',
     feature: 'Memory',
-    text: [['title', 200, true], ['summary', 2000, false], ['timestamp', 60, false], ['category', 40, false]],
+    text: [['title', 200, true], ['summary', 2000, false], ['timestamp', 60, false], ['category', 40, false],
+      ['body', MEMORY_BODY_MAX, false], ['topic', MEMORY_TOPIC_MAX, false]],
     number: [],
     url: true,
     present: row => ({
@@ -91,6 +103,12 @@ const RESOURCES = {
       url: row.url || null,
       scope: row.scope || 'global',
       sourceConversationId: row.source_conversation_id || null,
+      // Memory pages (202612080001). A row read before that migration has none of these columns.
+      body: typeof row.body === 'string' ? row.body : '',
+      tags: Array.isArray(row.tags) ? row.tags.filter(tag => typeof tag === 'string') : [],
+      topic: typeof row.topic === 'string' ? row.topic : '',
+      createdAtMs: Number(row.created_at_ms) || 0,
+      updatedAtMs: Number(row.updated_at_ms) || 0,
     }),
   },
 };
@@ -116,6 +134,34 @@ function link(value) {
 }
 
 const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/**
+ * A memory's tags from a request: an array of strings, each trimmed to 1 to 30 characters of
+ * letters, digits, space, `_`, `.` or `-`, with case-insensitive duplicates dropped (the first
+ * spelling wins), at most MEMORY_TAGS_MAX. Returns null when the value is unusable.
+ */
+export function memoryTags(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) return null;
+  const tags = [];
+  const seen = new Set();
+  for (const raw of value) {
+    if (typeof raw !== 'string') return null;
+    const tag = raw.trim().replace(/\s+/g, ' ');
+    if (!TAG.test(tag)) return null;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(tag);
+  }
+  return tags.length > MEMORY_TAGS_MAX ? null : tags;
+}
+
+/** A topic as stored: trimmed, inner whitespace collapsed, at most MEMORY_TOPIC_MAX characters. */
+export function memoryTopic(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/\s+/g, ' ').slice(0, MEMORY_TOPIC_MAX).trim();
+}
 
 /**
  * The Artifacts v2 fields of a create request: kind (defaults from `type`), saved, conversationId,
@@ -165,6 +211,10 @@ function rowFrom(resource, data, ownerId, now) {
     Object.assign(row, extras.fields);
   }
   if (resource.table === 'dua_memories') {
+    const tags = memoryTags(data.tags);
+    if (tags === null) return { error: 'Invalid tags.' };
+    row.tags = tags;
+    row.topic = memoryTopic(row.topic);
     if (data.scope !== undefined && data.scope !== null) {
       if (typeof data.scope !== 'string' || !SCOPE_REGEX.test(data.scope)) return { error: 'Invalid scope.' };
       row.scope = data.scope;
@@ -200,9 +250,10 @@ function upstreamFailure(status) {
  *   POST   /api/artifacts            -> { artifact: {...} }   (201)
  *   PUT    /api/artifacts/:id        -> { artifact: {...} }   (200, rename / saved / kind)
  *   DELETE /api/artifacts/:id        -> 204
- *   GET    /api/memories             -> { memories: [...] }   (supports ?scope= and ?conversation_id=)
+ *   GET    /api/memories             -> { memories: [...] }   (?scope=, ?conversation_id=, ?topic=, ?tag=, ?q=)
+ *   GET    /api/memories/topics      -> { topics: [{ topic, count }] }
  *   POST   /api/memories             -> { memory: {...} }     (201)
- *   PUT    /api/memories/:id         -> { memory: {...} }     (200, scope toggle / edit)
+ *   PUT    /api/memories/:id         -> { memory: {...} }     (200, scope toggle / edit, body, tags, topic)
  *   DELETE /api/memories/:id         -> 204
  */
 export async function handleArtifactsMemories(request, { env = process.env, fetcher = fetch } = {}) {
@@ -213,8 +264,11 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   const action = parts[3] || '';
   if (parts.length >= 3 && !ID.test(id)) return noStore('Not found.', 404);
   if (parts.length === 4 && (parts[1] !== 'artifacts' || !['versions', 'revise'].includes(action))) return noStore('Not found.', 404);
+  // GET /api/memories/topics: the topic chips. PUT and DELETE on that path still reach a memory with that id.
+  const topicsRoute = parts.length === 3 && parts[1] === 'memories' && id === 'topics' && request.method === 'GET';
 
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
+    topicsRoute ? ['GET'] :
     parts.length === 3 ? ['DELETE', 'PUT'] :
     (action === 'versions' ? ['GET'] : ['POST']);
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
@@ -239,6 +293,8 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   });
 
   try {
+    if (topicsRoute) return await memoryTopics(db, owner.user.id);
+
     if (parts.length === 4 && parts[1] === 'artifacts') {
       // 1. Verify artifact exists
       const artRes = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&limit=1`, { method: 'GET' });
@@ -411,6 +467,18 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
           if (!SCOPE_REGEX.test(scopeParam)) return noStore('Invalid scope.', 400);
           filter += `&scope=eq.${encodeURIComponent(scopeParam)}`;
         }
+        if (url.searchParams.has('topic')) {
+          // An empty topic lists the memories that have none yet.
+          const topicParam = url.searchParams.get('topic');
+          if (topicParam.length > MEMORY_TOPIC_MAX || topicParam !== memoryTopic(topicParam)) return noStore('Invalid topic.', 400);
+          filter += `&topic=eq.${encodeURIComponent(topicParam)}`;
+        }
+        const tagParam = url.searchParams.get('tag');
+        if (tagParam !== null && tagParam !== '') {
+          if (!TAG.test(tagParam)) return noStore('Invalid tag.', 400);
+          // tags=cs.{"x"}: the array contains this tag. The tag rule allows no `"`, `\`, `,` or braces.
+          filter += `&tags=cs.${encodeURIComponent(`{"${tagParam}"}`)}`;
+        }
         if (pattern) {
           // Title or summary, matched literally. The value is double-quoted for PostgREST's or=(),
           // so commas and parentheses are safe; `\` and `"` are escaped for the quoted form.
@@ -426,9 +494,11 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       return ok({ [parts[1]]: rows.map(resource.present) });
     }
 
+    const maxRequest = resource.table === 'dua_memories' ? MEMORY_MAX_REQUEST : MAX_BODY;
+
     if (request.method === 'POST') {
       let data;
-      try { data = await readJsonLimited(request, MAX_BODY); }
+      try { data = await readJsonLimited(request, maxRequest); }
       catch (error) { return noStore(error.status === 413 ? 'This item is too large.' : 'Invalid request.', error.status || 400); }
       const { row, error } = rowFrom(resource, data, owner.user.id, Date.now());
       if (error) return noStore(error, 400);
@@ -448,7 +518,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
 
     if (request.method === 'PUT') {
       let data;
-      try { data = await readJsonLimited(request, MAX_BODY); }
+      try { data = await readJsonLimited(request, maxRequest); }
       catch (error) { return noStore(error.status === 413 ? 'This item is too large.' : 'Invalid request.', error.status || 400); }
       if (!data || typeof data !== 'object' || Array.isArray(data)) return noStore('Invalid request.', 400);
 
@@ -489,6 +559,21 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         const linkVal = link(data.url);
         if (linkVal === undefined) return noStore('Invalid url.', 400);
         patch.url = linkVal;
+      }
+      if (data.body !== undefined) {
+        const bodyVal = text(data.body, MEMORY_BODY_MAX, false);
+        if (bodyVal === null) return noStore('Invalid body.', 400);
+        patch.body = bodyVal;
+      }
+      if (data.tags !== undefined) {
+        const tagsVal = data.tags === null ? null : memoryTags(data.tags);
+        if (tagsVal === null) return noStore('Invalid tags.', 400);
+        patch.tags = tagsVal;
+      }
+      if (data.topic !== undefined) {
+        const topicVal = text(data.topic, MEMORY_TOPIC_MAX, false);
+        if (topicVal === null) return noStore('Invalid topic.', 400);
+        patch.topic = memoryTopic(topicVal);
       }
 
       const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
@@ -551,6 +636,26 @@ async function updateArtifact(db, resource, id, ownerId, data) {
 }
 
 /**
+ * GET /api/memories/topics: { topics: [{ topic, count }] }, most memories first, then by name.
+ * The empty topic (memories with none yet) is listed too, as "". The prune keeps at most 200
+ * memories without a body per owner, so one page of 1000 rows covers every memory in practice.
+ */
+async function memoryTopics(db, ownerId) {
+  const response = await db(`?select=topic&owner_id=eq.${encodeURIComponent(ownerId)}&limit=1000`, { method: 'GET' });
+  if (!response.ok) return upstreamFailure(response.status);
+  const rows = await response.json().catch(() => null);
+  if (!Array.isArray(rows)) return noStore('Memory returned an invalid list.', 502);
+  const counts = new Map();
+  for (const row of rows) {
+    const topic = typeof row?.topic === 'string' ? row.topic : '';
+    counts.set(topic, (counts.get(topic) || 0) + 1);
+  }
+  const topics = [...counts].map(([topic, count]) => ({ topic, count }))
+    .sort((a, b) => b.count - a.count || a.topic.localeCompare(b.topic));
+  return ok({ topics });
+}
+
+/**
  * Loads privacy-safe memories for the owner:
  * - If conversationId is given: loads where scope is 'global' OR 'group:<conversationId>'.
  * - If no conversationId: loads where scope is 'global' only.
@@ -589,6 +694,32 @@ export function formatMemories(rows) {
 }
 
 /**
+ * Up to 20 of the owner's existing topics, most used first, so auto-capture reuses them instead of
+ * inventing near-duplicates. Any failure returns [] and extraction goes on without the hint.
+ */
+async function knownTopics({ base, key, owner, fetcher }) {
+  try {
+    const res = await fetcher(`${base}/rest/v1/dua_memories?select=topic&owner_id=eq.${encodeURIComponent(owner.user.id)}&topic=neq.&limit=1000`, {
+      method: 'GET',
+      headers: { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const rows = await res.json().catch(() => []);
+    if (!Array.isArray(rows)) return [];
+    const counts = new Map();
+    for (const row of rows) {
+      const topic = memoryTopic(row?.topic);
+      if (topic) counts.set(topic, (counts.get(topic) || 0) + 1);
+    }
+    return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 20).map(([topic]) => topic);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Background auto-extraction: extracts durable facts/preferences from a chat turn.
  * Runs non-blockingly via queueMicrotask, never affects the ongoing chat stream/response.
  */
@@ -605,7 +736,11 @@ export function triggerMemoryAutoExtraction({ userText, assistantText, conversat
 
   queueMicrotask(async () => {
     try {
-      const prompt = `You are a memory extractor for an AI assistant. Analyze this single conversation turn and extract 0 to 2 durable facts or user preferences worth remembering for future sessions.\n\nClassification rules:\n- "global": General preferences (e.g. coding style, preferred framework, tone, language, domain) that apply to ANY future conversation.\n- "thread": Project-specific, architecture, or sensitive thread facts (e.g. project setup, current repo name, local ports) that apply ONLY to this specific thread.\n\nSkip transient Q&A, greetings, one-off bugs, and sensitive data (passwords, tokens, keys, emails, secrets).\n\nUser: ${userText.slice(0, 1500)}\nAssistant: ${(assistantText || '').slice(0, 1500)}\n\nReply with JSON ONLY:\n{"memories": [{"title": "short title max 50 chars", "summary": "brief summary max 200 chars", "category": "preference|fact|project", "scope": "global|thread"}]}`;
+      const known = await knownTopics({ base, key, owner, fetcher });
+      const topicHint = known.length
+        ? `\n\nTopics this user already has (reuse one when it fits, otherwise make a new one): ${known.join(', ')}`
+        : '';
+      const prompt = `You are a memory extractor for an AI assistant. Analyze this single conversation turn and extract 0 to 2 durable facts or user preferences worth remembering for future sessions.\n\nClassification rules:\n- "global": General preferences (e.g. coding style, preferred framework, tone, language, domain) that apply to ANY future conversation.\n- "thread": Project-specific, architecture, or sensitive thread facts (e.g. project setup, current repo name, local ports) that apply ONLY to this specific thread.\n\nSkip transient Q&A, greetings, one-off bugs, and sensitive data (passwords, tokens, keys, emails, secrets).\n\nEvery memory also gets a "topic": the subject it belongs to, 1 to 3 words in Title Case (for example "Dua App", "Health", "Travel").${topicHint}\n\nUser: ${userText.slice(0, 1500)}\nAssistant: ${(assistantText || '').slice(0, 1500)}\n\nReply with JSON ONLY:\n{"memories": [{"title": "short title max 50 chars", "summary": "brief summary max 200 chars", "category": "preference|fact|project", "scope": "global|thread", "topic": "1 to 3 words"}]}`;
 
       const res = await fetcher(extractUrl, {
         method: 'POST',
@@ -628,6 +763,8 @@ export function triggerMemoryAutoExtraction({ userText, assistantText, conversat
         const title = (typeof item.title === 'string' ? item.title.trim() : '').slice(0, 200);
         const summary = (typeof item.summary === 'string' ? item.summary.trim() : '').slice(0, 2000);
         if (!title || isUnsafeMemory(title) || isUnsafeMemory(summary)) continue;
+        const topicRaw = memoryTopic(item.topic);
+        const topic = topicRaw && !isUnsafeMemory(topicRaw) ? topicRaw : '';
 
         const isThread = item.scope === 'thread' && conversationId;
         const scope = isThread ? `group:${conversationId}` : 'global';
@@ -644,6 +781,7 @@ export function triggerMemoryAutoExtraction({ userText, assistantText, conversat
           url: null,
           scope,
           source_conversation_id: isThread ? conversationId : null,
+          topic,
           created_at_ms: now,
           updated_at_ms: now,
         };
