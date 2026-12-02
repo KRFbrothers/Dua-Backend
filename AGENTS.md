@@ -23,6 +23,13 @@ are named in older files but do not exist.
 
 ## 2. Commands
 
+**CI-only tests.** DO NOT run the full test suite (`npm test`, `npm run test:ci`, or `python -m pytest` over `apps/ai-engine/tests`)
+locally on the owner's machine (low-RAM laptop hangs).
+Verification workflow: push the branch, open a PR (or Draft PR)
+targeting `main`, and let `.github/workflows/checks.yml` (`Project checks`) run it on GitHub Actions. Check
+results via `gh pr checks` / `gh run view --log-failed`. Never claim tests passed until `Project checks` is green. See 4.17. The test commands
+below are listed for reference, not to run there.
+
 In `apps/api`: `npm ci --ignore-scripts --no-audit --no-fund`, `npm test`, `npm run test:ci`,
 `npm start`. From the root: `python -m pytest -q apps/ai-engine/tests`. `npm run verify:rls` needs live
 Supabase and never runs in CI. Node floor `24` (`.nvmrc`, `engines` in `apps/api/package.json`); deps
@@ -74,7 +81,7 @@ is counted against `DUA_FRIEND_DAILY_REQUEST_LIMIT` (`FRIEND_DAILY_DEFAULT` 50 i
 let a friend skip that cap.
 **4.9 Status values stay in sync:** the mapping, the migration comment, this rule and the
 `## Task Requirements` list all change in one PR.
-**4.10 Never weaken a test to make it pass,** and never claim a check passed that you did not run. Fix
+**4.10 Never weaken a test to make it pass,** and never claim a check passed whose result you did not read. Fix
 the code or report the failure. No deleted assertion, loosened matcher, skipped case or edited fixture
 to turn a number green. No linter exists here, so never write "lint passed".
 **4.11 Never edit an applied migration, and every schema change ships a rollback file.** Migrations in
@@ -113,6 +120,12 @@ behaviour, no invented test result.
 **4.16 Privacy across accounts.** Any change that lets one account reach another's rows (friend circle,
 groups, sharing) ships a test where a non-member gets nothing: a fake-RLS case under `apps/api/test`,
 and for a migration a local Postgres run with an owner, a member and a stranger.
+**4.17 The test suite runs only on GitHub Actions.** DO NOT run the full test suite (`npm test`, `npm run test:ci`, or `python -m pytest` over `apps/ai-engine/tests`)
+locally on the owner's machine (low-RAM laptop hangs).
+Verification workflow: push the branch, open a PR (or Draft PR)
+targeting `main`, and let `.github/workflows/checks.yml` (`Project checks`) run it on GitHub Actions. Check
+results via `gh pr checks` / `gh run view --log-failed`. Never claim tests passed until `Project checks` is green.
+The throwaway local Postgres migration run in 4.12 and 4.16 is not the test suite and still applies.
 
 ## Initial Control-Plane Actions
 
@@ -159,7 +172,7 @@ six status bullets. `npm run test:ci` runs it, so dropping any of those strings 
 the same PR. Do not change `X-Dua-Native`, the `Origin` check or the `dua_refresh` cookie without a
 coordinated Android change. A change to `POST /api/chat` on either process, or to status values, is
 cross-repo. Done means behaviour implemented, no duplicate added, no unrelated file touched, imports
-resolve, relevant tests ran, contract updated, diff read for secrets, every limitation named with the
+resolve, `Project checks` green on the PR head commit, contract updated, diff read for secrets, every limitation named with the
 check you could not run.
 
 ## 7. Open items
