@@ -659,12 +659,16 @@ async function memoryTopics(db, ownerId) {
  * Loads privacy-safe memories for the owner:
  * - If conversationId is given: loads where scope is 'global' OR 'group:<conversationId>'.
  * - If no conversationId: loads where scope is 'global' only.
+ * - groupOnly (a shared group with members): only 'group:<conversationId>', never 'global'.
  * - Never returns memories tagged with other group:<id> scopes.
  */
-export async function loadPrivacySafeMemories({ base, headers, ownerId, conversationId = null, fetcher = fetch, signal = null, limit = 10 }) {
+export async function loadPrivacySafeMemories({ base, headers, ownerId, conversationId = null, fetcher = fetch, signal = null, limit = 10, groupOnly = false }) {
   if (!base || !headers || !ownerId) return [];
-  const scopeFilter = conversationId && UUID_REGEX.test(conversationId)
-    ? `scope=in.(global,group:${conversationId})`
+  const validConversation = conversationId && UUID_REGEX.test(conversationId);
+  // A shared group (groupOnly) never gets the owner's global memories; without a valid id it gets none.
+  if (groupOnly && !validConversation) return [];
+  const scopeFilter = groupOnly ? `scope=eq.group:${conversationId}`
+    : validConversation ? `scope=in.(global,group:${conversationId})`
     : 'scope=eq.global';
   const ownerFilter = `owner_id=eq.${encodeURIComponent(ownerId)}`;
   try {
@@ -723,8 +727,10 @@ async function knownTopics({ base, key, owner, fetcher }) {
  * Background auto-extraction: extracts durable facts/preferences from a chat turn.
  * Runs non-blockingly via queueMicrotask, never affects the ongoing chat stream/response.
  */
-export function triggerMemoryAutoExtraction({ userText, assistantText, conversationId = null, owner, env = process.env, fetcher = fetch }) {
+export function triggerMemoryAutoExtraction({ userText, assistantText, conversationId = null, groupOnly = false, owner, env = process.env, fetcher = fetch }) {
   if (env.DISABLE_MEMORY_EXTRACTION === '1' || !owner?.user?.id || !owner?.token) return;
+  // A shared group keeps what is said there inside the group: nothing from it becomes a global memory.
+  if (groupOnly && !(conversationId && UUID_REGEX.test(conversationId))) return;
   if (!userText || typeof userText !== 'string' || userText.length < 5) return;
   const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
   const key = String(env.SUPABASE_ANON_KEY || '');
@@ -766,7 +772,7 @@ export function triggerMemoryAutoExtraction({ userText, assistantText, conversat
         const topicRaw = memoryTopic(item.topic);
         const topic = topicRaw && !isUnsafeMemory(topicRaw) ? topicRaw : '';
 
-        const isThread = item.scope === 'thread' && conversationId;
+        const isThread = Boolean(conversationId) && (groupOnly || item.scope === 'thread');
         const scope = isThread ? `group:${conversationId}` : 'global';
         const now = Date.now();
         const memId = 'mem_' + crypto.randomUUID().replace(/-/g, '').slice(0, 20);

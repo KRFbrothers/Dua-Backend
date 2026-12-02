@@ -116,9 +116,28 @@ def _cap(text, max_chars):
     return text[:cut] if cut > 0 else text[:max_chars]
 
 
+def _conversation_has_members(url, headers, conversation_id, timeout, opener):
+    """True when the conversation has a member besides its owner (Node conversationHasMembers).
+
+    Fails closed: any error or unreadable answer counts as shared, so global memories stay out.
+    """
+    request = Request(url + "/rest/v1/dua_conversation_members?select=user_id&conversation_id=eq."
+                      + quote(conversation_id, safe="") + "&limit=1", method="GET", headers=headers)
+    try:
+        with (opener or auth_opener).open(request, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return True
+            raw = response.read(MAX_MEMORY_BYTES + 1)
+        rows = json.loads(raw) if raw and len(raw) <= MAX_MEMORY_BYTES else None
+    except Exception:
+        return True
+    return not isinstance(rows, list) or len(rows) > 0
+
+
 def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, max_chars=4000, timeout=5.0,
                          opener=None):
-    """Owner's newest dua_memories: 'global' plus 'group:<conversation_id>' when the id is a valid UUID.
+    """Owner's newest dua_memories: 'global' plus 'group:<conversation_id>' when the id is a valid UUID,
+    and only 'group:<conversation_id>' when that conversation is a shared group with members.
 
     Read with the anon/publishable key plus the owner's own bearer token, so RLS
     (dua_memories_select_own) keeps it owner-only; the service-role key is never used.
@@ -132,12 +151,17 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
     if not config:
         return ""
     url, key = config
-    scope = (f"scope=in.(global,group:{conversation_id})" if valid_conversation_id(conversation_id)
-             else "scope=eq.global")
+    headers = {"apikey": key, "Authorization": "Bearer " + owner_token, "Accept": "application/json"}
+    if not valid_conversation_id(conversation_id):
+        scope = "scope=eq.global"
+    elif _conversation_has_members(url, headers, conversation_id, timeout, opener):
+        # A shared group: friends read the reply, so the owner's global memories stay out.
+        scope = f"scope=eq.group:{conversation_id}"
+    else:
+        scope = f"scope=in.(global,group:{conversation_id})"
     query = (f"?select=memory_id,title,summary,category,scope&owner_id=eq.{quote(owner_id, safe='')}"
              f"&{scope}&order=updated_at_ms.desc&limit={int(limit)}")
-    request = Request(url + "/rest/v1/dua_memories" + query, method="GET", headers={
-        "apikey": key, "Authorization": "Bearer " + owner_token, "Accept": "application/json"})
+    request = Request(url + "/rest/v1/dua_memories" + query, method="GET", headers=headers)
     try:
         with (opener or auth_opener).open(request, timeout=timeout) as response:
             if getattr(response, "status", 200) != 200:
