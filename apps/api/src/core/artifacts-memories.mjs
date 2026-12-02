@@ -53,7 +53,7 @@ const SECRET_PATTERNS = [
   /\b[A-Za-z0-9+/_-]{40,}={0,2}/,                     // base64 blob
 ];
 
-function isUnsafeMemory(text) {
+export function isUnsafeMemory(text) {
   if (!text || typeof text !== 'string') return true;
   return SECRET_PATTERNS.some(p => p.test(text));
 }
@@ -112,6 +112,9 @@ const RESOURCES = {
     }),
   },
 };
+
+/** The app's shape of one dua_memories row, shared with the reorganize job. */
+export const presentMemory = row => RESOURCES.memories.present(row);
 
 /** Trims a value and enforces its length. Returns null when the value is unusable. */
 function text(value, max, required) {
