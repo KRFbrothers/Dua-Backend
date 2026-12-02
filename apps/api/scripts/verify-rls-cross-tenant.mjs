@@ -27,6 +27,9 @@ export const OWNED_TABLES = Object.freeze([
   'dua_agent_skills', 'dua_agent_instructions', 'dua_agent_triggers', 'dua_conversation_agents',
   'dua_artifact_versions', 'dua_device_tokens', 'dua_notifications', 'dua_task_events',
   'dua_orhan_tasks', 'dua_workflow_runs', 'agent_notes',
+  // 202612100001: shares and comments are readable by group members too, but A and B share no group
+  // in this run, so B must see, change and forge none of A's rows.
+  'dua_artifact_shares', 'dua_artifact_comments',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -74,6 +77,9 @@ const NEEDS_PARENT = Object.freeze({
   dua_messages: 'dua_conversations',
   dua_conversation_agents: 'dua_conversations',
   dua_artifact_versions: 'dua_artifacts',
+  dua_artifact_comments: 'dua_artifacts',
+  // Two parents: the shared artifact and the conversation it is shared into. Both are A's.
+  dua_artifact_shares: ['dua_artifacts', 'dua_conversations'],
 });
 
 const fail = reason => ({ ok: false, reason });
@@ -102,6 +108,8 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_orhan_tasks': return { task_id: `rls-${randomUUID().slice(0, 12)}`, title: 'rls-cross-tenant', prompt: 'rls-cross-tenant', status: 'waiting', plan: {}, steps: [], created_at_ms: stamp, updated_at_ms: stamp };
     case 'dua_workflow_runs': return { run_id: `rls-${randomUUID().slice(0, 12)}`, workflow_id: 'rls', workflow_title: 'rls-cross-tenant', chat_title: 'rls-cross-tenant', agent_name: 'rls', status: 'queued', started_at_ms: stamp };
     case 'agent_notes': return { note: 'rls-cross-tenant' };
+    case 'dua_artifact_comments': return { owner_id: ownerId, artifact_id: parentId, body: 'rls-cross-tenant' };
+    case 'dua_artifact_shares': return { artifact_id: parentId.dua_artifacts, conversation_id: parentId.dua_conversations };
     default: return null;
   }
 }
@@ -118,6 +126,7 @@ function rowFilter(table, row) {
     case 'dua_task_events': return `task_id=eq.${encodeURIComponent(row.task_id)}`;
     case 'dua_conversation_agents': return `conversation_id=eq.${encodeURIComponent(row.conversation_id)}`;
     case 'dua_artifact_versions': return `artifact_id=eq.${encodeURIComponent(row.artifact_id)}`;
+    case 'dua_artifact_shares': return `artifact_id=eq.${encodeURIComponent(row.artifact_id)}`;
     case 'dua_cloud_snapshots': return `owner_id=eq.${encodeURIComponent(row.owner_id)}`;
     case 'dua_workflow_executions': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_workflow_automation': return `id=eq.${encodeURIComponent(row.id)}`;
@@ -240,20 +249,25 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
 
     // S1..S6 per owned table.
     for (const table of OWNED_TABLES) {
-      const parentTable = NEEDS_PARENT[table];
-      let parentId = null;
-      if (parentTable) {
+      const parentTables = [NEEDS_PARENT[table] || []].flat();
+      const parentIds = {};
+      let parentFailed = false;
+      for (const parentTable of parentTables) {
         const parentBody = insertBody(parentTable, userA.id, null);
         const parent = await rest(fetcher, config, `/rest/v1/${parentTable}`, {
           token: userA.token, method: 'POST', body: parentBody, prefer: 'return=representation',
         });
         if (parent.status !== 201 || !Array.isArray(parent.rows) || !parent.rows[0]) {
           add(table, 'S1 A inserts own row', '201', `parent ${parentTable} insert returned HTTP ${parent.status}`, false, 'Parent row could not be created, so this table was not verified.');
-          continue;
+          parentFailed = true;
+          break;
         }
         // dua_artifacts is keyed on (owner_id, artifact_id), so the child needs artifact_id, not id.
-        parentId = parentTable === 'dua_artifacts' ? parent.rows[0].artifact_id : parent.rows[0].id;
+        parentIds[parentTable] = parentTable === 'dua_artifacts' ? parent.rows[0].artifact_id : parent.rows[0].id;
       }
+      if (parentFailed) continue;
+      // One parent: its id. Two parents: { table: id }.
+      const parentId = parentTables.length === 0 ? null : parentTables.length === 1 ? parentIds[parentTables[0]] : parentIds;
 
       const body = insertBody(table, userA.id, parentId);
       const s1 = await rest(fetcher, config, `/rest/v1/${table}`, {

@@ -262,6 +262,23 @@ Needs `supabase/migrations/202612070001_dua_artifacts_v2.sql`. Apply it before d
 
 Anything over 200,000 chars is not saved. A title falls back to the user's first line (80 chars). Set `DISABLE_ARTIFACT_AUTOSAVE=1` on either service to turn it off. Content lives in `dua_artifact_versions.content`; Supabase Storage for artifact files is not used yet.
 
+### Artifact sharing and comments
+
+Needs `supabase/migrations/202612100001_dua_artifact_shares.sql`; before it these routes answer `503`. The owner shares an artifact into a group (a conversation they own or are a member of); everyone in that group can then read it, its latest content and its comments, and comment. Writes on the artifact itself stay owner-only. Access is enforced by RLS on the caller's token; the API never reads another user's rows with the service role. Friends may call these routes. Every response is `Cache-Control: no-store`; errors are `{ "error": "..." }`. `:id` follows the artifact id rule above; `:conversationId`, `:commentId` and `owner` are UUIDs. `owner` is the artifact owner's user id and defaults to the caller.
+
+| Method and path | Request | Response |
+|---|---|---|
+| `POST /api/artifacts/:id/shares` | `{ "conversationId": "<uuid>" }` | `201` `{ "share": { "artifactId", "conversationId" }, "notified": 0 }`. Owner only; `404` when the caller has no such artifact or group, `403` when the caller is not in that group |
+| `GET /api/artifacts/:id/shares` | none | `{ "shares": [ { "conversationId", "sharedAt" } ] }`. Owner only (`403` otherwise) |
+| `DELETE /api/artifacts/:id/shares/:conversationId` | none | `204`, `404` when there is no such share |
+| `GET /api/conversations/:id/artifacts` | none | `{ "artifacts": [ artifact + { "ownerId", "mine", "sharedAt" } ] }`, newest share first, at most 200. An artifact the caller can no longer read is left out |
+| `GET /api/artifacts/:id/view?owner=<uuid>` | none | `{ "artifact": artifact + { "ownerId", "mine" }, "content": "..." \| null, "versionNum": 1 \| null }`, the latest version; `404` when the caller cannot read it |
+| `GET /api/artifacts/:id/comments?owner=<uuid>` | none | `{ "comments": [ { "id", "authorId", "body", "createdAt", "mine" } ] }`, oldest first |
+| `POST /api/artifacts/:id/comments` | `{ "body": "", "owner"?: "<uuid>" }` | `201` `{ "comment": comment }`. `body` is trimmed, 1 to 2000 chars (`400` otherwise); `403` when the caller cannot read the artifact |
+| `DELETE /api/artifacts/:id/comments/:commentId?owner=<uuid>` | none | `204` for the author or the artifact owner, `404` otherwise |
+
+**Notifications.** With `SUPABASE_SERVICE_ROLE_KEY` set, the API writes `dua_notifications` rows (status `pending`, no push): a share notifies the group's owner and members except the sharer (`data.type` `artifact_share`, with `artifactId`, `ownerId`, `conversationId`); a comment notifies the artifact owner unless they wrote it (`data.type` `artifact_comment`, with `artifactId`, `ownerId`, `commentId`). A failed notification never fails the share or comment. `notified` is how many rows were written.
+
 ### Memories (Phase 3 — Universal Living Memory)
 
 Owner-only persistent memory (`dua_memories`). The API uses the owner's token and the anon key only. Every response is `Cache-Control: no-store`; errors are `{ "error": "..." }`. `:id` matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (anything else is `404`), wrong methods are `405`, bodies limited to 96 KB (a memory page body is up to 20000 characters).

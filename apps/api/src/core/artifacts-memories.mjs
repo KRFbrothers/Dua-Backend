@@ -113,6 +113,9 @@ const RESOURCES = {
   },
 };
 
+/** The app's shape of one dua_artifacts row, shared with artifact sharing (artifact-shares.mjs). */
+export const presentArtifact = row => RESOURCES.artifacts.present(row);
+
 /** The app's shape of one dua_memories row, shared with the reorganize job. */
 export const presentMemory = row => RESOURCES.memories.present(row);
 

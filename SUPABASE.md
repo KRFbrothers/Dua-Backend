@@ -257,6 +257,21 @@ No billing column: a team's AI replies are paid by the group owner, as for every
 
 Rollback: `supabase/rollbacks/202612090001_dua_team_templates.rollback.sql` drops the table. Teams already created stay as normal groups.
 
+## 1n. Artifact sharing and comments (`dua_artifact_shares`, `dua_artifact_comments`)
+
+Apply `supabase/migrations/202612100001_dua_artifact_shares.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is not safe to run twice: a second run fails on `create table` and changes nothing. It:
+
+- creates `public.dua_artifact_shares` (`owner_id`, `artifact_id`, `conversation_id`, `shared_at`): the artifact's owner shares it into a group they own or are a member of. Only that owner inserts or deletes the row; the group can read it;
+- creates `public.dua_can_read_artifact(owner, artifact)`, a security definer helper: true for the owner, and for a member or owner of a group the artifact is shared into, but only while the sharer is still in that group;
+- adds `dua_artifacts_select_shared` and `dua_artifact_versions_select_shared`, extra select policies through that helper. Existing owner policies are untouched and no write policy is added, so a member can never rename, revise or delete someone else's artifact;
+- creates `public.dua_artifact_comments`: anyone who can read the artifact comments as themselves (1 to 2000 trimmed characters). The author, or the artifact's owner, deletes a comment.
+
+Removing a share, or the sharer or the reader leaving the group, ends read access on the next query.
+
+**Deploy order:** apply this migration, then deploy `dua-api`. Before the migration every `/shares`, `/comments`, `/view` and `GET /api/conversations/:id/artifacts` call answers `503`; the rest of the artifacts API is unaffected.
+
+Rollback: `supabase/rollbacks/202612100001_dua_artifact_shares.rollback.sql` drops the two select policies, both tables and the helper. Every share and comment is lost; artifacts become owner-only again.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
