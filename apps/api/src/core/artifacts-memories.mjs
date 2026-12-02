@@ -120,6 +120,21 @@ const RESOURCES = {
   },
 };
 
+/** Earlier memory page versions (202612120001): the trigger keeps the newest 30 per memory. */
+const MEMORY_VERSIONS_MAX = 30;
+const MEMORY_VERSION_COLUMNS = 'id,memory_id,title,summary,body,tags,topic,edited_at_ms,recorded_at';
+const presentMemoryVersion = row => ({
+  id: Number(row.id) || 0,
+  memoryId: row.memory_id,
+  title: row.title || '',
+  summary: row.summary || '',
+  body: typeof row.body === 'string' ? row.body : '',
+  tags: Array.isArray(row.tags) ? row.tags.filter(tag => typeof tag === 'string') : [],
+  topic: typeof row.topic === 'string' ? row.topic : '',
+  editedAtMs: Number(row.edited_at_ms) || 0,
+  recordedAt: row.recorded_at || null,
+});
+
 /** The app's shape of one dua_artifacts row, shared with artifact sharing (artifact-shares.mjs). */
 export const presentArtifact = row => RESOURCES.artifacts.present(row);
 
@@ -301,6 +316,8 @@ function upstreamFailure(status) {
  *   POST   /api/memories             -> { memory: {...} }     (201)
  *   PUT    /api/memories/:id         -> { memory: {...} }     (200, scope toggle / edit, body, tags, topic)
  *   DELETE /api/memories/:id         -> 204
+ *   GET    /api/memories/:id/versions -> { versions: [...] } (earlier versions of the page, newest first)
+ *   POST   /api/memories/:id/restore  -> { memory: {...} }   ({ versionId }: puts that version back)
  */
 export async function handleArtifactsMemories(request, { env = process.env, fetcher = fetch } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean);
@@ -309,7 +326,8 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   const id = parts[2] || '';
   const action = parts[3] || '';
   if (parts.length >= 3 && !ID.test(id)) return noStore('Not found.', 404);
-  if (parts.length === 4 && (parts[1] !== 'artifacts' || !['versions', 'revise', 'file'].includes(action))) return noStore('Not found.', 404);
+  const subActions = parts[1] === 'artifacts' ? ['versions', 'revise', 'file'] : ['versions', 'restore'];
+  if (parts.length === 4 && !subActions.includes(action)) return noStore('Not found.', 404);
   // GET /api/memories/topics: the topic chips. PUT and DELETE on that path still reach a memory with that id.
   const topicsRoute = parts.length === 3 && parts[1] === 'memories' && id === 'topics' && request.method === 'GET';
 
@@ -340,6 +358,53 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
 
   try {
     if (topicsRoute) return await memoryTopics(db, owner.user.id);
+
+    if (parts.length === 4 && parts[1] === 'memories') {
+      const versions = (query) => fetcher(`${base}/rest/v1/dua_memory_versions?${query}&memory_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+      });
+      if (action === 'versions') {
+        const vRes = await versions(`select=${MEMORY_VERSION_COLUMNS}&order=id.desc&limit=${MEMORY_VERSIONS_MAX}`);
+        if (vRes.status === 404) return noStore('Memory history is not set up. Apply the dua-memory-versions migration (see SUPABASE.md).', 503);
+        if (!vRes.ok) return upstreamFailure(vRes.status);
+        const vRows = await vRes.json().catch(() => null);
+        if (!Array.isArray(vRows)) return noStore('Memory history returned an invalid list.', 502);
+        return ok({ versions: vRows.map(presentMemoryVersion) });
+      }
+
+      // POST /api/memories/:id/restore { versionId }: the version's page is written back to the memory.
+      // The recorder trigger keeps the page it replaces, so a restore can itself be undone.
+      let data;
+      try { data = await readJsonLimited(request, MAX_BODY); }
+      catch (error) { return noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400); }
+      const versionId = data && typeof data === 'object' && !Array.isArray(data) ? data.versionId : undefined;
+      if (!Number.isSafeInteger(versionId) || versionId < 1) return noStore('Invalid versionId.', 400);
+      const vRes = await versions(`select=${MEMORY_VERSION_COLUMNS}&id=eq.${versionId}&limit=1`);
+      if (vRes.status === 404) return noStore('Memory history is not set up. Apply the dua-memory-versions migration (see SUPABASE.md).', 503);
+      if (!vRes.ok) return upstreamFailure(vRes.status);
+      const vRows = await vRes.json().catch(() => []);
+      if (!Array.isArray(vRows) || vRows.length === 0) return noStore('That version was not found.', 404);
+      const version = vRows[0];
+      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({
+          title: version.title,
+          summary: version.summary || '',
+          body: version.body || '',
+          tags: Array.isArray(version.tags) ? version.tags : [],
+          topic: version.topic || '',
+          updated_at_ms: Date.now(),
+        }),
+      });
+      if (!response.ok) return upstreamFailure(response.status);
+      const updated = await response.json().catch(() => []);
+      if (!Array.isArray(updated) || updated.length === 0) return noStore('That item was not found.', 404);
+      return ok({ memory: resource.present(updated[0]) });
+    }
 
     if (parts.length === 4 && parts[1] === 'artifacts') {
       // 1. Verify artifact exists

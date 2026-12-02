@@ -28,6 +28,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_team_templates',
   // 202612100001: artifact shares and comments, read by the owner and the group it is shared into.
   'dua_artifact_shares', 'dua_artifact_comments',
+  // 202612120001: earlier memory page versions, written only by security definer triggers.
+  'dua_memory_versions',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

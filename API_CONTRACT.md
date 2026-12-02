@@ -300,6 +300,8 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
 
 **Memory pages (migration `202612080001_dua_memory_pages.sql`):** every memory also has a markdown `body` (up to 20000 characters, trimmed, `""` by default), `tags` (an array of up to 10 tags; each is trimmed, 1 to 30 characters, starts with a letter or digit and holds only letters, combining marks, digits, space, `_`, `.` and `-`; duplicates that differ only in case are dropped, the first spelling wins; anything else is `400` `Invalid tags.`) and a `topic` (up to 40 characters, trimmed, inner spaces collapsed, `""` means no topic yet). Every response also carries `createdAtMs` and `updatedAtMs` (the row's server times, epoch milliseconds), so the app can mark new and updated pages. A memory with a non-empty `body` is never removed by the newest-200 cap. Until that migration is applied, `POST` and `PUT` answer `502` (the columns do not exist yet), `GET /api/memories/topics` answers `502`, and chat auto-capture saves nothing.
 
+**Edit history (migration `202612120001_dua_memory_versions.sql`):** every change to a memory's `title`, `summary`, `body`, `tags` or `topic` keeps the page as it was in `dua_memory_versions`, newest 30 per memory, written by a database trigger (a scope change alone is not kept). Deleting a memory deletes its versions. A `version` is `{ "id": 12, "memoryId": "mem_a", "title": "", "summary": "", "body": "", "tags": [], "topic": "", "editedAtMs": 1796163600000, "recordedAt": "2026-12-02T10:00:00Z" }`: `editedAtMs` is when that version was saved, `recordedAt` when it was replaced. Until the migration is applied both history routes answer `503` with a setup hint.
+
 **Scope:** Every memory has a `scope` field:
 - `"global"` — visible in every conversation and standalone `/api/chat` for this owner.
 - `"group:<conversation_id>"` — visible **only** in the named conversation thread. Never leaked into other threads.
@@ -320,6 +322,8 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
 | `POST /api/memories` | `{ "id"?: "mem_...", "title": "", "summary"?: "", "timestamp"?: "", "category"?: "", "url"?: null, "scope"?: "global", "body"?: "", "tags"?: [], "topic"?: "" }` | `201` `{ "memory": memory }` |
 | `PUT /api/memories/:id` | `{ "scope"?: "global"\|"group:<uuid>", "sourceConversationId"?: null\|"uuid", "title"?: "", "summary"?: "", "category"?: "", "url"?: null, "body"?: "", "tags"?: [], "topic"?: "" }` | `{ "memory": memory }`. Toggles scope and updates fields; `tags` replaces the whole list (`null` is `400`). `404` when not found |
 | `DELETE /api/memories/:id` | none | `204`, `404` when not found |
+| `GET /api/memories/:id/versions` | none | `{ "versions": [ version ] }`: earlier versions of that page, newest first, at most 30. `[]` when the page was never edited. Other methods are `405` |
+| `POST /api/memories/:id/restore` | `{ "versionId": 12 }` (a positive integer) | `{ "memory": memory }`: the version's `title`, `summary`, `body`, `tags` and `topic` are written back and `updatedAtMs` moves to now; `scope` and the rest stay. The page it replaced becomes the newest version, so a restore can be undone the same way. `400` `Invalid versionId.`; `404` when the version is not this owner's version of this memory, or the memory is gone. Other methods are `405` |
 
 ```json
 {
