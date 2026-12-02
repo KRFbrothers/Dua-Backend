@@ -44,7 +44,7 @@ const MAX_BODY = 16 * 1024;
 const MAX_QUERY = 100;
 const LIST = { default: 50, max: 100, maxOffset: 10000 };
 const MESSAGES = { default: 200, max: 500 };
-const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at,kind,dm_user_a,dm_user_b';
+export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at,kind,dm_user_a,dm_user_b';
 const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at,sender_id';
 const MAX_GROUP_MESSAGE = 4000;
 const MAX_GROUP_MEMBERS = 20;
@@ -60,7 +60,7 @@ const dmPeer = (row, me) => {
   const b = String(row.dm_user_b || '').toLowerCase();
   return self === a ? b || null : self === b ? a || null : null;
 };
-const presentConversation = (row, me) => ({
+export const presentConversation = (row, me) => ({
   id: row.id,
   // 'dm' for a two-person DM, 'chat' for private chats and groups.
   kind: row.kind === 'dm' ? 'dm' : 'chat',

@@ -17,6 +17,7 @@ import { handleBuildPr } from '../core/build-pr.mjs';
 import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
 import { handleConversations } from '../core/conversations.mjs';
 import { handleAgentsSkills } from '../core/agents-skills.mjs';
+import { handleTeams } from '../core/teams.mjs';
 import { handleNotifications } from '../core/notifications.mjs';
 import { handleInvites, handleProfiles } from '../core/invites.mjs';
 import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
@@ -104,6 +105,8 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(path==='/api/conversations'||path.startsWith('/api/conversations/'))return handleConversations(request,{env,fetcher});
  // Agents and skills: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleAgentsSkills.
  if(path==='/api/agents'||path.startsWith('/api/agents/')||path==='/api/skills'||path.startsWith('/api/skills/'))return handleAgentsSkills(request,{env,fetcher});
+ // Agent teams (templates + create a group with agents and friends in one call): owner and friends, checked inside handleTeams.
+ if(path==='/api/teams'||path.startsWith('/api/teams/'))return handleTeams(request,{env,fetcher});
  // Device tokens and notifications: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleNotifications.
  // Friend circle invites and members: owner-only, service key, checked inside handleInvites.
  if(path==='/api/invites'||path.startsWith('/api/invites/')||path.startsWith('/api/members/'))return handleInvites(request,{env,fetcher});

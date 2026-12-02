@@ -24,6 +24,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_skill_catalog',
   // Agent catalog (202612060001): shared read-only for authenticated, anon gets nothing.
   'dua_agent_catalog',
+  // Agent team templates (202612090001): shared read-only for authenticated, anon gets nothing.
+  'dua_team_templates',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

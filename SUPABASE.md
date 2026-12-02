@@ -241,6 +241,22 @@ RLS is unchanged: the owner-only policies from `202611140002_dua_artifacts_memor
 
 Rollback: `supabase/rollbacks/202612080001_dua_memory_pages.rollback.sql` drops the three columns, their constraints and the index, and restores the previous prune. Titles, summaries, scopes and the scope history stay; page bodies, tags and topics are lost.
 
+## 1m. Agent team templates (`dua_team_templates`)
+
+Apply `supabase/migrations/202612090001_dua_team_templates.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. It:
+
+- creates `public.dua_team_templates`: slug, name, description, category (the eleven agent catalog categories), up to 5 `tags`, 1 to 3 `agent_slugs` (each shaped like a catalog slug) and a `sort_order`;
+- adds the index `dua_team_templates_category_order_idx` on `(category, sort_order, slug)`;
+- turns RLS on with one policy: every signed-in user may read every row. There is no write policy and no write grant for `authenticated` or `anon`, so only the SQL Editor or the service role fills it.
+
+Then, optionally, paste `supabase/seeds/team_templates_starter.sql` (6 starter templates). Apply `supabase/seeds/agent_catalog_starter.sql` first: every agent slug in the templates is a row of that seed, and creating a team whose agent is missing from `dua_agent_catalog` answers `409`.
+
+No billing column: a team's AI replies are paid by the group owner, as for every group (owner decision, 2026-12-02).
+
+**Deploy order:** apply this migration (and the seeds), then deploy `dua-api`. Before the migration `GET /api/teams/templates` and a create from a template answer `503`; a create with your own `agentSlugs` still works.
+
+Rollback: `supabase/rollbacks/202612090001_dua_team_templates.rollback.sql` drops the table. Teams already created stay as normal groups.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:

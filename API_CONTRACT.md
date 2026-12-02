@@ -276,7 +276,7 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
 
 **Two separate stores, by design:** `dua_memories` is the app's user-visible, user-approved Memory (this API, the Memory screen, `/api/chat` context injection). The Python engine's `agent_notes` table holds the Dua Agent's own self-learning notes, used by the engine's agent tools (plus its `/api/agent/notes/reindex` and `/api/agent/notes/status` maintenance routes); it is not served or merged by these Memory endpoints. Neither store reads or writes the other.
 
-**Context injection:** On every `/api/chat` with a `conversation_id`, the server prepends top-10 relevant memories (`global` + `group:<conversation_id>`) into the model's context. Privacy rule is strict: `group:<other_id>` memories are **never** injected.
+**Context injection:** On every `/api/chat` with a `conversation_id`, the server prepends top-10 relevant memories (`global` + `group:<conversation_id>`) into the model's context. Privacy rule is strict: `group:<other_id>` memories are **never** injected. **Shared groups:** when the conversation has members (other people read its replies), only `group:<conversation_id>` memories are injected, never the owner's `global` ones, and auto-extraction saves every fact from that turn as `group:<conversation_id>`. The member check reads `dua_conversation_members` with the owner's token and fails closed: if it cannot be read, the conversation is treated as shared. The engine applies the same rule on its own memory read.
 
 | Method and path | Request | Response |
 |---|---|---|
@@ -415,6 +415,36 @@ A shared, read-only catalog of ready-made agents (`dua_agent_catalog`, migration
   "installed": false
 }
 ```
+
+#### Agent teams (templates, create a team in one call)
+
+A team is an ordinary group chat with up to 3 catalog agents assigned to it and, optionally, friends from the circle as members. Templates are a shared, read-only list (`dua_team_templates`, migration `202612090001`) with the same rules as the agent catalog: the caller's token and the anon key only, no writes through the API, the owner fills it in the Supabase SQL Editor (`supabase/seeds/team_templates_starter.sql` has 6 optional starters, applied after `agent_catalog_starter.sql`). Owner and friends can use both routes; the team belongs to whoever creates it. Who pays: the group owner, as for every group (owner decision, 2026-12-02); only the owner's turns get AI replies until Phase 5, so a team has no billing field. Until the migration is applied, the template routes and a create with `templateSlug` answer `503`.
+
+| Method and path | Request | Response |
+|---|---|---|
+| `GET /api/teams/templates` | query `category`? (one of the agent catalog categories, else `400`) | `{ "templates": [ teamTemplate ], "categories": [ ... ] }`, ordered by the template's sort order, at most 100 |
+| `POST /api/teams` | `{ "templateSlug"?: "launch-crew", "title"?: "Launch crew", "agentSlugs"?: ["launch-planner"], "memberIds"?: ["uuid"] }` | `201` `{ "conversation": conversation, "templateSlug": "launch-crew" \| null, "agents": [ { "slug": "...", "name": "..." } ], "members": [ "uuid" ] }` |
+
+`POST /api/teams` rules: a `templateSlug` or `agentSlugs` is required; without a template, `title` is required. `title` is trimmed with inner spaces collapsed, 1 to 100 characters, and defaults to the template's name. `agentSlugs` (1 to 3 distinct catalog slugs) overrides the template's agents. `memberIds` is at most 19 distinct user ids from the friend circle, never yourself. Unknown fields, bad shapes or a reserved agent slug (`dua-work`, `catalog`, `install`, ...) are `400`; an unknown template `404`; a template or list with an agent the catalog no longer has `409`; someone outside the circle `403`; members without `SUPABASE_SERVICE_ROLE_KEY` on the server `503`. Every refusal happens before anything is written.
+
+What a create does, in order: installs each agent into the caller's own `dua_agents` (the same upsert as `POST /api/agents/install`), creates the conversation (its `agentId` is the first agent), assigns the agents in the chosen order (`GET /api/conversations/:id/agents`), and adds the members (service key, like `POST /api/conversations/:id/members`). If assigning or adding fails, the new conversation is deleted again (its agent and member rows go with it); agents already installed stay installed. After that the team is a normal group: `POST /api/chat` with its `conversation_id` dispatches the assigned agents (or the `@mentioned` ones), and a shared group gets only its own memories (see Memories, Context injection).
+
+```json
+{
+  "slug": "launch-crew",
+  "name": "Launch crew",
+  "description": "Plan a product or feature launch: the plan, the posts that announce it, and a critical look at the screens.",
+  "category": "marketing",
+  "tags": ["launch", "product"],
+  "agents": [
+    { "slug": "launch-planner", "name": "Launch Planner", "available": true },
+    { "slug": "post-writer", "name": "Post Writer", "available": true },
+    { "slug": "ui-critic", "name": "UI Critic", "available": true }
+  ]
+}
+```
+
+`available` is `false` for an agent slug the catalog no longer has; creating that template answers `409`.
 
 #### Agent Instructions (Phase 4C — Proactive Agents)
 
@@ -686,7 +716,7 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
 
 `conversation_id` (or `conversationId`) is optional. When present and non-empty it must be a UUID (`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`), otherwise the engine returns `400` `{ "error": "Invalid conversation_id." }`. The engine does not check that the conversation exists before answering. On a streamed reply (`"stream": true`) with a valid id and an owner bearer token it saves the turn in `dua_messages`, like Node: the newest user turn before generation and the full reply text (with `agent_id` `dua-work` in Agent mode) after the `done` event. Rows are written with the owner's token under RLS, and the `(conversation_id, owner_id)` foreign key rejects a conversation the owner does not have. Saving fails open: a missing conversation, a refused insert or a storage error leaves the turn unsaved and never changes the reply. A resumed run (`resumeRun`) is not saved again.
 
-**Scoped memory injection.** On every `POST /api/chat` with an owner bearer token, the engine reads the owner's 10 newest `dua_memories` rows itself (no Node hop): `scope` `global` plus `group:<conversation_id>` when a valid id is sent, otherwise `global` only. It uses the owner's token plus the anon/publishable key (`SUPABASE_PUBLISHABLE_KEY`, else `SUPABASE_ANON_KEY`), so RLS keeps it owner-only; the service-role key is never used. Rows use the same lines as Node (`- [global|thread (category)] title: summary`), capped at 4000 characters, and are added as a separate system block after the client `memory` (so the `memory` size limit is unchanged); Agent mode also exposes them to the `recall` tool. Missing Supabase config, a non-200 reply, a body over 1 MB, a network error or the 5 second timeout all skip the block and the chat continues normally. The request and response shapes do not change.
+**Scoped memory injection.** On every `POST /api/chat` with an owner bearer token, the engine reads the owner's 10 newest `dua_memories` rows itself (no Node hop): `scope` `global` plus `group:<conversation_id>` when a valid id is sent, otherwise `global` only. When that conversation has members (a shared group, read from `dua_conversation_members` with the same token; an unreadable answer counts as shared), it reads `group:<conversation_id>` only. It uses the owner's token plus the anon/publishable key (`SUPABASE_PUBLISHABLE_KEY`, else `SUPABASE_ANON_KEY`), so RLS keeps it owner-only; the service-role key is never used. Rows use the same lines as Node (`- [global|thread (category)] title: summary`), capped at 4000 characters, and are added as a separate system block after the client `memory` (so the `memory` size limit is unchanged); Agent mode also exposes them to the `recall` tool. Missing Supabase config, a non-200 reply, a body over 1 MB, a network error or the 5 second timeout all skip the block and the chat continues normally. The request and response shapes do not change.
 
 `model` may be `Dua`, `ChatGPT`, `Gemini`, `Claude`, `Grok`, or `Kimi`. The engine answers with Gemini. Other names add `notice`.
 
