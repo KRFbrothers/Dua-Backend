@@ -562,6 +562,7 @@ def test_artifact_preview_matches_the_node_rules():
     assert agent_context.artifact_preview("<html><style>a{color:red}</style><body><h1>Hi &amp; bye</h1><p>Para</p></body></html>") == "Hi & bye Para"
     assert agent_context.artifact_preview("# Title\n\n- **bold** [link](https://x.test) ![pic](https://y.test/a.png)") == "Title bold link"
     assert agent_context.artifact_preview('<svg><circle r="1"/></svg>') == ""
+    assert agent_context.artifact_preview("<p>a &amp;lt;b&amp;gt; c</p>") == "a &lt;b&gt; c"
     long = agent_context.artifact_preview("word " * 200)
     assert len(long) == agent_context.ARTIFACT_PREVIEW_MAX and long.endswith("\u2026")
 

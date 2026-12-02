@@ -237,7 +237,8 @@ def artifact_preview(content):
     text = str(content or "")
     text = re.sub(r"<(script|style)[\s\S]*?</\1>", " ", text, flags=re.I)
     text = re.sub(r"<[^>]*>", " ", text)
-    text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+    # &amp; is decoded last, so "&amp;lt;" stays the literal text "&lt;" instead of becoming "<".
+    text = text.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"```[^\n]*", " ", text)

@@ -314,6 +314,7 @@ test('artifactPreview keeps readable text only, capped at 280 characters', () =>
   assert.equal(artifactPreview('<html><style>a{color:red}</style><body><h1>Hi &amp; bye</h1><p>Para</p></body></html>'), 'Hi & bye Para');
   assert.equal(artifactPreview('# Title\n\n- **bold** [link](https://x.test) ![pic](https://y.test/a.png)'), 'Title bold link');
   assert.equal(artifactPreview('<svg><circle r="1"/></svg>'), '');
+  assert.equal(artifactPreview('<p>a &amp;lt;b&amp;gt; c</p>'), 'a &lt;b&gt; c', 'decoded once, never twice');
   const long = artifactPreview('word '.repeat(200));
   assert.equal(long.length, PREVIEW_MAX);
   assert.ok(long.endsWith('…'));
