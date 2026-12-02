@@ -34,6 +34,7 @@ export function applyCors(response, request) {
   const origin = request.headers.get('origin') || '';
   if (!origin) return response;
   response.headers.set('Access-Control-Allow-Origin', origin);
+  response.headers.set('Access-Control-Allow-Credentials', 'true');
   response.headers.set('Access-Control-Expose-Headers', 'Content-Type, X-Dua-Requests-Remaining');
   if (!response.headers.has('Vary')) response.headers.set('Vary', 'Origin');
   return response;
@@ -50,6 +51,7 @@ export function corsPreflight(request, url, env = process.env) {
     status: 204,
     headers: {
       'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Credentials': 'true',
       'Access-Control-Allow-Methods': ALLOW_METHODS,
       'Access-Control-Allow-Headers': ALLOW_HEADERS,
       'Access-Control-Max-Age': '600',
