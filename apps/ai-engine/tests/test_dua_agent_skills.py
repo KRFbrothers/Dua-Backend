@@ -86,10 +86,19 @@ TOKEN = "owner-token-abc"
 
 
 class FakeOpener:
-    def __init__(self, rows=None, raw=None, error=None):
+    """The shared-group check (dua_conversation_members) is answered with members (default none: a
+    private chat) and kept apart in member_requests, so requests holds only the main reads."""
+
+    def __init__(self, rows=None, raw=None, error=None, members=None):
         self.rows, self.raw, self.error, self.requests = rows or [], raw, error, []
+        self.members, self.member_requests = members or [], []
 
     def open(self, request, timeout=None):
+        if "/rest/v1/dua_conversation_members?" in request.full_url:
+            self.member_requests.append(request)
+            if self.error:
+                raise self.error
+            return io.BytesIO(json.dumps(self.members).encode())
         self.requests.append(request)
         if self.error:
             raise self.error
