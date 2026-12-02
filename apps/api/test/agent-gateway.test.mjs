@@ -67,7 +67,7 @@ test('agent gateway refuses an account outside the circle before the engine', as
   const fetcher = mockFetch(user('stranger@example.com'), Response.json([]));
   const response = await run(req(), fetcher, quotaEnv);
   assert.equal(response.status, 403);
-  assert.ok(!fetcher.calls.some(c => c.url.startsWith('https://engine.test')));
+  assert.ok(!fetcher.calls.some(c => new URL(c.url).origin === 'https://engine.test'));
 });
 
 test('agent gateway returns 429 when the daily quota is used up', async () => {
@@ -75,7 +75,7 @@ test('agent gateway returns 429 when the daily quota is used up', async () => {
     Response.json({ allowed: false, used: 50, resetAt: Math.floor(Date.now() / 1000) + 3600 }));
   const response = await run(req(), fetcher, quotaEnv);
   assert.equal(response.status, 429);
-  assert.ok(!fetcher.calls.some(c => c.url.startsWith('https://engine.test')));
+  assert.ok(!fetcher.calls.some(c => new URL(c.url).origin === 'https://engine.test'));
 });
 
 test('agent gateway honours maintenance and the Agent kill switch before the quota', async () => {
