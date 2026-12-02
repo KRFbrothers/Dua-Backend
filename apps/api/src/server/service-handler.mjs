@@ -23,10 +23,12 @@ import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
 import { handleHealth } from '../core/health.mjs';
 import { switchResponse, killSwitches, PAUSED } from '../core/kill-switches.mjs';
 import { applyCors, corsPreflight, requestOriginAllowed } from '../core/cors.mjs';
-import { DEFAULT_ENGINE_URL, engineEndpoint, engineHeaders } from '../core/engine-client.mjs';
+import { DEFAULT_ENGINE_URL, engineEndpoint, engineHeaders, gatewayHeaders } from '../core/engine-client.mjs';
 
 /** DUA_CHAT_DEADLINE_SECONDS: whole-request chat deadline (default 280 s, allowed 10\u2013790 s). */
 export const chatDeadlineMs = env => envInteger(env, 'DUA_CHAT_DEADLINE_SECONDS', 280, 10, 790) * 1000;
+// Agent runs are longer than plain chat (engine AGENT_MAX_SECONDS is 600). Stays below the Cloud Run timeout (780 s).
+export const agentDeadlineMs = env => envInteger(env, 'DUA_AGENT_DEADLINE_SECONDS', 700, 10, 790) * 1000;
 
 export const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -73,6 +75,9 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  const paused=switchResponse(path,env);
  if(paused)return paused;
  if(path==='/api/web/chat')return handleWebChat(request,{env,fetcher});
+ // Native Dua Work / Agent chat gateway (one gate for every AI request): circle membership, minute and daily
+ // quota here, then the engine. Checked after the kill switches above, so maintenance is refused first.
+ if(path==='/api/agent/chat')return handleNativeAgentChat(request,{env,fetcher});
  if(path==='/api/web/agent/action')return handleWebAgentAction(request,{env,fetcher});
  if(path==='/api/workflow-runs')return handleWorkflowRuns(request,{env,fetcher});
  if(path.startsWith('/api/orhan/tasks'))return handleOrhanTasks(request,{env,fetcher});
@@ -182,6 +187,44 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  let message='Reply failed. Try again.';
  try{const json=await upstream.json();if(typeof json?.error==='string')message=json.error.slice(0,300);}catch{}
  return withAccess(noStore(message,upstream.ok?502:upstream.status),access);
+}
+// Native agent gateway (Option A, one gate for every AI request). The Android app sends its Dua Work
+// request here instead of straight to the engine. dua-api checks the Supabase session, friend-circle
+// membership, the per-minute limit and the daily request quota (guardChatAccess, the same policy as
+// /api/chat), then forwards the body unchanged to the engine with the caller's own bearer token and the
+// server-only X-Dua-Gateway-Token. The engine still verifies the token itself; the gateway header only tells
+// it that this gate already admitted the account, so friends get Dua Work with a safe tool set.
+const NATIVE_AGENT_MAX_BYTES=5*1024*1024; // the engine's MAX_CONTENT_LENGTH
+export async function handleNativeAgentChat(request,{env=process.env,fetcher=fetch}={}){
+ if(request.method!=='POST')return noStore('Method not allowed.',405);
+ const match=/^Bearer ([A-Za-z0-9._=-]{1,10000})$/i.exec(request.headers.get('authorization')||'');
+ if(!match)return noStore('Sign in from Profile before using Dua Work.',401);
+ const target=engineUrl(env);
+ if(!target)return noStore('Chat engine is not configured.',503);
+ const tooLarge=()=>noStore('Conversation too large. Start a new chat.',413);
+ const declared=Number(request.headers.get('content-length'));
+ if(Number.isFinite(declared)&&declared>NATIVE_AGENT_MAX_BYTES)return tooLarge();
+ const body=await request.text();
+ if(Buffer.byteLength(body,'utf8')>NATIVE_AGENT_MAX_BYTES)return tooLarge();
+ let data;try{data=JSON.parse(body);}catch{return noStore('Invalid request.',400);}
+ if(!data||typeof data!=='object'||Array.isArray(data)||!Array.isArray(data.messages)||!data.messages.length)return noStore('Invalid request.',400);
+ if(data.messages.length>WEB_CHAT_MAX_MESSAGES)return noStore('Conversation too long. Start a new chat.',413);
+ // Agent kill switch: refuse before the quota so no daily request is used.
+ if(data.mode==='agent'&&killSwitches(env).agent)return Response.json({error:PAUSED.agent,paused:'agent'},{status:503,headers:{'Cache-Control':'no-store'}});
+ const access=await guardChatAccess(request,{env,fetcher});
+ if(!access.allowed)return access.response;
+ const headers={...engineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true}),...gatewayHeaders(env)};
+ let upstream;
+ try{upstream=await fetcher(target,{method:'POST',headers,body,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(agentDeadlineMs(env))])});}
+ catch{return withAccess(noStore('Chat engine is not reachable. Try again.',502),access);}
+ const type=upstream.headers.get('content-type')||'';
+ if(type.includes('text/event-stream')&&upstream.body)
+  return withAccess(new Response(upstream.body,{status:upstream.status,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'}}),access);
+ // JSON answers (non-stream replies and errors) pass through as JSON; anything else becomes a short error.
+ let json;
+ try{json=await upstream.json();}catch{return withAccess(noStore('Reply failed. Try again.',upstream.ok?502:upstream.status),access);}
+ if(!upstream.ok)return withAccess(noStore(typeof json?.error==='string'?json.error.slice(0,300):'Reply failed. Try again.',upstream.status),access);
+ return withAccess(Response.json(json,{status:upstream.status,headers:{'Cache-Control':'no-store'}}),access);
 }
 // Keep renewed HttpOnly session cookies and the remaining-requests header from the access guard.
 function withAccess(response,access){

@@ -218,7 +218,7 @@ def test_chat_route_loads_custom_skills_with_owner_token(supabase_env, monkeypat
     from flask import g
     seen = {}
 
-    def allow():
+    def allow(**_):
         g.owner_id, g.owner_token = "owner-1", TOKEN
         return None
 

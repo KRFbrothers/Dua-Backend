@@ -168,7 +168,7 @@ def chat_route(monkeypatch):
             item = SimpleNamespace(text="ok", candidates=[SimpleNamespace(finish_reason="STOP")])
             return iter([item]) if stream else item
 
-    monkeypatch.setattr(engine, "owner_access_error", lambda: None)
+    monkeypatch.setattr(engine, "owner_access_error", lambda **_: None)
     monkeypatch.setattr(engine, "make_part", lambda **kwargs: kwargs)
     monkeypatch.setattr(engine, "make_content", lambda role, parts: (role, parts))
     monkeypatch.setattr(engine, "plain_chat_tools", lambda data: None)
