@@ -272,3 +272,103 @@ test('auto-capture drops an unsafe or missing topic, and still runs when the top
   assert.equal(down.prompt.includes('already has'), false);
   assert.equal(down.rows.find(r => r.title === 'Prefers tea').topic, '');
 });
+
+// Memory page edit history (202612120001): GET /api/memories/:id/versions and POST /api/memories/:id/restore.
+const VERSIONS = `${SUPA}/rest/v1/dua_memory_versions`;
+
+/** dua_memories plus dua_memory_versions, with the owner filter and a stand-in for the recorder trigger. */
+function historyStore(seed = [], versions = [], { versionsStatus = 200 } = {}) {
+  const memories = memoryStore(seed);
+  const kept = versions.map(v => ({ ...v }));
+  let nextId = kept.reduce((max, v) => Math.max(max, v.id), 0) + 1;
+  const versionRoute = [url => url.startsWith(VERSIONS), url => {
+    if (versionsStatus !== 200) return Response.json({ message: 'relation does not exist' }, { status: versionsStatus });
+    const query = new URL(url).searchParams;
+    const owner = query.get('owner_id')?.replace(/^eq\./, '');
+    const memory = query.get('memory_id')?.replace(/^eq\./, '');
+    const id = query.get('id')?.replace(/^eq\./, '');
+    let list = kept.filter(v => v.owner_id === owner && v.memory_id === memory && (!id || String(v.id) === id));
+    list = list.sort((a, b) => b.id - a.id).slice(0, Number(query.get('limit')) || undefined);
+    return Response.json(list);
+  }];
+  const memoryRoute = [url => url.startsWith(TABLE), async (url, init) => {
+    const before = memories.rows.map(r => ({ ...r }));
+    const res = await memories.fetcher(url, init);
+    // The trigger: an update of title, summary, body, tags or topic keeps the replaced page.
+    if (init.method === 'PATCH') for (const old of before) {
+      const now = memories.rows.find(r => r.owner_id === old.owner_id && r.memory_id === old.memory_id);
+      if (now && ['title', 'summary', 'body', 'topic'].some(k => now[k] !== old[k]) || now && JSON.stringify(now.tags) !== JSON.stringify(old.tags)) {
+        kept.push({ id: nextId++, owner_id: old.owner_id, memory_id: old.memory_id, title: old.title, summary: old.summary, body: old.body, tags: old.tags, topic: old.topic, edited_at_ms: old.updated_at_ms, recorded_at: '2026-12-02T00:00:00Z' });
+      }
+    }
+    return res;
+  }];
+  return { rows: memories.rows, versions: kept, fetcher: router([versionRoute, memoryRoute]) };
+}
+
+const version = (id, extra = {}) => ({
+  id, owner_id: UID, memory_id: 'mem_a', title: 'Old', summary: 's', body: `body ${id}`, tags: ['x'], topic: 'Dua App',
+  edited_at_ms: id * 10, recorded_at: '2026-12-01T00:00:00Z', ...extra,
+});
+
+test('GET /api/memories/:id/versions lists the owner\'s earlier versions of that page, newest first', async () => {
+  const store = historyStore([row('mem_a')], [version(1), version(2), version(3, { owner_id: OTHER }), version(4, { memory_id: 'mem_b' })]);
+  const res = await handleService(call('GET', '/api/memories/mem_a/versions'), { env, fetcher: store.fetcher });
+  assert.equal(res.status, 200);
+  const { versions } = await res.json();
+  assert.deepEqual(versions.map(v => v.id), [2, 1]);
+  assert.deepEqual(versions[0], {
+    id: 2, memoryId: 'mem_a', title: 'Old', summary: 's', body: 'body 2', tags: ['x'], topic: 'Dua App',
+    editedAtMs: 20, recordedAt: '2026-12-01T00:00:00Z',
+  });
+  const sent = store.fetcher.find(VERSIONS)[0];
+  assert.match(sent.url, /owner_id=eq\./);
+  assert.match(sent.url, /order=id\.desc/);
+  assert.match(sent.url, /limit=30/);
+});
+
+test('versions answers 503 with a setup hint when the migration is not applied', async () => {
+  const store = historyStore([row('mem_a')], [], { versionsStatus: 404 });
+  const res = await handleService(call('GET', '/api/memories/mem_a/versions'), { env, fetcher: store.fetcher });
+  assert.equal(res.status, 503);
+  assert.match((await res.json()).error, /dua-memory-versions migration/);
+});
+
+test('POST /api/memories/:id/restore puts the version back and keeps the replaced page as a new version', async () => {
+  const store = historyStore([row('mem_a', { title: 'Now', body: 'current', tags: ['y'], topic: 'Health' })], [version(1)]);
+  const res = await handleService(call('POST', '/api/memories/mem_a/restore', { versionId: 1 }), { env, fetcher: store.fetcher });
+  assert.equal(res.status, 200);
+  const { memory } = await res.json();
+  assert.equal(memory.title, 'Old');
+  assert.equal(memory.body, 'body 1');
+  assert.deepEqual(memory.tags, ['x']);
+  assert.equal(memory.topic, 'Dua App');
+  assert.equal(memory.scope, 'global');
+  // The restore is itself undoable: the page it replaced is now the newest version.
+  const newest = store.versions.at(-1);
+  assert.equal(newest.title, 'Now');
+  assert.equal(newest.body, 'current');
+});
+
+test('restore refuses a bad versionId, another owner\'s version and a version of another memory', async () => {
+  const store = historyStore([row('mem_a'), row('mem_b')], [version(1, { owner_id: OTHER }), version(2, { memory_id: 'mem_b' })]);
+  for (const body of [{}, { versionId: '1' }, { versionId: 0 }, { versionId: 1.5 }, []]) {
+    const res = await handleService(call('POST', '/api/memories/mem_a/restore', body), { env, fetcher: store.fetcher });
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  for (const versionId of [1, 2]) {
+    const res = await handleService(call('POST', '/api/memories/mem_a/restore', { versionId }), { env, fetcher: store.fetcher });
+    assert.equal(res.status, 404);
+  }
+  assert.equal(store.fetcher.calls.filter(c => c.method === 'PATCH').length, 0);
+});
+
+test('restore answers 404 when the memory itself is gone, and the history routes take only their own verbs', async () => {
+  const store = historyStore([], [version(1)]);
+  const gone = await handleService(call('POST', '/api/memories/mem_a/restore', { versionId: 1 }), { env, fetcher: store.fetcher });
+  assert.equal(gone.status, 404);
+  assert.equal((await handleService(call('POST', '/api/memories/mem_a/versions'), { env, fetcher: store.fetcher })).status, 405);
+  assert.equal((await handleService(call('GET', '/api/memories/mem_a/restore'), { env, fetcher: store.fetcher })).status, 405);
+  assert.equal((await handleService(call('GET', '/api/memories/mem_a/revise'), { env, fetcher: store.fetcher })).status, 404);
+  assert.equal((await handleService(call('GET', '/api/artifacts/art_a/restore'), { env, fetcher: store.fetcher })).status, 404);
+});

@@ -48,6 +48,8 @@ export const SELECT_ONLY_TABLES = Object.freeze([
   // Written only by the security definer trigger on dua_memories, so the owner
   // has a select policy and no insert, update or delete path through PostgREST.
   'dua_memories_scope_history',
+  // 202612120001: earlier memory page versions, written only by the triggers on dua_memories.
+  'dua_memory_versions',
 ]);
 
 // Tables with no owner_id at all. Listed so the report can say they were considered and skipped.
@@ -108,6 +110,7 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_orhan_tasks': return { task_id: `rls-${randomUUID().slice(0, 12)}`, title: 'rls-cross-tenant', prompt: 'rls-cross-tenant', status: 'waiting', plan: {}, steps: [], created_at_ms: stamp, updated_at_ms: stamp };
     case 'dua_workflow_runs': return { run_id: `rls-${randomUUID().slice(0, 12)}`, workflow_id: 'rls', workflow_title: 'rls-cross-tenant', chat_title: 'rls-cross-tenant', agent_name: 'rls', status: 'queued', started_at_ms: stamp };
     case 'agent_notes': return { note: 'rls-cross-tenant' };
+    case 'dua_memory_versions': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant' };
     case 'dua_artifact_comments': return { owner_id: ownerId, artifact_id: parentId, body: 'rls-cross-tenant' };
     case 'dua_artifact_shares': return { artifact_id: parentId.dua_artifacts, conversation_id: parentId.dua_conversations };
     default: return null;
@@ -119,6 +122,7 @@ function rowFilter(table, row) {
   switch (table) {
     case 'dua_artifacts': return `artifact_id=eq.${encodeURIComponent(row.artifact_id)}`;
     case 'dua_memories': return `memory_id=eq.${encodeURIComponent(row.memory_id)}`;
+    case 'dua_memory_versions': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_agents': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_agent_skills': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_orhan_tasks': return `task_id=eq.${encodeURIComponent(row.task_id)}`;

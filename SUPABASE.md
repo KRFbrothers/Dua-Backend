@@ -286,6 +286,18 @@ No new bucket and no Storage policy change: `dua-files` from `202610080001_dua_f
 
 Rollback: `supabase/rollbacks/202612110001_dua_artifact_files.rollback.sql` drops the three columns and their checks. Files stay in the bucket; the links from artifacts and every preview are lost.
 
+## 1p. Memory page edit history (`dua_memory_versions`)
+
+Apply `supabase/migrations/202612120001_dua_memory_versions.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. It needs `202612080001_dua_memory_pages.sql` (the `body`, `tags` and `topic` columns) applied first.
+
+- Every update of a memory's title, summary, body, tags or topic keeps the page as it was in `public.dua_memory_versions`, newest 30 per memory. A scope change alone is not a page edit.
+- Deleting a memory deletes its versions too.
+- RLS: the owner can read their own versions; nobody can insert, update or delete them with a token. Only the triggers write.
+
+**Deploy order:** apply this migration, then deploy `dua-api`. Before the migration the two new routes answer 503 with a setup hint; nothing else changes.
+
+Rollback: `supabase/rollbacks/202612120001_dua_memory_versions.rollback.sql` drops the two triggers, the three functions and the table. Every earlier version is lost; live memories stay.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
