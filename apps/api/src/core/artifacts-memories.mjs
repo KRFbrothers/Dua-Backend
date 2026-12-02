@@ -19,9 +19,10 @@
 // Memory pages (202612080001): a memory also carries a markdown `body`, up to 10 `tags` and one
 // `topic`. GET /api/memories/topics counts the owner's memories per topic for the topic chips.
 import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { resolveOwner, StorageError, storageConfig, signDownload, signDownloads } from './storage.mjs';
+import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
-import { ARTIFACT_KINDS, kindFromType } from './artifact-autosave.mjs';
+import { ARTIFACT_KINDS, kindFromType, artifactPreview } from './artifact-autosave.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -83,6 +84,12 @@ const RESOURCES = {
       source: row.source === 'chat' ? 'chat' : 'manual',
       conversationId: row.conversation_id || null,
       agentId: row.agent_id || null,
+      // Artifact files (202612110001). A row read before that migration has none of these columns.
+      filePath: row.file_path || null,
+      mimeType: row.mime_type || null,
+      preview: typeof row.preview === 'string' ? row.preview : '',
+      // Filled on the owner's list only: a signed link for a stored image, or the image's own url.
+      thumbnailUrl: null,
     }),
   },
   memories: {
@@ -173,7 +180,7 @@ export function memoryTopic(value) {
  * The Artifacts v2 fields of a create request: kind (defaults from `type`), saved, conversationId,
  * agentId. Source is always 'manual' here; only the chat auto-save writes 'chat'.
  */
-function artifactExtras(data, type) {
+function artifactExtras(data, type, ownerId) {
   const fields = { source: 'manual' };
   if (data.kind === undefined || data.kind === null || data.kind === '') fields.kind = kindFromType(type);
   else if (typeof data.kind === 'string' && ARTIFACT_KINDS.includes(data.kind)) fields.kind = data.kind;
@@ -187,6 +194,15 @@ function artifactExtras(data, type) {
   if (data.agentId === undefined || data.agentId === null || data.agentId === '') fields.agent_id = null;
   else if (typeof data.agentId === 'string' && AGENT_ID.test(data.agentId)) fields.agent_id = data.agentId;
   else return { error: 'Invalid agentId.' };
+  // A stored file (202612110001). Sent only when present, so an older database without the columns
+  // still takes a plain create.
+  if (data.filePath !== undefined && data.filePath !== null && data.filePath !== '') {
+    if (!ownsPath(data.filePath, ownerId)) return { error: 'Invalid filePath.' };
+    const mime = storedType(data.mimeType, data.filePath);
+    if (!mime || mime !== data.mimeType) return { error: 'Invalid mimeType.' };
+    fields.file_path = data.filePath;
+    fields.mime_type = mime;
+  }
   return { fields };
 }
 
@@ -212,7 +228,7 @@ function rowFrom(resource, data, ownerId, now) {
     row.url = value;
   }
   if (resource.table === 'dua_artifacts') {
-    const extras = artifactExtras(data, row.type);
+    const extras = artifactExtras(data, row.type, ownerId);
     if (extras.error) return extras;
     Object.assign(row, extras.fields);
   }
@@ -239,6 +255,29 @@ function rowFrom(resource, data, ownerId, now) {
   return { row };
 }
 
+const FILE_URL_SECONDS = 600;
+const THUMBNAIL_URL_SECONDS = 3600;
+
+/**
+ * The owner's list with `thumbnailUrl` filled: one batch of signed links for stored images, and an
+ * image artifact's own http(s) url. A Storage failure leaves thumbnails null; the list still loads.
+ */
+async function withThumbnails(rows, owner, env, fetcher, signal) {
+  const items = rows.map(RESOURCES.artifacts.present);
+  const paths = [...new Set(rows
+    .filter(row => row.file_path && /^image\//.test(row.mime_type || '') && ownsPath(row.file_path, owner.user.id))
+    .map(row => row.file_path))];
+  let signed = new Map();
+  const storage = storageConfig(env);
+  if (paths.length && storage.enabled) {
+    try { signed = await signDownloads(storage, owner.token, paths, THUMBNAIL_URL_SECONDS, { fetcher, signal }); } catch {}
+  }
+  return items.map(item => ({
+    ...item,
+    thumbnailUrl: (item.filePath && signed.get(item.filePath)) || (item.kind === 'image' && item.url ? item.url : null),
+  }));
+}
+
 /** Maps an upstream Supabase failure to a safe message; raw upstream text is never returned. */
 function upstreamFailure(status) {
   if (status === 401) return noStore('Session expired. Sign in again.', 401);
@@ -256,6 +295,7 @@ function upstreamFailure(status) {
  *   POST   /api/artifacts            -> { artifact: {...} }   (201)
  *   PUT    /api/artifacts/:id        -> { artifact: {...} }   (200, rename / saved / kind)
  *   DELETE /api/artifacts/:id        -> 204
+ *   GET    /api/artifacts/:id/file   -> { url, mimeType, expiresIn }  (a stored file, signed for 10 minutes)
  *   GET    /api/memories             -> { memories: [...] }   (?scope=, ?conversation_id=, ?topic=, ?tag=, ?q=)
  *   GET    /api/memories/topics      -> { topics: [{ topic, count }] }
  *   POST   /api/memories             -> { memory: {...} }     (201)
@@ -269,14 +309,14 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   const id = parts[2] || '';
   const action = parts[3] || '';
   if (parts.length >= 3 && !ID.test(id)) return noStore('Not found.', 404);
-  if (parts.length === 4 && (parts[1] !== 'artifacts' || !['versions', 'revise'].includes(action))) return noStore('Not found.', 404);
+  if (parts.length === 4 && (parts[1] !== 'artifacts' || !['versions', 'revise', 'file'].includes(action))) return noStore('Not found.', 404);
   // GET /api/memories/topics: the topic chips. PUT and DELETE on that path still reach a memory with that id.
   const topicsRoute = parts.length === 3 && parts[1] === 'memories' && id === 'topics' && request.method === 'GET';
 
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
     topicsRoute ? ['GET'] :
     parts.length === 3 ? ['DELETE', 'PUT'] :
-    (action === 'versions' ? ['GET'] : ['POST']);
+    (action === 'versions' || action === 'file' ? ['GET'] : ['POST']);
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
   let owner;
@@ -308,6 +348,18 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       const artRows = await artRes.json().catch(() => []);
       if (!Array.isArray(artRows) || artRows.length === 0) return noStore('That item was not found.', 404);
       const currentArtifact = artRows[0];
+
+      if (action === 'file') {
+        if (!currentArtifact.file_path) return noStore('This artifact has no stored file.', 404);
+        const storage = storageConfig(env);
+        if (!storage.enabled) return noStore('File storage is not configured.', 503);
+        try {
+          const signed = await signDownload(storage, owner.token, currentArtifact.file_path, FILE_URL_SECONDS, { fetcher, signal: request.signal });
+          return ok({ url: signed, mimeType: currentArtifact.mime_type, expiresIn: FILE_URL_SECONDS });
+        } catch (error) {
+          return noStore(error instanceof StorageError ? error.message : 'File storage is temporarily unavailable. Retry.', error.status || 502);
+        }
+      }
 
       if (action === 'versions' && request.method === 'GET') {
         const vRes = await fetcher(`${base}/rest/v1/dua_artifact_versions?select=id,artifact_id,version_num,content,prompt_note,created_at&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc`, {
@@ -418,6 +470,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
           body: JSON.stringify({
             updated_at_ms: Date.now(),
             size_bytes: Buffer.byteLength(revisedContent, 'utf8'),
+            preview: artifactPreview(revisedContent) || null,
           }),
         });
         const updatedArt = (await patchArtRes.json().catch(() => []))?.[0] || currentArtifact;
@@ -497,6 +550,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await response.json();
       if (!Array.isArray(rows)) return noStore(`${resource.feature} returned an invalid list.`, 502);
+      if (resource.table === 'dua_artifacts') return ok({ artifacts: await withThumbnails(rows, owner, env, fetcher, request.signal) });
       return ok({ [parts[1]]: rows.map(resource.present) });
     }
 

@@ -514,6 +514,7 @@ def test_save_chat_artifact_writes_a_chat_row_and_version_one_with_the_owner_tok
     assert row["source"] == "chat" and row["kind"] == "website" and row["saved"] is False
     assert row["conversation_id"] == CONV_ID and row["agent_id"] == "dua-work" and row["owner_id"] == "verified-owner"
     assert row["size_bytes"] == len(ARTIFACT_PAGE.encode()) and row["title"] == "Bakery Landing"
+    assert row["preview"] and "<" not in row["preview"] and len(row["preview"]) <= agent_context.ARTIFACT_PREVIEW_MAX
     assert version == {"owner_id": "verified-owner", "artifact_id": artifact_id, "version_num": 1,
                        "content": ARTIFACT_PAGE, "prompt_note": "Saved from chat"}
     assert all(p.get_header("Authorization") == "Bearer owner-token-xyz" for p in posts)
@@ -555,3 +556,12 @@ def test_streamed_reply_with_a_page_is_saved_to_the_library_after_the_message(cl
     assert urls == ["dua_messages", "dua_messages", "dua_artifacts", "dua_artifact_versions"]
     artifact = _posted_rows(memories)[2]
     assert artifact["agent_id"] == "dua-work" and artifact["conversation_id"] == CONV_ID and artifact["source"] == "chat"
+
+
+def test_artifact_preview_matches_the_node_rules():
+    assert agent_context.artifact_preview("<html><style>a{color:red}</style><body><h1>Hi &amp; bye</h1><p>Para</p></body></html>") == "Hi & bye Para"
+    assert agent_context.artifact_preview("# Title\n\n- **bold** [link](https://x.test) ![pic](https://y.test/a.png)") == "Title bold link"
+    assert agent_context.artifact_preview('<svg><circle r="1"/></svg>') == ""
+    long = agent_context.artifact_preview("word " * 200)
+    assert len(long) == agent_context.ARTIFACT_PREVIEW_MAX and long.endswith("\u2026")
+
