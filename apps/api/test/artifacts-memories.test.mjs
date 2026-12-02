@@ -78,7 +78,10 @@ function store(table, idColumn) {
 
 const artifact = { id: 'art_q3_deck', title: 'Q3 Launch Deck', type: 'Webpage', timestamp: 'Aaj', sizeBytes: 2411724, url: 'https://static.teamily.ai/sites/demo/q3-deck/index.html' };
 // Artifacts v2 (202612070001) adds five fields to every response; an old-shape create gets these defaults.
-const artifactOut = { ...artifact, kind: 'website', saved: false, source: 'manual', conversationId: null, agentId: null };
+// Artifact files (202612110001) add filePath, mimeType, preview and thumbnailUrl to every response; a
+// create without a file gets these empty values. A website link is not a thumbnail.
+const artifactOut = { ...artifact, kind: 'website', saved: false, source: 'manual', conversationId: null, agentId: null,
+  filePath: null, mimeType: null, preview: '', thumbnailUrl: null };
 // Phase 3: memory now includes scope and sourceConversationId.
 const memory = { id: 'mem_brand_green', title: 'Brand green is #087C45', summary: 'Never purple or blue.', timestamp: '4 din pehle', category: 'Preference', url: null, scope: 'global', sourceConversationId: null };
 // Memory pages (202612080001) add body, tags, topic and the two row times to every response; an
