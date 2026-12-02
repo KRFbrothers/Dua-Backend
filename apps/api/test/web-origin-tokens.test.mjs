@@ -3,6 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleAccount } from '../src/core/account.mjs';
+import { applyCors, corsPreflight } from '../src/core/cors.mjs';
+import { handleService } from '../src/server/service-handler.mjs';
 import { mockFetch } from './helpers.mjs';
 
 const id = '11111111-1111-4111-8111-111111111111';
@@ -101,4 +103,77 @@ test('logout clears the web refresh cookie with the same attributes', async () =
   assert.match(cookies[0], /^dua_refresh=;/);
   assert.match(cookies[0], /Max-Age=0/);
   assert.match(cookies[0], /SameSite=None/);
+});
+
+
+const apiUrl = new URL('https://dua.example/api/config');
+const corsEnv = { WEB_ORIGINS: UI };
+const preflightRequest = (origin) => new Request(apiUrl, {
+  method: 'OPTIONS',
+  headers: {
+    ...(origin ? { origin } : {}),
+    'access-control-request-method': 'POST',
+  },
+});
+
+test('an allowlisted Origin preflight returns credentials and echoes the origin', () => {
+  const response = corsPreflight(preflightRequest(UI), apiUrl, corsEnv);
+  assert.equal(response.status, 204);
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), UI);
+  assert.equal(response.headers.get('Access-Control-Allow-Credentials'), 'true');
+  assert.equal(response.headers.get('Vary'), 'Origin');
+});
+
+test('an allowlisted Origin on a normal response gets credentials', async () => {
+  const direct = applyCors(new Response(null, { status: 200 }), new Request(apiUrl, { headers: { origin: UI } }));
+  assert.equal(direct.headers.get('Access-Control-Allow-Origin'), UI);
+  assert.equal(direct.headers.get('Access-Control-Allow-Credentials'), 'true');
+  assert.equal(direct.headers.get('Vary'), 'Origin');
+
+  const response = await handleService(new Request(apiUrl, { headers: { origin: UI } }), {
+    env: corsEnv,
+    fetcher: () => { throw new Error('no network expected'); },
+    logWriter: () => {},
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), UI);
+  assert.equal(response.headers.get('Access-Control-Allow-Credentials'), 'true');
+  assert.equal(response.headers.get('Vary'), 'Origin');
+});
+
+test('a rejected Origin preflight and normal response get no credentials header', async () => {
+  const evil = 'https://evil.example';
+  const preflight = corsPreflight(preflightRequest(evil), apiUrl, corsEnv);
+  assert.equal(preflight.status, 403);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), null);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Credentials'), null);
+
+  const response = await handleService(new Request(apiUrl, { headers: { origin: evil } }), {
+    env: corsEnv,
+    fetcher: () => { throw new Error('no network expected'); },
+    logWriter: () => {},
+  });
+  assert.equal(response.status, 403);
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), null);
+  assert.equal(response.headers.get('Access-Control-Allow-Credentials'), null);
+});
+
+test('a request with no Origin does not get credentials or allow-origin', async () => {
+  const preflight = corsPreflight(preflightRequest(''), apiUrl, corsEnv);
+  assert.equal(preflight.status, 403);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), null);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Credentials'), null);
+
+  const direct = applyCors(new Response(null, { status: 200 }), new Request(apiUrl));
+  assert.equal(direct.headers.get('Access-Control-Allow-Origin'), null);
+  assert.equal(direct.headers.get('Access-Control-Allow-Credentials'), null);
+
+  const response = await handleService(new Request(apiUrl), {
+    env: corsEnv,
+    fetcher: () => { throw new Error('no network expected'); },
+    logWriter: () => {},
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), null);
+  assert.equal(response.headers.get('Access-Control-Allow-Credentials'), null);
 });
