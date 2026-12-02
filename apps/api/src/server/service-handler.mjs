@@ -15,6 +15,7 @@ import { handleWorkflowExecution } from '../core/workflow-execution.mjs';
 import { handleWorkflowAutomation } from '../core/workflow-automation.mjs';
 import { handleBuildPr } from '../core/build-pr.mjs';
 import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
+import { handleMemoryReorganize } from '../core/memory-reorganize.mjs';
 import { handleConversations } from '../core/conversations.mjs';
 import { handleAgentsSkills } from '../core/agents-skills.mjs';
 import { handleTeams } from '../core/teams.mjs';
@@ -100,6 +101,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(path==='/api/build/pr')return handleBuildPr(request,{env,fetcher});
  // Artifacts and Memory lists: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), checked inside
  // handleArtifactsMemories. Both resources share one handler, so one dispatch covers both.
+ if(path==='/api/memories/reorganize'&&request.method==='POST')return handleMemoryReorganize(request,{env,fetcher});
  if(path==='/api/artifacts'||path.startsWith('/api/artifacts/')||path==='/api/memories'||path.startsWith('/api/memories/'))return handleArtifactsMemories(request,{env,fetcher});
  // Conversations and messages: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleConversations.
  if(path==='/api/conversations'||path.startsWith('/api/conversations/'))return handleConversations(request,{env,fetcher});

@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { guardChatAccess } from './access-policy.mjs';
 import { executionConfig, executionDb, requireEnabled, WorkflowError, WORKFLOW_TOOLS } from './workflow-execution.mjs';
 import { tickAgentTriggers } from './workflow-automation.mjs';
+import { maybeNightlyReorganize } from './memory-reorganize.mjs';
 import { dispatchPushNotification } from './notifications.mjs';
 import { createWorkflowIdentity } from './workflow-identity.mjs';
 import { engineEndpoint, engineHeaders } from './engine-client.mjs';
@@ -146,6 +147,8 @@ export async function runWorkerOnce({ env = process.env, fetcher = fetch, signal
     // K6: PR H schedule triggers (IST cron). A failure here never blocks already queued runs.
     try { await tickAgentTriggers({ owner, env, fetcher, signal, log }); }
     catch { log('trigger_tick_unavailable'); }
+    // Step 5: the owner's memory is reorganized once a night (03:00 IST); it never blocks runs.
+    await maybeNightlyReorganize({ owner, env, fetcher, signal, log });
   }
   const worker = randomUUID();
   const rows = await db('rpc/dua_workflow_claim', { body: { p_worker: worker, p_owner: owner.user.id } });
