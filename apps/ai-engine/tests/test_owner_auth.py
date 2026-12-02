@@ -180,3 +180,123 @@ def test_health_does_not_require_owner_setup(auth, monkeypatch):
     monkeypatch.delenv("SUPABASE_URL")
     assert engine.app.test_client().get("/").status_code == 200
     assert auth == ([], [])
+
+
+# --- Option A gateway: dua-api admits friend-circle accounts on /api/chat only -----------------------------
+
+FRIEND = {**OWNER, "id": "7c1f2a33-5b6e-4c8d-9e0f-1a2b3c4d5e6f", "email": "friend@example.com"}
+GATEWAY = "g" * 40
+
+
+@pytest.fixture
+def friend(auth, monkeypatch):
+    monkeypatch.setenv("DUA_GATEWAY_TOKEN", GATEWAY)
+
+    def verify(request, timeout):
+        if request.full_url.startswith("https://project.supabase.co/rest/v1/dua_memories?"):
+            return AuthResponse(raw=b"[]")
+        auth[0].append(request)
+        assert request.full_url == "https://project.supabase.co/auth/v1/user"
+        return AuthResponse(FRIEND)
+
+    monkeypatch.setattr(owner_auth.auth_opener, "open", verify)
+    return auth
+
+
+def post_gateway(token=GATEWAY, route="/api/chat", **fields):
+    body = {"messages": [{"role": "user", "text": "Hi"}], **fields}
+    headers = {"Authorization": "Bearer owner.token"}
+    if token is not None:
+        headers["X-Dua-Gateway-Token"] = token
+    return engine.app.test_client().post(route, json=body, headers=headers)
+
+
+def test_gateway_token_needs_a_long_configured_secret(monkeypatch):
+    monkeypatch.delenv("DUA_GATEWAY_TOKEN", raising=False)
+    assert owner_auth.gateway_token_matches(GATEWAY) is False
+    monkeypatch.setenv("DUA_GATEWAY_TOKEN", "short")
+    assert owner_auth.gateway_token_matches("short") is False
+    monkeypatch.setenv("DUA_GATEWAY_TOKEN", GATEWAY)
+    assert owner_auth.gateway_token_matches(GATEWAY) is True
+    assert owner_auth.gateway_token_matches("") is False
+    assert owner_auth.gateway_token_matches("x" * 40) is False
+
+
+def test_friend_is_denied_without_or_with_a_wrong_gateway_token(friend):
+    for token in (None, "", "x" * 40):
+        response = post_gateway(token)
+        assert response.status_code == 403
+    assert friend[1] == []
+
+
+def test_friend_chats_through_the_gateway(friend):
+    response = post_gateway()
+    assert response.status_code == 200
+    assert "Hello" in response.get_data(as_text=True)
+    assert len(friend[1]) == 1
+
+
+def test_gateway_never_admits_a_friend_when_the_engine_has_no_gateway_secret(friend, monkeypatch):
+    monkeypatch.delenv("DUA_GATEWAY_TOKEN", raising=False)
+    assert post_gateway().status_code == 403 and friend[1] == []
+
+
+def test_gateway_still_requires_a_verified_account(friend, monkeypatch):
+    monkeypatch.setattr(owner_auth.auth_opener, "open", lambda *a, **k: AuthResponse({**FRIEND, "email_confirmed_at": None}))
+    assert post_gateway().status_code == 403 and friend[1] == []
+
+
+def test_gateway_does_not_open_owner_only_routes_to_friends(friend):
+    response = engine.app.test_client().get("/api/agent/capabilities", headers={
+        "Authorization": "Bearer owner.token", "X-Dua-Gateway-Token": GATEWAY})
+    assert response.status_code == 403
+
+
+def test_friend_agent_mode_refuses_owner_only_tools(friend):
+    response = post_gateway(mode="agent", stream=True, allowedTools=["google_search", "propose_changes"])
+    assert response.status_code == 422
+    assert response.get_json()["tools"] == ["propose_changes"]
+    assert friend[1] == []
+
+
+def test_owner_with_gateway_token_is_still_the_owner(auth, monkeypatch):
+    monkeypatch.setenv("DUA_GATEWAY_TOKEN", GATEWAY)
+    response = post_gateway()
+    assert response.status_code == 200
+
+
+def test_friend_tool_set_has_no_owner_resources():
+    assert engine.FRIEND_AGENT_TOOLS == {"google_search", "fetch_url", "run_python", "calculator",
+                                         "current_time", "remember", "recall"}
+
+
+def test_friend_agent_run_gets_only_the_safe_tool_set(friend, monkeypatch):
+    seen = {}
+
+    def producer(messages, attachments, system, owner, cancelled=None):
+        seen.update(owner)
+
+        def produce(enqueue):
+            enqueue("done")
+        return produce
+
+    monkeypatch.setattr(engine, "agent_producer", producer)
+    response = post_gateway(mode="agent", stream=True)
+    response.get_data()
+    assert response.status_code == 200
+    assert seen["friend"] is True
+    assert set(seen["allowed_tools"]) == engine.FRIEND_AGENT_TOOLS
+
+
+def test_owner_agent_run_is_not_marked_as_friend(auth, monkeypatch):
+    seen = {}
+
+    def producer(messages, attachments, system, owner, cancelled=None):
+        seen.update(owner)
+        return lambda enqueue: enqueue("done")
+
+    monkeypatch.setattr(engine, "agent_producer", producer)
+    response = post("/api/chat", mode="agent", stream=True)
+    response.get_data()
+    assert response.status_code == 200
+    assert seen["friend"] is False and seen["allowed_tools"] is None

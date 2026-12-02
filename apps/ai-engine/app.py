@@ -39,7 +39,7 @@ import time
 
 from flask import Flask, g, jsonify, request
 import dua_engine.agent.agent_models as agent_models
-from owner_auth import OwnerAuthError, verify_owner
+from owner_auth import OwnerAuthError, gateway_token_matches, verify_account, verify_owner
 from env_config import env_int
 
 app = Flask(__name__)
@@ -79,7 +79,7 @@ ATTACHMENT_TYPES = ("image/", "application/pdf", "text/", "audio/", "video/")
 # Models the app may name; this engine always answers with Gemini on Vertex AI.
 APP_MODELS = {"Dua", "ChatGPT", "Gemini", "Claude", "Grok", "Kimi"}
 
-SYSTEM_PROMPT = """You are **Dua Work**, Fareed's personal AI collaborator inside **Dua Gen AI**. You handle both fast everyday chat and deep multi-step tasks (coding, architecture, research, planning, and daily work).
+SYSTEM_PROMPT = """You are **Dua Work**, the user's personal AI collaborator inside **Dua Gen AI**. You handle both fast everyday chat and deep multi-step tasks (coding, architecture, research, planning, and daily work).
 
 ### 1. Communication Style
 - Reply in clear, simple **Hinglish** (Hindi in Latin script + everyday English) unless the user asks for another language.
@@ -342,11 +342,27 @@ def unauthorized():
     return jsonify({"error": "This Dua AI engine is private."}), 401
 
 
-def owner_access_error():
+# Tools a friend-circle account gets in Agent mode through the dua-api gateway: web research, sandboxed
+# Python and request-scoped Memory only. Owner resources (GitHub, coding runner, device automation, MCP
+# connectors, private notes, documents) and paid Imagine stay owner-only.
+FRIEND_AGENT_TOOLS = frozenset({"google_search", "fetch_url", "run_python", "calculator", "current_time", "remember", "recall"})
+
+
+def is_friend_request():
+    return getattr(g, "dua_role", "owner") == "friend"
+
+
+def owner_access_error(allow_gateway=False):
+    """Owner-only by default. allow_gateway=True (chat route only) also admits an account that dua-api's
+    gateway already checked (friend circle + quota), proven by the server-only X-Dua-Gateway-Token."""
     if not app_token_matches():
         return unauthorized()
     try:
-        g.owner_id = verify_owner(request.headers.get("Authorization", ""))
+        authorization = request.headers.get("Authorization", "")
+        if allow_gateway and gateway_token_matches(request.headers.get("X-Dua-Gateway-Token", "")):
+            g.owner_id, g.dua_role = verify_account(authorization, gateway_member=True)
+        else:
+            g.owner_id, g.dua_role = verify_owner(authorization), "owner"
     except OwnerAuthError as error:
         response = jsonify({"error": error.message})
         response.headers["Cache-Control"] = "no-store"
@@ -711,7 +727,10 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
     import dua_engine.agent.agent_safety as agent_safety
     import dua_engine.agent.agent_tools as agent_tools
     import dua_engine.coding.coding_agent as coding_agent
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    friend = bool(owner.get("friend"))
+    # A friend-circle account never gets the owner's GitHub token, the coding route or private notes.
+    token = "" if friend else os.environ.get("GITHUB_TOKEN", "").strip()
+    coding = coding and not friend
     if coding and not token:
         enqueue("chunk", _Text(CODING_NOT_SET_UP))
         enqueue("done")
@@ -729,14 +748,14 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
     if coding and github:
         prompt += "\n\n" + coding_agent.CODING_PROMPT.format(repo=repo, max_files=coding_agent.MAX_FILES_CHANGED)
     last = last_user_text(messages)
-    notes = agent_notes.for_owner(owner)
+    notes = None if friend else agent_notes.for_owner(owner)
     notes_context = agent_notes.load_prompt(notes, last) if notes is not None else ""
     if notes is not None:
         prompt += agent_tools.NOTES_HINT + notes_context
     prompt += agent_safety.SAFETY_PROMPT
     import dua_engine.automation.agent_automation as agent_automation
-    if agent_automation.status()["configured"]:
-        prompt += agent_automation.HINT
+    automation_hint = agent_automation.HINT if agent_automation.status()["configured"] and not friend else ""
+    prompt += automation_hint
     level = pick_thinking_level({"messages": messages}, route="code" if coding else "agent")
     level_token = _agent_request_level.set(level if THINKING_ROUTER != "0" else None)
     try:
@@ -750,7 +769,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "model": model, "enqueue": enqueue, "chunk_text": chunk_text, "grounding_sources": grounding_sources,
         "search_tool": google_search_tool, "code_tool": agent_tools.code_tool, "fetch": agent_tools.fetch_page,
         "contents_for": lambda text: [make_content("user", [make_part(text=text)])],
-        "imagine": imagine_for_agent(owner), "memory": owner.get("memory", ""), "github": github, "request_text": last, "notes": notes,
+        "imagine": None if friend else imagine_for_agent(owner), "memory": owner.get("memory", ""), "github": github, "request_text": last, "notes": notes,
         "progress": lambda step, label, state="active": enqueue("event", progress_event(step, label, state)),
         "thinking": lambda delta: enqueue("event", {"type": "thinking", "delta": delta}),
         # Write tools wait for the owner's approval (agent_safety); a disconnect stops the loop.
@@ -760,7 +779,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "allowed_tools": owner.get("allowed_tools"),
         "adk_system": system + "\n\n" + agent_safety.SAFETY_PROMPT + "\n\n" +
                       agent_safety.fence("search_notes", {"notes": notes_context}).get("untrusted_data", "") +
-                      (agent_automation.HINT if agent_automation.status()["configured"] else ""),
+                      automation_hint,
     }
     adk_result = None
     import dua_engine.agent.agent_adk as agent_adk
@@ -974,7 +993,7 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             # Casual message: one streamed reply with full history, no Search/tools. The owner's notes (cheap, capped)
             # are still loaded, and lessons are learned after the reply.
             import dua_engine.agent.agent_notes as agent_notes
-            notes = agent_notes.for_owner(current_owner)
+            notes = None if current_owner.get("friend") else agent_notes.for_owner(current_owner)
             last = last_user_text(messages)
             block = agent_notes.load_prompt(notes, last)
             # Casual replies keep identity, memory and notes, but not the full skill bodies.

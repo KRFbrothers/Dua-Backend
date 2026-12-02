@@ -322,7 +322,7 @@ def test_every_main_step_is_token_capped():
 def test_agent_endpoint_requires_owner(monkeypatch):
     calls = []
     monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: calls.append(1))
-    monkeypatch.setattr(engine, "owner_access_error", lambda: (engine.jsonify({"error": "Sign in"}), 401))
+    monkeypatch.setattr(engine, "owner_access_error", lambda **_: (engine.jsonify({"error": "Sign in"}), 401))
     r = engine.app.test_client().post("/api/chat", json={"model": "Dua", "stream": True, "mode": "agent", "messages": [{"role": "user", "text": "latest news"}]})
     assert r.status_code == 401 and calls == []
 

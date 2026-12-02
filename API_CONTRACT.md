@@ -34,7 +34,7 @@ CORS preflight is `OPTIONS` with `Access-Control-Request-Method`. A listed origi
 
 Sign-in for a listed browser origin returns the access token in JSON, but **never the refresh token**. The refresh token is set as an `HttpOnly; Secure; SameSite=None; Path=/api` cookie named `dua_refresh`, so page scripts cannot read it. `POST /api/account/refresh` for a listed origin reads that cookie and ignores any `refreshToken` in the body. Only a client that sends **no `Origin` at all** (the Android app) receives `session.refreshToken` in JSON; sending `X-Dua-Native: 1` from a browser does not switch it into native mode.
 
-Cookie-only routes stay same-origin: `POST /api/web/chat` and `POST /api/web/agent/action`. A separate UI should not use those two. Call the engine for Dua Agent chat.
+Cookie-only routes stay same-origin: `POST /api/web/chat` and `POST /api/web/agent/action`. A separate UI should not use those two. The Android app sends Dua Work / Agent chat to `POST /api/agent/chat` (the agent gateway, below); calling the engine directly still works for the owner only.
 
 Errors are JSON `{ "error": "..." }` with `Cache-Control: no-store`, unless a row below shows another body. `401` means sign in again. `403` means the origin or the owner email was refused. `503` with `{ "maintenance": true }` or `{ "paused": "agent"|"imagine"|"voice" }` means a kill switch.
 
@@ -122,13 +122,15 @@ Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats
 
 ### Chat, search, GitHub read
 
-`POST /api/chat` is everyday chat and Build chat through the configured provider. It does not accept `skills` or `mode: "agent"`. Use the engine for Dua Work when the client sends skill ids.
+`POST /api/chat` is everyday chat and Build chat through the configured provider. It does not accept `skills` or `mode: "agent"`. Use `POST /api/agent/chat` (the agent gateway) for Dua Work when the client sends skill ids.
 
 Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mode`, `context`, `xSearch`, `code`, `repository`, `projectId`, `persistence`, `personality`, `conversation_id` (or `conversationId`), `agent_id` (or `agentId`).
 
 `model` is `Dua`, `Gemini`, `ChatGPT`, `Claude`, `Grok`, or `Kimi`. `mode` is `auto`, `reasoning`, or `build`. `messages` is `[{ "role": "user"|"model", "text": "", "attachmentText": "", "files": [] }]`. The last message is `user`.
 
 `stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`.
+
+`POST /api/agent/chat` is the **agent gateway** (Option A: one gate for every AI request). Native only: `Authorization: Bearer <access token>`; no cookies. The body is the engine's `POST /api/chat` body (`model`, `mode`, `messages`, `attachments`, `skills`, `allowedTools`, `stream`, `conversation_id`, ...) and is forwarded unchanged; the response is the engine's SSE stream or JSON. Before the engine, dua-api runs the same access policy as `/api/chat`: Supabase session, owner or friend-circle member, per-minute limit, and one daily request (`X-Dua-Requests-Remaining`, `429` with `Retry-After` when used up). Body limit 5 MiB, at most 200 messages (`413`). Maintenance and the Agent kill switch return `503` before the quota. dua-api adds the server-only `X-Dua-Gateway-Token` (`DUA_GATEWAY_TOKEN`); with it the engine also admits friends on `/api/chat`, limited to the tools `google_search`, `fetch_url`, `run_python`, `calculator`, `current_time`, `remember`, `recall` (asking for any other tool returns `422` `{ "code": "tool_unavailable", "tools": [] }`). Engine JSON errors pass through as `{ "error": "" }` with the engine status.
 
 `POST /api/search` body `{ "query": "" }` returns `{ "query": "", "results": [{ "title": "", "url": "", "snippet": "" }] }`.
 
@@ -637,7 +639,7 @@ Leave these for a UI that is hosted on the API origin. A separate UI uses the en
 
 ## Python engine
 
-Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in production. Owner auth is required on every route except `GET /`.
+Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in production. Owner auth is required on every route except `GET /`. One exception: `POST /api/chat` also admits a verified friend-circle account when the request carries a matching `X-Dua-Gateway-Token` from dua-api's `POST /api/agent/chat` gate (`DUA_GATEWAY_TOKEN`, 32+ characters, server-only).
 
 `GET /` response:
 

@@ -27,13 +27,37 @@ class NoAuthRedirects(HTTPRedirectHandler):
 auth_opener = build_opener(NoAuthRedirects())
 
 
-def verify_owner(authorization):
+GATEWAY_TOKEN_MIN_CHARS = 32
+
+
+def gateway_token_matches(sent):
+    """True only when dua-api's server-only DUA_GATEWAY_TOKEN was sent (Option A, one gate for every AI request).
+
+    dua-api sends it only after guardChatAccess admitted the account (friend circle, minute limit, daily quota).
+    Unset, short or missing tokens never match, so the engine then stays owner-only.
+    """
+    import hmac
+    expected = os.environ.get("DUA_GATEWAY_TOKEN", "").strip()
+    if len(expected) < GATEWAY_TOKEN_MIN_CHARS or not isinstance(sent, str) or not sent:
+        return False
+    return hmac.compare_digest(sent.strip().encode("utf-8"), expected.encode("utf-8"))
+
+
+def verify_owner(authorization, gateway_member=False):
     """Validate with Auth's /user endpoint, not unverified JWT/user_metadata claims.
 
     Verification is per request so expired/deleted identities are not accepted from
     an application cache. Supabase's own access-token/session lifetime still applies.
     Owner login is always required, even if DUA_REQUIRE_LOGIN is absent or disabled.
+    With gateway_member=True (dua-api's gateway token matched), any verified account the gateway
+    admitted is accepted too; the token is still verified here, so the gateway cannot name another user.
+    Returns the account id; verify_account returns (id, role).
     """
+    return verify_account(authorization, gateway_member)[0]
+
+
+def verify_account(authorization, gateway_member=False):
+    """Like verify_owner, but returns (account_id, "owner" | "friend")."""
     match = re.fullmatch(r"Bearer ([A-Za-z0-9._-]{1,10000})", authorization or "", re.IGNORECASE)
     if not match:
         raise OwnerAuthError("Authentication required. Sign in from Profile before using online AI.", 401)
@@ -87,6 +111,8 @@ def verify_owner(authorization):
     if (user.get("is_anonymous") is True or not isinstance(user.get("email_confirmed_at"), str) or
             not user["email_confirmed_at"].strip()):
         raise OwnerAuthError("A verified owner account is required. Sign in and retry.", 403)
-    if email.strip().lower() != owner:
-        raise OwnerAuthError("Only the configured personal account can use online AI.", 403)
-    return user["id"]
+    if email.strip().lower() == owner:
+        return user["id"], "owner"
+    if gateway_member:
+        return user["id"], "friend"
+    raise OwnerAuthError("Only the configured personal account can use online AI.", 403)

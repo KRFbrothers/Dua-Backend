@@ -14,7 +14,8 @@ def register_chat_routes(app):
     @app.route("/api/chat", methods=["POST"])
     def api_chat():
         import app as engine
-        denied = engine.owner_access_error()
+        # The one engine route a friend-circle account may reach, and only through dua-api's gateway.
+        denied = engine.owner_access_error(allow_gateway=True)
         if denied is not None:
             return denied
         data = request.get_json(silent=True)
@@ -72,6 +73,11 @@ def register_chat_routes(app):
                     len(set(selected)) != len(selected)):
                 return engine.no_store(jsonify({"error": "allowedTools must be a list of unique tool IDs."}), 400)
             allowed_tools = set(selected)
+            blocked = sorted(allowed_tools - engine.FRIEND_AGENT_TOOLS) if engine.is_friend_request() else []
+            if blocked:
+                # Friends get the safe tool set only (engine.FRIEND_AGENT_TOOLS); asking for more is refused.
+                return engine.no_store(jsonify({"code": "tool_unavailable", "error": "One or more selected tools are owner-only.",
+                                                "tools": blocked}), 422)
             try:
                 import dua_engine.agent.agent_adk as agent_adk
                 import dua_engine.agent.agent_documents as agent_documents
@@ -98,6 +104,10 @@ def register_chat_routes(app):
             except Exception:
                 app.logger.exception("agent tool capability validation failed")
                 return engine.no_store(jsonify({"error": "Agent tool capabilities are unavailable."}), 503)
+        friend = engine.is_friend_request()
+        if friend and agent and allowed_tools is None:
+            # A friend's Agent run is always limited to the safe tool set, even when the app names no tools.
+            allowed_tools = set(engine.FRIEND_AGENT_TOOLS)
         import kill_switches
         paused = kill_switches.maintenance_message()
         if paused:
@@ -188,6 +198,7 @@ def register_chat_routes(app):
                  "memory": "\n\n".join(part for part in (
                      data.get("memory") if isinstance(data.get("memory"), str) else "", scoped_memory) if part),
                  "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,
+                 "friend": friend,
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
                  "adk_request": _trim_adk_request(data)}
 
