@@ -7,7 +7,7 @@ directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
 `supabase/rollbacks/` for every migration. `AGENTS.md` 4.11 also records the current fact:
-38 migrations exist, thirteen have a rollback file (`202611280001_dua_function_history.rollback.sql`,
+39 migrations exist, fourteen have a rollback file (`202611280001_dua_function_history.rollback.sql`,
 `202611280002_dua_quota_rpc_dispatch.rollback.sql`,
 `202611280003_dua_task_links_event_backfill.rollback.sql`,
 `202611280004_dua_task_lineage_event_backfill.rollback.sql`,
@@ -18,8 +18,9 @@ directory would run as a forward migration or collide on the shared timestamp.
 `202612050001_dua_skill_catalog.rollback.sql`,
 `202612060001_dua_agent_catalog.rollback.sql`,
 `202612070001_dua_artifacts_v2.rollback.sql`,
-`202612080001_dua_memory_pages.rollback.sql` and
-`202612090001_dua_team_templates.rollback.sql`).
+`202612080001_dua_memory_pages.rollback.sql`,
+`202612090001_dua_team_templates.rollback.sql` and
+`202612100001_dua_artifact_shares.rollback.sql`).
 This file is the record of that gap, one row per migration, so the next schema change can be
 judged against a known baseline instead of a guess.
 
@@ -27,13 +28,13 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 38 |
-| Rollback possible (YES) | 32 |
+| Total migrations | 39 |
+| Rollback possible (YES) | 33 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 13 |
+| Rollback file present | 14 |
 
-Read the counts as: 32 files can be undone with a written down script, 6 cannot be undone
+Read the counts as: 33 files can be undone with a written down script, 6 cannot be undone
 without losing data or without re-applying an earlier migration's function bodies. None is
 unknown, because every file was read in full.
 
@@ -102,6 +103,7 @@ into `supabase/rollbacks/`.
 | 36 | `202612070001_dua_artifacts_v2.sql` | Artifacts v2: adds `kind` (six fixed values, backfilled from `type`), `saved`, `source` (`manual` or `chat`), `conversation_id` (composite FK to the same owner's `dua_conversations`, `on delete set null (conversation_id)`) and `agent_id` to `dua_artifacts`, two partial indexes, and replaces `dua_artifacts_prune()` so the 200-row cap skips saved rows | YES | `supabase/rollbacks/202612070001_dua_artifacts_v2.rollback.sql`, hand written: drop the two indexes, four constraints and five columns, then re-apply the previous prune body from file 14 | Data loss: the Saved bookmark, kind and chat/agent link of every artifact. Titles, urls and every version in `dua_artifact_versions` stay. After rollback the old prune can remove formerly saved rows past 200. |
 | 37 | `202612080001_dua_memory_pages.sql` | Memory pages: adds `body` (markdown, max 20000 characters), `tags` (`text[]`, max 10) and `topic` (max 40 characters, trimmed) to `dua_memories`, the `dua_memories_owner_topic` index, and replaces `dua_memories_prune()` so the 200-row cap only removes memories with an empty body | YES | `supabase/rollbacks/202612080001_dua_memory_pages.rollback.sql`, hand written: drop the index, three constraints and three columns, then re-apply the previous prune body from file 14 | Data loss: every page body, tag and topic. Titles, summaries, scopes and `dua_memories_scope_history` stay. After rollback the old prune can remove a memory that had a page, past 200. |
 | 38 | `202612090001_dua_team_templates.sql` | Agent team templates: creates the shared read-only `dua_team_templates` (slug key that refuses the `templates` path word, name, description, the eleven catalog categories, up to 5 tags, 1 to 3 agent slugs checked for shape, a sort order, a `(category, sort_order, slug)` index) with RLS on and one `select to authenticated using (true)` policy; no write grant for `authenticated` or `anon` | YES | `supabase/rollbacks/202612090001_dua_team_templates.rollback.sql`, hand written: `drop table if exists public.dua_team_templates cascade` | Data loss: every template row is deleted. Teams already created are ordinary groups with installed agent copies and keep working; only browsing templates and creating from a template stop. |
+| 39 | `202612100001_dua_artifact_shares.sql` | Artifact sharing and comments: creates `dua_artifact_shares` (owner, artifact, group; owner-only insert and delete, readable by the group) and `dua_artifact_comments` (body 1 to 2000 trimmed chars, author or artifact owner deletes), the security definer `dua_can_read_artifact` helper, and additive select policies on `dua_artifacts` and `dua_artifact_versions` so a group member reads a shared artifact while the sharer and the reader are both in the group. Writes on artifacts stay owner-only | YES | `supabase/rollbacks/202612100001_dua_artifact_shares.rollback.sql`, hand written: drops the two select policies, both tables and the helper | Data loss: every share and comment is deleted. Artifacts themselves are untouched and become owner-only again. |
 
 ## The six that cannot be rolled back
 
