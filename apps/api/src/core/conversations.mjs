@@ -44,7 +44,7 @@ const MAX_BODY = 16 * 1024;
 const MAX_QUERY = 100;
 const LIST = { default: 50, max: 100, maxOffset: 10000 };
 const MESSAGES = { default: 200, max: 500 };
-const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at,kind,dm_user_a,dm_user_b';
+export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at,kind,dm_user_a,dm_user_b';
 const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at,sender_id';
 const MAX_GROUP_MESSAGE = 4000;
 const MAX_GROUP_MEMBERS = 20;
@@ -60,7 +60,7 @@ const dmPeer = (row, me) => {
   const b = String(row.dm_user_b || '').toLowerCase();
   return self === a ? b || null : self === b ? a || null : null;
 };
-const presentConversation = (row, me) => ({
+export const presentConversation = (row, me) => ({
   id: row.id,
   // 'dm' for a two-person DM, 'chat' for private chats and groups.
   kind: row.kind === 'dm' ? 'dm' : 'chat',
@@ -573,6 +573,27 @@ export function usageTokenCount(usage) {
 }
 
 /**
+ * True when the conversation has at least one member besides its owner (a shared group), so other
+ * people read its AI replies. Read with the caller's token: the owner policy lets the owner see the
+ * member rows. Fails closed: an unreadable answer counts as shared, so private memories stay out.
+ */
+export async function conversationHasMembers({ base, headers, conversationId, fetcher = fetch, signal = null }) {
+  try {
+    const res = await fetcher(`${base}/rest/v1/dua_conversation_members?select=user_id&conversation_id=eq.${encodeURIComponent(conversationId)}&limit=1`, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return true;
+    const rows = await res.json().catch(() => null);
+    return !Array.isArray(rows) || rows.length > 0;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * PR D + PR G: Chat persistence and multi-agent group chat orchestration for relational conversations.
  * Verifies the owner session, conversation ownership and agent_id, and resolves target agents
  * (@mention or group members). Nothing is written here: the caller runs its remaining checks, then
@@ -625,12 +646,16 @@ export async function prepareConversationChat(request, data, { env = process.env
   const requestedAgentId = data.agent_id || data.agentId || null;
   const primaryFallbackAgentId = requestedAgentId || conv.agent_id || 'dua-work';
 
+  // A group with members (people read every reply) gets only its own group memories: the owner's
+  // global memories are private and stay out of a reply friends can read.
+  const sharedGroup = await conversationHasMembers({ base, headers, conversationId, fetcher, signal: request.signal });
+
   // Phase 3: inject privacy-safe memories into data.memory for context.
-  // Loads 'global' + 'group:<conversationId>' memories; never leaks other threads.
+  // Loads 'global' + 'group:<conversationId>' memories (only the group's in a shared group); never leaks other threads.
   if (base && key) {
     const memRows = await loadPrivacySafeMemories({
       base, headers, ownerId: owner.user.id, conversationId, fetcher,
-      signal: request.signal, limit: 10,
+      signal: request.signal, limit: 10, groupOnly: sharedGroup,
     });
     const memText = formatMemories(memRows);
     if (memText) {
@@ -765,6 +790,7 @@ export async function prepareConversationChat(request, data, { env = process.env
         userText: userContent,
         assistantText: text,
         conversationId,
+        groupOnly: sharedGroup,
         owner,
         env,
         fetcher,

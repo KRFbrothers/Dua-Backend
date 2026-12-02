@@ -56,12 +56,14 @@ export const UNOWNED_TABLES = Object.freeze(['dua_workers', 'dua_workflow_delive
 // dua_skill_catalog (202612050001) is the shared skill catalog: one select policy for authenticated,
 // no write grant. R1..R4 check that A can read it and cannot insert, update or delete it.
 // dua_agent_catalog (202612060001) is the shared agent catalog with the same rules.
+// dua_team_templates (202612090001) is the shared list of agent team templates with the same rules.
 // A row with every required column, so a refused insert is refused by policy, not by a missing column.
 const SHARED_READ_ONLY_ROW = Object.freeze({
   dua_skill_catalog: runId => ({ slug: `rls-${runId}`, title: 'rls', description: 'rls', body_md: 'rls' }),
   dua_agent_catalog: runId => ({ slug: `rls-${runId}`, name: 'rls', description: 'rls', system_prompt: 'rls' }),
+  dua_team_templates: runId => ({ slug: `rls-${runId}`, name: 'rls', description: 'rls', agent_slugs: ['rls'] }),
 });
-export const SHARED_READ_ONLY_TABLES = Object.freeze(['dua_skill_catalog', 'dua_agent_catalog']);
+export const SHARED_READ_ONLY_TABLES = Object.freeze(['dua_skill_catalog', 'dua_agent_catalog', 'dua_team_templates']);
 
 // Tables where the owner cannot delete or update through PostgREST, so S3/S4 are not applicable.
 // dua_messages and dua_task_events are append-only by design (select + insert policies only).

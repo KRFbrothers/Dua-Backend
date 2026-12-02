@@ -1058,6 +1058,29 @@ const presentAgentCatalogItem = (row, installed) => ({
   installed,
 });
 
+/**
+ * The caller's own dua_agents row for a catalog entry. Upserted on (id, owner_id): installing again
+ * refreshes name, description, mode and prompt to the catalog's current version. pinned, model and
+ * created_at are left out, so an existing row keeps them. Also used by POST /api/teams.
+ */
+export function catalogAgentRow(entry, ownerId) {
+  return {
+    id: entry.slug,
+    owner_id: ownerId,
+    name: String(entry.name).slice(0, 100).trim() || entry.slug,
+    description: String(entry.description || '').slice(0, 500),
+    mode: MODES.has(entry.mode) ? entry.mode : 'auto',
+    system_prompt: String(entry.system_prompt || '').slice(0, 20000),
+    is_official: false,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+/** Slugs that can never be installed from the catalog: the official agent and reserved path words. */
+export function isReservedAgentSlug(slug) {
+  return OFFICIAL_AGENTS.some(agent => agent.id === slug) || RESERVED_AGENT_SLUGS.has(slug);
+}
+
 async function handleAgentCatalog(request, { url, parts, db, rowsOf, ownerFilter, owner }) {
   const installedIds = async slugs => {
     if (!slugs.length) return new Set();
@@ -1132,7 +1155,7 @@ async function handleAgentCatalog(request, { url, parts, db, rowsOf, ownerFilter
   if (!isObject(data)) return noStore('Invalid request.', 400);
   const slug = typeof data.slug === 'string' ? data.slug.trim() : '';
   if (!SLUG_REGEX.test(slug)) return noStore('Invalid slug.', 400);
-  if (OFFICIAL_AGENTS.some(agent => agent.id === slug) || RESERVED_AGENT_SLUGS.has(slug)) {
+  if (isReservedAgentSlug(slug)) {
     return noStore('That slug is reserved and cannot be installed.', 409);
   }
 
@@ -1141,18 +1164,7 @@ async function handleAgentCatalog(request, { url, parts, db, rowsOf, ownerFilter
   const entry = (await rowsOf(found))?.[0];
   if (!entry) return noStore('That catalog agent was not found.', 404);
 
-  // Upsert on (id, owner_id): installing again refreshes name, description, mode and prompt to the
-  // catalog's current version. pinned, model and created_at are left out, so an existing row keeps them.
-  const row = {
-    id: slug,
-    owner_id: owner.user.id,
-    name: String(entry.name).slice(0, 100).trim() || slug,
-    description: String(entry.description || '').slice(0, 500),
-    mode: MODES.has(entry.mode) ? entry.mode : 'auto',
-    system_prompt: String(entry.system_prompt || '').slice(0, 20000),
-    is_official: false,
-    updated_at: new Date().toISOString(),
-  };
+  const row = catalogAgentRow(entry, owner.user.id);
   const response = await db('dua_agents', '?select=*&on_conflict=id,owner_id', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=representation' },
