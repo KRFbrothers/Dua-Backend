@@ -7,6 +7,7 @@ export class RequestRateLimiter {
   }
 
   consume(account, limit) {
+    if (!Number.isFinite(limit) || limit < 1) return { allowed: false, retryAfterSeconds: 60 };
     const now = this.clock();
     // A full bucket can be discarded without granting extra requests.
     for (const [key, value] of this.accounts) {
