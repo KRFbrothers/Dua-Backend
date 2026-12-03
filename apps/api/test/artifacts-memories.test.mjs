@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
 import { triggerMemoryAutoExtraction } from '../src/core/artifacts-memories.mjs';
+import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 
 const env = filesEnv;
@@ -574,4 +575,27 @@ test('memory auto-extraction sends the Gemini key only in the x-goog-api-key hea
   assert.equal(call.url, `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`);
   assert.equal(call.key, env.GEMINI_API_KEY);
   assert.equal(call.url.includes(env.GEMINI_API_KEY), false);
+});
+
+test('POST /api/artifacts/:id/revise enforces guardChatAccess minute rate limit', async () => {
+  const { artifacts, routes } = studioStore();
+  const fetcher = router([...routes, geminiRevision()]);
+  artifacts.push({ owner_id: UID, artifact_id: 'art_rate_1', title: 'Doc', type: 'Code', timestamp: 'Today', size_bytes: 10, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
+  const limitedEnv = { ...env, DUA_MINUTE_REQUEST_LIMIT: '1' };
+
+  const first = await handleService(call('POST', '/api/artifacts/art_rate_1/revise', { instruction: 'First edit' }), { env: limitedEnv, fetcher });
+  assert.equal(first.status, 201);
+
+  const second = await handleService(call('POST', '/api/artifacts/art_rate_1/revise', { instruction: 'Second edit' }), { env: limitedEnv, fetcher });
+  assert.equal(second.status, 429);
+  assert.ok(second.headers.get('Retry-After'));
+});
+
+test('RequestRateLimiter.consume rejects non-positive or non-finite limits without Retry-After Infinity', () => {
+  const limiter = new RequestRateLimiter();
+  for (const badLimit of [0, -5, Number.NaN, Infinity]) {
+    const result = limiter.consume('acct', badLimit);
+    assert.equal(result.allowed, false);
+    assert.equal(Number.isFinite(result.retryAfterSeconds), true);
+  }
 });

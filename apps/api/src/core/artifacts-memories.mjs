@@ -20,6 +20,7 @@
 // `topic`. GET /api/memories/topics counts the owner's memories per topic for the topic chips.
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError, storageConfig, signDownload, signDownloads } from './storage.mjs';
+import { guardChatAccess } from './access-policy.mjs';
 import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
 import { ARTIFACT_KINDS, kindFromType, artifactPreview } from './artifact-autosave.mjs';
@@ -470,6 +471,9 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         // A missing key is a server configuration error, not an empty revision.
         if (!env.GEMINI_API_KEY) return noStore('AI revision is not configured on this server.', 503);
 
+        const access = await guardChatAccess(request, { env, fetcher });
+        if (!access.allowed) return access.response;
+
         let revisedContent = '';
         const model = env.GEMINI_MODEL || 'gemini-3.8-flash';
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
@@ -540,7 +544,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         });
         const updatedArt = (await patchArtRes.json().catch(() => []))?.[0] || currentArtifact;
 
-        return ok({
+        const response = ok({
           artifact: resource.present(updatedArt),
           version: {
             id: savedV.id,
@@ -551,6 +555,11 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
             createdAt: savedV.created_at,
           },
         }, 201);
+        if (access.headers) {
+          for (const [k, v] of access.headers) if (!['set-cookie', 'content-type', 'cache-control'].includes(k)) response.headers.set(k, v);
+          for (const cookie of access.headers.getSetCookie?.() || []) response.headers.append('Set-Cookie', cookie);
+        }
+        return response;
       }
     }
 
