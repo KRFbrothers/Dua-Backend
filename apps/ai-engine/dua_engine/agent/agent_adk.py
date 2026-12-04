@@ -64,13 +64,17 @@ SPECIALISTS = {
     "notes": ("Notes", ("search_notes", "save_note"),
               "You manage your private notes from earlier tasks: search_notes to look things up, save_note for a "
               "durable lesson. Never store secrets or emails."),
+    "connectors": ("Connectors", (),
+                   "You work with connected external apps and MCP tools. Use read tools to gather accurate facts, "
+                   "citing exact details returned. Only call write tools when the user explicitly asked for that "
+                   "change; write calls wait for the user's approval in the app."),
 }
 
 PLAN_PROMPT = (
     "You are the controller of the Dua Agent. Decide whether the user's LAST message has 2-3 INDEPENDENT parts that "
     "fit these helpers: research (web facts), code (read/change the app repository{code_note}), notes (the agent's "
-    "private notes{notes_note}), actions (create an image, remember/recall Memory, or configured paired-device/terminal automation). If it is one task or parts depend on each other, do not split. Each kind at most "
-    'once. Reply with JSON only: {{"split": true|false, "subtasks": [{{"kind": "research|code|notes|actions", '
+    "private notes{notes_note}), connectors (connected external apps and MCP tools{connectors_note}), actions (create an image, remember/recall Memory, or configured paired-device/terminal automation). If it is one task or parts depend on each other, do not split. Each kind at most "
+    'once. Reply with JSON only: {{"split": true|false, "subtasks": [{{"kind": "research|code|notes|actions|connectors", '
     '"task": "self-contained instruction"}}]}}'
 )
 MERGE_PROMPT = (
@@ -636,9 +640,11 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     selected_tools = env.get("allowed_tools")
     if selected_tools is not None and not selected_tools:
         return None
+    has_connectors = bool(registry and any(spec.kind == "connectors" for spec in registry.tools.values()))
     if selected_tools is None:
         allowed = ["research"] + (["code"] if env.get("github") is not None else []) + \
-                  (["notes"] if env.get("notes") is not None else [])
+                  (["notes"] if env.get("notes") is not None else []) + \
+                  (["connectors"] if has_connectors else [])
     else:
         selected = set(selected_tools)
         allowed = []
@@ -753,7 +759,8 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         planner = adk.LlmAgent(name="controller", model=model_for("controller", agent_model), generate_content_config=cfg_plan, **extra,
                                instruction=lambda ctx: PLAN_PROMPT.format(
                                    code_note="" if "code" in allowed else "; NOT available now",
-                                   notes_note="" if "notes" in allowed else "; NOT available now"))
+                                   notes_note="" if "notes" in allowed else "; NOT available now",
+                                   connectors_note="" if "connectors" in allowed else "; NOT available now"))
         if saved is not None:
             subtasks = saved.state["dua_plan"]
         elif len([k for k in allowed if k != "actions"]) < 2:
