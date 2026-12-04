@@ -159,7 +159,7 @@ test('inbound mail fails closed on bad signatures, unallowed senders, disabled s
 test('worker completion uses notificationTitle and channel metadata for mail draft notifications', async () => {
   let savedNotification = null;
   let savedMessage = null;
-  const runRow = {
+  let runRow = {
     id: '99999999-1111-4222-8333-444444444444',
     owner_id: UID,
     workflow_id: 'mail:abc',
@@ -175,11 +175,14 @@ test('worker completion uses notificationTitle and channel metadata for mail dra
   };
   const fetcher = router([
     [SUPA + '/rest/v1/rpc/dua_workflow_claim', () => Response.json([runRow])],
-    [SUPA + '/rest/v1/rpc/dua_workflow_checkpoint', (_u, _i, call) => Response.json({ ...runRow, status: call.json.p_status })],
+    [SUPA + '/rest/v1/rpc/dua_workflow_checkpoint', (_u, _i, call) => {
+      runRow = { ...runRow, status: call.json.p_status, steps: call.json.p_steps ?? runRow.steps };
+      return Response.json(runRow);
+    }],
     ['https://dua-engine.test/api/agent/capabilities', () => Response.json({ tools: ['search_notes'], toolCatalog: [{ id: 'search_notes' }] })],
     [SUPA + '/auth/v1/user', () => Response.json({ id: UID, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z', app_metadata: { provider: 'email' } })],
     [SUPA + '/rest/v1/dua_agents?', () => Response.json([])],
-    ['https://dua-engine.test/api/chat', () => new Response('data: {"text":"Priority: Action Needed\\nDraft: Sounds good!"}\n\ndata: {"done":true}\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } })],
+    ['https://dua-engine.test/api/chat', () => new Response('data: {"type":"text","delta":"Priority: Action Needed\\nDraft: Sounds good!"}\n\ndata: {"type":"done"}\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } })],
     [SUPA + '/rest/v1/dua_messages', (_u, _i, call) => { savedMessage = call.json; return new Response(null, { status: 201 }); }],
     [SUPA + '/rest/v1/dua_notifications', (_u, _i, call) => { savedNotification = call.json; return new Response(null, { status: 201 }); }],
   ]);
