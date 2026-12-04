@@ -120,9 +120,17 @@ async function finishTriggerRun(run, steps, owner, { env, fetcher, log, failed, 
       if (!saved.ok) { log('trigger_message_save_failed', { runId: run.id }); conversationId = null; }
     }
     const notification = {
-      title: (failed ? `${agentName} trigger failed` : `${agentName} finished`).slice(0, 200),
+      title: (failed ? `${agentName} trigger failed` : (source.notificationTitle || `${agentName} finished`)).slice(0, 200),
       body: (failed ? String(error || 'The trigger run failed.') : output).slice(0, 4000),
-      data: { triggerId: source.triggerId, triggerType: source.triggerType, runId: run.id, status: failed ? 'failed' : 'succeeded', ...(conversationId ? { conversationId } : {}) },
+      data: {
+        triggerId: source.triggerId,
+        triggerType: source.triggerType,
+        runId: run.id,
+        status: failed ? 'failed' : 'succeeded',
+        ...(source.channel ? { channel: source.channel } : {}),
+        ...(source.messageId ? { messageId: source.messageId } : {}),
+        ...(conversationId ? { conversationId } : {}),
+      },
     };
     let pushResult;
     try {

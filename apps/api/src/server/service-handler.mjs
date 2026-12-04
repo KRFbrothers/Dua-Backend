@@ -13,6 +13,7 @@ import { handleWorkflowRuns } from '../core/workflow-runs.mjs';
 import { handleOrhanTasks } from '../core/orhan-tasks.mjs';
 import { handleWorkflowExecution } from '../core/workflow-execution.mjs';
 import { handleWorkflowAutomation } from '../core/workflow-automation.mjs';
+import { handleMailInbound } from '../core/mail-inbound.mjs';
 import { handleBuildPr } from '../core/build-pr.mjs';
 import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
 import { handleMemoryReorganize } from '../core/memory-reorganize.mjs';
@@ -86,6 +87,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(path.startsWith('/api/orhan/tasks'))return handleOrhanTasks(request,{env,fetcher});
  if(path==='/api/workflow-executions'||path.startsWith('/api/workflow-executions/'))return handleWorkflowExecution(request,{env,fetcher});
  if(path==='/api/workflow-automation'||path.startsWith('/api/workflow-automation/'))return handleWorkflowAutomation(request,{env,fetcher});
+ if(path==='/api/channels/mail/inbound'||path.startsWith('/api/channels/mail/inbound/'))return handleMailInbound(request,{env,fetcher});
  if(path==='/api/setup')return handleSetup(request,{env,fetcher});
  if(path==='/api/config')return handleChat(request,{env,fetcher});
  // Account and cloud routes: owner-locked by DUA_ALLOWED_EMAIL inside handleAccount (session, features and logout stay open).

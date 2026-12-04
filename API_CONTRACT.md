@@ -695,8 +695,12 @@ Provenance: the action names are defined in `AGENTS.md` (section `## Initial Con
 | `POST /api/workflow-automation/schedules/:id/disable` | `{ "expectedRevision": 0 }` | `{ "registration": {} }` |
 | `POST /api/workflow-automation/triggers/:id/disable` | `{ "expectedRevision": 0 }` | `{ "registration": {} }` |
 | `POST /api/workflow-automation/deliver/:id` | signed webhook body | delivery result JSON |
+| `POST /api/channels/mail/inbound` | signed inbound mail JSON (`messageId`, `from`, `subject` / `text`, optional `replyTo`, `threadId`, `receivedAt`) | `202` `{ "runId": "uuid", "workflowId": "mail:...", "status": "queued", "messageId": "..." }` |
+| `POST /api/channels/mail/inbound/:triggerId` | same signed inbound mail JSON for an enabled owner `webhook` trigger UUID | `202` `{ "runId": "uuid", "workflowId": "mail:...", "status": "queued", "messageId": "..." }` |
 
-`DUA_WORKFLOWS_ENABLED=1` is required to enqueue or register. Agent trigger runs (see Agent Triggers) also appear in the execution routes with `workflowId` `agent-trigger:<triggerId>`; their trigger source is set only by the server and is ignored in a `POST /api/workflow-executions` body. External deliver also needs `DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED=1`. Authenticated workflow routes use the signed-in owner token with the anon key; a signed webhook still sends only `{ "eventId" }` after HMAC verification, and the server then uses the provisioned owner session. Response shapes are unchanged.
+`DUA_WORKFLOWS_ENABLED=1` is required to enqueue or register. Agent trigger runs (see Agent Triggers) also appear in the execution routes with `workflowId` `agent-trigger:<triggerId>`; their trigger source is set only by the server and is ignored in a `POST /api/workflow-executions` body. External deliver also needs `DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED=1`. Authenticated workflow routes use the signed-in owner token with the anon key; a signed webhook still sends only `{ "eventId" }` after HMAC verification, and the server then uses the provisioned owner session.
+
+Inbound mail deliveries additionally require `DUA_MAIL_INBOUND_ENABLED=1`, `DUA_MAIL_INBOUND_SECRET` (32+ bytes for `x-dua-timestamp` and `x-dua-signature` over `${timestamp}\n${triggerId || 'mail-inbound'}\n` + raw body up to 32 KB), and an allowlisted sender (`DUA_MAIL_ALLOWED_SENDERS` or fallback `DUA_ALLOWED_EMAIL`); email content is wrapped as untrusted data for triage + draft notification only (`dua_notifications` + optional `dua_messages`, never auto-sent). `DUA_MAINTENANCE` and `DUA_DISABLE_AGENT` pause `/api/channels/*` with `503`. Response shapes are unchanged.
 
 ### Same-origin cookie proxies
 

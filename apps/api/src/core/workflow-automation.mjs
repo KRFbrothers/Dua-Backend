@@ -12,6 +12,18 @@ export function publicAutomation(r) {
     intervalSeconds: r.interval_seconds, startAt: r.start_at, nextDue: r.next_due, lastEnqueuedAt: r.last_enqueued_at, lastSkippedAt: r.last_skipped_at };
 }
 
+/** Verify x-dua-timestamp and x-dua-signature (HMAC-SHA256 over `${timestamp}\n${scope}\n` + raw body). */
+export async function verifySignedDelivery(request, { key, scope, maxBytes = 8192, authError = 'Signed workflow delivery authentication failed.' } = {}) {
+  const timestamp = request.headers.get('x-dua-timestamp') || '', signature = request.headers.get('x-dua-signature') || '';
+  if (typeof key !== 'string' || Buffer.byteLength(key) < 32 || !/^\d{10}$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 || !/^[0-9a-f]{64}$/.test(signature))
+    return { error: reply({ error: authError }, 401) };
+  // Bound raw signed bytes before parsing so untrusted oversized bodies cannot exhaust memory.
+  const raw = await boundedBody(request, maxBytes);
+  const expected = createHmac('sha256', key).update(`${timestamp}\n${scope}\n`).update(raw).digest();
+  if (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) return { error: reply({ error: authError }, 401) };
+  return { raw };
+}
+
 async function webhook(request, id, { env, fetcher }) {
   if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
   requireEnabled(env);
@@ -19,14 +31,9 @@ async function webhook(request, id, { env, fetcher }) {
   if (!uuid.test(env.DUA_WORKFLOW_OWNER_ID || '')) return reply({ error: 'External trigger owner identity is not configured.' }, 503);
   let keys;
   try { keys = JSON.parse(env.DUA_WORKFLOW_WEBHOOK_KEYS_JSON || '{}'); } catch {}
-  const key = keys?.[id], timestamp = request.headers.get('x-dua-timestamp') || '', signature = request.headers.get('x-dua-signature') || '';
-  if (typeof key !== 'string' || Buffer.byteLength(key) < 32 || !/^\d{10}$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 || !/^[0-9a-f]{64}$/.test(signature))
-    return reply({ error: 'Signed workflow delivery authentication failed.' }, 401);
-  // Bound raw signed bytes before parsing. No prompt, tools or owner fields from senders.
-  const raw = await boundedBody(request, 8192);
-  const expected = createHmac('sha256', key).update(`${timestamp}\n${id}\n`).update(raw).digest();
-  if (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) return reply({ error: 'Signed workflow delivery authentication failed.' }, 401);
-  const data = JSON.parse(raw.toString('utf8'));
+  const verified = await verifySignedDelivery(request, { key: keys?.[id], scope: id, maxBytes: 8192 });
+  if (verified.error) return verified.error;
+  const data = JSON.parse(verified.raw.toString('utf8'));
   if (!data || typeof data.eventId !== 'string' || !data.eventId.trim() || data.eventId.length > 100 || Object.keys(data).some(k => k !== 'eventId'))
     return reply({ error: 'Only a stable eventId is accepted. Event payloads cannot change workflow instructions.' }, 400);
   const session = await createWorkflowIdentity({ env, fetcher }).getOwner(env, fetcher, request.signal);
