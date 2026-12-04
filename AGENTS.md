@@ -16,19 +16,17 @@ multi-region or 1000-user scale work unless the owner asks for it.
 
 `apps/api/` is a bare `node:http` ESM server, Cloud Run `dua-api`, entry `src/server/server.mjs`.
 `apps/ai-engine/` is Flask plus Google ADK, Cloud Run `dua-ai-engine`, served by `wsgi.py`.
-`supabase/` holds numbered SQL in `supabase/migrations/`. `packages/contracts/` holds one file. Android
-is elsewhere (`KRFbrothers/Dua-Android-UI`). Neither process serves a website. There is no build
+`supabase/` holds numbered SQL in `supabase/migrations/`. `packages/contracts/` holds one file. Two
+clients live elsewhere: Android (`KRFbrothers/Dua-Android-UI`) and the web UI (`KRFbrothers/Dua-Web-UI`),
+which reaches the API only through an origin listed in `WEB_ORIGINS` (`allowedWebOrigins` in
+`apps/api/src/core/cors.mjs`). Neither process serves a website. There is no build
 step, no linter, no formatter, no type checker: never claim one passed. `archive/` and `apps/android/`
 are named in older files but do not exist.
 
 ## 2. Commands
 
-**CI-only tests.** DO NOT run the full test suite (`npm test`, `npm run test:ci`, or `python -m pytest` over `apps/ai-engine/tests`)
-locally on the owner's machine (low-RAM laptop hangs).
-Verification workflow: push the branch, open a PR (or Draft PR)
-targeting `main`, and let `.github/workflows/checks.yml` (`Project checks`) run it on GitHub Actions. Check
-results via `gh pr checks` / `gh run view --log-failed`. Never claim tests passed until `Project checks` is green. See 4.17. The test commands
-below are listed for reference, not to run there.
+**CI-only tests.** The full suite runs only on GitHub Actions (rule 4.17). The test commands below are
+listed for reference, not to run on the owner's machine.
 
 In `apps/api`: `npm ci --ignore-scripts --no-audit --no-fund`, `npm test`, `npm run test:ci`,
 `npm start`. From the root: `python -m pytest -q apps/ai-engine/tests`. `npm run verify:rls` needs live
@@ -87,23 +85,8 @@ to turn a number green. No linter exists here, so never write "lint passed".
 **4.11 Never edit an applied migration, and every schema change ships a rollback file.** Migrations in
 `supabase/migrations/` are immutable once merged: fix forward with a new numbered file. The named
 rollback lives in `supabase/rollbacks/` so `supabase db push` never applies it. No rollback, not done.
-`FACT:` 41 migrations exist, sixteen have a rollback file
-(`202611280001_dua_function_history.rollback.sql`,
-`202611280002_dua_quota_rpc_dispatch.rollback.sql`,
-`202611280003_dua_task_links_event_backfill.rollback.sql`,
-`202611280004_dua_task_lineage_event_backfill.rollback.sql`,
-`202611280005_dua_memories_scope_history.rollback.sql`,
-`202612010001_dua_friend_invites.rollback.sql`,
-`202612020001_dua_conversation_members.rollback.sql`,
-`202612030001_dua_direct_messages.rollback.sql`,
-`202612050001_dua_skill_catalog.rollback.sql`,
-`202612060001_dua_agent_catalog.rollback.sql`,
-`202612070001_dua_artifacts_v2.rollback.sql`,
-`202612080001_dua_memory_pages.rollback.sql`,
-`202612090001_dua_team_templates.rollback.sql`,
-`202612100001_dua_artifact_shares.rollback.sql`,
-`202612110001_dua_artifact_files.rollback.sql` and
-`202612120001_dua_memory_versions.rollback.sql`).
+Which migrations have a rollback is tracked in `supabase/rollbacks/ROLLBACK_STATUS.md` only; do not
+copy counts or file lists here, they rot.
 **4.12 Database work is tested locally, applied by the owner.** There is one Supabase project and no
 staging copy. Run every migration and its rollback on a throwaway local Postgres first (the rollback
 twice), never point a local run, test or script at the real project, and leave applying it to the owner:
@@ -126,6 +109,22 @@ Verification workflow: push the branch, open a PR (or Draft PR)
 targeting `main`, and let `.github/workflows/checks.yml` (`Project checks`) run it on GitHub Actions. Check
 results via `gh pr checks` / `gh run view --log-failed`. Never claim tests passed until `Project checks` is green.
 The throwaway local Postgres migration run in 4.12 and 4.16 is not the test suite and still applies.
+**4.18 Code shape: extend, do not add a parallel path.** A new route is one handler in an existing or new
+`apps/api/src/core/<feature>.mjs` (kebab-case, ESM `.mjs`), wired by one `path` line in `handleService`
+in `apps/api/src/server/service-handler.mjs`. Errors are JSON `{ "error": "..." }` with
+`Cache-Control: no-store`, as `API_CONTRACT.md` says at its top. Reuse what exists before writing a
+helper: `readJsonLimited` (`limited-json.mjs`) for bodies, `RequestRateLimiter`
+(`request-rate-limit.mjs`) for limits, `withRequestLog` / `withRequestId` (`request-logging.mjs`) for
+logs, `resolveOwner` and `guardChatAccess` for access. Engine code goes under
+`apps/ai-engine/dua_engine/`. Search first; a second helper with the same job is a duplicate (4.4).
+**4.19 Dependencies, env vars and model IDs.** No new npm or pip package without the owner's yes in the PR;
+`apps/api` runtime deps stay `unpdf` and `cfb` until then. A new env var goes into the matching
+`.env.example` (root, `apps/api/` or `apps/ai-engine/`) in the same PR, with a placeholder, never a real
+value. Model IDs come from env (for example `GEMINI_MODEL`); never add a new hardcoded model string.
+**4.20 Logs and kill switches.** Never log a token, key, cookie, email, message text, prompt or file
+content: log ids, routes, status and timing only. A new AI or paid feature names the kill switch that
+stops it. A new switch is added to `packages/contracts/KILL_SWITCHES.md` and to every service listed in
+its `implementedBy`, in the same PR.
 
 ## Initial Control-Plane Actions
 
@@ -168,9 +167,9 @@ six status bullets. `npm run test:ci` runs it, so dropping any of those strings 
 
 ## 6. Cross-repo and done
 
-`API_CONTRACT.md` is the source of truth for every shape the Android client depends on: update it in
-the same PR. Do not change `X-Dua-Native`, the `Origin` check or the `dua_refresh` cookie without a
-coordinated Android change. A change to `POST /api/chat` on either process, or to status values, is
+`API_CONTRACT.md` is the source of truth for every shape the Android and web clients depend on: update it
+in the same PR. Do not change `X-Dua-Native`, the `Origin` check, `WEB_ORIGINS` or the `dua_refresh`
+cookie without a coordinated change in `Dua-Android-UI` and `Dua-Web-UI`. A change to `POST /api/chat` on either process, or to status values, is
 cross-repo. Done means behaviour implemented, no duplicate added, no unrelated file touched, imports
 resolve, `Project checks` green on the PR head commit, contract updated, diff read for secrets, every limitation named with the
 check you could not run.
@@ -178,5 +177,7 @@ check you could not run.
 ## 7. Open items
 
 A 5 skill starter set is still in the code against 4.7. Rollback scripts live in
-`supabase/rollbacks/` and are tracked by `supabase/rollbacks/ROLLBACK_STATUS.md`.
+`supabase/rollbacks/` and are tracked by `supabase/rollbacks/ROLLBACK_STATUS.md`. `FACT:` the fallback
+model string `gemini-3.8-flash` is repeated across `apps/api/src/core/` and `apps/ai-engine/` (search for
+it) against 4.19; it should have one home per service.
 No linter, formatter or type checker exists.

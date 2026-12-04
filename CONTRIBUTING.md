@@ -27,13 +27,10 @@ there before you write code. A decision in chat is not a decision.
 ```bash
 cd apps/api
 npm ci --ignore-scripts --no-audit --no-fund
-npm test
 ```
 
-```bash
-# from the repository root
-python -m pytest -q apps/ai-engine/tests
-```
+Do not run the full test suite (`npm test`, `python -m pytest`) on the owner's machine: it runs only on
+GitHub Actions when you open a pull request (`AGENTS.md` rule 4.17).
 
 Node floor is 24 (`.nvmrc`, `engines` in `apps/api/package.json`). The only runtime dependencies are
 `unpdf` and `cfb`.
