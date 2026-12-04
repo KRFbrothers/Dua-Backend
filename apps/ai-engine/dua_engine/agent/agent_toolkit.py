@@ -59,7 +59,7 @@ class Registry:
         self.tools = {}
         for tool in tools:
             if not isinstance(tool, Tool) or not callable(tool.function) or inspect.iscoroutinefunction(tool.function) or not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', tool.name) or \
-                    tool.kind not in ('research','code','notes') or not 1 <= tool.limit <= 20 or \
+                    tool.kind not in ('research','code','notes','connectors') or not 1 <= tool.limit <= 20 or \
                     not isinstance(tool.revision, str) or not 1 <= len(tool.revision) <= 64:
                 raise ValueError('Invalid custom tool registration')
             if tool.name in self.tools:

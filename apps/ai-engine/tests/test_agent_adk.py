@@ -932,3 +932,56 @@ def test_helpers_sequential_flag(monkeypatch, flag, expected):
     text, _ = agent_adk.run(make_env([]), "x", "f", "a", cfg, adk=adk, log=lambda m: None)
     assert text == "ok" and expected in made
     assert ("parallel" in made) == (expected == "parallel")
+
+
+def test_connectors_specialist_routes_reads_and_queues_writes_for_approval():
+    pytest.importorskip("pydantic")
+    from dua_engine.agent.agent_toolkit import Tool, Registry
+    import dua_engine.agent.agent_safety as agent_safety
+
+    read_calls = []
+    write_calls = []
+
+    def mcp_notion_search(query: str) -> dict:
+        """Search connected Notion workspace."""
+        read_calls.append(query)
+        return {"pages": [query]}
+
+    def mcp_notion_create(title: str) -> dict:
+        """Create a Notion page."""
+        write_calls.append(title)
+        return {"created": title}
+
+    registry = Registry([
+        Tool(mcp_notion_search, kind="connectors", write=False, revision="mcp-r1"),
+        Tool(mcp_notion_create, kind="connectors", write=True, revision="mcp-w1"),
+    ])
+
+    plan = {
+        "split": True,
+        "subtasks": [
+            {"kind": "research", "task": "check web news"},
+            {"kind": "connectors", "task": "search and create Notion page"},
+        ],
+    }
+    events = []
+    pending = agent_safety.PendingStore()
+    env = make_env(events, notes=False)
+    env["custom_tools"] = registry
+    env["approvals"] = pending
+
+    adk, _ = fake_adk(json.dumps(plan), {
+        "research": [("google_search", {"query": "news"}), "News ready [1]"],
+        "connectors": [
+            ("mcp_notion_search", {"query": "spec"}),
+            ("mcp_notion_create", {"title": "New Spec"}),
+            "Found spec; creation waiting for approval.",
+        ],
+    }, merge_text="Combined [1]")
+
+    text, result = agent_adk.run(env, "news and notion", "flash", "argon", cfg, adk=adk, log=lambda m: None)
+    assert "Combined [1]" in text
+    assert read_calls == ["spec"]
+    assert write_calls == []
+    assert len(result.pending) == 1
+    assert result.pending[0]["tool"] == "mcp_notion_create"
