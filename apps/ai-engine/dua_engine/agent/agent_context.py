@@ -2,6 +2,7 @@
 import copy
 import json
 import re
+import unicodedata
 from urllib.parse import quote
 from urllib.request import Request
 
@@ -134,15 +135,117 @@ def _conversation_has_members(url, headers, conversation_id, timeout, opener):
     return not isinstance(rows, list) or len(rows) > 0
 
 
+_GRAPH_STOPWORDS = frozenset({
+    "the", "and", "for", "are", "but", "not", "you", "your", "this", "that", "with", "from", "have", "was",
+    "were", "what", "when", "where", "which", "who", "why", "how", "can", "could", "would", "should", "please",
+    "tell", "show", "about", "into", "mera", "meri", "mere", "kya", "hai", "hain", "kaise", "mein", "ko", "ka", "ki", "ke",
+})
+_GRAPH_WORD_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
+
+
+def _normalize_graph_key(value):
+    return " ".join(unicodedata.normalize("NFKC", str(value or "")).lower().split())
+
+
+def _graph_tokens(value, max_tokens=24):
+    if not isinstance(value, str) or not value.strip():
+        return []
+    normalized = unicodedata.normalize("NFKC", value).lower()
+    tokens = []
+    seen = set()
+    for token in _GRAPH_WORD_RE.findall(normalized):
+        if token in _GRAPH_STOPWORDS or token in seen:
+            continue
+        seen.add(token)
+        tokens.append(token)
+        if len(tokens) >= max_tokens:
+            break
+    return tokens
+
+
+def rank_memory_graph(rows, query, limit=10):
+    """Rank already-scoped memory rows by query relevance plus 1-hop topic/tag graph neighbors."""
+    if not isinstance(rows, list) or not rows:
+        return []
+    safe_limit = max(1, min(int(limit or 10), 50))
+    q_tokens = _graph_tokens(query, 24)
+    if not q_tokens:
+        return rows[:safe_limit]
+
+    normalized_query = _normalize_graph_key(query)
+    direct_scores = [0.0] * len(rows)
+    topic_index = {}
+    tag_index = {}
+    row_topics = [""] * len(rows)
+    row_tags = [[] for _ in range(len(rows))]
+
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        title_str = _normalize_graph_key(row.get("title"))
+        title_set = set(_graph_tokens(row.get("title") or "", 64))
+        topic_str = _normalize_graph_key(row.get("topic"))
+        topic_set = set(_graph_tokens(row.get("topic") or "", 32))
+        summary_set = set(_graph_tokens(row.get("summary") or "", 128))
+        raw_tags = row.get("tags") if isinstance(row.get("tags"), list) else []
+        tags_list = [_normalize_graph_key(t) for t in raw_tags if isinstance(t, str) and _normalize_graph_key(t)]
+        tag_token_set = {tok for tag in tags_list for tok in _graph_tokens(tag, 16)}
+
+        row_topics[i] = topic_str
+        row_tags[i] = tags_list
+        if topic_str:
+            topic_index.setdefault(topic_str, set()).add(i)
+        for tag in tags_list:
+            tag_index.setdefault(tag, set()).add(i)
+
+        score = 0.0
+        for token in q_tokens:
+            if token in title_set:
+                score += 4.0
+            if token in topic_set:
+                score += 3.0
+            if token in tag_token_set or token in tags_list:
+                score += 3.0
+            if token in summary_set:
+                score += 1.5
+        if score > 0 and title_str and len(title_str) >= 3 and title_str in normalized_query:
+            score += 6.0
+        direct_scores[i] = score
+
+    seeds = sorted(
+        ((idx, direct_scores[idx]) for idx in range(len(rows)) if direct_scores[idx] > 0),
+        key=lambda item: (-item[1], item[0]),
+    )[:5]
+    if not seeds:
+        return rows[:safe_limit]
+
+    # Walk 1-hop edges through shared topic and tags inside this privacy-fenced candidate pool.
+    graph_scores = [0.0] * len(rows)
+    for seed_idx, seed_score in seeds:
+        t_key = row_topics[seed_idx]
+        if t_key and t_key in topic_index:
+            for neighbor in topic_index[t_key]:
+                if neighbor != seed_idx:
+                    graph_scores[neighbor] = max(graph_scores[neighbor], seed_score * 0.45)
+        for tag in row_tags[seed_idx]:
+            for neighbor in tag_index.get(tag, ()):
+                if neighbor != seed_idx:
+                    graph_scores[neighbor] += min(seed_score * 0.35, 3.5)
+
+    ranked = sorted(
+        ((idx, direct_scores[idx] + min(graph_scores[idx], 7.0)) for idx in range(len(rows))),
+        key=lambda item: (-(1 if item[1] > 0 else 0), -item[1], item[0]),
+    )
+    return [rows[idx] for idx, _ in ranked[:safe_limit]]
+
+
 def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, max_chars=4000, timeout=5.0,
-                         opener=None):
+                         opener=None, query=""):
     """Owner's newest dua_memories: 'global' plus 'group:<conversation_id>' when the id is a valid UUID,
     and only 'group:<conversation_id>' when that conversation is a shared group with members.
 
-    Read with the anon/publishable key plus the owner's own bearer token, so RLS
-    (dua_memories_select_own) keeps it owner-only; the service-role key is never used.
-    Fails open: missing config or token, non-200, oversized body, bad JSON, network
-    error or timeout all return "" so chat is never blocked. Tokens and bodies are never logged.
+    When `query` is non-empty, loads a wider bounded pool (with tags/topic) and ranks it via
+    rank_memory_graph while preserving the exact same scope privacy fence.
     """
     if not isinstance(owner_id, str) or not owner_id or not isinstance(owner_token, str) or not owner_token:
         return ""
@@ -159,9 +262,13 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
         scope = f"scope=eq.group:{conversation_id}"
     else:
         scope = f"scope=in.(global,group:{conversation_id})"
-    query = (f"?select=memory_id,title,summary,category,scope&owner_id=eq.{quote(owner_id, safe='')}"
-             f"&{scope}&order=updated_at_ms.desc&limit={int(limit)}")
-    request = Request(url + "/rest/v1/dua_memories" + query, method="GET", headers=headers)
+    has_query = isinstance(query, str) and bool(query.strip())
+    fetch_limit = min(80, max(int(limit) * 6, 40)) if has_query else int(limit)
+    select_fields = ("memory_id,title,summary,category,scope,tags,topic"
+                     if has_query else "memory_id,title,summary,category,scope")
+    query_str = (f"?select={select_fields}&owner_id=eq.{quote(owner_id, safe='')}"
+                 f"&{scope}&order=updated_at_ms.desc&limit={fetch_limit}")
+    request = Request(url + "/rest/v1/dua_memories" + query_str, method="GET", headers=headers)
     try:
         with (opener or auth_opener).open(request, timeout=timeout) as response:
             if getattr(response, "status", 200) != 200:
@@ -172,6 +279,10 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
         rows = json.loads(raw) if raw else []
     except Exception:
         return ""
+    if not isinstance(rows, list):
+        return ""
+    if has_query:
+        rows = rank_memory_graph(rows, query, limit=limit)
     return _cap(format_memories(rows), max_chars)
 
 

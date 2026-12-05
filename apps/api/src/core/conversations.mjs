@@ -650,21 +650,21 @@ export async function prepareConversationChat(request, data, { env = process.env
   // global memories are private and stay out of a reply friends can read.
   const sharedGroup = await conversationHasMembers({ base, headers, conversationId, fetcher, signal: request.signal });
 
-  // Phase 3: inject privacy-safe memories into data.memory for context.
+  const lastUserTurn = data.messages?.at(-1);
+  const userContent = lastUserTurn?.text || '';
+
+  // Phase 3: inject privacy-safe memories into data.memory for context using topic/tag graph relevance.
   // Loads 'global' + 'group:<conversationId>' memories (only the group's in a shared group); never leaks other threads.
   if (base && key) {
     const memRows = await loadPrivacySafeMemories({
       base, headers, ownerId: owner.user.id, conversationId, fetcher,
-      signal: request.signal, limit: 10, groupOnly: sharedGroup,
+      signal: request.signal, limit: 10, groupOnly: sharedGroup, query: userContent,
     });
     const memText = formatMemories(memRows);
     if (memText) {
       data.memory = data.memory ? `${data.memory}\n\n${memText}` : memText;
     }
   }
-
-  const lastUserTurn = data.messages?.at(-1);
-  const userContent = lastUserTurn?.text || '';
 
   // Phase 4A: Multi-Agent Group Chat — resolve assigned group agents & candidate agents
   let assignedAgentIds = [];
