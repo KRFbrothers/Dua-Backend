@@ -25,6 +25,9 @@ function waitText(seconds) {
   return Math.floor(minutes / 60) + ' ghante ' + (minutes % 60) + ' minute baad retry karein.';
 }
 
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const geminiModel = (env = {}) => String(env?.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL;
+
 export const GEMINI_SYSTEM_PROMPT = 'You are Dua, a helpful AI assistant powered by Gemini. Reply in the language the user uses. Be clear and concise.';
 
 /** Allowlisted error for a non-OK Gemini response; raw provider text never leaves the server. */

@@ -178,6 +178,6 @@ check you could not run.
 
 A 5 skill starter set is still in the code against 4.7. Rollback scripts live in
 `supabase/rollbacks/` and are tracked by `supabase/rollbacks/ROLLBACK_STATUS.md`. `FACT:` the fallback
-model string `gemini-3.8-flash` is repeated across `apps/api/src/core/` and `apps/ai-engine/` (search for
-it) against 4.19; it should have one home per service.
+model string `gemini-3.8-flash` has one home per service (`geminiModel` / `DEFAULT_GEMINI_MODEL` in
+`apps/api/src/core/gemini.mjs`, `DEFAULT_FAST_MODEL` in `apps/ai-engine/dua_engine/agent/agent_models.py`).
 No linter, formatter or type checker exists.

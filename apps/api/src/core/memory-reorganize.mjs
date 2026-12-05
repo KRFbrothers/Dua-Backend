@@ -20,6 +20,7 @@
 import { resolveOwner, StorageError } from './storage.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { extractReply } from './adapters.mjs';
+import { geminiModel } from './gemini.mjs';
 import { isUnsafeMemory, memoryTopic, presentMemory, MEMORY_TAGS_MAX } from './artifacts-memories.mjs';
 
 export const PROFILE_MEMORY_ID = 'mem_profile';
@@ -150,7 +151,7 @@ ${toLabel.length ? `Give each of these memories a topic of 1 to 3 words in Title
 async function askModel(prompt, { env, fetcher, signal }) {
   const key = env.GEMINI_API_KEY;
   if (!key) return null;
-  const model = env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const model = geminiModel(env);
   const response = await fetcher(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
