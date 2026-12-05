@@ -50,7 +50,7 @@ if not os.environ.get("DUA_APP_TOKEN", ""):
 
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "")
 LOCATION = os.environ.get("VERTEX_LOCATION", "global")
-MODEL_NAME = os.environ.get("VERTEX_MODEL", "gemini-3.8-flash")
+MODEL_NAME = os.environ.get("VERTEX_MODEL", agent_models.DEFAULT_FAST_MODEL)
 # Gemini 3 uses thinking_level (low/medium/high; "minimal" is rejected by 3.8 Flash), not thinking_budget.
 THINKING_LEVEL = os.environ.get("VERTEX_THINKING_LEVEL", "low").strip().lower()
 if THINKING_LEVEL not in ("low", "medium", "high"):

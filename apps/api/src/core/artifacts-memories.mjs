@@ -24,6 +24,7 @@ import { guardChatAccess } from './access-policy.mjs';
 import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
 import { ARTIFACT_KINDS, kindFromType, artifactPreview } from './artifact-autosave.mjs';
+import { geminiModel } from './gemini.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -475,7 +476,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         if (!access.allowed) return access.response;
 
         let revisedContent = '';
-        const model = env.GEMINI_MODEL || 'gemini-3.8-flash';
+        const model = geminiModel(env);
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
         const prompt = `You are an AI artifact editor in a collaborative studio.\n\nCurrent Content:\n${currentContent}\n\nRevision Instruction: ${instruction}\n\nGenerate the complete revised content for this artifact. Return ONLY the revised content without any introductory or conversational remarks.`;
         try {
@@ -981,7 +982,7 @@ export function triggerMemoryAutoExtraction({ userText, assistantText, conversat
   const geminiKey = env.GEMINI_API_KEY;
   if (!base || !key || !geminiKey) return;
 
-  const model = env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const model = geminiModel(env);
   const extractUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   queueMicrotask(async () => {

@@ -27,9 +27,10 @@ test('paused imagine and voice are reported as off to older apps', async () => {
   assert.equal(body.voice.live.enabled, false); assert.equal(body.voice.live.reason, PAUSED.voice);
 });
 
-test('maintenance refuses chat, imagine and voice but keeps config and account routes', async () => {
+test('maintenance refuses chat, imagine, voice, and AI helper routes while keeping stored-data routes', async () => {
   const on = { ...env, DUA_MAINTENANCE: '1', DUA_MAINTENANCE_MESSAGE: 'Back soon' };
-  for (const path of ['/api/chat', '/api/search', '/api/imagine/image', '/api/voice/audio', '/api/build/pr', '/api/orhan/tasks']) {
+  for (const path of ['/api/chat', '/api/search', '/api/imagine/image', '/api/voice/audio', '/api/build/pr', '/api/orhan/tasks',
+    '/api/memories/reorganize', '/api/agents/generate-prompt', '/api/skills/generate', '/api/artifacts/a1/revise']) {
     const response = await handleService(new Request(`https://dua.test${path}`, { method: 'POST', body: '{}' }), { env: on });
     assert.equal(response.status, 503, path);
     assert.deepEqual(await response.json(), { error: 'Back soon', maintenance: true });
@@ -37,8 +38,9 @@ test('maintenance refuses chat, imagine and voice but keeps config and account r
   const cfg = await handleService(new Request('https://dua.test/api/config'), { env: on });
   assert.equal(cfg.status, 200);
   assert.equal((await cfg.json()).switches.maintenance.message, 'Back soon');
-  assert.equal(switchResponse('/api/account/session', on), null);
-  assert.equal(switchResponse('/api/cloud', on), null);
+  for (const openPath of ['/api/account/session', '/api/cloud', '/api/memories', '/api/artifacts', '/api/agents', '/api/skills']) {
+    assert.equal(switchResponse(openPath, on), null, openPath);
+  }
 });
 
 test('imagine and voice switches refuse only their own routes', async () => {

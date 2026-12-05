@@ -14,6 +14,7 @@ import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { extractReply } from './adapters.mjs';
+import { geminiModel } from './gemini.mjs';
 import { agentTriggerDefinition, enqueueExecution, requireEnabled, WorkflowError } from './workflow-execution.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -1190,7 +1191,7 @@ async function handleGeneratePrompt(request, { env = process.env, fetcher = fetc
   const prompt = `You are an expert AI prompt engineer. Given the user's description of an AI agent, generate a clear, highly effective, and structured system prompt (instructions) for this agent. Return ONLY the system prompt without extra preamble or conversational filler.\n\nAgent Name: ${data.name || 'Custom Agent'}\nMode: ${data.mode || 'auto'}\nDescription:\n${data.description.trim()}`;
 
   const key = env.GEMINI_API_KEY;
-  const model = env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const model = geminiModel(env);
   if (!key) return noStore('AI generation is not configured on this server.', 503);
 
   try {
@@ -1228,7 +1229,7 @@ async function handleGenerateSkill(request, { env = process.env, fetcher = fetch
   const prompt = `You are an expert AI skill designer. Given the user's description, create a specialized skill specification for Dua Agent.\nReturn a JSON object with exactly these fields:\n- "title": A concise title for the skill (max 50 chars)\n- "summary": A 1-2 sentence summary of what the skill does and when to use it (max 200 chars)\n- "body": Detailed instructions, steps, and guidelines for the skill in Markdown format.\n\nReturn ONLY the raw JSON object without markdown fences or other text.\n\nSkill Title: ${data.title || ''}\nDescription:\n${data.description.trim()}`;
 
   const key = env.GEMINI_API_KEY;
-  const model = env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const model = geminiModel(env);
   if (!key) return noStore('AI generation is not configured on this server.', 503);
 
   try {
