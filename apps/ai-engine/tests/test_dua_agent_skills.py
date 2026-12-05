@@ -388,3 +388,28 @@ def test_casual_route_drops_skill_bodies(monkeypatch):
     assert "You are Frontend Developer" not in casual
     assert "You are Code Reviewer" not in casual
     assert SKILL_IDENTITY_GUARD not in casual
+
+
+def test_memory_graph_ranking_and_live_recall(memory_env, monkeypatch):
+    from dua_engine.agent import agent_tools
+    rows = [
+        {"memory_id": "m1", "title": "Lunch plan", "summary": "Pasta", "category": "life", "scope": "global", "topic": "Food", "tags": ["meal"]},
+        {"memory_id": "m2", "title": "Dua API webhook", "summary": "HMAC SHA256 check", "category": "code", "scope": "global", "topic": "Backend Security", "tags": ["webhook"]},
+        {"memory_id": "m3", "title": "Telegram allowlist", "summary": "Private 1:1 owner check", "category": "code", "scope": "global", "topic": "Backend Security", "tags": ["telegram"]},
+        {"memory_id": "m4", "title": "Replay dedup cache", "summary": "Track webhook update_id", "category": "code", "scope": "global", "topic": "Channels", "tags": ["webhook"]},
+    ]
+    ranked = agent_context.rank_memory_graph(rows, "How do we verify webhook signatures?", limit=3)
+    assert [r["memory_id"] for r in ranked] == ["m2", "m4", "m3"]
+
+    opener = FakeOpener(rows)
+    text = load_scoped_memories(OWNER, TOKEN, CONV, opener=opener, query="webhook signature check", limit=2)
+    assert "Dua API webhook" in text and "Replay dedup cache" in text
+    url = unquote(opener.requests[0].full_url)
+    assert "tags,topic" in url and f"&scope=in.(global,group:{CONV})&" in url
+
+    monkeypatch.setattr(agent_context, "auth_opener", FakeOpener(rows))
+    run = agent_tools.AgentRun({"owner_id": OWNER, "owner_token": TOKEN, "conversation_id": CONV, "memory": "Fallback static memory"})
+    live = run.run_tool("recall", {"query": "webhook"})
+    assert live["source"] == "memory_graph" and "Dua API webhook" in live["facts"]
+    fallback = run.run_tool("recall", {})
+    assert fallback == {"facts": "Fallback static memory"}

@@ -145,7 +145,8 @@ def register_chat_routes(app):
         scoped_memory = ""
         if getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
             import dua_engine.agent.agent_context as agent_context
-            scoped_memory = agent_context.load_scoped_memories(g.owner_id, g.owner_token, conversation_id)
+            query_text = agent_context.last_user_text(data.get("messages"))
+            scoped_memory = agent_context.load_scoped_memories(g.owner_id, g.owner_token, conversation_id, query=query_text)
             system += agent_context.scoped_memory_block(scoped_memory)
         include_code = not agent and not use_free and bool(data.get("code")) and engine.CHAT_CODE_EXECUTION == "1"
         # Plain chat only: Agent (route_agent + tool loop) and OpenRouter free models keep their own models.
@@ -195,6 +196,7 @@ def register_chat_routes(app):
             return clean
 
         owner = {"id": getattr(g, "owner_id", None), "token": getattr(g, "owner_token", ""),
+                 "conversation_id": conversation_id,
                  "memory": "\n\n".join(part for part in (
                      data.get("memory") if isinstance(data.get("memory"), str) else "", scoped_memory) if part),
                  "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,

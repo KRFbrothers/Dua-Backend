@@ -773,7 +773,8 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "progress": lambda step, label, state="active": enqueue("event", progress_event(step, label, state)),
         "thinking": lambda delta: enqueue("event", {"type": "thinking", "delta": delta}),
         # Write tools wait for the owner's approval (agent_safety); a disconnect stops the loop.
-        "owner_id": owner.get("id"), "approvals": agent_store.approvals(), "cancelled": cancelled,
+        "owner_id": owner.get("id"), "owner_token": owner.get("token", ""),
+        "conversation_id": owner.get("conversation_id"), "approvals": agent_store.approvals(), "cancelled": cancelled,
         "adk_run_id": owner.get("adk_run_id"), "adk_resume": owner.get("adk_resume", False),
         "adk_request": owner.get("adk_request", {}),
         "allowed_tools": owner.get("allowed_tools"),

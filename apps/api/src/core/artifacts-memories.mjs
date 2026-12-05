@@ -796,7 +796,111 @@ async function memoryTopics(db, ownerId) {
  * - groupOnly (a shared group with members): only 'group:<conversationId>', never 'global'.
  * - Never returns memories tagged with other group:<id> scopes.
  */
-export async function loadPrivacySafeMemories({ base, headers, ownerId, conversationId = null, fetcher = fetch, signal = null, limit = 10, groupOnly = false }) {
+const GRAPH_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'your', 'this', 'that', 'with', 'from', 'have', 'was',
+  'were', 'what', 'when', 'where', 'which', 'who', 'why', 'how', 'can', 'could', 'would', 'should', 'please',
+  'tell', 'show', 'about', 'into', 'mera', 'meri', 'mere', 'kya', 'hai', 'hain', 'kaise', 'mein', 'ko', 'ka', 'ki', 'ke',
+]);
+
+function graphTokens(value, max = 24) {
+  if (typeof value !== 'string' || !value.trim()) return [];
+  const matches = value.toLowerCase().normalize('NFKC').match(/[\p{L}\p{N}]{2,}/gu) || [];
+  const tokens = [];
+  const seen = new Set();
+  for (const token of matches) {
+    if (GRAPH_STOPWORDS.has(token) || seen.has(token)) continue;
+    seen.add(token);
+    tokens.push(token);
+    if (tokens.length >= max) break;
+  }
+  return tokens;
+}
+
+const normalizeGraphKey = value => String(value || '').toLowerCase().normalize('NFKC').replace(/\s+/g, ' ').trim();
+
+/**
+ * Ranks already-scoped memory rows for a query using direct field matches (title, topic, tags, summary)
+ * plus 1-hop topic and tag neighbor propagation within the same privacy-fenced candidate list.
+ */
+export function rankMemoryGraph(rows, query, { limit = 10 } = {}) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
+  const qTokens = graphTokens(query, 24);
+  if (!qTokens.length) return rows.slice(0, safeLimit);
+
+  const normalizedQuery = normalizeGraphKey(query);
+  const directScores = new Array(rows.length).fill(0);
+  const topicIndex = new Map();
+  const tagIndex = new Map();
+  const rowTopics = new Array(rows.length).fill('');
+  const rowTags = new Array(rows.length);
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i] || {};
+    const titleStr = normalizeGraphKey(row.title);
+    const titleSet = new Set(graphTokens(row.title, 64));
+    const topicStr = normalizeGraphKey(row.topic);
+    const topicSet = new Set(graphTokens(row.topic, 32));
+    const summarySet = new Set(graphTokens(row.summary, 128));
+    const tagsList = Array.isArray(row.tags) ? row.tags.map(normalizeGraphKey).filter(Boolean) : [];
+    const tagTokenSet = new Set();
+    for (const tag of tagsList) {
+      for (const tok of graphTokens(tag, 16)) tagTokenSet.add(tok);
+    }
+
+    rowTopics[i] = topicStr;
+    rowTags[i] = tagsList;
+    if (topicStr) {
+      if (!topicIndex.has(topicStr)) topicIndex.set(topicStr, new Set());
+      topicIndex.get(topicStr).add(i);
+    }
+    for (const tag of tagsList) {
+      if (!tagIndex.has(tag)) tagIndex.set(tag, new Set());
+      tagIndex.get(tag).add(i);
+    }
+
+    let score = 0;
+    for (const token of qTokens) {
+      if (titleSet.has(token)) score += 4;
+      if (topicSet.has(token)) score += 3;
+      if (tagTokenSet.has(token) || tagsList.includes(token)) score += 3;
+      if (summarySet.has(token)) score += 1.5;
+    }
+    if (score > 0 && titleStr && normalizedQuery.includes(titleStr) && titleStr.length >= 3) score += 6;
+    directScores[i] = score;
+  }
+
+  const seeds = rows
+    .map((_, idx) => ({ idx, score: directScores[idx] }))
+    .filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .slice(0, 5);
+  if (!seeds.length) return rows.slice(0, safeLimit);
+
+  // 1-hop graph propagation across shared topic and tag edges inside this privacy-fenced candidate pool.
+  const graphScores = new Array(rows.length).fill(0);
+  for (const seed of seeds) {
+    const topicKey = rowTopics[seed.idx];
+    if (topicKey && topicIndex.has(topicKey)) {
+      for (const neighbor of topicIndex.get(topicKey)) {
+        if (neighbor !== seed.idx) graphScores[neighbor] = Math.max(graphScores[neighbor], seed.score * 0.45);
+      }
+    }
+    for (const tag of rowTags[seed.idx]) {
+      const linked = tagIndex.get(tag);
+      if (!linked) continue;
+      for (const neighbor of linked) {
+        if (neighbor !== seed.idx) graphScores[neighbor] += Math.min(seed.score * 0.35, 3.5);
+      }
+    }
+  }
+
+  const order = rows.map((row, idx) => ({ row, idx, total: directScores[idx] + Math.min(graphScores[idx], 7) }));
+  order.sort((a, b) => (b.total > 0) - (a.total > 0) || b.total - a.total || a.idx - b.idx);
+  return order.slice(0, safeLimit).map(entry => entry.row);
+}
+
+export async function loadPrivacySafeMemories({ base, headers, ownerId, conversationId = null, fetcher = fetch, signal = null, limit = 10, groupOnly = false, query = '' }) {
   if (!base || !headers || !ownerId) return [];
   const validConversation = conversationId && UUID_REGEX.test(conversationId);
   // A shared group (groupOnly) never gets the owner's global memories; without a valid id it gets none.
@@ -805,8 +909,13 @@ export async function loadPrivacySafeMemories({ base, headers, ownerId, conversa
     : validConversation ? `scope=in.(global,group:${conversationId})`
     : 'scope=eq.global';
   const ownerFilter = `owner_id=eq.${encodeURIComponent(ownerId)}`;
+  const hasQuery = typeof query === 'string' && query.trim().length > 0;
+  const fetchLimit = hasQuery ? Math.min(80, Math.max((Number(limit) || 10) * 6, 40)) : limit;
+  const fields = hasQuery
+    ? 'memory_id,title,summary,category,scope,source_conversation_id,tags,topic'
+    : 'memory_id,title,summary,category,scope,source_conversation_id';
   try {
-    const res = await fetcher(`${base}/rest/v1/dua_memories?select=memory_id,title,summary,category,scope,source_conversation_id&${ownerFilter}&${scopeFilter}&order=updated_at_ms.desc&limit=${limit}`, {
+    const res = await fetcher(`${base}/rest/v1/dua_memories?select=${fields}&${ownerFilter}&${scopeFilter}&order=updated_at_ms.desc&limit=${fetchLimit}`, {
       method: 'GET',
       headers,
       redirect: 'error',
@@ -814,7 +923,8 @@ export async function loadPrivacySafeMemories({ base, headers, ownerId, conversa
     });
     if (!res.ok) return [];
     const rows = await res.json().catch(() => []);
-    return Array.isArray(rows) ? rows : [];
+    if (!Array.isArray(rows)) return [];
+    return hasQuery ? rankMemoryGraph(rows, query, { limit }) : rows;
   } catch {
     return [];
   }

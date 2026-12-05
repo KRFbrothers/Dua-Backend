@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadPrivacySafeMemories, triggerMemoryAutoExtraction } from '../src/core/artifacts-memories.mjs';
+import { loadPrivacySafeMemories, rankMemoryGraph, triggerMemoryAutoExtraction } from '../src/core/artifacts-memories.mjs';
 import { conversationHasMembers } from '../src/core/conversations.mjs';
 import { filesEnv, SUPA, UID } from './files-helpers.mjs';
 
@@ -108,4 +108,30 @@ test('auto-capture with groupOnly and no valid conversation id saves nothing', a
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(run.generatedRef(), false);
   assert.equal(run.rows.length, 0);
+});
+
+test('rankMemoryGraph promotes query-matched memories and 1-hop topic/tag neighbors while falling back to recency', () => {
+  const rows = [
+    { memory_id: 'm1', title: 'Groceries list', summary: 'Milk and bread', topic: 'Home', tags: ['shopping'] },
+    { memory_id: 'm2', title: 'Kotlin style guide', summary: 'Use immutable state', topic: 'Android UI', tags: ['kotlin'] },
+    { memory_id: 'm3', title: 'Compose navigation rule', summary: 'Single-activity backstack', topic: 'Android UI', tags: ['compose'] },
+    { memory_id: 'm4', title: 'Gradle wrapper hint', summary: 'Use Java 17 toolchain', topic: 'Build', tags: ['kotlin'] },
+    { memory_id: 'm5', title: 'Weather check', summary: 'Rainy weekend', topic: 'Misc', tags: ['weather'] },
+  ];
+  const ranked = rankMemoryGraph(rows, 'How should we organize Kotlin code?', { limit: 3 });
+  assert.deepEqual(ranked.map(r => r.memory_id), ['m2', 'm4', 'm3']);
+  const unmatched = rankMemoryGraph(rows, 'completely unrelated gibberish xyz', { limit: 2 });
+  assert.deepEqual(unmatched.map(r => r.memory_id), ['m1', 'm2']);
+});
+
+test('loadPrivacySafeMemories with query selects tags/topic, expands candidate limit, and preserves groupOnly isolation', async () => {
+  const { urls, fetcher } = recorder(() => Response.json([
+    { memory_id: 'g1', title: 'Group deploy note', summary: 'Ship beta APK', topic: 'Release', tags: ['apk'], scope: `group:${CONV}` },
+    { memory_id: 'g2', title: 'Signing checklist', summary: 'Verify keystore alias', topic: 'Release', tags: ['android'], scope: `group:${CONV}` },
+  ]));
+  const rows = await loadPrivacySafeMemories({ base: SUPA, headers, ownerId: UID, conversationId: CONV, fetcher, groupOnly: true, query: 'APK release checklist' });
+  assert.equal(rows.length, 2);
+  assert.match(urls[0].url, /tags,topic/);
+  assert.match(urls[0].url, new RegExp(`&scope=eq\\.group:${CONV}&`));
+  assert.equal(urls[0].url.includes('global'), false);
 });

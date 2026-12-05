@@ -165,7 +165,8 @@ BASE_TOOLS = [
                     "required": ["prompt"]}},
     {"name": "remember", "description": "Save one short fact about the user (max 200 characters) to the app's Memory.",
      "parameters": {"type": O, "properties": {"fact": {"type": S}}, "required": ["fact"]}},
-    {"name": "recall", "description": "Read the facts the user saved in the app's Memory."},
+    {"name": "recall", "description": "Search or read facts saved in the user's Memory. Optionally pass a short query to look up relevant memories and connected topics/tags.",
+     "parameters": {"type": O, "properties": {"query": {"type": S}}}},
 ]
 
 
@@ -723,6 +724,15 @@ class AgentRun:
                 import dua_engine.agent.agent_notes as agent_notes
                 return agent_notes.run_tool(env.get("notes"), name, args)
             if name == "recall":
+                query_text = str(args.get("query") or "").strip()[:300]
+                if query_text and env.get("owner_id") and env.get("owner_token"):
+                    import dua_engine.agent.agent_context as agent_context
+                    matched = agent_context.load_scoped_memories(
+                        env["owner_id"], env["owner_token"], env.get("conversation_id"),
+                        limit=12, max_chars=4000, query=query_text,
+                    )
+                    if matched:
+                        return {"facts": matched, "source": "memory_graph"}
                 memory = env.get("memory") or ""
                 return {"facts": memory or "(Memory is empty or turned off in the app.)"}
             if name in ISSUE_READ_TOOLS + ("create_issue", "comment_on_issue"):
