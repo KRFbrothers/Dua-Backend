@@ -409,7 +409,7 @@ def test_memory_graph_ranking_and_live_recall(memory_env, monkeypatch):
 
     monkeypatch.setattr(agent_context, "auth_opener", FakeOpener(rows))
     run = agent_tools.AgentRun({"owner_id": OWNER, "owner_token": TOKEN, "conversation_id": CONV, "memory": "Fallback static memory"})
-    live = run.tool("recall", {"query": "webhook"})
+    live = run.run_tool("recall", {"query": "webhook"})
     assert live["source"] == "memory_graph" and "Dua API webhook" in live["facts"]
-    fallback = run.tool("recall", {})
+    fallback = run.run_tool("recall", {})
     assert fallback == {"facts": "Fallback static memory"}
