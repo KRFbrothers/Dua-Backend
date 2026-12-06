@@ -326,6 +326,17 @@ Apply `supabase/migrations/202612150001_dua_workspaces.sql` once, pasted into th
 
 Rollback: `supabase/rollbacks/202612150001_dua_workspaces.rollback.sql` drops both tables and the three functions. Roll back the later workspace files first; it refuses while any table still has `workspace_id`.
 
+## 1s. Workspaces, phase 2: backfill (one workspace per owner)
+
+Apply `supabase/migrations/202612150002_dua_workspaces_backfill.sql` once, after 1r, pasted into the Supabase SQL Editor. It is safe to run again. It prints a notice with how many owners got a workspace and how many `owner_id` values are not in `auth.users` (those rows get no workspace).
+
+- Adds `dua_ensure_owner_workspace(user)` (service_role only): the user's workspace, created on first use with the user as its only `owner`.
+- Gives every user who owns rows today their own workspace. Friends in `dua_members` are not added to anyone's workspace: each user keeps exactly today's privacy. Sharing one workspace between friends is a later owner decision.
+
+**Deploy order:** none needed. The live API ignores workspaces.
+
+Rollback: `supabase/rollbacks/202612150002_dua_workspaces_backfill.rollback.sql` deletes the workspaces that have a `legacy_user_id` with their memberships and drops the function. Roll back 1t first if applied.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
