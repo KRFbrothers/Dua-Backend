@@ -743,18 +743,20 @@ export async function prepareConversationChat(request, data, { env = process.env
   try {
     const membershipFilter = `conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
     const agentPath = `/rest/v1/dua_conversation_agents?select=agent_id&${membershipFilter}&order=added_at.asc`;
-    const groupRes = adminStore
-      ? (await storeCall(adminStore, agentPath, { fetcher, signal: request.signal })).response
-      : await fetcher(`${base}${agentPath}`, {
+    let gRows = null;
+    if (adminStore) {
+      const { response, data: rows } = await storeCall(adminStore, agentPath, { fetcher, signal: request.signal });
+      if (response.ok) gRows = rows;
+    } else {
+      const groupRes = await fetcher(`${base}${agentPath}`, {
         method: 'GET',
         headers,
         redirect: 'error',
         signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
       });
-    if (groupRes.ok) {
-      const gRows = await groupRes.json().catch(() => []);
-      if (Array.isArray(gRows)) assignedAgentIds = gRows.map(r => r.agent_id);
+      if (groupRes.ok) gRows = await groupRes.json().catch(() => []);
     }
+    if (Array.isArray(gRows)) assignedAgentIds = gRows.map(r => r.agent_id);
   } catch {}
 
   const agentHeaders = adminStore ? { apikey: adminStore.key, Authorization: `Bearer ${adminStore.key}`, Accept: 'application/json' } : headers;
