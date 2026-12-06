@@ -18,6 +18,28 @@ function inviteStatus(row, now) {
   return Date.parse(row.expires_at) > now ? 'active' : 'expired';
 }
 
+/** Detach remaining members and shared artifacts from conversations owned by a removed friend (keeps their own rows). */
+async function detachOwnedShares(call, userId) {
+  let cursor = '';
+  for (let page = 0; page < 1000; page++) {
+    const filter = cursor ? `&id=gt.${cursor}` : '';
+    const { response, data } = await call(`/rest/v1/dua_conversations?select=id&owner_id=eq.${userId}${filter}&order=id.asc&limit=100`);
+    if (response.status === 404) return true;
+    if (!response.ok || !Array.isArray(data)) return false;
+    const ids = data.map(row => String(row?.id || '').toLowerCase()).filter(cid => UUID.test(cid));
+    if (ids.length) {
+      const list = ids.join(',');
+      const members = await call(`/rest/v1/dua_conversation_members?conversation_id=in.(${list})`, { method: 'DELETE' });
+      if (!members.response.ok) return false;
+      const shares = await call(`/rest/v1/dua_artifact_shares?conversation_id=in.(${list})`, { method: 'DELETE' });
+      if (!shares.response.ok && shares.response.status !== 404) return false;
+    }
+    if (data.length < 100 || !ids.length) return true;
+    cursor = ids[ids.length - 1];
+  }
+  return true;
+}
+
 export async function handleInvites(request, { env = process.env, fetcher = fetch } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean); // ['api', 'invites'|'members', id?]
   if (parts[0] !== 'api' || !['invites', 'members'].includes(parts[1]) || parts.length > 3) return reply({ error: 'Not found.' }, 404);
@@ -34,13 +56,17 @@ export async function handleInvites(request, { env = process.env, fetcher = fetc
   if (parts[1] === 'members') {
     if (request.method !== 'DELETE' || !id) return reply({ error: 'Method not allowed.' }, 405);
     if (!UUID.test(id)) return reply({ error: 'Choose a valid member.' }, 400);
-    // Leaving the circle also leaves every shared group, so a removed friend's token cannot read them.
-    const groups = await call(`/rest/v1/dua_conversation_members?user_id=eq.${id.toLowerCase()}`, { method: 'DELETE' });
-    if (!groups.response.ok) return failed();
-    const { response, data } = await call(`/rest/v1/dua_members?user_id=eq.${id.toLowerCase()}`, { method: 'DELETE', prefer: 'return=representation' });
+    const targetId = id.toLowerCase();
+    // Remove from dua_members first so an unknown ID (or the owner's own ID) returns 404 without touching groups.
+    const { response, data } = await call(`/rest/v1/dua_members?user_id=eq.${targetId}`, { method: 'DELETE', prefer: 'return=representation' });
     if (!response.ok) return failed();
     if (!Array.isArray(data) || !data.length) return reply({ error: 'Member not found.' }, 404);
-    return reply({ removed: true, userId: id.toLowerCase() });
+    // Leaving the circle also leaves every shared group and detaches members/shares from groups they owned,
+    // so neither side stays linked to a removed friend's conversations (their own data is not deleted).
+    const groups = await call(`/rest/v1/dua_conversation_members?user_id=eq.${targetId}`, { method: 'DELETE' });
+    if (!groups.response.ok) return failed();
+    if (!(await detachOwnedShares(call, targetId))) return failed();
+    return reply({ removed: true, userId: targetId });
   }
 
   if (id) {
