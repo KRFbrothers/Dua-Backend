@@ -289,6 +289,11 @@ export async function handleChat(request, { env = process.env, fetcher = fetch, 
   return generateValidatedChat(request, data, { env, fetcher, pageReader, startedAt, conversationChat });
 }
 
+const withAgentPersonality = (data, agent) => {
+  const personality = [agent?.systemPrompt, data.personality].filter(Boolean).join('\n\n');
+  return personality ? { ...data, personality } : data;
+};
+
 async function generateValidatedChat(request, data, { env, fetcher, pageReader, startedAt, conversationChat }) {
   const provider = definitions.find(item => item.name === data.model);
   if (data.mode === 'build') return handleBuildChat(request, data, provider, { env, fetcher, startedAt, conversationChat });
@@ -307,7 +312,8 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   const search = searchPlan(provider, data, env, definitions);
   const userTurnFailed = await saveConversationUserTurn(conversationChat, request.signal);
   if (userTurnFailed) return userTurnFailed;
-  const reply = (signal, sendEvent) => generateChatReply(request, data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent });
+  const firstAgent = conversationChat?.targetAgents?.[0];
+  const reply = (signal, sendEvent) => generateChatReply(request, firstAgent ? withAgentPersonality(data, firstAgent) : data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent });
   if (data.stream === true) {
     // Flush headers and keep the socket alive BEFORE web/file preparation or provider headers arrive.
     // The signal combines the service deadline with client cancellation, including these initial waits.
@@ -320,10 +326,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
           let agentFailed = false;
           let agentDone = null;
 
-          const agentData = {
-            ...data,
-            personality: [agent.systemPrompt, data.personality].filter(Boolean).join('\n\n') || undefined,
-          };
+          const agentData = withAgentPersonality(data, agent);
 
           const agentSend = event => {
             if (event.type === 'text') agentText += event.delta;
@@ -415,10 +418,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       let saveFailed = Boolean(firstNotice);
 
       await Promise.allSettled(remainingAgents.map(async agent => {
-        const agentData = {
-          ...data,
-          personality: [agent.systemPrompt, data.personality].filter(Boolean).join('\n\n') || undefined,
-        };
+        const agentData = withAgentPersonality(data, agent);
         const extraRes = await generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: request.signal });
         if (!extraRes.ok) return;
         const extraBody = await extraRes.json().catch(() => null);

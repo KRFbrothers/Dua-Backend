@@ -46,7 +46,12 @@ shipped behaviour; this file describes the target and the order of work.
    (`conversations.mjs`), only after checking the caller owns the group (or is leaving it) and the
    person is in the circle. That last write keeps a token from adding itself to a group; reading a
    group and posting in it still go through RLS. Updated 2026-12-01 with shared groups; needs the
-   owner's yes on the pull request that adds this text.
+   owner's yes on the pull request that adds this text. Updated 2026-12-06 (owner decision on Phase 5):
+   when a group member triggers an `@agent` reply in a shared group (`POST /api/chat` with
+   `conversation_id`), the caller's own quota is debited (`guardChatAccess`), the caller's token saves
+   their `user` turn through RLS (`dua_messages_insert_member`), and the server may use `service_role`
+   only to read the group's assigned agents (`dua_conversation_agents` and those assigned `dua_agents`)
+   and write the resulting `assistant` message to `dua_messages`.
 2. **Skills: zero duplicates.**
    - The starter 5 skills keep a single source of truth:
      `apps/ai-engine/dua_engine/agent/dua_agent_prompts.json`.
@@ -229,8 +234,8 @@ text stays in git history and in [`audits/2026-11-27-rls-and-roadmap-audit.md`](
 | 1 | Friend accounts: `DUA_FRIEND_EMAILS`, invite codes, daily cap per friend, names and photos | Shipped (PRs #80 to #83) |
 | 2 | Shared groups: members table, RLS, sender on every message, add, remove, leave | Shipped (PR #84, Android #192) |
 | 3 | DMs: a two-person group on the Phase 2 tables | Built, waiting for owner review (migration `202612030001`) |
-| 4 | New-message alerts: polling first, then FCM push on Android | Planned |
-| 5 | Agents with friends: an @mentioned agent answers in a group for everyone; decide whose quota pays | Planned |
+| 4 | New-message alerts: polling first, then FCM push on Android | Shipped (PR #112) |
+| 5 | Agents with friends: an @mentioned agent answers in a group for everyone; caller's quota pays | Built in this PR |
 
 Rules for every phase: a migration ships its rollback and a local Postgres run (`AGENTS.md` 4.11, 4.12),
 a sharing change ships a non-member test (`AGENTS.md` 4.16), and the owner applies the migration before

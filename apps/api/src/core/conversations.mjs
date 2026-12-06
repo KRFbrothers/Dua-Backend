@@ -688,10 +688,8 @@ export async function prepareConversationChat(request, data, { env = process.env
   }
 
   const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
-  const conversationFilter = `id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
 
-  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,owner_id,agent_id,kind,title&${conversationFilter}&limit=1`, {
+  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,owner_id,agent_id,kind,title&id=eq.${encodeURIComponent(conversationId)}&limit=1`, {
     method: 'GET',
     headers,
     redirect: 'error',
@@ -709,21 +707,29 @@ export async function prepareConversationChat(request, data, { env = process.env
   const conv = convRows[0];
   // A DM is between two people only; AI replies there wait for the Phase 5 quota decision.
   if (conv.kind === 'dm') throw Object.assign(new Error('AI replies are not available in a DM.'), { status: 409 });
+  const convOwnerId = String(conv.owner_id || owner.user.id).toLowerCase();
+  const isGroupMember = convOwnerId !== owner.user.id.toLowerCase();
+  const adminStore = isGroupMember ? memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher }) : null;
+  if (isGroupMember && !adminStore) {
+    throw Object.assign(new Error('Group AI replies need SUPABASE_SERVICE_ROLE_KEY on the server.'), { status: 503 });
+  }
+  const ownerFilter = `owner_id=eq.${encodeURIComponent(convOwnerId)}`;
   const requestedAgentId = data.agent_id || data.agentId || null;
   const primaryFallbackAgentId = requestedAgentId || conv.agent_id || 'dua-work';
 
   // A group with members (people read every reply) gets only its own group memories: the owner's
   // global memories are private and stay out of a reply friends can read.
-  const sharedGroup = await conversationHasMembers({ base, headers, conversationId, fetcher, signal: request.signal });
+  const sharedGroup = isGroupMember || await conversationHasMembers({ base, headers, conversationId, fetcher, signal: request.signal });
 
   const lastUserTurn = data.messages?.at(-1);
   const userContent = lastUserTurn?.text || '';
 
   // Phase 3: inject privacy-safe memories into data.memory for context using topic/tag graph relevance.
   // Loads 'global' + 'group:<conversationId>' memories (only the group's in a shared group); never leaks other threads.
-  if (base && key) {
+  // Group members never read the group owner's private/group memory store.
+  if (base && key && !isGroupMember) {
     const memRows = await loadPrivacySafeMemories({
-      base, headers, ownerId: owner.user.id, conversationId, fetcher,
+      base, headers, ownerId: convOwnerId, conversationId, fetcher,
       signal: request.signal, limit: 10, groupOnly: sharedGroup, query: userContent,
     });
     const memText = formatMemories(memRows);
@@ -732,23 +738,34 @@ export async function prepareConversationChat(request, data, { env = process.env
     }
   }
 
-  // Phase 4A: Multi-Agent Group Chat — resolve assigned group agents & candidate agents
+  // Phase 4A + Phase 5: Multi-Agent Group Chat — resolve assigned group agents & candidate agents
   let assignedAgentIds = [];
   try {
     const membershipFilter = `conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
-    const groupRes = await fetcher(`${base}/rest/v1/dua_conversation_agents?select=agent_id&${membershipFilter}&order=added_at.asc`, {
-      method: 'GET',
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
-    });
-    if (groupRes.ok) {
-      const gRows = await groupRes.json().catch(() => []);
-      if (Array.isArray(gRows)) assignedAgentIds = gRows.map(r => r.agent_id);
+    const agentPath = `/rest/v1/dua_conversation_agents?select=agent_id&${membershipFilter}&order=added_at.asc`;
+    let gRows = null;
+    if (adminStore) {
+      const { response, data: rows } = await storeCall(adminStore, agentPath, { fetcher, signal: request.signal });
+      if (response.ok) gRows = rows;
+    } else {
+      const groupRes = await fetcher(`${base}${agentPath}`, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
+      });
+      if (groupRes.ok) gRows = await groupRes.json().catch(() => []);
     }
+    if (Array.isArray(gRows)) assignedAgentIds = gRows.map(r => r.agent_id);
   } catch {}
 
-  const availableAgents = await loadAvailableAgents({ base, headers, ownerId: owner.user.id, fetcher, signal: request.signal });
+  const agentHeaders = adminStore ? { apikey: adminStore.key, Authorization: `Bearer ${adminStore.key}`, Accept: 'application/json' } : headers;
+  const loadedAgents = await loadAvailableAgents({ base, headers: agentHeaders, ownerId: convOwnerId, fetcher, signal: request.signal });
+  // A non-owner group member can only invoke the official agent or agents explicitly assigned to this group.
+  const allowedGroupAgentIds = new Set([...OFFICIAL_AGENTS.map(a => a.id), ...assignedAgentIds]);
+  const availableAgents = isGroupMember
+    ? Object.assign(loadedAgents.filter(a => allowedGroupAgentIds.has(a.id)), loadedAgents.customUnavailable ? { customUnavailable: true } : {})
+    : loadedAgents;
   // A row still stored as dua-agent is not an unknown agent, even when the client repeats that id.
   const legacyStoredAgent = requestedAgentId === LEGACY_CONVERSATION_AGENT_ID
     && conv.agent_id === LEGACY_CONVERSATION_AGENT_ID;
@@ -784,10 +801,11 @@ export async function prepareConversationChat(request, data, { env = process.env
 
   const userRow = {
     conversation_id: conversationId,
-    owner_id: owner.user.id,
+    owner_id: convOwnerId,
     agent_id: null,
     role: 'user',
     content: userContent,
+    ...(isGroupMember ? { sender_id: owner.user.id } : {}),
   };
   let userSaved = null;
   // Writes the user's turn once; later calls reuse the same result.
@@ -826,7 +844,7 @@ export async function prepareConversationChat(request, data, { env = process.env
       const tokenCount = usageTokenCount(usage);
       const assistantRow = {
         conversation_id: conversationId,
-        owner_id: owner.user.id,
+        owner_id: convOwnerId,
         agent_id: rowAgentId,
         role: 'assistant',
         content: text,
@@ -834,43 +852,62 @@ export async function prepareConversationChat(request, data, { env = process.env
         token_count: tokenCount,
         usage: usage && typeof usage === 'object' ? usage : null,
       };
-      const saveRes = await fetcher(`${base}/rest/v1/dua_messages`, {
-        method: 'POST',
-        headers: {
-          ...headers,
-          'Content-Type': 'application/json',
-          Prefer: 'return=representation',
-        },
-        body: JSON.stringify(assistantRow),
-        redirect: 'error',
-        signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
-      });
-      if (!saveRes.ok) {
-        const failure = upstreamFailure(saveRes.status);
-        const body = await failure.json().catch(() => ({}));
-        throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+      let saved = null;
+      if (adminStore) {
+        const { response, data: stored } = await storeCall(adminStore, '/rest/v1/dua_messages', {
+          method: 'POST',
+          body: assistantRow,
+          prefer: 'return=representation',
+          fetcher,
+          signal,
+        });
+        if (!response.ok) {
+          const failure = upstreamFailure(response.status);
+          const body = await failure.json().catch(() => ({}));
+          throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+        }
+        saved = stored;
+      } else {
+        const saveRes = await fetcher(`${base}/rest/v1/dua_messages`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify(assistantRow),
+          redirect: 'error',
+          signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
+        });
+        if (!saveRes.ok) {
+          const failure = upstreamFailure(saveRes.status);
+          const body = await failure.json().catch(() => ({}));
+          throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+        }
+        saved = await saveRes.json().catch(() => null);
       }
-      const saved = await saveRes.json().catch(() => null);
-      // Phase 3: trigger background auto-extraction of durable facts from this turn.
-      triggerMemoryAutoExtraction({
-        userText: userContent,
-        assistantText: text,
-        conversationId,
-        groupOnly: sharedGroup,
-        owner,
-        env,
-        fetcher,
-      });
-      // Artifacts v2: a page, image or long document in this reply goes into the owner's library.
-      triggerArtifactAutoSave({
-        assistantText: text,
-        userText: userContent,
-        conversationId,
-        agentId: rowAgentId,
-        owner,
-        env,
-        fetcher,
-      });
+      if (!isGroupMember) {
+        // Phase 3: trigger background auto-extraction of durable facts from this turn.
+        triggerMemoryAutoExtraction({
+          userText: userContent,
+          assistantText: text,
+          conversationId,
+          groupOnly: sharedGroup,
+          owner,
+          env,
+          fetcher,
+        });
+        // Artifacts v2: a page, image or long document in this reply goes into the owner's library.
+        triggerArtifactAutoSave({
+          assistantText: text,
+          userText: userContent,
+          conversationId,
+          agentId: rowAgentId,
+          owner,
+          env,
+          fetcher,
+        });
+      }
       if (sharedGroup) {
         const agentName = availableAgents.find(a => a.id === rowAgentId)?.name || rowAgentId;
         await notifyConversationMessage({
@@ -880,7 +917,7 @@ export async function prepareConversationChat(request, data, { env = process.env
             redirect: 'error',
             signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(5000)]),
           }),
-          conversation: { ...conv, owner_id: conv.owner_id || owner.user.id },
+          conversation: { ...conv, owner_id: convOwnerId },
           conversationId,
           owner,
           content: text,
