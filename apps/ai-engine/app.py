@@ -349,7 +349,8 @@ FRIEND_AGENT_TOOLS = frozenset({"google_search", "fetch_url", "run_python", "cal
 
 
 def is_friend_request():
-    return getattr(g, "dua_role", "owner") == "friend"
+    # Fail closed: treat any request without an explicit "owner" role as restricted.
+    return getattr(g, "dua_role", None) != "owner"
 
 
 def owner_access_error(allow_gateway=False):

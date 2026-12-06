@@ -5,7 +5,7 @@ target and the order of work live in [`MASTER_PLAN.md`](MASTER_PLAN.md); the HTT
 [`../API_CONTRACT.md`](../API_CONTRACT.md); the database lives in [`../SUPABASE.md`](../SUPABASE.md)
 and `supabase/migrations/`.
 
-Every claim below was read in the repository at commit `43135d80e867dd7660aad84be9de8c7be79fc570`.
+Every claim below was read in the repository at commit `7a72f0e` (plus this documentation update).
 Where a number is given it was counted, not estimated. Where something is not in the code it says so.
 
 ---
@@ -28,15 +28,15 @@ Size, counted with `find` and `wc -l`:
 
 | Measure | Count |
 |---|---|
-| `apps/api` `.mjs` files | 133 |
-| `apps/api` `.mjs` lines | 21,196 |
+| `apps/api` `.mjs` files | 158 |
+| `apps/api` `.mjs` lines | 29,232 |
 | `apps/ai-engine` `.py` files | 103 |
-| `apps/ai-engine` `.py` lines | 19,312 |
-| `supabase/migrations` `.sql` lines | 1,859 |
-| Migrations | 25 |
-| Tables created | 26 |
-| `create policy` statements | 61 |
-| `apps/api` test files | 60 |
+| `apps/ai-engine` `.py` lines | 21,249 |
+| `supabase/migrations` `.sql` lines | 3,293 |
+| Migrations | 41 |
+| Tables created | 37 |
+| `create policy` statements | 79 |
+| `apps/api` test files | 75 |
 | `apps/ai-engine` test files | 41 |
 
 ---
@@ -70,24 +70,24 @@ Android app
 ```
 
 `apps/api/src/server/server.mjs` is 86 lines: it parses the request, enforces the body size limit,
-and hands off to `service-handler.mjs` (185 lines), which routes on `url.pathname`. There is no
+and hands off to `service-handler.mjs` (247 lines), which routes on `url.pathname`. There is no
 router library and no route table object. A new route is a new branch in `service-handler.mjs`.
 
 ---
 
 ## 3. `apps/api` layout
 
-`src/core/` holds 62 files. They are grouped by job, not by layer:
+`src/core/` holds 69 `.mjs` files. They are grouped by job, not by layer:
 
 | Group | Files |
 |---|---|
-| Identity and access | `access-policy.mjs`, `account.mjs`, `cors.mjs`, `request-rate-limit.mjs` |
-| Chat | `conversations.mjs`, `chat-web.mjs`, `reply-persistence.mjs`, `sse.mjs`, `context.mjs` |
-| Agents and skills | `agents-skills.mjs`, `dua_agent_prompts.json` |
-| Artifacts and memory | `artifacts-memories.mjs`, `cloud-snapshot.mjs` |
+| Identity and access | `access-policy.mjs`, `account.mjs`, `cors.mjs`, `invites.mjs`, `members.mjs`, `request-rate-limit.mjs` |
+| Chat and channels | `conversations.mjs`, `chat-web.mjs`, `mail-inbound.mjs`, `notifications.mjs`, `reply-persistence.mjs`, `sse.mjs`, `context.mjs`, `telegram-channel.mjs` |
+| Agents, skills and teams | `agents-skills.mjs`, `teams.mjs`, `web-agent-action.mjs` |
+| Artifacts and memory | `artifact-autosave.mjs`, `artifact-shares.mjs`, `artifacts-memories.mjs`, `cloud-snapshot.mjs`, `memory-reorganize.mjs` |
 | Files and attachments | `files.mjs`, `attachments.mjs`, `file-context.mjs`, `file-types.mjs`, `storage.mjs` |
 | Models and providers | `providers.mjs`, `gemini.mjs`, `gemini-files.mjs`, `adapters.mjs`, `engine-client.mjs` |
-| Connectors | `github.mjs`, `github-write.mjs`, `github-validation.mjs`, `advanced-integrations.mjs`, `sheets.mjs` |
+| Connectors and search | `github.mjs`, `github-write.mjs`, `github-validation.mjs`, `advanced-integrations.mjs`, `native-search.mjs`, `page-reader.mjs`, `search.mjs`, `sheets.mjs`, `spreadsheet-formats.mjs`, `spreadsheet-xml.mjs` |
 | Workflows | `workflow-runs.mjs`, `workflow-execution.mjs`, `workflow-automation.mjs`, `workflow-identity.mjs`, `workflow-runtime.mjs`, `workflow-worker.mjs` |
 | Tasks | `orhan-tasks.mjs`, `task-events.mjs`, `task-reaper.mjs`, `worker-health.mjs` |
 | Media | `imagine.mjs`, `imagine-jobs.mjs`, `imagine-providers.mjs`, `imagine-usage.mjs`, `voice.mjs`, `voice-live.mjs`, `voice-tts.mjs`, `transcribe.mjs` |
@@ -96,7 +96,7 @@ router library and no route table object. A new route is a new branch in `servic
 
 `src/server/` holds three files: `server.mjs`, `service-handler.mjs`, `static-site.mjs`.
 
-`scripts/` holds `imagine-smoke.mjs` and `verify-rls.mjs`. Both are manual, neither runs in CI.
+`scripts/` holds `README.md`, `generate-function-rollback.mjs`, `imagine-smoke.mjs`, `verify-rls.mjs`, and `verify-rls-cross-tenant.mjs`. The live-DB verification scripts are manual and never run in CI.
 
 ---
 
@@ -106,11 +106,11 @@ router library and no route table object. A new route is a new branch in `servic
 
 | Package | Job |
 |---|---|
-| `agent/` | 19 Python files: the ADK graph, tools, memory, policy, safety, resilience, observability |
-| `chat/` | chat turn handling |
-| `coding/` | coding runs |
-| `automation/` | automation runs |
-| `orhan/` | legacy Orhan task execution |
+| `agent/` | 19 Python files: the ADK graph, tools, memory, policy, safety, resilience, observability (plus `dua_agent_prompts.json`) |
+| `chat/` | 2 Python files: chat turn handling and routes |
+| `coding/` | 15 Python files: coding runs, profiles, checkpoints, PR flow, and sandbox runner |
+| `automation/` | 5 Python files: device automation tools and drivers |
+| `orhan/` | 3 Python files: legacy Orhan task execution |
 
 `agent/agent_adk.py` is the orchestration core. It builds an `adk.SequentialAgent` named `dua_root`
 whose stages are a planner, a helpers stage, a merger, and optionally a reviewer and a reviser. The
@@ -125,29 +125,44 @@ helpers stage is a `SequentialAgent` by default and a `ParallelAgent` only when
 
 ## 5. Data model
 
-26 tables, all in `public`, all created by numbered files in `supabase/migrations/`. 24 of the 26
-carry `owner_id`; `dua_workers` and `dua_workflow_deliveries` do not.
+37 tables, all in `public`, all created by numbered files in `supabase/migrations/`. 28 of the 37
+carry `owner_id`; the 9 without `owner_id` are shared read-only catalogs (`dua_agent_catalog`,
+`dua_skill_catalog`, `dua_team_templates`), circle/group tables (`dua_invites`, `dua_members`,
+`dua_conversation_members`), and server/worker tables (`dua_function_history`, `dua_workers`,
+`dua_workflow_deliveries`). The 79 `create policy` statements across migrations cover 76 policies
+on `public` tables plus 3 policies on `storage.objects` (`dua-files` bucket).
 
 | Table | `owner_id` | Policies |
 |---|---|---|
 | `agent_notes` | yes | 3 |
+| `dua_agent_catalog` | no | 1 |
 | `dua_agent_instructions` | yes | 4 |
 | `dua_agent_skills` | yes | 4 |
 | `dua_agent_triggers` | yes | 4 |
 | `dua_agents` | yes | 4 |
-| `dua_artifact_versions` | yes | 3 |
-| `dua_artifacts` | yes | 4 |
+| `dua_artifact_comments` | yes | 3 |
+| `dua_artifact_shares` | yes | 3 |
+| `dua_artifact_versions` | yes | 4 |
+| `dua_artifacts` | yes | 5 |
 | `dua_cloud_snapshots` | yes | 1 |
 | `dua_conversation_agents` | yes | 3 |
-| `dua_conversations` | yes | 4 |
+| `dua_conversation_members` | no | 1 |
+| `dua_conversations` | yes | 6 |
 | `dua_daily_usage` | yes | 0 |
 | `dua_device_tokens` | yes | 4 |
+| `dua_function_history` | no | 0 |
 | `dua_imagine_usage` | yes | 0 |
+| `dua_invites` | no | 0 |
+| `dua_members` | no | 0 |
 | `dua_memories` | yes | 4 |
-| `dua_messages` | yes | 2 |
+| `dua_memories_scope_history` | yes | 1 |
+| `dua_memory_versions` | yes | 1 |
+| `dua_messages` | yes | 4 |
 | `dua_notifications` | yes | 4 |
 | `dua_orhan_tasks` | yes | 3 |
+| `dua_skill_catalog` | no | 1 |
 | `dua_task_events` | yes | 2 |
+| `dua_team_templates` | no | 1 |
 | `dua_voice_sessions` | yes | 0 |
 | `dua_voice_usage` | yes | 0 |
 | `dua_workers` | no | 0 |
@@ -263,9 +278,10 @@ code edit belong in the same pull request.
 
 ## 11. What is not here
 
-Named in files but not present: `archive/`, `apps/android/`. There is no linter, no formatter, no
-type checker, no build step, no secret scan and no dependency audit in CI. There is no `docs/` file
-other than `MASTER_PLAN.md` and this one. There is no `CONTRIBUTING.md` before this change.
+Named in older files but not present: `archive/`, `apps/android/`. There is no linter, no formatter, no
+type checker, no build step, no secret scan and no dependency audit in CI. (`build.yml` runs tests
+plus Docker image builds without pushing, and `duplicate-files.yml` runs
+`scripts/check-duplicate-files.mjs`.)
 
 ---
 
