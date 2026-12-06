@@ -300,3 +300,14 @@ def test_owner_agent_run_is_not_marked_as_friend(auth, monkeypatch):
     response.get_data()
     assert response.status_code == 200
     assert seen["friend"] is False and seen["allowed_tools"] is None
+
+
+def test_is_friend_request_fails_closed_when_role_is_unset():
+    from flask import g
+
+    with engine.app.app_context():
+        assert engine.is_friend_request() is True
+        g.dua_role = "friend"
+        assert engine.is_friend_request() is True
+        g.dua_role = "owner"
+        assert engine.is_friend_request() is False
