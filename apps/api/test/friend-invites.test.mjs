@@ -17,6 +17,9 @@ const env = { ...filesEnv, DUA_FRIEND_EMAILS: '' };
 function supabase(tokens = {}, extraUsers = []) {
   const invites = [];
   const members = [];
+  const conversations = [];
+  const conversationMembers = [];
+  const artifactShares = [];
   const calls = [];
   const byToken = Object.fromEntries(Object.entries({ 'owner-token': { id: OWNER_ID, email: OWNER }, ...tokens }));
   const json = (value, status = 200) => Response.json(value, { status });
@@ -58,7 +61,40 @@ function supabase(tokens = {}, extraUsers = []) {
       if (q('email')) rows = rows.filter(m => m.email === q('email').slice(3));
       return json(rows);
     }
-    if (table === 'dua_conversation_members') return json([]);
+    if (table === 'dua_conversations') {
+      let rows = conversations;
+      if (q('owner_id')) rows = rows.filter(c => c.owner_id === q('owner_id').slice(3));
+      if (q('id')?.startsWith('gt.')) rows = rows.filter(c => c.id > q('id').slice(3));
+      return json(rows.sort((a, b) => a.id.localeCompare(b.id)).slice(0, 100));
+    }
+    if (table === 'dua_conversation_members') {
+      if (method === 'DELETE') {
+        const removed = [];
+        const userFilter = q('user_id')?.startsWith('eq.') ? q('user_id').slice(3) : null;
+        const inMatch = /^in\.\(([^)]+)\)$/.exec(q('conversation_id') || '');
+        const convSet = inMatch ? new Set(inMatch[1].split(',')) : null;
+        for (let i = conversationMembers.length - 1; i >= 0; i--) {
+          const row = conversationMembers[i];
+          if ((userFilter && row.user_id === userFilter) || (convSet && convSet.has(row.conversation_id))) {
+            removed.push(...conversationMembers.splice(i, 1));
+          }
+        }
+        return json(removed);
+      }
+      return json(conversationMembers);
+    }
+    if (table === 'dua_artifact_shares') {
+      if (method === 'DELETE') {
+        const inMatch = /^in\.\(([^)]+)\)$/.exec(q('conversation_id') || '');
+        const convSet = inMatch ? new Set(inMatch[1].split(',')) : null;
+        const removed = [];
+        for (let i = artifactShares.length - 1; i >= 0; i--) {
+          if (convSet && convSet.has(artifactShares[i].conversation_id)) removed.push(...artifactShares.splice(i, 1));
+        }
+        return json(removed);
+      }
+      return json(artifactShares);
+    }
     if (table === 'dua_invites') {
       if (method === 'POST') { const row = { id: crypto.randomUUID(), created_at: new Date().toISOString(), used_at: null, revoked_at: null, ...body }; invites.push(row); return json([row], 201); }
       if (method === 'PATCH') { const row = invites.find(i => i.id === q('id').slice(3) && !i.used_at && !i.revoked_at); if (row) Object.assign(row, body); return json(row ? [row] : []); }
@@ -78,7 +114,7 @@ function supabase(tokens = {}, extraUsers = []) {
     }
     throw Error('Unexpected table ' + table);
   };
-  return { fetcher, invites, members, calls };
+  return { fetcher, invites, members, conversations, conversationMembers, artifactShares, calls };
 }
 
 const api = (method, path, { token = 'owner-token', body } = {}) => new Request('https://dua.test' + path, {
@@ -217,4 +253,42 @@ test('everyone in the circle can set a name and read the circle directory; stran
   db.members.length = 0;
   assert.equal((await handleService(api('GET', '/api/profiles', { token: 'friend-token' }), { env, fetcher: db.fetcher })).status, 403);
   assert.equal((await handleService(api('GET', '/api/profiles', { token: '' }), { env, fetcher: db.fetcher })).status, 401);
+});
+
+test('removing a member detaches other members and shared artifacts from conversations the friend owned without deleting their own data', async () => {
+  const db = supabase({ 'friend-token': { id: FRIEND_ID, email: 'friend@example.com' } });
+  const OTHER_ID = '33333333-2222-4333-8444-555555555555';
+  const OWNER_GROUP = 'aaaaaaaa-1111-4333-8444-555555555555';
+  const FRIEND_GROUP = 'bbbbbbbb-1111-4333-8444-555555555555';
+  const FRIEND_DM = 'cccccccc-1111-4333-8444-555555555555';
+  db.members.push({ user_id: FRIEND_ID, email: 'friend@example.com' }, { user_id: OTHER_ID, email: 'other@example.com' });
+  db.conversations.push(
+    { id: OWNER_GROUP, owner_id: OWNER_ID, kind: 'chat' },
+    { id: FRIEND_GROUP, owner_id: FRIEND_ID, kind: 'chat' },
+    { id: FRIEND_DM, owner_id: FRIEND_ID, kind: 'dm' },
+  );
+  db.conversationMembers.push(
+    { conversation_id: OWNER_GROUP, user_id: FRIEND_ID },
+    { conversation_id: OWNER_GROUP, user_id: OTHER_ID },
+    { conversation_id: FRIEND_GROUP, user_id: OWNER_ID },
+    { conversation_id: FRIEND_GROUP, user_id: OTHER_ID },
+    { conversation_id: FRIEND_DM, user_id: OWNER_ID },
+  );
+  db.artifactShares.push(
+    { conversation_id: OWNER_GROUP, owner_id: OWNER_ID, artifact_id: 'art-1' },
+    { conversation_id: FRIEND_GROUP, owner_id: OWNER_ID, artifact_id: 'art-2' },
+  );
+
+  // Deleting a non-member (including OWNER_ID) returns 404 and leaves owner groups untouched.
+  const ownerNotMember = await handleService(api('DELETE', `/api/members/${OWNER_ID}`), { env, fetcher: db.fetcher });
+  assert.equal(ownerNotMember.status, 404);
+  assert.equal(db.conversationMembers.filter(m => m.conversation_id === OWNER_GROUP).length, 2);
+
+  const removed = await handleService(api('DELETE', `/api/members/${FRIEND_ID}`), { env, fetcher: db.fetcher });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(db.members.map(m => m.user_id), [OTHER_ID]);
+  assert.deepEqual(db.conversationMembers, [{ conversation_id: OWNER_GROUP, user_id: OTHER_ID }]);
+  assert.deepEqual(db.artifactShares, [{ conversation_id: OWNER_GROUP, owner_id: OWNER_ID, artifact_id: 'art-1' }]);
+  assert.equal(db.conversations.filter(c => c.owner_id === FRIEND_ID).length, 2, 'personal conversations stay intact');
+  assert.equal((await handleService(api('GET', '/api/profiles', { token: 'friend-token' }), { env, fetcher: db.fetcher })).status, 403);
 });
