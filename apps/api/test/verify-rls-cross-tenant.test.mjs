@@ -116,3 +116,22 @@ test('dua_conversation_agents rows are tied to the conversation owner by a compo
   const sql = await migrationSql();
   assert.match(sql, /add\s+constraint\s+dua_conversation_agents_conversation_owner_fk\s+foreign\s+key\s*\(\s*conversation_id\s*,\s*owner_id\s*\)\s+references\s+public\.dua_conversations\s*\(\s*id\s*,\s*owner_id\s*\)/i);
 });
+
+test('workspace tables are read-only to signed-in users: select policies only, no write grant', async () => {
+  // 202612150001: workspaces and memberships are written only by the service role and the backfill.
+  const sql = await migrationSql();
+  for (const table of ['dua_workspaces', 'dua_workspace_members']) {
+    const base = `create\\s+policy\\s+[a-z0-9_]+\\s+on\\s+(?:public\\.)?${table}\\s+for\\s+`;
+    assert.match(sql, new RegExp(base + 'select\\s+to\\s+authenticated', 'i'), `${table} has no select policy`);
+    for (const verb of ['insert', 'update', 'delete', 'all'])
+      assert.doesNotMatch(sql, new RegExp(base + verb, 'i'), `${table} has a ${verb} policy`);
+    assert.doesNotMatch(sql, new RegExp(`grant\\s+[^;]*(insert|update|delete|all)[^;]*on\\s+(?:table\\s+)?(?:public\\.)?${table}\\s+to\\s+[^;]*(authenticated|anon)`, 'i'),
+      `${table} grants a write to authenticated or anon`);
+  }
+});
+
+test('the Dua AI owner check fails closed when the setting is missing', async () => {
+  const sql = await migrationSql();
+  assert.match(sql, /function\s+public\.dua_ai_owner\(\)[\s\S]*?nullif\(current_setting\('dua\.ai_owner_user_id',\s*true\),\s*''\)::uuid/i);
+  assert.match(sql, /function\s+public\.dua_is_dua_ai_owner\(\)[\s\S]*?coalesce\(public\.dua_ai_owner\(\)\s+is\s+not\s+null\s+and[\s\S]*?,\s*false\)/i);
+});

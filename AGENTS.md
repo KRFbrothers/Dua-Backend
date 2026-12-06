@@ -9,8 +9,9 @@ lines, so a stale number opened the wrong paragraph. A name survives that. Label
 assumption as a fact.
 
 **Goal.** Dua Gen AI is a private app for the owner and a friend circle of at most 20 people. It is not on
-the Play Store, has no billing and no public sign-up. Build for that size: no workspaces, payments,
-multi-region or 1000-user scale work unless the owner asks for it.
+the Play Store, has no billing and no public sign-up. Build for that size: no payments,
+multi-region or 1000-user scale work unless the owner asks for it. Workspaces were asked for on
+2026-12-06 and ship in phases (`docs/MASTER_PLAN.md`, section 6); never skip a phase or its owner review.
 
 ## 1. Shape
 
