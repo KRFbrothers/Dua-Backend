@@ -48,7 +48,8 @@ const MESSAGES = { default: 200, max: 500 };
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at,kind,dm_user_a,dm_user_b';
 const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at,sender_id';
 const MAX_GROUP_MESSAGE = 4000;
-const MAX_GROUP_MEMBERS = 20;
+/** Members a group can have besides its owner: 20 people in a group, the owner included. */
+export const MAX_GROUP_MEMBERS = 19;
 const DM_TITLE = 'Direct message';
 const KINDS = ['chat', 'dm'];
 const FEATURE = 'Conversations';
@@ -359,7 +360,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
         const count = await admin(`/rest/v1/dua_conversation_members?select=user_id&conversation_id=eq.${id.toLowerCase()}`);
         if (!count.response.ok || !Array.isArray(count.data)) return noStore(`${FEATURE} are temporarily unavailable. Retry.`, 502);
         if (!count.data.some(row => row.user_id === userId) && count.data.length >= MAX_GROUP_MEMBERS) {
-          return noStore(`A group can have ${MAX_GROUP_MEMBERS} members.`, 409);
+          return noStore(`A group can have ${MAX_GROUP_MEMBERS + 1} people, the owner included.`, 409);
         }
         const added = await admin('/rest/v1/dua_conversation_members?on_conflict=conversation_id,user_id', {
           method: 'POST', prefer: 'resolution=ignore-duplicates,return=representation',

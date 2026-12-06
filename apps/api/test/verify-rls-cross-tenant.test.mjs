@@ -110,3 +110,9 @@ test('a single-owner production project refuses to run', async () => {
 test('arguments are rejected, so a typo cannot silently run the wrong thing', async () => {
   assert.equal(await main(['--tables=x'], { env: {}, log: () => {} }), 1);
 });
+
+test('dua_conversation_agents rows are tied to the conversation owner by a composite foreign key', async () => {
+  // 202612140001: without it a member could attach a row of their own to someone else's group.
+  const sql = await migrationSql();
+  assert.match(sql, /add\s+constraint\s+dua_conversation_agents_conversation_owner_fk\s+foreign\s+key\s*\(\s*conversation_id\s*,\s*owner_id\s*\)\s+references\s+public\.dua_conversations\s*\(\s*id\s*,\s*owner_id\s*\)/i);
+});
