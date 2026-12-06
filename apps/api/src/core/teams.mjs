@@ -20,7 +20,7 @@
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { AGENT_CATALOG_CATEGORIES, catalogAgentRow, isReservedAgentSlug } from './agents-skills.mjs';
-import { CONVERSATION_COLUMNS, presentConversation, upstreamFailure, UUID } from './conversations.mjs';
+import { CONVERSATION_COLUMNS, MAX_GROUP_MEMBERS, presentConversation, upstreamFailure, UUID } from './conversations.mjs';
 import { memberStore, storeCall } from './members.mjs';
 import { loadCircleProfiles } from './invites.mjs';
 
@@ -29,7 +29,7 @@ const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cac
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 export const TEAM_MAX_AGENTS = 3; // a group dispatches at most three agents (prepareConversationChat)
-export const TEAM_MAX_MEMBERS = 19; // 20 people in a group, the owner included
+export const TEAM_MAX_MEMBERS = MAX_GROUP_MEMBERS; // same cap as adding people to a group later
 const TEAM_TITLE_MAX = 100;
 const MAX_BODY = 16 * 1024;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;

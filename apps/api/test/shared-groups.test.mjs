@@ -202,3 +202,14 @@ test('group messages are 1 to 4000 characters and nothing else', async () => {
   }
   assert.equal(db.messages.length, 1);
 });
+
+test('a group holds 20 people, the owner included', async () => {
+  const db = await groupWithFriend(); // the owner plus FRIEND
+  const filler = n => ({ conversation_id: GROUP, user_id: `99999999-0000-4000-8000-${String(n).padStart(12, '0')}`, added_at: '2026-12-02T00:00:00Z' });
+  for (let n = 1; n <= 18; n += 1) db.groupMembers.push(filler(n)); // 19 members + owner = 20 people
+  const full = await api(db, 'owner-token', 'POST', `/api/conversations/${GROUP}/members`, { userId: OTHER_FRIEND.id });
+  assert.equal(full.status, 409);
+  assert.match((await full.json()).error, /20 people, the owner included/);
+  db.groupMembers.pop(); // 18 members + owner = 19 people, so one more fits
+  assert.equal((await api(db, 'owner-token', 'POST', `/api/conversations/${GROUP}/members`, { userId: OTHER_FRIEND.id })).status, 201);
+});

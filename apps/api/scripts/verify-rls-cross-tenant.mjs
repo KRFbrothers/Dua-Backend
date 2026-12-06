@@ -20,7 +20,7 @@ import { randomUUID, randomBytes } from 'node:crypto';
 // Exit code 0 = every check passed or the run was skipped. 1 = a leak, a setup failure or an
 // unverified table. Leak messages carry the table name and a row count only, never row content.
 
-// Tables that carry owner_id and have at least one policy. S1..S6 run against these.
+// Tables that carry owner_id and have at least one policy. S1..S7 run against these.
 // Keep in sync with supabase/migrations/; test/verify-rls-cross-tenant.test.mjs fails on drift.
 export const OWNED_TABLES = Object.freeze([
   'dua_conversations', 'dua_messages', 'dua_artifacts', 'dua_memories', 'dua_agents',
@@ -138,7 +138,8 @@ function rowFilter(table, row) {
   }
 }
 
-/** The column S5 tries to forge. Composite-PK tables have no single id column to point at. */
+/** The column S5 tries to forge. Composite-PK tables have no single id column to point at.
+ * For dua_conversation_agents the parent check is S7 below, not S5. */
 function ownerColumn(table) {
   return table === 'dua_conversation_agents' || table === 'dua_artifact_versions' ? null : 'owner_id';
 }
@@ -251,7 +252,7 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
         add(table, 'C0 anon read', 'no rows without a token', `HTTP ${anon.status}`, true);
     }
 
-    // S1..S6 per owned table.
+    // S1..S7 per owned table.
     for (const table of OWNED_TABLES) {
       const parentTables = [NEEDS_PARENT[table] || []].flat();
       const parentIds = {};
@@ -340,6 +341,22 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
         const s6Rows = Array.isArray(s6.rows) ? s6.rows.length : 0;
         add(table, 'S6 B re-owns A row', '0 rows', `HTTP ${s6.status}, ${s6Rows} row(s)`, s6Rows === 0,
           s6Rows > 0 ? 'LEAK: B can take ownership of A data.' : undefined);
+      }
+
+      // S7: B must not attach a row of B's own to A's parent row. S5 cannot see this: B claims B as
+      // owner, so an owner-only WITH CHECK passes it. Only a composite foreign key or a parent check
+      // in the policy stops it (202612140001 closed this for dua_conversation_agents). The agent id
+      // differs from A's S1 row, so a primary key clash cannot pass the check by accident.
+      if (parentId === null) {
+        add(table, 'S7 B attaches to A parent', 'not applicable', 'no parent row', true);
+      } else {
+        const attached = { ...insertBody(table, userB.id, parentId), ...(table === 'dua_conversation_agents' ? { agent_id: 'rls-probe' } : {}) };
+        const s7 = await rest(fetcher, config, `/rest/v1/${table}`, {
+          token: userB.token, method: 'POST', body: attached, prefer: 'return=minimal',
+        });
+        const refused = s7.status >= 400 && s7.status < 500;
+        add(table, 'S7 B attaches to A parent', '4xx', `HTTP ${s7.status}`, refused,
+          s7.status >= 200 && s7.status < 300 ? 'LEAK: B attached a row to A data.' : undefined);
       }
     }
 
