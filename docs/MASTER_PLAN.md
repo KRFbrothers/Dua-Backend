@@ -252,8 +252,8 @@ migration and deploying stay the owner's steps (`AGENTS.md` 4.12, 4.13).
 | Phase | What | Status |
 |---|---|---|
 | 1 | Tables `dua_workspaces`, `dua_workspace_members`, helpers (`202612150001`) | Merged (PR #116) |
-| 2 | Backfill: one workspace per existing owner, owner as `owner` member (`202612150002`); friends not mapped | This PR |
-| 3 | Nullable `workspace_id` on every owner-scoped table, filled by backfill and an insert trigger | Next |
+| 2 | Backfill: one workspace per existing owner, owner as `owner` member (`202612150002`); friends not mapped | Merged (PR #117) |
+| 3 | Nullable `workspace_id` on every owner-scoped table, filled by backfill and an insert trigger (`202612150003`) | This PR |
 | 4 | API reads the caller's workspace | Waits for owner decisions |
 | 5 | RLS switches from `owner_id` to workspace membership | Waits for owner decisions and a live cross-tenant run |
 | 6 | Drop `owner_id` | Waits for phase 5 in production |
