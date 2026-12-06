@@ -1,15 +1,15 @@
-"""Owner-only Dua Work plan and single-step routes (legacy /api/orhan/* paths). The Node API stores the task."""
+"""Owner-only Dua AI task plan and single-step routes (/api/tasks/plan, /api/tasks/step). The Node API stores the task."""
 
 import os
 
 from flask import jsonify, request
 
-from dua_engine.orhan.coordinator import RESEARCH_SYSTEM, StepFailure, default_plan, run_agent_step
+from dua_engine.tasks.coordinator import RESEARCH_SYSTEM, StepFailure, default_plan, run_agent_step
 
 
-def register_orhan_routes(app):
-    @app.route("/api/orhan/plan", methods=["POST"])
-    def orhan_plan():
+def register_task_routes(app):
+    @app.route("/api/tasks/plan", methods=["POST"])
+    def task_plan():
         import app as engine
         import kill_switches
         denied = engine.owner_access_error()
@@ -27,8 +27,8 @@ def register_orhan_routes(app):
         team = data.get("team") if isinstance(data, dict) and isinstance(data.get("team"), list) else None
         return engine.no_store(jsonify(default_plan(prompt, team=team)))
 
-    @app.route("/api/orhan/step", methods=["POST"])
-    def orhan_step():
+    @app.route("/api/tasks/step", methods=["POST"])
+    def task_step():
         import app as engine
         import kill_switches
         denied = engine.owner_access_error()
@@ -72,8 +72,8 @@ def register_orhan_routes(app):
         except StepFailure as error:
             return engine.no_store(jsonify({"status": "failed", "error": error.message}))
         except Exception:
-            app.logger.warning("orhan step failed")
-            return engine.no_store(jsonify({"error": "Dua Agent could not finish this step."}), 502)
+            app.logger.warning("task step failed")
+            return engine.no_store(jsonify({"error": "Dua AI could not finish this step."}), 502)
         return engine.no_store(jsonify({"status": "completed", "output": output}))
 
 

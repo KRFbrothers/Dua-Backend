@@ -1,4 +1,4 @@
-// Dua Work tasks (legacy Orhan routes and table) share the owner's Supabase login. Dua chat is a different route.
+// Dua AI tasks (/api/tasks, table dua_tasks) share the owner's Supabase login. Dua chat is a different route.
 // The engine plans and runs one step. This API saves the task so a closed app can resume it.
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
@@ -27,26 +27,26 @@ const EXPECTED = [
   ['document', 'writer', ['check']],
 ];
 
-export async function handleOrhanTasks(request, { env = process.env, fetcher = fetch } = {}) {
+export async function handleTasks(request, { env = process.env, fetcher = fetch } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean);
-  if (parts[0] !== 'api' || parts[1] !== 'orhan' || parts[2] !== 'tasks' || parts.length > 5) return noStore('Not found.', 404);
-  const taskId = parts[3] || '';
-  const action = parts[4] || '';
-  if ((parts.length === 5 && !['start', 'continue', 'cancel', 'retry', 'events'].includes(action)) || (taskId && !UUID.test(taskId))) return noStore('Not found.', 404);
-  if (parts.length === 3 && !['GET', 'POST'].includes(request.method)) return noStore('Method not allowed.', 405);
-  if (parts.length === 4 && request.method !== 'GET') return noStore('Method not allowed.', 405);
+  if (parts[0] !== 'api' || parts[1] !== 'tasks' || parts.length > 4) return noStore('Not found.', 404);
+  const taskId = parts[2] || '';
+  const action = parts[3] || '';
+  if ((parts.length === 4 && !['start', 'continue', 'cancel', 'retry', 'events'].includes(action)) || (taskId && !UUID.test(taskId))) return noStore('Not found.', 404);
+  if (parts.length === 2 && !['GET', 'POST'].includes(request.method)) return noStore('Method not allowed.', 405);
+  if (parts.length === 3 && request.method !== 'GET') return noStore('Method not allowed.', 405);
   // `events` is a read of the append-only trail; every other action is a POST.
-  if (parts.length === 5 && action === 'events' && request.method !== 'GET') return noStore('Method not allowed.', 405);
-  if (parts.length === 5 && action !== 'events' && request.method !== 'POST') return noStore('Method not allowed.', 405);
+  if (parts.length === 4 && action === 'events' && request.method !== 'GET') return noStore('Method not allowed.', 405);
+  if (parts.length === 4 && action !== 'events' && request.method !== 'POST') return noStore('Method not allowed.', 405);
 
   let owner;
-  try { owner = await resolveOwner(request, { env, fetcher, feature: 'Dua Agent' }); }
+  try { owner = await resolveOwner(request, { env, fetcher, feature: 'Dua AI' }); }
   catch (error) { return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503); }
 
   const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
   const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore('Dua Agent task storage is not configured.', 503);
-  const endpoint = `${base}/rest/v1/dua_orhan_tasks`;
+  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore('Dua AI task storage is not configured.', 503);
+  const endpoint = `${base}/rest/v1/dua_tasks`;
   const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
   const db = (path, init) => fetcher(endpoint + path, { redirect: 'error', ...init, headers: { ...headers, ...(init.headers || {}) }, signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });
   // The event log lives in its own table, so it needs its own base path.
@@ -56,21 +56,21 @@ export async function handleOrhanTasks(request, { env = process.env, fetcher = f
 
   const lockKey = `${owner.user.id}:${taskId || 'list'}`;
   if (action === 'start' || action === 'continue' || action === 'retry') {
-    if (inflight.has(lockKey)) return noStore('Dua Agent is already working on this task.', 409);
+    if (inflight.has(lockKey)) return noStore('Dua AI is already working on this task.', 409);
     inflight.add(lockKey);
   }
   try {
     if (request.method === 'GET' && taskId && action === 'events') return await listEvents(eventsDb, taskId);
     if (request.method === 'GET' && taskId) return await getTask(db, taskId);
     if (request.method === 'GET') return await listTasks(db, owner.user.id);
-    if (parts.length === 3) return await createTask(request, db, owner, env, fetcher, log);
+    if (parts.length === 2) return await createTask(request, db, owner, env, fetcher, log);
     if (action === 'start') return await startTask(db, owner.user.id, taskId, log);
     if (action === 'continue') return await continueTask(db, taskId, env, fetcher, owner.token, log);
     if (action === 'cancel') return await cancelTask(db, taskId, log);
     return await retryTask(db, taskId, log);
   } catch (error) {
     if (error instanceof Response) return error;
-    return noStore('Dua Agent is temporarily unavailable. Retry.', 502);
+    return noStore('Dua AI is temporarily unavailable. Retry.', 502);
   } finally {
     inflight.delete(lockKey);
   }
@@ -94,7 +94,7 @@ async function listTasks(db, ownerId) {
   const response = await db(`?select=${COLUMNS}&order=updated_at_ms.desc&limit=30`, { method: 'GET' });
   if (!response.ok) return upstreamFailure(response.status);
   const rows = await response.json();
-  if (!Array.isArray(rows)) return noStore('Dua Agent returned an invalid task list.', 502);
+  if (!Array.isArray(rows)) return noStore('Dua AI returned an invalid task list.', 502);
   return Response.json({ tasks: rows.map(present) }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
@@ -104,7 +104,7 @@ async function createTask(request, db, owner, env, fetcher, log) {
   catch (error) { return noStore(error.status === 413 ? 'The job is too long.' : 'Invalid job.', error.status || 400); }
   if (typeof data?.prompt === 'string' && data.prompt.trim().length > 4000) return noStore('The job is too long.', 413);
   const prompt = clean(data?.prompt, 4000, { keepLines: true });
-  if (!prompt) return noStore('Tell Dua Agent what to do.', 400);
+  if (!prompt) return noStore('Tell Dua AI what to do.', 400);
   // Optional client request ID (UUID) becomes the task ID, so a retried create returns the same task.
   if (data.requestId !== undefined && (typeof data.requestId !== 'string' || !UUID.test(data.requestId))) return noStore('Invalid requestId.', 400);
   const requestId = data.requestId?.toLowerCase() || null;
@@ -139,8 +139,8 @@ async function createTask(request, db, owner, env, fetcher, log) {
     const existing = await findByKey(db, idempotencyKey);
     if (existing) return replay(existing, prompt);
   }
-  const target = engineUrl(env, '/api/orhan/plan');
-  if (!target) return noStore('Dua Agent\'s AI engine is not configured.', 503);
+  const target = engineUrl(env, '/api/tasks/plan');
+  if (!target) return noStore('Dua AI\'s AI engine is not configured.', 503);
   let plan;
   try {
     const response = await fetcher(target, {
@@ -150,12 +150,12 @@ async function createTask(request, db, owner, env, fetcher, log) {
       signal: AbortSignal.timeout(20000),
     });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) return noStore(clean(body.error, 300) || 'Dua Agent could not make a plan.', response.status === 503 ? 503 : 502);
+    if (!response.ok) return noStore(clean(body.error, 300) || 'Dua AI could not make a plan.', response.status === 503 ? 503 : 502);
     plan = validPlan(body, prompt, team);
   } catch {
-    return noStore('Dua Agent\'s AI engine is not reachable. Try again.', 502);
+    return noStore('Dua AI\'s AI engine is not reachable. Try again.', 502);
   }
-  if (!plan) return noStore('Dua Agent returned a plan with tools that are not allowed.', 502);
+  if (!plan) return noStore('Dua AI returned a plan with tools that are not allowed.', 502);
   const now = Date.now();
   const taskId = requestId || crypto.randomUUID();
   const row = {
@@ -244,8 +244,8 @@ async function startTask(db, ownerId, taskId, log) {
   const running = await db(`?select=task_id&owner_id=eq.${ownerId}&status=eq.running&limit=1`, { method: 'GET' });
   if (!running.ok) return upstreamFailure(running.status);
   const active = await running.json();
-  if (!Array.isArray(active)) return noStore('Dua Agent returned an invalid task list.', 502);
-  if (active.length) return noStore('Dua Agent is already running a task. Wait for it to finish or cancel it.', 409);
+  if (!Array.isArray(active)) return noStore('Dua AI returned an invalid task list.', 502);
+  if (active.length) return noStore('Dua AI is already running a task. Wait for it to finish or cancel it.', 409);
   const now = Date.now();
   const saved = await write(db, `?task_id=eq.${taskId}&status=eq.waiting`, 'PATCH', { status: 'running', error: null, started_at_ms: now, updated_at_ms: now });
   if (saved instanceof Response) return saved;
@@ -267,8 +267,8 @@ async function continueTask(db, taskId, env, fetcher, token, log) {
   const steps = current.steps.map(step => ({ ...step }));
   const step = nextStep(steps);
   if (!step) return await finish(db, taskId, { ...current, steps }, outcome(steps), current.error, log);
-  const target = engineUrl(env, '/api/orhan/step');
-  if (!target) return noStore('Dua Agent\'s AI engine is not configured.', 503);
+  const target = engineUrl(env, '/api/tasks/step');
+  if (!target) return noStore('Dua AI\'s AI engine is not configured.', 503);
   await log(taskId, 'step_started', { stepId: step.id, stepIndex: step.id, runCount: Number(current.run_count) });
   let result;
   try {
@@ -279,9 +279,9 @@ async function continueTask(db, taskId, env, fetcher, token, log) {
       signal: AbortSignal.timeout(40000),
     });
     result = await response.json().catch(() => ({}));
-    if (!response.ok) result = { status: 'failed', error: clean(result.error, 300) || 'Dua Agent could not finish this step.' };
+    if (!response.ok) result = { status: 'failed', error: clean(result.error, 300) || 'Dua AI could not finish this step.' };
   } catch {
-    result = { status: 'failed', error: 'Dua Agent\'s AI engine is not reachable. Try again.' };
+    result = { status: 'failed', error: 'Dua AI\'s AI engine is not reachable. Try again.' };
   }
   const fresh = await load(db, taskId);
   if (fresh instanceof Response) return fresh;
@@ -424,7 +424,7 @@ async function load(db, taskId) {
   const response = await db(`?select=${COLUMNS}&task_id=eq.${taskId}&limit=1`, { method: 'GET' });
   if (!response.ok) throw upstreamFailure(response.status);
   const rows = await response.json();
-  if (!Array.isArray(rows)) throw noStore('Dua Agent returned an invalid task.', 502);
+  if (!Array.isArray(rows)) throw noStore('Dua AI returned an invalid task.', 502);
   if (!rows[0]) throw noStore('That task was not found.', 404);
   return rows[0];
 }
@@ -435,7 +435,7 @@ async function loadResponse(db, taskId) {
     return Response.json({ task: present(row) }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof Response) return error;
-    return noStore('Dua Agent is temporarily unavailable. Retry.', 502);
+    return noStore('Dua AI is temporarily unavailable. Retry.', 502);
   }
 }
 
@@ -455,7 +455,7 @@ async function write(db, query, method, body, { duplicate = false } = {}) {
   if (duplicate && response.status === 409) return DUPLICATE;
   if (!response.ok) return upstreamFailure(response.status);
   const rows = await response.json();
-  if (!Array.isArray(rows)) return noStore('Dua Agent did not confirm the saved task.', 502);
+  if (!Array.isArray(rows)) return noStore('Dua AI did not confirm the saved task.', 502);
   return rows[0] || null;
 }
 
@@ -535,7 +535,7 @@ function engineUrl(env, path) {
 }
 
 function upstreamFailure(status) {
-  if (status === 401 || status === 403) return noStore('Session expired. Sign in again to use Dua Agent.', status);
-  if (status === 404 || status === 400) return noStore('Dua Agent task storage is not installed. Apply the dua_orhan_tasks migration.', 503);
-  return noStore('Dua Agent is temporarily unavailable. Retry.', 502);
+  if (status === 401 || status === 403) return noStore('Session expired. Sign in again to use Dua AI.', status);
+  if (status === 404 || status === 400) return noStore('Dua AI task storage is not installed. Apply the dua_tasks migration.', 503);
+  return noStore('Dua AI is temporarily unavailable. Retry.', 502);
 }

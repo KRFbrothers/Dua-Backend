@@ -15,9 +15,9 @@ const TOKENS = { 'owner-token': OWNER, 'friend-token': FRIEND, 'second-token': O
 
 function world({ failNotifications = false } = {}) {
   const conversations = [
-    { id: GROUP, owner_id: OWNER.id, kind: 'chat', title: 'Weekend Plan', agent_id: 'dua-work' },
-    { id: SOLO, owner_id: OWNER.id, kind: 'chat', title: 'Private Notes', agent_id: 'dua-work' },
-    { id: DM, owner_id: FRIEND.id, kind: 'dm', title: 'Direct message', dm_user_a: FRIEND.id, dm_user_b: OTHER_FRIEND.id, agent_id: 'dua-work' },
+    { id: GROUP, owner_id: OWNER.id, kind: 'chat', title: 'Weekend Plan', agent_id: 'dua-ai' },
+    { id: SOLO, owner_id: OWNER.id, kind: 'chat', title: 'Private Notes', agent_id: 'dua-ai' },
+    { id: DM, owner_id: FRIEND.id, kind: 'dm', title: 'Direct message', dm_user_a: FRIEND.id, dm_user_b: OTHER_FRIEND.id, agent_id: 'dua-ai' },
   ];
   const groupMembers = [
     { conversation_id: GROUP, user_id: FRIEND.id },
@@ -165,12 +165,12 @@ test('shared-group AI reply notifies group members, and notification failures ne
     env: { ...filesEnv, DUA_FRIEND_EMAILS: '', DISABLE_MEMORY_EXTRACTION: '1', DISABLE_ARTIFACT_AUTOSAVE: '1' },
     fetcher: db.fetcher,
   });
-  await prep.commitAssistantMessage({ text: 'Here is the summary.', model: 'gemini-3.8-flash', agentId: 'dua-work' });
+  await prep.commitAssistantMessage({ text: 'Here is the summary.', model: 'gemini-3.8-flash', agentId: 'dua-ai' });
 
   assert.deepEqual(db.notifications.map(n => n.owner_id).sort(), [FRIEND.id, OTHER_FRIEND.id].sort());
-  assert.equal(db.notifications[0].title, 'Dua Work in Weekend Plan');
+  assert.equal(db.notifications[0].title, 'Dua AI in Weekend Plan');
   assert.equal(db.notifications[0].data.type, 'group_agent_reply');
-  assert.equal(db.notifications[0].data.agentId, 'dua-work');
+  assert.equal(db.notifications[0].data.agentId, 'dua-ai');
 
   const failingDb = world({ failNotifications: true });
   const okRes = await postMsg(failingDb, 'friend-token', GROUP, 'Still succeeds');

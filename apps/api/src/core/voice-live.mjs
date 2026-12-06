@@ -38,7 +38,7 @@ export const REALTIME_LANGUAGES = Object.freeze([
   { id: 'es-MX', name: 'Spanish (Mexico)' }, { id: 'es-ES', name: 'Spanish (Spain)' }, { id: 'tr', name: 'Turkish' }, { id: 'vi', name: 'Vietnamese' },
 ].map(item => Object.freeze(item)));
 
-export const VOICE_PROMPT = 'You are Dua Work, a warm and helpful personal AI assistant, talking with your owner in a live voice conversation. ' +
+export const VOICE_PROMPT = 'You are Dua AI, a warm and helpful personal AI assistant, talking with your owner in a live voice conversation. ' +
   'Speak naturally and warmly, and keep answers short unless asked for detail. Use plain spoken sentences: no markdown, lists, links, code or emoji, and say numbers and symbols the way people say them. ' +
   'Reply in the language the user speaks: Hinglish, English, Hindi or Urdu, and they may mix them. If you are interrupted, stop speaking at once and listen. If you do not know something current, say so.';
 const VISION_PROMPT = 'The user may also share their camera or screen as still frames, about one per second. Describe or use what you see only when it helps; say so if a frame is unclear.';
@@ -119,7 +119,7 @@ export function buildInstructions({ mode = 'audio', language, speed = 1, memory,
   const lines = [];
   let used = 0;
   for (const item of [...context].reverse()) {
-    const line = (item.role === 'user' ? 'User: ' : 'Dua Work: ') + item.text.replace(/\s+/g, ' ');
+    const line = (item.role === 'user' ? 'User: ' : 'Dua AI: ') + item.text.replace(/\s+/g, ' ');
     if (used + line.length > LIMITS.contextChars) break;
     lines.unshift(line); used += line.length + 1;
   }

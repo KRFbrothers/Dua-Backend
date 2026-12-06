@@ -26,7 +26,7 @@ export const OWNED_TABLES = Object.freeze([
   'dua_conversations', 'dua_messages', 'dua_artifacts', 'dua_memories', 'dua_agents',
   'dua_agent_skills', 'dua_agent_instructions', 'dua_agent_triggers', 'dua_conversation_agents',
   'dua_artifact_versions', 'dua_device_tokens', 'dua_notifications', 'dua_task_events',
-  'dua_orhan_tasks', 'dua_workflow_runs', 'agent_notes',
+  'dua_tasks', 'dua_workflow_runs', 'agent_notes',
   // 202612100001: shares and comments are readable by group members too, but A and B share no group
   // in this run, so B must see, change and forge none of A's rows.
   'dua_artifact_shares', 'dua_artifact_comments',
@@ -97,9 +97,9 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_memories': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant', created_at_ms: stamp, updated_at_ms: stamp };
     case 'dua_agents': return { id: `rls-${randomUUID().slice(0, 8)}`, name: 'rls-cross-tenant' };
     case 'dua_agent_skills': return { id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant' };
-    case 'dua_agent_instructions': return { agent_id: 'dua-agent', instruction: 'rls-cross-tenant' };
-    case 'dua_agent_triggers': return { agent_id: 'dua-agent', trigger_type: 'schedule', prompt: 'rls-cross-tenant' };
-    case 'dua_conversation_agents': return { conversation_id: parentId, agent_id: 'dua-agent' };
+    case 'dua_agent_instructions': return { agent_id: 'dua-ai', instruction: 'rls-cross-tenant' };
+    case 'dua_agent_triggers': return { agent_id: 'dua-ai', trigger_type: 'schedule', prompt: 'rls-cross-tenant' };
+    case 'dua_conversation_agents': return { conversation_id: parentId, agent_id: 'dua-ai' };
     case 'dua_artifact_versions': return { artifact_id: parentId, version_num: 1, content: 'rls-cross-tenant' };
     case 'dua_cloud_snapshots': return { revision: 1, payload: { rls: 'cross-tenant' } };
     case 'dua_workflow_executions': return { workflow_id: 'rls', title: 'rls-cross-tenant', request_key: `rls-${randomUUID().slice(0, 8)}`, fingerprint: 'rls', definition: {}, steps: [] };
@@ -107,7 +107,7 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_device_tokens': return { token: `rls-${randomUUID()}`, platform: 'android' };
     case 'dua_notifications': return { title: 'rls-cross-tenant', body: 'rls-cross-tenant' };
     case 'dua_task_events': return { task_id: `rls-${randomUUID().slice(0, 12)}`, seq: 1, event: 'created' };
-    case 'dua_orhan_tasks': return { task_id: `rls-${randomUUID().slice(0, 12)}`, title: 'rls-cross-tenant', prompt: 'rls-cross-tenant', status: 'waiting', plan: {}, steps: [], created_at_ms: stamp, updated_at_ms: stamp };
+    case 'dua_tasks': return { task_id: `rls-${randomUUID().slice(0, 12)}`, title: 'rls-cross-tenant', prompt: 'rls-cross-tenant', status: 'waiting', plan: {}, steps: [], created_at_ms: stamp, updated_at_ms: stamp };
     case 'dua_workflow_runs': return { run_id: `rls-${randomUUID().slice(0, 12)}`, workflow_id: 'rls', workflow_title: 'rls-cross-tenant', chat_title: 'rls-cross-tenant', agent_name: 'rls', status: 'queued', started_at_ms: stamp };
     case 'agent_notes': return { note: 'rls-cross-tenant' };
     case 'dua_memory_versions': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant' };
@@ -125,7 +125,7 @@ function rowFilter(table, row) {
     case 'dua_memory_versions': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_agents': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_agent_skills': return `id=eq.${encodeURIComponent(row.id)}`;
-    case 'dua_orhan_tasks': return `task_id=eq.${encodeURIComponent(row.task_id)}`;
+    case 'dua_tasks': return `task_id=eq.${encodeURIComponent(row.task_id)}`;
     case 'dua_workflow_runs': return `run_id=eq.${encodeURIComponent(row.run_id)}`;
     case 'dua_task_events': return `task_id=eq.${encodeURIComponent(row.task_id)}`;
     case 'dua_conversation_agents': return `conversation_id=eq.${encodeURIComponent(row.conversation_id)}`;

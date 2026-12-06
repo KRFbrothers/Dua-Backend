@@ -1,4 +1,4 @@
-"""Three fixed Dua Work task agents (legacy Orhan). A new agent is a job description plus tools, not a new model.
+"""Three fixed Dua AI task agents. A new agent is a job description plus tools, not a new model.
 
 Research may search. Checker only reads that research. Writer only writes a document
 after Checker accepts it. None of them can email, pay, delete, or save memory.
@@ -29,18 +29,18 @@ AGENTS = {
 }
 
 RESEARCH_SYSTEM = (
-    "You are Research for Dua Agent. Use only the web search tool. Write short findings from those results. "
+    "You are Research for Dua AI. Use only the web search tool. Write short findings from those results. "
     "If search is missing or empty, say that in one sentence and do not invent sources. "
     "Do not send email, spend money, delete anything, or save memory."
 )
 CHECKER_SYSTEM = (
-    "You are Checker for Dua Agent. Read only the research you are given. "
+    "You are Checker for Dua AI. Read only the research you are given. "
     "The first line must be exactly 'VERDICT: pass' or 'VERDICT: fail'. "
     "Fail when there are no sources, the research says search was unavailable, or the findings do not answer the job. "
     "Do not search, write a new document, send email, spend money, delete anything, or save memory."
 )
 WRITER_SYSTEM = (
-    "You are Writer for Dua Agent. Write one markdown document using only the research and the checker note. "
+    "You are Writer for Dua AI. Write one markdown document using only the research and the checker note. "
     "Do not add facts that are not in the research. Do not search, send email, spend money, delete anything, or save memory."
 )
 
@@ -61,7 +61,7 @@ def agents_public():
 
 
 def default_plan(prompt, team=None):
-    title = clip(prompt, 80) or "Dua Agent task"
+    title = clip(prompt, 80) or "Dua AI task"
     if not team or not isinstance(team, list):
         return {
             "title": title,

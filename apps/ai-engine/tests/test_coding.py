@@ -313,7 +313,7 @@ def test_happy_path_opens_pr_from_new_branch_into_main():
     ref = writes[3][2]["ref"]
     assert ref.startswith("refs/heads/dua-agent/add-hello-screen")
     pr = writes[4][2]
-    assert pr["base"] == "main" and pr["head"].startswith("dua-agent/") and pr["title"] == "Dua Agent: Add hello screen"
+    assert pr["base"] == "main" and pr["head"].startswith("dua-agent/") and pr["title"] == "Dua AI: Add hello screen"
     assert writes[2][2]["parents"] == ["basesha"]
     assert not any(m in ("PUT", "PATCH", "DELETE") for m, _, _ in gh.opener.calls)
 

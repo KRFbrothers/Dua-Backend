@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { guardChatAccess } from './access-policy.mjs';
 import { envInteger } from './adapters.mjs';
+import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
 import { prepareConversationChat } from './conversations.mjs';
 import { engineEndpoint, engineHeaders } from './engine-client.mjs';
 import { readJsonLimited } from './limited-json.mjs';
@@ -196,7 +197,7 @@ export async function handleTelegramWebhook(request, { env = process.env, fetche
     const text = rawText.slice(0, MAX_TELEGRAM_TEXT);
     const configuredConv = String(env.DUA_TELEGRAM_CONVERSATION_ID || '').trim().toLowerCase();
     const conversationId = UUID.test(configuredConv) ? configuredConv : null;
-    const chatPayload = { conversationId, agentId: 'dua-work', messages: [{ role: 'user', text }], memory: '' };
+    const chatPayload = { conversationId, agentId: OFFICIAL_AGENT_ID, messages: [{ role: 'user', text }], memory: '' };
 
     let convChat = null;
     let history = [];

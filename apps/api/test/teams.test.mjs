@@ -194,7 +194,7 @@ test('refusals happen before anything is written', async () => {
     [{ templateSlug: 'missing' }, 404],
     [{ templateSlug: 'broken-team' }, 409],
     [{ templateSlug: 'launch-crew', memberIds: [STRANGER.id] }, 403],
-    [{ title: 'x', agentSlugs: ['dua-work'] }, 400],
+    [{ title: 'x', agentSlugs: ['dua-ai'] }, 400],
     [{ title: 'x', agentSlugs: ['catalog'] }, 400],
     [{ title: 'x', agentSlugs: ['not-in-catalog'] }, 409],
   ];

@@ -11,9 +11,9 @@ const pkg = JSON.parse(read('../package.json'));
 
 const ROUTES = [
   ['direct_reply', 'POST /api/chat'],
-  ['create_task', 'POST /api/orhan/tasks'],
-  ['get_task_status', 'GET /api/orhan/tasks/:id'],
-  ['stop_task', 'POST /api/orhan/tasks/:id/cancel']
+  ['create_task', 'POST /api/tasks'],
+  ['get_task_status', 'GET /api/tasks/:id'],
+  ['stop_task', 'POST /api/tasks/:id/cancel']
 ];
 const STATUSES = ['queued', 'running', 'completed', 'failed', 'stopped', 'timed_out'];
 

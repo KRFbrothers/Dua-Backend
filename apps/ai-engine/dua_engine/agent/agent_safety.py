@@ -175,7 +175,7 @@ def prepare(name, args):
             if problems:
                 raise ValueError(f"Pre-check failed. Fix these and call {name} again: " + " | ".join(problems)[:600])
         args["files"] = files
-        args["title"] = " ".join(str(args.get("title") or "Dua Agent change").split())[:120]
+        args["title"] = " ".join(str(args.get("title") or "Dua AI change").split())[:120]
         args["description"] = str(args.get("description") or "").strip()[:6000]
         if name == "propose_pr_fix":
             import dua_engine.coding.coding_pr as coding_pr

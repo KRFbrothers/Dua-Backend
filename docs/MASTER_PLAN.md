@@ -13,14 +13,16 @@ shipped behaviour; this file describes the target and the order of work.
   access policy fails closed (503). Up to 20 friends join through `DUA_FRIEND_EMAILS` or one-time invite
   codes; every other account gets 403. No Play Store, no billing, no public sign-up.
 - **One official pinned agent only:**
-  - `dua-work`: "Dua Work", mode `agent` (fast everyday chat, tools, skills, and multi-step execution).
+  - `dua-ai`: "Dua AI", mode `agent` (fast everyday chat, tools, skills, and multi-step execution).
 
-  Always pinned and protected from deletion. It can be configured, not removed. Existing
-  conversation rows may still store `agent_id` `dua-agent`; chat accepts that stored id.
+  Always pinned and protected from deletion. It can be configured, not removed. Owner decision
+  2026-12-06 (clean break, no external users yet): the older ids were moved to `dua-ai` by migration
+  `202612130001_dua_ai_and_tasks_clean.sql` and are no longer accepted; tasks moved to `/api/tasks`
+  and table `dua_tasks` in the same change, with no alias for the old names.
 - **Skills are not agents.** The 5 reference skills (`frontend-developer`, `backend-architect`,
-  `api-tester`, `devops-automator`, `code-reviewer`) are skills that Dua Work can use. They are not
+  `api-tester`, `devops-automator`, `code-reviewer`) are skills that Dua AI can use. They are not
   separate agents.
-- **Unlimited skills for Dua Work.** There is no fixed catalogue size. The only limit is a guard
+- **Unlimited skills for Dua AI.** There is no fixed catalogue size. The only limit is a guard
   on the total composed prompt size.
 - **Unlimited custom agents.** The owner can create any number of custom agents alongside the one
   official agent.
@@ -61,7 +63,7 @@ shipped behaviour; this file describes the target and the order of work.
    - `dua_agent_skills` stores only user-created skills plus enable or disable overrides for
      starter skills.
    - The static catalogue-size cap (Node `DUA_AGENT_SKILL_IDS.length`, engine `len(SKILL_ORDER)`)
-     is removed, so Dua Agent gets unlimited skills, guarded by total prompt size.
+     is removed, so Dua AI gets unlimited skills, guarded by total prompt size.
 3. **No snapshot migration.** `dua_cloud_snapshots` holds only dummy test data, so there is no
    migration script from it. The new tables start clean, and the existing `/api/cloud` endpoints
    stay intact for backward compatibility.
@@ -85,7 +87,7 @@ shipped behaviour; this file describes the target and the order of work.
 - `apps/api/src/core/engine-client.mjs` is the single source for the engine default URL, URL
   validation and headers (`Authorization: Bearer <user token>`, optional `X-Dua-App-Token`,
   `x-dua-native: 1` where the call site used it). It replaces the copies in `service-handler.mjs`,
-  `orhan-tasks.mjs`, `web-agent-action.mjs` and `workflow-worker.mjs`.
+  `tasks.mjs`, `web-agent-action.mjs` and `workflow-worker.mjs`.
 - Follow-ups, not in this PR:
   - an engine (Python) startup owner check;
   - reusing `engineEndpoint` in `workflow-runtime.mjs`, which has its own startup URL check.
@@ -93,7 +95,7 @@ shipped behaviour; this file describes the target and the order of work.
 ### PR B: engine handler modularization (no behaviour change; B1 done: PR #19)
 
 - Split `apps/ai-engine/app.py` (about 1,600 lines) into modules under `apps/ai-engine/dua_engine/`,
-  using the existing `register_*_routes(app)` pattern (see `dua_engine/orhan/routes.py`).
+  using the existing `register_*_routes(app)` pattern (see `dua_engine/tasks/routes.py`).
 - Same routes, payloads, status codes and tests. No new features.
 
 ### PR C: relational conversations (done: PR #20)
@@ -126,7 +128,7 @@ shipped behaviour; this file describes the target and the order of work.
 ### PR E: agents and skills (completed)
 
 - Tables `dua_agents` and `dua_agent_skills` with owner-only RLS and delete protection on official agents.
-- Agents CRUD: official `dua-work` pinned and protected from deletion. Existing conversation rows may still store `agent_id` `dua-agent`.
+- Agents CRUD: official `dua-ai` pinned and protected from deletion.
 - AI generators: `POST /api/agents/generate-prompt` and `POST /api/skills/generate` in Node using Gemini with quota guard.
 - Skills CRUD: starter skills loaded without DB seed, overrides persisted, custom skills created/deleted.
 - Unlimited skills: removed static skill cap in Python engine (`MAX_COMPOSED_PROMPT_CHARS = 120_000` guard) and Node web chat (`SKILL_ID` regex).

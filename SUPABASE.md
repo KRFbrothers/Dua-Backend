@@ -46,7 +46,7 @@ After that approval, the sequence is:
 
 Use Node 24+ from `apps/api/` with `SUPABASE_URL` and `SUPABASE_ANON_KEY` (or `SUPABASE_PUBLISHABLE_KEY`) exported, then run `npm run verify:rls`. For an ignored local `.env` instead, run `node --env-file-if-exists=.env scripts/verify-rls.mjs`. Do not use a user access token, secret key or service-role key. The URL must be the project root, not `/rest/v1/`. Missing credentials print a helpful SKIP and exit 0; configuration, network and unverified access results exit 1. The script never prints keys or returned row contents.
 
-The default table list is every table created by `supabase/migrations/` (24 tables: `dua_cloud_snapshots`, `dua_daily_usage`, `dua_imagine_usage`, `dua_voice_usage`, `dua_voice_sessions`, `agent_notes`, `dua_workflow_runs`, `dua_workflow_executions`, `dua_workflow_credentials`, `dua_workflow_automation`, `dua_workflow_deliveries`, `dua_orhan_tasks`, `dua_artifacts`, `dua_memories`, `dua_conversations`, `dua_messages`, `dua_agents`, `dua_agent_skills`, `dua_conversation_agents`, `dua_artifact_versions`, `dua_agent_instructions`, `dua_agent_triggers`, `dua_device_tokens`, `dua_notifications`; later migrations add more, such as the shared read-only `dua_skill_catalog`, and `DEFAULT_TABLES` in `scripts/verify-rls.mjs` is the full list). Running `npm run verify:rls` with no arguments checks all of them:
+The default table list is every table created by `supabase/migrations/` (24 tables: `dua_cloud_snapshots`, `dua_daily_usage`, `dua_imagine_usage`, `dua_voice_usage`, `dua_voice_sessions`, `agent_notes`, `dua_workflow_runs`, `dua_workflow_executions`, `dua_workflow_credentials`, `dua_workflow_automation`, `dua_workflow_deliveries`, `dua_tasks` (created as `dua_orhan_tasks`, renamed in 1q), `dua_artifacts`, `dua_memories`, `dua_conversations`, `dua_messages`, `dua_agents`, `dua_agent_skills`, `dua_conversation_agents`, `dua_artifact_versions`, `dua_agent_instructions`, `dua_agent_triggers`, `dua_device_tokens`, `dua_notifications`; later migrations add more, such as the shared read-only `dua_skill_catalog`, and `DEFAULT_TABLES` in `scripts/verify-rls.mjs` is the full list). Running `npm run verify:rls` with no arguments checks all of them:
 
 ```sh
 cd apps/api
@@ -125,23 +125,23 @@ Without this migration `/api/voice/session` refuses with a setup message and liv
 
 Apply `supabase/migrations/202611190001_dua_conversations_messages.sql` once, using the [CLI workspace](#repository-paths-and-cli-workspace) workflow (`db push` only after explicit owner approval). It is safe to run again and does not change earlier tables. It:
 
-- creates `public.dua_conversations` (uuid id, `agent_id` default `dua-agent`, `title` default `New chat`, `pinned`, `last_message_preview`, `last_message_at`, `created_at`) and `public.dua_messages` (`role` in `user`/`assistant`/`system`/`tool`, `content` up to 200,000 characters, nullable `model`, `token_count` and `usage` jsonb);
+- creates `public.dua_conversations` (uuid id, `agent_id` default `dua-ai` since 1q, `title` default `New chat`, `pinned`, `last_message_preview`, `last_message_at`, `created_at`) and `public.dua_messages` (`role` in `user`/`assistant`/`system`/`tool`, `content` up to 200,000 characters, nullable `model`, `token_count` and `usage` jsonb);
 - turns on RLS with `owner_id = (select auth.uid())` policies. Authenticated users may select, insert and delete their conversations and update only `title` and `pinned`; messages are select and insert only and are deleted by the conversation cascade. `anon` has no access;
 - ties each message to a conversation of the same owner with a composite foreign key `(conversation_id, owner_id)`;
 - adds a `security definer` insert trigger that keeps `last_message_at` and `last_message_preview` (first 200 characters) current. Clients cannot execute it directly.
 
 `dua-api` reads and writes these tables only with the signed-in owner's token and the anon key (`/api/conversations`, see [API_CONTRACT.md](API_CONTRACT.md)). The `service_role` table grant exists only for the scheduled backup job; the API never uses it here. Nothing is copied from `dua_cloud_snapshots`, and `/api/cloud` is unchanged.
 
-## 1f. Dua Work task lifecycle (`dua_orhan_tasks`)
+## 1f. Task lifecycle columns (table `dua_tasks` since 1q)
 
 Apply `supabase/migrations/202611250001_dua_orhan_tasks_lifecycle.sql` after `202611090001_dua_orhan_tasks.sql`, using the [CLI workspace](#repository-paths-and-cli-workspace) workflow (`db push` only after explicit owner approval). It is safe to run again. It:
 
-- adds three nullable columns to `public.dua_orhan_tasks`: `end_reason` (`timeout`, `step_limit`, `user_stop` or `error`), `finished_at_ms` and `stopped_at_ms` (positive epoch milliseconds);
+- adds three nullable columns to the task table (then `public.dua_orhan_tasks`, now `public.dua_tasks`): `end_reason` (`timeout`, `step_limit`, `user_stop` or `error`), `finished_at_ms` and `stopped_at_ms` (positive epoch milliseconds);
 - does not rewrite existing rows and does not change the `status` check, RLS policies, grants or the prune trigger. It adds no table, so the `verify:rls` table list is unchanged.
 
 `dua-api` reads and writes these columns with the signed-in owner's token and the anon key, and maps `status` + `end_reason` to `lifecycleStatus` (see [API_CONTRACT.md](API_CONTRACT.md)).
 
-**Deploy order:** apply this migration before deploying a `dua-api` that includes PR K2. That API selects the new columns, so without them every `/api/orhan/tasks` call fails with the "migration" setup error.
+**Deploy order:** apply this migration before deploying a `dua-api` that includes PR K2. That API selects the new columns, so without them every task route (now `/api/tasks`) fails with the "migration" setup error.
 
 ## 1g. Workflow RPCs as the signed-in owner
 
@@ -200,7 +200,7 @@ Rollback: `supabase/rollbacks/202612050001_dua_skill_catalog.rollback.sql` drops
 
 Apply `supabase/migrations/202612060001_dua_agent_catalog.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. It follows the skill catalog (1i) exactly:
 
-- creates `public.dua_agent_catalog` keyed by `slug` (`^[a-z0-9][a-z0-9-]{0,63}$`, never `catalog`, `install`, `generate-prompt`, `dua-work` or `dua-agent`) with `name` (1 to 100), `description` (1 to 500), `category` (one of `productivity`, `engineering`, `design`, `content`, `marketing`, `sales`, `finance`, `research`, `education`, `support`, `life`), `mode` (`auto`, `agent`, `reasoning` or `build`), `version` (default `1.0.0`), `system_prompt` (1 to 20,000), optional `source_url`, timestamps, and a stored generated `search_tsv` over slug, name and description;
+- creates `public.dua_agent_catalog` keyed by `slug` (`^[a-z0-9][a-z0-9-]{0,63}$`, never `catalog`, `install` or `generate-prompt`, nor the official agent id; 1q made that `dua-ai`) with `name` (1 to 100), `description` (1 to 500), `category` (one of `productivity`, `engineering`, `design`, `content`, `marketing`, `sales`, `finance`, `research`, `education`, `support`, `life`), `mode` (`auto`, `agent`, `reasoning` or `build`), `version` (default `1.0.0`), `system_prompt` (1 to 20,000), optional `source_url`, timestamps, and a stored generated `search_tsv` over slug, name and description;
 - adds a GIN index on `search_tsv` and a B-tree index on `(category, slug)`;
 - turns on RLS with one policy, `for select to authenticated using (true)`. `authenticated` has a `select` grant only and `anon` has nothing.
 
@@ -297,6 +297,21 @@ Apply `supabase/migrations/202612120001_dua_memory_versions.sql` once, pasted in
 **Deploy order:** apply this migration, then deploy `dua-api`. Before the migration the two new routes answer 503 with a setup hint; nothing else changes.
 
 Rollback: `supabase/rollbacks/202612120001_dua_memory_versions.rollback.sql` drops the two triggers, the three functions and the table. Every earlier version is lost; live memories stay.
+
+## 1q. Clean break: one agent `dua-ai`, tasks in `dua_tasks`
+
+Apply `supabase/migrations/202612130001_dua_ai_and_tasks_clean.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. Owner decision 2026-12-06, made while the app has no external users. It:
+
+- moves every stored agent id `dua-work` or `dua-agent` to `dua-ai` in `dua_conversations`, `dua_messages`, `dua_conversation_agents`, `dua_agents` (renamed to `Dua AI`; one row per owner kept), `dua_agent_skills`, `dua_agent_instructions`, `dua_agent_triggers`, `dua_artifacts` and `dua_notifications`, and sets the `dua_conversations` and `dua_agent_skills` defaults to `dua-ai`. `dua_workflow*` tables are not touched;
+- makes `dua_agent_catalog` reserve `dua-ai` (with `catalog`, `install`, `generate-prompt`); it stops if a catalog row already uses `dua-ai`;
+- renames `dua_orhan_tasks` to `dua_tasks` with every index, constraint and policy (same rules, new names), replaces the prune trigger and function with `dua_tasks_prune`, and replaces `dua_orhan_tasks_reap` with `dua_tasks_reap` (same body, `service_role` execute only);
+- changes the `dua_workers` kind `orhan` to `tasks` in the check, the rows and `dua_worker_heartbeat`.
+
+`dua_task_events` needs no change: it has no foreign key to the task table. The task table was never in the `supabase_realtime` publication, and there was never a lifecycle view.
+
+**Deploy order:** apply this migration, then deploy `dua-api` and `dua-ai-engine` from the same commit. The old API reads `dua_orhan_tasks`, so task routes fail between the two steps.
+
+Rollback: `supabase/rollbacks/202612130001_dua_ai_and_tasks_clean.rollback.sql` restores every old name and the old defaults. Deploy the previous API and engine first. It cannot tell `dua-work` from `dua-agent` any more, so every `dua-ai` row becomes `dua-work`, which the old API accepts.
 
 ## 2. Configure the shared backend
 

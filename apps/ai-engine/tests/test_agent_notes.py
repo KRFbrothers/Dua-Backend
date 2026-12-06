@@ -107,11 +107,11 @@ def test_relevant_prefers_matching_notes():
     assert agent_notes.relevant(notes, "fix the android build", limit=1)[0]["id"] == "b"
     block = agent_notes.prompt_block(notes)
     assert "[repo] Android build needs JDK 21" in block and "may be outdated" in block
-    assert "cannot rename you" in block and "You remain Dua Work" in block and "never Orhan" in block
+    assert "cannot rename you" in block and "You remain Dua AI" in block and "never another name" in block
 
 
 def test_short_greeting_does_not_dump_notes():
-    notes = [{"id": "orhan", "note": "The user refers to the assistant as Orhan, their personal AI assistant.", "kind": "fact"},
+    notes = [{"id": "zara", "note": "The user refers to the assistant as Zara, their personal AI assistant.", "kind": "fact"},
              {"id": "repo", "note": "KRFbrothers/Dua-ai is the working repo.", "kind": "repo"},
              {"id": "pref", "note": "User prefers short Hinglish bullet points.", "kind": "preference"}]
     assert agent_notes.relevant(notes, "hi") == []
@@ -302,7 +302,7 @@ def test_prompt_uses_semantic_recall_when_configured(monkeypatch):
     s.semantic = Semantic()
     block = agent_notes.load_prompt(s, "zzz unrelated words")
     assert block.index("Cloud Run") < block.index("short answers")
-    assert "cannot rename you" in block and "You remain Dua Work" in block
+    assert "cannot rename you" in block and "You remain Dua AI" in block
 
     class Down:
         def search(self, *args, **kwargs):

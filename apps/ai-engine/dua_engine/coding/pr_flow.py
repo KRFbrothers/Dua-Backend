@@ -1,4 +1,4 @@
-"""Tested pull requests for the Dua Agent (AGENT_TEST_CODE=1). Used by both the old loop and the ADK path.
+"""Tested pull requests for Dua AI (AGENT_TEST_CODE=1). Used by both the old loop and the ADK path.
 
 1) Pre-check before any PR: Python files are byte-compiled (python -m py_compile) in a temp dir with a timeout;
    JSON files are parsed. Nothing from the change is executed. Failures go back to the model (max 2 attempts).
@@ -149,7 +149,7 @@ class PrFlow:
             return True, None, f"Pull request already opened: {self.pr['url']}" + ci_line(self.ci or {})
         self.fixed = True
         self.emit(f"\n**Pushing a fix** to `{self.pr['branch']}`\n")
-        self.pr["sha"] = self.github.push_fix(files, f"Dua Agent fix: {self.pr['title']}"[:120], self.pr["branch"])
+        self.pr["sha"] = self.github.push_fix(files, f"Dua AI fix: {self.pr['title']}"[:120], self.pr["branch"])
         status = self.wait_ci()
         return True, None, (f"Pull request: {self.pr['url']} (one fix pushed after CI failed)." + ci_line(status))
 

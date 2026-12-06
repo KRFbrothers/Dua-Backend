@@ -6,6 +6,7 @@ import {
   verifyCrossTenant, main,
   OWNED_TABLES, SELECT_ONLY_TABLES, RPC_ONLY_TABLES, UNOWNED_TABLES, SHARED_READ_ONLY_TABLES,
 } from '../scripts/verify-rls-cross-tenant.mjs';
+import { migrationTables } from './migration-tables.mjs';
 
 const MIGRATIONS = fileURLToPath(new URL('../../../supabase/migrations/', import.meta.url));
 
@@ -18,10 +19,7 @@ async function migrationSql() {
 }
 
 test('every table in the migrations is classified exactly once', async () => {
-  const sql = await migrationSql();
-  const created = new Set();
-  for (const match of sql.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?([a-z_][a-z0-9_]*)/gi))
-    created.add(match[1].toLowerCase());
+  const created = await migrationTables();
 
   const classified = [...OWNED_TABLES, ...SELECT_ONLY_TABLES, ...RPC_ONLY_TABLES, ...UNOWNED_TABLES, ...SHARED_READ_ONLY_TABLES];
   assert.equal(new Set(classified).size, classified.length, 'a table is listed in two groups');

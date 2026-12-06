@@ -38,7 +38,7 @@ test('reapOnce moves overdue tasks and appends one reaped event each', async () 
   ];
   const inserts = [];
   const fetcher = router([
-    ['/rpc/dua_orhan_tasks_reap', () => Response.json(reaped)],
+    ['/rpc/dua_tasks_reap', () => Response.json(reaped)],
     ['/rpc/dua_task_events_next_seq', () => Response.json(1)],
     ['/rest/v1/dua_task_events', (url, init) => { inserts.push(JSON.parse(init.body)); return new Response(null, { status: 201 }); }],
   ]);
@@ -53,7 +53,7 @@ test('reapOnce moves overdue tasks and appends one reaped event each', async () 
 
 test('a failed reap RPC is logged and returns []', async () => {
   const events = [];
-  const fetcher = router([['/rpc/dua_orhan_tasks_reap', () => Response.json({ error: 'x' }, { status: 500 })]]);
+  const fetcher = router([['/rpc/dua_tasks_reap', () => Response.json({ error: 'x' }, { status: 500 })]]);
   assert.deepEqual(await reapOnce({ env, fetcher, log: e => events.push(e) }), []);
   assert.deepEqual(events, ['reaper_rpc_failed']);
 });
@@ -79,7 +79,7 @@ test('staleWorkers and drainWorker return [] and null on failure', async () => {
 
 test('detectDeadWorkers labels each stale worker with a reason', async () => {
   const fetcher = router([['/rpc/dua_workers_stale', () => Response.json([
-    { worker_id: WORKER, kind: 'orhan', last_seen: '2026-11-27T00:00:00Z', active_jobs: 3 },
+    { worker_id: WORKER, kind: 'tasks', last_seen: '2026-11-27T00:00:00Z', active_jobs: 3 },
   ])]]);
   const dead = await detectDeadWorkers({ env, fetcher, staleSeconds: 90 });
   assert.equal(dead.length, 1);
@@ -89,5 +89,5 @@ test('detectDeadWorkers labels each stale worker with a reason', async () => {
 });
 
 test('the worker kinds match the migration check constraint', () => {
-  assert.deepEqual([...WORKER_KINDS].sort(), ['coding', 'orhan', 'workflow']);
+  assert.deepEqual([...WORKER_KINDS].sort(), ['coding', 'tasks', 'workflow']);
 });

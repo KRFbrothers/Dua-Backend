@@ -1,4 +1,4 @@
-"""Owner-only Dua Agent routes: capabilities, workspaces, documents, notes and approved actions.
+"""Owner-only Dua AI routes: capabilities, workspaces, documents, notes and approved actions.
 
 Moved from app.py without behaviour changes. Handlers import ``app`` at request time and read every
 app-level helper or setting as ``engine.NAME``, so monkeypatching ``app`` in tests still applies.

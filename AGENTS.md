@@ -54,14 +54,16 @@ fails, retry with a fix at most 3 times, then stop with the exact command, error
 `archive/` folder. Before removing a file, route, table or prompt, check imports, routes, tests, deploy
 config and docs, and say in the PR what was removed and why. Search for an existing equivalent first:
 no duplicate route, table, prompt or skill list.
-**4.5 Preserve public APIs and naming.** `/api/orhan/*` and `dua_orhan_tasks` are kept for Android, so
-renaming them is breaking. `Dua Gen AI` is the platform, `Dua` chat and control plane, `Dua Work`
-execution and coding. `Orhan` is legacy internal only, never user facing.
-**4.6 One official pinned agent: `Dua Work`.** `OFFICIAL_AGENTS` in
-`apps/api/src/core/agents-skills.mjs` and `loadAvailableAgents` in
-`apps/api/src/core/conversations.mjs` list only `dua-work`. Never add a second pinned agent without
-an owner decision in `docs/MASTER_PLAN.md`. `FACT:` a conversation row may still store `agent_id`
-`dua-agent`. `prepareConversationChat` accepts that stored id so older chats do not return 400.
+**4.5 Preserve public APIs and naming.** Tasks are `/api/tasks*` on `dua-api`, `/api/tasks/plan` and
+`/api/tasks/step` on the engine, table `dua_tasks`; renaming them is breaking for Android. `Dua Gen AI`
+is the platform, `Dua` chat and control plane, `Dua Work` execution and coding (the app's Dua | Work
+toggle). The old task names and agent ids were removed in a clean break (owner decision, 2026-12-06,
+migration `202612130001_dua_ai_and_tasks_clean.sql`); never add an alias for them back.
+**4.6 One official pinned agent: `Dua AI` (`dua-ai`).** `OFFICIAL_AGENT_ID` and `OFFICIAL_AGENTS` in
+`apps/api/src/core/agents-skills.mjs` are the only source; `loadAvailableAgents` in
+`apps/api/src/core/conversations.mjs`, `mail-inbound.mjs` and `telegram-channel.mjs` import them. Never
+add a second pinned agent without an owner decision in `docs/MASTER_PLAN.md`, and never hardcode the id
+again. Any other agent id that is not the caller's own agent is `400 Unknown agent_id.`
 **4.7 No starter skill catalogue.** No fixed set of 5 skills as a product rule; the owner enables
 skills per agent, with no fixed catalogue size. `FACT:` the code lags.
 `apps/ai-engine/dua_engine/agent/dua_agent_prompts.json` still ships `frontend-developer`,
@@ -136,10 +138,10 @@ The first stable actions are:
 - `stop_task`
 
 `FACT:` each maps to an existing route, asserted in `apps/api/test/agents-md.test.mjs`:
-`direct_reply` is `POST /api/chat`; `create_task` is `POST /api/orhan/tasks`; `get_task_status` is
-`GET /api/orhan/tasks/:id`; `stop_task` is `POST /api/orhan/tasks/:id/cancel`. `handleOrhanTasks` in
-`apps/api/src/core/orhan-tasks.mjs` accepts only `start`, `continue`, `cancel`, `retry` and `events` as
-the fifth segment, locks one running task per owner, caps at `MAX_STEPS` 12 and `MAX_MINUTES` 10, and
+`direct_reply` is `POST /api/chat`; `create_task` is `POST /api/tasks`; `get_task_status` is
+`GET /api/tasks/:id`; `stop_task` is `POST /api/tasks/:id/cancel`. `handleTasks` in
+`apps/api/src/core/tasks.mjs` accepts only `start`, `continue`, `cancel`, `retry` and `events` as
+the fourth segment, locks one running task per owner, caps at `MAX_STEPS` 12 and `MAX_MINUTES` 10, and
 runs research then checker then writer.
 
 ## Task Requirements
@@ -157,7 +159,7 @@ Recommended statuses:
 - `timed_out`
 
 `FACT:` all six exist. The stored row also carries `idempotency_key`, `parent_task_id`, `root_task_id`,
-`attempt` and `end_reason` (task record builder in `orhan-tasks.mjs`).
+`attempt` and `end_reason` (task record builder in `tasks.mjs`).
 
 ## 5. This file is tested by CI
 

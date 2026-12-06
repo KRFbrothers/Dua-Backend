@@ -23,7 +23,7 @@ def auth_post(client, path, payload):
 
 
 def test_plan_uses_only_research_checker_and_writer(client):
-    response = auth_post(client, "/api/orhan/plan", {"prompt": "Research three competitors and write a document"})
+    response = auth_post(client, "/api/tasks/plan", {"prompt": "Research three competitors and write a document"})
     assert response.status_code == 200
     body = response.get_json()
     assert [agent["id"] for agent in body["agents"]] == ["research", "checker", "writer"]
@@ -41,13 +41,13 @@ def _reject_owner(_authorization):
 def test_missing_login_is_rejected(monkeypatch):
     monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
     monkeypatch.setattr(engine, "verify_owner", _reject_owner)
-    response = engine.app.test_client().post("/api/orhan/plan", json={"prompt": "Research competitors"})
+    response = engine.app.test_client().post("/api/tasks/plan", json={"prompt": "Research competitors"})
     assert response.status_code == 401
 
 
 def test_agent_pause_stops_a_plan(client, monkeypatch):
     monkeypatch.setenv("DUA_DISABLE_AGENT", "1")
-    response = auth_post(client, "/api/orhan/plan", {"prompt": "Research competitors"})
+    response = auth_post(client, "/api/tasks/plan", {"prompt": "Research competitors"})
     assert response.status_code == 503
     assert response.get_json()["paused"] == "agent"
 
@@ -56,7 +56,7 @@ def test_research_stops_when_search_is_off(client, monkeypatch):
     monkeypatch.setenv("CHAT_WEB_SEARCH", "0")
     called = []
     monkeypatch.setattr(engine, "get_model", lambda system: called.append(system))
-    response = auth_post(client, "/api/orhan/step", {"agent": "research", "prompt": "Find competitors", "inputs": {}})
+    response = auth_post(client, "/api/tasks/step", {"agent": "research", "prompt": "Find competitors", "inputs": {}})
     assert response.status_code == 200
     body = response.get_json()
     assert body["status"] == "failed"
@@ -77,7 +77,7 @@ def test_checker_reads_research_without_search(client, monkeypatch):
 
     fake = Fake()
     monkeypatch.setattr(engine, "get_model", lambda _system: fake)
-    response = auth_post(client, "/api/orhan/step", {
+    response = auth_post(client, "/api/tasks/step", {
         "agent": "checker",
         "prompt": "Find competitors",
         "inputs": {"research": "A note with no sources.", "memory": "do not pass this memory"},
@@ -98,7 +98,7 @@ def test_writer_does_not_receive_a_search_tool(client, monkeypatch):
 
     fake = Fake()
     monkeypatch.setattr(engine, "get_model", lambda _system: fake)
-    response = auth_post(client, "/api/orhan/step", {
+    response = auth_post(client, "/api/tasks/step", {
         "agent": "writer",
         "prompt": "Find competitors",
         "inputs": {"research": "Source: example.com", "check": "VERDICT: pass", "memory": "private note"},
@@ -110,6 +110,6 @@ def test_writer_does_not_receive_a_search_tool(client, monkeypatch):
 
 
 def test_unknown_agent_is_refused(client):
-    response = auth_post(client, "/api/orhan/step", {"agent": "email", "prompt": "Send the report", "inputs": {}})
+    response = auth_post(client, "/api/tasks/step", {"agent": "email", "prompt": "Send the report", "inputs": {}})
     assert response.get_json()["status"] == "failed"
     assert "not available" in response.get_json()["error"]

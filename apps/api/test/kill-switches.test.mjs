@@ -29,7 +29,7 @@ test('paused imagine and voice are reported as off to older apps', async () => {
 
 test('maintenance refuses chat, imagine, voice, and AI helper routes while keeping stored-data routes', async () => {
   const on = { ...env, DUA_MAINTENANCE: '1', DUA_MAINTENANCE_MESSAGE: 'Back soon' };
-  for (const path of ['/api/chat', '/api/search', '/api/imagine/image', '/api/voice/audio', '/api/build/pr', '/api/orhan/tasks',
+  for (const path of ['/api/chat', '/api/search', '/api/imagine/image', '/api/voice/audio', '/api/build/pr', '/api/tasks',
     '/api/memories/reorganize', '/api/agents/generate-prompt', '/api/skills/generate', '/api/artifacts/a1/revise']) {
     const response = await handleService(new Request(`https://dua.test${path}`, { method: 'POST', body: '{}' }), { env: on });
     assert.equal(response.status, 503, path);

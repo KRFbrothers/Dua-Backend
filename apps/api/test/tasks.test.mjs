@@ -27,8 +27,8 @@ function call(method, path, body, token = 'user-token') {
 function store(stepHandler) {
   const rows = [];
   const fetcher = router([
-    [(url, init) => url.startsWith(ENGINE + '/api/orhan/'), async (url, init) => stepHandler(url, JSON.parse(init.body))],
-    [(url, init) => url.startsWith(SUPA + '/rest/v1/dua_orhan_tasks'), (url, init) => {
+    [(url, init) => url.startsWith(ENGINE + '/api/tasks/'), async (url, init) => stepHandler(url, JSON.parse(init.body))],
+    [(url, init) => url.startsWith(SUPA + '/rest/v1/dua_tasks'), (url, init) => {
       const method = init.method || 'GET';
       const body = init.body ? JSON.parse(init.body) : null;
       if (method === 'POST') {
@@ -75,7 +75,7 @@ test('a job becomes a waiting plan and runs one dependent step at a time', async
     }
     return Response.json({ status: 'completed', output: 'should not run' });
   });
-  const created = await handleService(call('POST', '/api/orhan/tasks', { prompt: 'Research three competitors and write a document', ownerId: 'attacker' }), { env, fetcher });
+  const created = await handleService(call('POST', '/api/tasks', { prompt: 'Research three competitors and write a document', ownerId: 'attacker' }), { env, fetcher });
   assert.equal(created.status, 200);
   const task = (await created.json()).task;
   assert.equal(rows[0].owner_id, UID);
@@ -83,15 +83,15 @@ test('a job becomes a waiting plan and runs one dependent step at a time', async
   assert.deepEqual(task.plan.agents.map(agent => agent.tools), [['search'], [], []]);
   assert.equal(task.steps.every(step => step.status === 'pending'), true);
 
-  const started = await handleService(call('POST', `/api/orhan/tasks/${task.id}/start`), { env, fetcher });
+  const started = await handleService(call('POST', `/api/tasks/${task.id}/start`), { env, fetcher });
   assert.equal((await started.json()).task.status, 'running');
-  const research = await handleService(call('POST', `/api/orhan/tasks/${task.id}/continue`), { env, fetcher });
+  const research = await handleService(call('POST', `/api/tasks/${task.id}/continue`), { env, fetcher });
   const afterResearch = (await research.json()).task;
   assert.equal(afterResearch.status, 'running');
   assert.equal(afterResearch.steps[0].status, 'completed');
   assert.match(afterResearch.steps[0].output, /example.com/);
 
-  const checked = await handleService(call('POST', `/api/orhan/tasks/${task.id}/continue`), { env, fetcher });
+  const checked = await handleService(call('POST', `/api/tasks/${task.id}/continue`), { env, fetcher });
   const failed = (await checked.json()).task;
   assert.equal(failed.status, 'failed');
   assert.equal(failed.steps[1].status, 'failed');
@@ -106,7 +106,7 @@ test('a plan that asks for email is refused before it is saved', async () => {
     agents: agents.map(agent => agent.id === 'research' ? { ...agent, tools: ['search', 'email'] } : agent),
     steps: planSteps,
   }));
-  const response = await handleService(call('POST', '/api/orhan/tasks', { prompt: 'Email the report' }), { env, fetcher });
+  const response = await handleService(call('POST', '/api/tasks', { prompt: 'Email the report' }), { env, fetcher });
   assert.equal(response.status, 502);
   assert.match((await response.json()).error, /not allowed/);
   assert.equal(rows.length, 0);
@@ -114,36 +114,35 @@ test('a plan that asks for email is refused before it is saved', async () => {
 
 test('a second task cannot start while one is running', async () => {
   const { fetcher } = store(() => Response.json({ title: 'Notes', agents, steps: planSteps }));
-  const first = (await (await handleService(call('POST', '/api/orhan/tasks', { prompt: 'First job' }), { env, fetcher })).json()).task;
-  const second = (await (await handleService(call('POST', '/api/orhan/tasks', { prompt: 'Second job' }), { env, fetcher })).json()).task;
-  assert.equal((await handleService(call('POST', `/api/orhan/tasks/${first.id}/start`), { env, fetcher })).status, 200);
-  const blocked = await handleService(call('POST', `/api/orhan/tasks/${second.id}/start`), { env, fetcher });
+  const first = (await (await handleService(call('POST', '/api/tasks', { prompt: 'First job' }), { env, fetcher })).json()).task;
+  const second = (await (await handleService(call('POST', '/api/tasks', { prompt: 'Second job' }), { env, fetcher })).json()).task;
+  assert.equal((await handleService(call('POST', `/api/tasks/${first.id}/start`), { env, fetcher })).status, 200);
+  const blocked = await handleService(call('POST', `/api/tasks/${second.id}/start`), { env, fetcher });
   assert.equal(blocked.status, 409);
 });
 
 test('waiting work can be cancelled and a signed-out request does not touch storage', async () => {
   const { fetcher } = store(() => Response.json({ title: 'Notes', agents, steps: planSteps }));
-  const task = (await (await handleService(call('POST', '/api/orhan/tasks', { prompt: 'A saved job' }), { env, fetcher })).json()).task;
-  const cancelled = await handleService(call('POST', `/api/orhan/tasks/${task.id}/cancel`), { env, fetcher });
+  const task = (await (await handleService(call('POST', '/api/tasks', { prompt: 'A saved job' }), { env, fetcher })).json()).task;
+  const cancelled = await handleService(call('POST', `/api/tasks/${task.id}/cancel`), { env, fetcher });
   assert.equal((await cancelled.json()).task.status, 'cancelled');
   const signedOut = router([]);
-  const denied = await handleService(call('POST', '/api/orhan/tasks', { prompt: 'Nope' }, ''), { env, fetcher: signedOut });
+  const denied = await handleService(call('POST', '/api/tasks', { prompt: 'Nope' }, ''), { env, fetcher: signedOut });
   assert.equal(denied.status, 401);
   assert.equal(signedOut.calls.length, 0);
 });
 
-test('missing Dua Work task storage (404) returns 503 with the dua_orhan_tasks migration hint', async () => {
-  const fetcher = router([[url => url.startsWith(SUPA + '/rest/v1/dua_orhan_tasks'), () => Response.json({ message: 'relation does not exist' }, { status: 404 })]]);
-  const response = await handleService(call('GET', '/api/orhan/tasks'), { env, fetcher });
+test('missing Dua AI task storage (404) returns 503 with the dua_tasks migration hint', async () => {
+  const fetcher = router([[url => url.startsWith(SUPA + '/rest/v1/dua_tasks'), () => Response.json({ message: 'relation does not exist' }, { status: 404 })]]);
+  const response = await handleService(call('GET', '/api/tasks'), { env, fetcher });
   assert.equal(response.status, 503);
   const { error } = await response.json();
-  assert.equal(error, 'Dua Agent task storage is not installed. Apply the dua_orhan_tasks migration.');
-  assert.doesNotMatch(error, /Dua Orhan/);
+  assert.equal(error, 'Dua AI task storage is not installed. Apply the dua_tasks migration.');
 });
 
-test('the agent switch refuses Orhan before any storage call', async () => {
+test('the agent switch refuses tasks before any storage call', async () => {
   const fetcher = router([]);
-  const response = await handleService(call('POST', '/api/orhan/tasks', { prompt: 'Research competitors' }), { env: { ...env, DUA_DISABLE_AGENT: '1' }, fetcher });
+  const response = await handleService(call('POST', '/api/tasks', { prompt: 'Research competitors' }), { env: { ...env, DUA_DISABLE_AGENT: '1' }, fetcher });
   assert.equal(response.status, 503);
   assert.equal((await response.json()).paused, 'agent');
   assert.equal(fetcher.calls.length, 0);
@@ -152,13 +151,13 @@ test('the agent switch refuses Orhan before any storage call', async () => {
 test('a job longer than 4000 characters, an empty job or invalid JSON is refused before the engine or storage', async () => {
   const engineCalls = [];
   const { rows, fetcher } = store(url => { engineCalls.push(url); return Response.json({ title: 'Notes', agents, steps: planSteps }); });
-  const tooLong = await handleService(call('POST', '/api/orhan/tasks', { prompt: 'x'.repeat(4001) }), { env, fetcher });
+  const tooLong = await handleService(call('POST', '/api/tasks', { prompt: 'x'.repeat(4001) }), { env, fetcher });
   assert.equal(tooLong.status, 413);
   assert.equal((await tooLong.json()).error, 'The job is too long.');
-  const empty = await handleService(call('POST', '/api/orhan/tasks', { prompt: '   ' }), { env, fetcher });
+  const empty = await handleService(call('POST', '/api/tasks', { prompt: '   ' }), { env, fetcher });
   assert.equal(empty.status, 400);
-  assert.equal((await empty.json()).error, 'Tell Dua Agent what to do.');
-  const broken = await handleService(new Request('https://dua.test/api/orhan/tasks', { method: 'POST', headers: { authorization: 'Bearer user-token', 'content-type': 'application/json' }, body: '{not json' }), { env, fetcher });
+  assert.equal((await empty.json()).error, 'Tell Dua AI what to do.');
+  const broken = await handleService(new Request('https://dua.test/api/tasks', { method: 'POST', headers: { authorization: 'Bearer user-token', 'content-type': 'application/json' }, body: '{not json' }), { env, fetcher });
   assert.equal(broken.status, 400);
   assert.equal(engineCalls.length, 0);
   assert.equal(rows.length, 0);
@@ -168,12 +167,12 @@ test('an unknown or malformed task id is not found', async () => {
   const { fetcher } = store(() => Response.json({ title: 'Notes', agents, steps: planSteps }));
   const unknown = '00000000-0000-4000-8000-000000000000';
   for (const action of ['continue', 'retry']) {
-    const response = await handleService(call('POST', `/api/orhan/tasks/${unknown}/${action}`), { env, fetcher });
+    const response = await handleService(call('POST', `/api/tasks/${unknown}/${action}`), { env, fetcher });
     assert.equal(response.status, 404, action);
     assert.equal((await response.json()).error, 'That task was not found.');
   }
   const malformed = router([]);
-  const response = await handleService(call('POST', '/api/orhan/tasks/not-a-uuid/continue'), { env, fetcher: malformed });
+  const response = await handleService(call('POST', '/api/tasks/not-a-uuid/continue'), { env, fetcher: malformed });
   assert.equal(response.status, 404);
   assert.equal(malformed.calls.length, 0);
 });
@@ -185,10 +184,10 @@ test('a running task past its 10 minute limit fails without calling the engine',
     if (url.endsWith('/plan')) return Response.json({ title: 'Notes', agents, steps: planSteps });
     return Response.json({ status: 'completed', output: 'should not run' });
   });
-  const task = (await (await handleService(call('POST', '/api/orhan/tasks', { prompt: 'A slow job' }), { env, fetcher })).json()).task;
-  assert.equal((await handleService(call('POST', `/api/orhan/tasks/${task.id}/start`), { env, fetcher })).status, 200);
+  const task = (await (await handleService(call('POST', '/api/tasks', { prompt: 'A slow job' }), { env, fetcher })).json()).task;
+  assert.equal((await handleService(call('POST', `/api/tasks/${task.id}/start`), { env, fetcher })).status, 200);
   rows[0].started_at_ms = Date.now() - (10 * 60 * 1000 + 1000);
-  const response = await handleService(call('POST', `/api/orhan/tasks/${task.id}/continue`), { env, fetcher });
+  const response = await handleService(call('POST', `/api/tasks/${task.id}/continue`), { env, fetcher });
   assert.equal(response.status, 200);
   const timedOut = (await response.json()).task;
   // Current behaviour: the time limit is reported as `failed` (there is no `timed_out` status yet).
@@ -205,39 +204,39 @@ test('a task at its step limit fails on continue and cannot be retried', async (
     if (url.endsWith('/plan')) return Response.json({ title: 'Notes', agents, steps: planSteps });
     return Response.json({ status: 'completed', output: 'should not run' });
   });
-  const task = (await (await handleService(call('POST', '/api/orhan/tasks', { prompt: 'A long job' }), { env, fetcher })).json()).task;
-  assert.equal((await handleService(call('POST', `/api/orhan/tasks/${task.id}/start`), { env, fetcher })).status, 200);
+  const task = (await (await handleService(call('POST', '/api/tasks', { prompt: 'A long job' }), { env, fetcher })).json()).task;
+  assert.equal((await handleService(call('POST', `/api/tasks/${task.id}/start`), { env, fetcher })).status, 200);
   rows[0].run_count = 12;
-  const response = await handleService(call('POST', `/api/orhan/tasks/${task.id}/continue`), { env, fetcher });
+  const response = await handleService(call('POST', `/api/tasks/${task.id}/continue`), { env, fetcher });
   const limited = (await response.json()).task;
   assert.equal(limited.status, 'failed');
   assert.equal(limited.error, 'This task reached its step limit.');
-  const retry = await handleService(call('POST', `/api/orhan/tasks/${task.id}/retry`), { env, fetcher });
+  const retry = await handleService(call('POST', `/api/tasks/${task.id}/retry`), { env, fetcher });
   assert.equal(retry.status, 409);
   assert.equal((await retry.json()).error, 'This task reached its step limit.');
   assert.deepEqual(engineCalls, ['plan']);
 });
 
-// ---- PR K1 (fix/orhan-task-status): single-task status and unknown-id 404s ----
+// ---- PR K1: single-task status and unknown-id 404s ----
 const MISSING = '00000000-0000-4000-8000-000000000000';
 const plan = () => Response.json({ title: 'Notes', agents, steps: planSteps });
 
 test('K1: get_task_status returns one owned task and 404 for an unknown id', async () => {
   const { fetcher } = store(plan);
-  const task = (await (await handleService(call('POST', '/api/orhan/tasks', { prompt: 'A saved job' }), { env, fetcher })).json()).task;
-  const found = await handleService(call('GET', `/api/orhan/tasks/${task.id}`), { env, fetcher });
+  const task = (await (await handleService(call('POST', '/api/tasks', { prompt: 'A saved job' }), { env, fetcher })).json()).task;
+  const found = await handleService(call('GET', `/api/tasks/${task.id}`), { env, fetcher });
   assert.equal(found.status, 200);
   assert.equal(found.headers.get('cache-control'), 'no-store');
   const body = (await found.json()).task;
   assert.equal(body.id, task.id);
   assert.equal(body.status, 'waiting');
-  const missing = await handleService(call('GET', `/api/orhan/tasks/${MISSING}`), { env, fetcher });
+  const missing = await handleService(call('GET', `/api/tasks/${MISSING}`), { env, fetcher });
   assert.equal(missing.status, 404);
   assert.equal(typeof (await missing.json()).error, 'string');
 });
 
 test('K1: a malformed task id is 404 before any account or storage call', async () => {
-  for (const [method, path] of [['GET', '/api/orhan/tasks/not-a-uuid'], ['POST', '/api/orhan/tasks/not-a-uuid/start'], ['POST', '/api/orhan/tasks/not-a-uuid/cancel']]) {
+  for (const [method, path] of [['GET', '/api/tasks/not-a-uuid'], ['POST', '/api/tasks/not-a-uuid/start'], ['POST', '/api/tasks/not-a-uuid/cancel']]) {
     const fetcher = router([]);
     const response = await handleService(call(method, path), { env, fetcher });
     assert.equal(response.status, 404, path);
@@ -247,14 +246,14 @@ test('K1: a malformed task id is 404 before any account or storage call', async 
 
 test('K1: single-task GET needs sign-in and does not touch storage', async () => {
   const fetcher = router([]);
-  const response = await handleService(call('GET', `/api/orhan/tasks/${MISSING}`, null, ''), { env, fetcher });
+  const response = await handleService(call('GET', `/api/tasks/${MISSING}`, null, ''), { env, fetcher });
   assert.equal(response.status, 401);
   assert.equal(fetcher.calls.length, 0);
 });
 
 test('K1: only GET is allowed on a single task path', async () => {
   const fetcher = router([]);
-  const response = await handleService(call('POST', `/api/orhan/tasks/${MISSING}`, { prompt: 'x' }), { env, fetcher });
+  const response = await handleService(call('POST', `/api/tasks/${MISSING}`, { prompt: 'x' }), { env, fetcher });
   assert.equal(response.status, 405);
   assert.equal(fetcher.calls.length, 0);
 });
@@ -264,7 +263,7 @@ test('K1: another owner\'s task is 404 for get, start and cancel and is never ch
   const foreign = { owner_id: OTHER, task_id: crypto.randomUUID(), title: 'Theirs', prompt: 'Their job', status: 'waiting', plan: { title: 'Theirs', agents }, steps: [], artifact: null, error: null, run_count: 0, started_at_ms: 0, created_at_ms: 1, updated_at_ms: 1 };
   rows.push(foreign);
   for (const [method, path] of [['GET', ''], ['POST', '/start'], ['POST', '/cancel']]) {
-    const response = await handleService(call(method, `/api/orhan/tasks/${foreign.task_id}${path}`), { env, fetcher });
+    const response = await handleService(call(method, `/api/tasks/${foreign.task_id}${path}`), { env, fetcher });
     assert.equal(response.status, 404, method + path);
   }
   assert.equal(foreign.status, 'waiting');
@@ -272,17 +271,17 @@ test('K1: another owner\'s task is 404 for get, start and cancel and is never ch
 
 test('K1: start and cancel return 404 for an unknown id and keep 409 for a known task in the wrong state', async () => {
   const { rows, fetcher } = store(plan);
-  assert.equal((await handleService(call('POST', `/api/orhan/tasks/${MISSING}/start`), { env, fetcher })).status, 404);
-  assert.equal((await handleService(call('POST', `/api/orhan/tasks/${MISSING}/cancel`), { env, fetcher })).status, 404);
-  const task = (await (await handleService(call('POST', '/api/orhan/tasks', { prompt: 'A saved job' }), { env, fetcher })).json()).task;
-  assert.equal((await handleService(call('POST', `/api/orhan/tasks/${task.id}/cancel`), { env, fetcher })).status, 200);
+  assert.equal((await handleService(call('POST', `/api/tasks/${MISSING}/start`), { env, fetcher })).status, 404);
+  assert.equal((await handleService(call('POST', `/api/tasks/${MISSING}/cancel`), { env, fetcher })).status, 404);
+  const task = (await (await handleService(call('POST', '/api/tasks', { prompt: 'A saved job' }), { env, fetcher })).json()).task;
+  assert.equal((await handleService(call('POST', `/api/tasks/${task.id}/cancel`), { env, fetcher })).status, 200);
   // PR K3: a second stop of a cancelled task is idempotent (200); a finished task still cannot be cancelled.
-  const again = await handleService(call('POST', `/api/orhan/tasks/${task.id}/cancel`), { env, fetcher });
+  const again = await handleService(call('POST', `/api/tasks/${task.id}/cancel`), { env, fetcher });
   assert.equal(again.status, 200);
-  const done = (await (await handleService(call('POST', '/api/orhan/tasks', { prompt: 'Another job' }), { env, fetcher })).json()).task;
+  const done = (await (await handleService(call('POST', '/api/tasks', { prompt: 'Another job' }), { env, fetcher })).json()).task;
   rows.find(row => row.task_id === done.id).status = 'completed';
-  assert.equal((await handleService(call('POST', `/api/orhan/tasks/${done.id}/cancel`), { env, fetcher })).status, 409);
-  const restart = await handleService(call('POST', `/api/orhan/tasks/${task.id}/start`), { env, fetcher });
+  assert.equal((await handleService(call('POST', `/api/tasks/${done.id}/cancel`), { env, fetcher })).status, 409);
+  const restart = await handleService(call('POST', `/api/tasks/${task.id}/start`), { env, fetcher });
   assert.equal(restart.status, 409);
 });
 // ---- end PR K1 ----
@@ -296,7 +295,7 @@ const steps = outputs => (url, body) => {
 const ok = { status: 'completed', output: 'Done.' };
 const send = (fetcher, method, path, body) => handleService(call(method, path, body), { env, fetcher });
 const taskOf = async response => (await response.json()).task;
-const createTask = async fetcher => taskOf(await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'A saved job' }));
+const createTask = async fetcher => taskOf(await send(fetcher, 'POST', '/api/tasks', { prompt: 'A saved job' }));
 
 test('K2: legacy status is unchanged and lifecycleStatus maps waiting->queued, running, completed', async () => {
   const { fetcher } = store(steps({ research: ok, checker: ok, writer: { status: 'completed', output: '# Report' } }));
@@ -306,11 +305,11 @@ test('K2: legacy status is unchanged and lifecycleStatus maps waiting->queued, r
   assert.equal(task.endReason, null);
   assert.equal(task.finishedAtMs, null);
   assert.equal(task.stoppedAtMs, null);
-  const started = await taskOf(await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/start`));
+  const started = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/start`));
   assert.equal(started.status, 'running');
   assert.equal(started.lifecycleStatus, 'running');
   let current = started;
-  for (let index = 0; index < 3; index += 1) current = await taskOf(await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/continue`));
+  for (let index = 0; index < 3; index += 1) current = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`));
   assert.equal(current.status, 'completed');
   assert.equal(current.lifecycleStatus, 'completed');
   assert.equal(current.endReason, null);
@@ -321,14 +320,14 @@ test('K2: legacy status is unchanged and lifecycleStatus maps waiting->queued, r
 test('K2: a failed step is failed with end reason error and a finish time', async () => {
   const { fetcher } = store(steps({ research: { status: 'failed', error: 'No sources.' } }));
   const task = await createTask(fetcher);
-  await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/start`);
-  const failed = await taskOf(await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/continue`));
+  await send(fetcher, 'POST', `/api/tasks/${task.id}/start`);
+  const failed = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`));
   assert.equal(failed.status, 'failed');
   assert.equal(failed.lifecycleStatus, 'failed');
   assert.equal(failed.endReason, 'error');
   assert.equal(failed.error, 'No sources.');
   assert.ok(failed.finishedAtMs > 0);
-  const retried = await taskOf(await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/retry`));
+  const retried = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/retry`));
   assert.equal(retried.lifecycleStatus, 'queued');
   assert.equal(retried.endReason, null);
   assert.equal(retried.finishedAtMs, null);
@@ -337,9 +336,9 @@ test('K2: a failed step is failed with end reason error and a finish time', asyn
 test('K2: the step limit is failed with end reason step_limit', async () => {
   const { rows, fetcher } = store(steps({}));
   const task = await createTask(fetcher);
-  await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/start`);
+  await send(fetcher, 'POST', `/api/tasks/${task.id}/start`);
   rows[0].run_count = 12;
-  const limited = await taskOf(await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/continue`));
+  const limited = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`));
   assert.equal(limited.status, 'failed');
   assert.equal(limited.lifecycleStatus, 'failed');
   assert.equal(limited.endReason, 'step_limit');
@@ -348,7 +347,7 @@ test('K2: the step limit is failed with end reason step_limit', async () => {
 test('K2: cancel is stopped with end reason user_stop and a stop time', async () => {
   const { fetcher } = store(steps({}));
   const task = await createTask(fetcher);
-  const stopped = await taskOf(await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/cancel`));
+  const stopped = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/cancel`));
   assert.equal(stopped.status, 'cancelled');
   assert.equal(stopped.lifecycleStatus, 'stopped');
   assert.equal(stopped.endReason, 'user_stop');
@@ -358,9 +357,9 @@ test('K2: cancel is stopped with end reason user_stop and a stop time', async ()
 test('K2: continue past 10 minutes is timed_out while legacy status stays failed', async () => {
   const { rows, fetcher } = store(steps({}));
   const task = await createTask(fetcher);
-  await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/start`);
+  await send(fetcher, 'POST', `/api/tasks/${task.id}/start`);
   rows[0].started_at_ms = Date.now() - TEN_MINUTES - 1000;
-  const timedOut = await taskOf(await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/continue`));
+  const timedOut = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`));
   assert.equal(timedOut.status, 'failed');
   assert.equal(timedOut.lifecycleStatus, 'timed_out');
   assert.equal(timedOut.endReason, 'timeout');
@@ -373,20 +372,20 @@ test('K2: with a fake clock an abandoned running task expires on read and no lon
   const { fetcher } = store((url, body) => { engineCalls.push(body.agent || 'plan'); return steps({})(url, body); });
   const first = await createTask(fetcher);
   const second = await createTask(fetcher);
-  assert.equal((await send(fetcher, 'POST', `/api/orhan/tasks/${first.id}/start`)).status, 200);
-  assert.equal((await send(fetcher, 'POST', `/api/orhan/tasks/${second.id}/start`)).status, 409);
+  assert.equal((await send(fetcher, 'POST', `/api/tasks/${first.id}/start`)).status, 200);
+  assert.equal((await send(fetcher, 'POST', `/api/tasks/${second.id}/start`)).status, 409);
   t.mock.timers.tick(TEN_MINUTES - 1000);
-  assert.equal((await taskOf(await send(fetcher, 'GET', `/api/orhan/tasks/${first.id}`))).lifecycleStatus, 'running');
+  assert.equal((await taskOf(await send(fetcher, 'GET', `/api/tasks/${first.id}`))).lifecycleStatus, 'running');
   t.mock.timers.tick(2000);
-  const expired = await taskOf(await send(fetcher, 'GET', `/api/orhan/tasks/${first.id}`));
+  const expired = await taskOf(await send(fetcher, 'GET', `/api/tasks/${first.id}`));
   assert.equal(expired.status, 'failed');
   assert.equal(expired.lifecycleStatus, 'timed_out');
   assert.equal(expired.endReason, 'timeout');
   assert.equal(expired.error, 'This task reached its 10 minute limit.');
   assert.equal(expired.finishedAtMs, start + TEN_MINUTES + 1000);
-  const listed = (await (await send(fetcher, 'GET', '/api/orhan/tasks')).json()).tasks;
+  const listed = (await (await send(fetcher, 'GET', '/api/tasks')).json()).tasks;
   assert.equal(listed.find(item => item.id === first.id).lifecycleStatus, 'timed_out');
-  const next = await send(fetcher, 'POST', `/api/orhan/tasks/${second.id}/start`);
+  const next = await send(fetcher, 'POST', `/api/tasks/${second.id}/start`);
   assert.equal(next.status, 200);
   assert.equal((await taskOf(next)).lifecycleStatus, 'running');
   assert.deepEqual(engineCalls, ['plan', 'plan']);
@@ -397,12 +396,12 @@ test('K2: list expiry also frees start, and an unknown id is 404 even while anot
   const { fetcher } = store(steps({}));
   const first = await createTask(fetcher);
   const second = await createTask(fetcher);
-  await send(fetcher, 'POST', `/api/orhan/tasks/${first.id}/start`);
-  assert.equal((await send(fetcher, 'POST', `/api/orhan/tasks/${MISSING}/start`)).status, 404);
+  await send(fetcher, 'POST', `/api/tasks/${first.id}/start`);
+  assert.equal((await send(fetcher, 'POST', `/api/tasks/${MISSING}/start`)).status, 404);
   t.mock.timers.tick(TEN_MINUTES + 1);
-  const listed = (await (await send(fetcher, 'GET', '/api/orhan/tasks')).json()).tasks;
+  const listed = (await (await send(fetcher, 'GET', '/api/tasks')).json()).tasks;
   assert.equal(listed.find(item => item.id === first.id).lifecycleStatus, 'timed_out');
-  assert.equal((await send(fetcher, 'POST', `/api/orhan/tasks/${second.id}/start`)).status, 200);
+  assert.equal((await send(fetcher, 'POST', `/api/tasks/${second.id}/start`)).status, 200);
 });
 // ---- end PR K2 ----
 
@@ -412,11 +411,11 @@ const REQUEST_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 test('K3: the same requestId twice makes one engine call and returns the same task', async () => {
   const engineCalls = [];
   const { rows, fetcher } = store((url, body) => { engineCalls.push(body.agent || 'plan'); return Response.json({ title: 'Notes', agents, steps: planSteps }); });
-  const first = await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'A saved job', requestId: REQUEST_ID });
+  const first = await send(fetcher, 'POST', '/api/tasks', { prompt: 'A saved job', requestId: REQUEST_ID });
   assert.equal(first.status, 200);
   const created = await taskOf(first);
   assert.equal(created.id, REQUEST_ID);
-  const second = await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'A saved job', requestId: REQUEST_ID.toUpperCase() });
+  const second = await send(fetcher, 'POST', '/api/tasks', { prompt: 'A saved job', requestId: REQUEST_ID.toUpperCase() });
   assert.equal(second.status, 200);
   const replayed = await taskOf(second);
   assert.equal(replayed.id, created.id);
@@ -428,8 +427,8 @@ test('K3: the same requestId twice makes one engine call and returns the same ta
 test('K3: a requestId reused for a different job is 409 and nothing is saved', async () => {
   const engineCalls = [];
   const { rows, fetcher } = store((url, body) => { engineCalls.push('plan'); return Response.json({ title: 'Notes', agents, steps: planSteps }); });
-  await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'A saved job', requestId: REQUEST_ID });
-  const reused = await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'Something else', requestId: REQUEST_ID });
+  await send(fetcher, 'POST', '/api/tasks', { prompt: 'A saved job', requestId: REQUEST_ID });
+  const reused = await send(fetcher, 'POST', '/api/tasks', { prompt: 'Something else', requestId: REQUEST_ID });
   assert.equal(reused.status, 409);
   assert.match((await reused.json()).error, /requestId/);
   assert.equal(engineCalls.length, 1);
@@ -442,7 +441,7 @@ test('K3: a concurrent create that loses the insert race returns the saved task'
     rows.push({ owner_id: UID, task_id: REQUEST_ID, title: 'Notes', prompt: 'A saved job', status: 'waiting', plan: { title: 'Notes', agents }, steps: [], artifact: null, error: null, run_count: 0, started_at_ms: 0, created_at_ms: 1, updated_at_ms: 1 });
     return Response.json({ title: 'Notes', agents, steps: planSteps });
   });
-  const response = await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'A saved job', requestId: REQUEST_ID });
+  const response = await send(fetcher, 'POST', '/api/tasks', { prompt: 'A saved job', requestId: REQUEST_ID });
   assert.equal(response.status, 200);
   const task = await taskOf(response);
   assert.equal(task.id, REQUEST_ID);
@@ -454,7 +453,7 @@ test('K3: an invalid requestId is 400 before the engine or storage', async () =>
   for (const requestId of ['not-a-uuid', 123, '', null]) {
     const engineCalls = [];
     const { rows, fetcher } = store(() => { engineCalls.push('plan'); return Response.json({ title: 'Notes', agents, steps: planSteps }); });
-    const response = await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'A saved job', requestId });
+    const response = await send(fetcher, 'POST', '/api/tasks', { prompt: 'A saved job', requestId });
     assert.equal(response.status, 400, String(requestId));
     assert.equal((await response.json()).error, 'Invalid requestId.');
     assert.equal(engineCalls.length, 0);
@@ -474,10 +473,10 @@ test('K3: without requestId every create is a new task (unchanged)', async () =>
 test('K3: stopping twice returns 200 with the same stopped task', async () => {
   const { fetcher } = store(steps({}));
   const task = await createTask(fetcher);
-  const first = await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/cancel`);
+  const first = await send(fetcher, 'POST', `/api/tasks/${task.id}/cancel`);
   assert.equal(first.status, 200);
   const stopped = await taskOf(first);
-  const second = await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/cancel`);
+  const second = await send(fetcher, 'POST', `/api/tasks/${task.id}/cancel`);
   assert.equal(second.status, 200);
   const again = await taskOf(second);
   assert.equal(again.lifecycleStatus, 'stopped');
@@ -487,36 +486,36 @@ test('K3: stopping twice returns 200 with the same stopped task', async () => {
 // ---- end PR K3 ----
 
 // ---- PR K4 (test/control-plane-actions): README/AGENTS.md control-plane actions ----
-// create_task = POST /api/orhan/tasks, get_task_status = GET /api/orhan/tasks/:id,
-// stop_task = POST /api/orhan/tasks/:id/cancel (direct_reply is covered in chat.test.mjs).
+// create_task = POST /api/tasks, get_task_status = GET /api/tasks/:id,
+// stop_task = POST /api/tasks/:id/cancel (direct_reply is covered in chat.test.mjs).
 const TASK_ROUTES = id => [
-  ['GET', '/api/orhan/tasks'],
-  ['POST', '/api/orhan/tasks', { prompt: 'A saved job' }],
-  ['GET', `/api/orhan/tasks/${id}`],
-  ['POST', `/api/orhan/tasks/${id}/start`],
-  ['POST', `/api/orhan/tasks/${id}/continue`],
-  ['POST', `/api/orhan/tasks/${id}/cancel`],
-  ['POST', `/api/orhan/tasks/${id}/retry`],
+  ['GET', '/api/tasks'],
+  ['POST', '/api/tasks', { prompt: 'A saved job' }],
+  ['GET', `/api/tasks/${id}`],
+  ['POST', `/api/tasks/${id}/start`],
+  ['POST', `/api/tasks/${id}/continue`],
+  ['POST', `/api/tasks/${id}/cancel`],
+  ['POST', `/api/tasks/${id}/retry`],
 ];
 
 test('control plane: create_task, get_task_status and stop_task on a running task', async () => {
   const engineCalls = [];
   const { fetcher } = store((url, body) => { engineCalls.push(body.agent || 'plan'); return steps({ research: ok })(url, body); });
-  const created = await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'A saved job' });
+  const created = await send(fetcher, 'POST', '/api/tasks', { prompt: 'A saved job' });
   assert.equal(created.status, 200);
   const task = await taskOf(created);
-  assert.equal((await taskOf(await send(fetcher, 'GET', `/api/orhan/tasks/${task.id}`))).lifecycleStatus, 'queued');
-  await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/start`);
-  await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/continue`);
-  const running = await taskOf(await send(fetcher, 'GET', `/api/orhan/tasks/${task.id}`));
+  assert.equal((await taskOf(await send(fetcher, 'GET', `/api/tasks/${task.id}`))).lifecycleStatus, 'queued');
+  await send(fetcher, 'POST', `/api/tasks/${task.id}/start`);
+  await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`);
+  const running = await taskOf(await send(fetcher, 'GET', `/api/tasks/${task.id}`));
   assert.equal(running.lifecycleStatus, 'running');
   assert.equal(running.steps[0].status, 'completed');
-  const stopped = await taskOf(await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/cancel`));
+  const stopped = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/cancel`));
   assert.equal(stopped.lifecycleStatus, 'stopped');
   assert.equal(stopped.endReason, 'user_stop');
-  const after = await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/continue`);
+  const after = await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`);
   assert.equal(after.status, 409);
-  assert.equal((await taskOf(await send(fetcher, 'GET', `/api/orhan/tasks/${task.id}`))).lifecycleStatus, 'stopped');
+  assert.equal((await taskOf(await send(fetcher, 'GET', `/api/tasks/${task.id}`))).lifecycleStatus, 'stopped');
   assert.deepEqual(engineCalls, ['plan', 'research']);
 });
 
@@ -538,7 +537,7 @@ test('control plane: another owner\'s task is 404 on continue and retry and is n
   const foreign = { owner_id: OTHER, task_id: crypto.randomUUID(), title: 'Theirs', prompt: 'Their job', status: 'failed', plan: { title: 'Theirs', agents }, steps: [], artifact: null, error: 'x', run_count: 1, started_at_ms: 1, created_at_ms: 1, updated_at_ms: 1 };
   rows.push(foreign);
   for (const action of ['continue', 'retry']) {
-    assert.equal((await send(fetcher, 'POST', `/api/orhan/tasks/${foreign.task_id}/${action}`)).status, 404, action);
+    assert.equal((await send(fetcher, 'POST', `/api/tasks/${foreign.task_id}/${action}`)).status, 404, action);
   }
   assert.equal(foreign.status, 'failed');
   assert.equal(foreign.updated_at_ms, 1);
@@ -547,15 +546,15 @@ test('control plane: another owner\'s task is 404 on continue and retry and is n
 test('control plane: task errors are JSON { error } with no-store', async () => {
   const { fetcher } = store(plan);
   const task = await createTask(fetcher);
-  await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/start`);
+  await send(fetcher, 'POST', `/api/tasks/${task.id}/start`);
   const cases = [
-    [400, await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: '' })],
-    [400, await send(fetcher, 'POST', '/api/orhan/tasks', { prompt: 'A saved job', requestId: 'nope' })],
-    [401, await handleService(call('GET', '/api/orhan/tasks', null, ''), { env, fetcher: router([]) })],
-    [404, await send(fetcher, 'GET', `/api/orhan/tasks/${MISSING}`)],
-    [404, await send(fetcher, 'GET', '/api/orhan/tasks/not-a-uuid')],
-    [405, await send(fetcher, 'DELETE', `/api/orhan/tasks/${task.id}`)],
-    [409, await send(fetcher, 'POST', `/api/orhan/tasks/${task.id}/retry`)],
+    [400, await send(fetcher, 'POST', '/api/tasks', { prompt: '' })],
+    [400, await send(fetcher, 'POST', '/api/tasks', { prompt: 'A saved job', requestId: 'nope' })],
+    [401, await handleService(call('GET', '/api/tasks', null, ''), { env, fetcher: router([]) })],
+    [404, await send(fetcher, 'GET', `/api/tasks/${MISSING}`)],
+    [404, await send(fetcher, 'GET', '/api/tasks/not-a-uuid')],
+    [405, await send(fetcher, 'DELETE', `/api/tasks/${task.id}`)],
+    [409, await send(fetcher, 'POST', `/api/tasks/${task.id}/retry`)],
   ];
   for (const [status, response] of cases) {
     assert.equal(response.status, status);

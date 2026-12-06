@@ -31,7 +31,7 @@ function serviceDb(env, fetcher, signal) {
  * registry is not configured or the call failed. Never throws.
  */
 export async function heartbeat({ env = process.env, fetcher = fetch, signal, workerId, kind, version = '', capacity = 1, activeJobs = 0 } = {}) {
-  if (!workerId || !['workflow', 'orhan', 'coding'].includes(kind)) return null;
+  if (!workerId || !WORKER_KINDS.includes(kind)) return null;
   const db = serviceDb(env, fetcher, signal);
   if (!db) return null;
   try {
@@ -122,4 +122,4 @@ export async function detectDeadWorkers({ env = process.env, fetcher = fetch, si
   }));
 }
 
-export const WORKER_KINDS = Object.freeze(['workflow', 'orhan', 'coding']);
+export const WORKER_KINDS = Object.freeze(['workflow', 'tasks', 'coding']);

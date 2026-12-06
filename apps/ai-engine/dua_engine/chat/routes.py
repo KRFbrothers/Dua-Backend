@@ -213,7 +213,7 @@ def register_chat_routes(app):
             save_owner = (g.owner_id, g.owner_token)
             if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id, "user",
                                                        agent_context.last_user_text(data.get("messages"))):
-                reply_agent = "dua-work" if agent else None
+                reply_agent = "dua-ai" if agent else None
                 save_user_text = agent_context.last_user_text(data.get("messages"))
 
                 def save_reply(text):

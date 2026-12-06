@@ -30,14 +30,14 @@ export function killSwitches(env = {}) {
 }
 
 /** Routes that stop during maintenance. Account, cloud sync, files and config keep working so data stays reachable. */
-const MAINTENANCE_PATHS = /^\/api\/(chat|web\/chat|agent\/chat|search|connectors\/github|build\/pr|orhan\/.*|imagine\/.*|voice\/.*|channels\/.*|memories\/reorganize|agents\/generate-prompt|skills\/generate|artifacts\/[^/]+\/revise)$/;
+const MAINTENANCE_PATHS = /^\/api\/(chat|web\/chat|agent\/chat|search|connectors\/github|build\/pr|tasks|tasks\/.*|imagine\/.*|voice\/.*|channels\/.*|memories\/reorganize|agents\/generate-prompt|skills\/generate|artifacts\/[^/]+\/revise)$/;
 
 /** A 503 for a request blocked by a switch, or null. */
 export function switchResponse(path, env = {}) {
   const switches = killSwitches(env);
   const refuse = (error, extra = {}) => Response.json({ error, ...extra }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
   if (switches.maintenance.enabled && MAINTENANCE_PATHS.test(path)) return refuse(switches.maintenance.message, { maintenance: true });
-  if (switches.agent && (path.startsWith('/api/orhan/') || path.startsWith('/api/channels/'))) return refuse(PAUSED.agent, { paused: 'agent' });
+  if (switches.agent && (path === '/api/tasks' || path.startsWith('/api/tasks/') || path.startsWith('/api/channels/'))) return refuse(PAUSED.agent, { paused: 'agent' });
   if (switches.imagine && path.startsWith('/api/imagine/')) return refuse(PAUSED.imagine, { paused: 'imagine' });
   if (switches.voice && path.startsWith('/api/voice/')) return refuse(PAUSED.voice, { paused: 'voice' });
   return null;
