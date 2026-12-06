@@ -30,6 +30,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_artifact_shares', 'dua_artifact_comments',
   // 202612120001: earlier memory page versions, written only by security definer triggers.
   'dua_memory_versions',
+  // 202612150001: workspaces and their members, read by members only, written by service_role only.
+  'dua_workspaces', 'dua_workspace_members',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

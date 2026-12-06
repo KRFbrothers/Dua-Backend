@@ -313,6 +313,19 @@ Apply `supabase/migrations/202612130001_dua_ai_and_tasks_clean.sql` once, pasted
 
 Rollback: `supabase/rollbacks/202612130001_dua_ai_and_tasks_clean.rollback.sql` restores every old name and the old defaults. Deploy the previous API and engine first. It cannot tell `dua-work` from `dua-agent` any more, so every `dua-ai` row becomes `dua-work`, which the old API accepts.
 
+## 1r. Workspaces, phase 1: tables and helpers (`dua_workspaces`, `dua_workspace_members`)
+
+Apply `supabase/migrations/202612150001_dua_workspaces.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. Owner request 2026-12-06 (workspace plan). It is additive: no existing table, policy or function changes, and no API code reads the new tables yet.
+
+- `dua_workspaces`: id, slug, name, `kind` (`workspace` or `personal`), `max_members` (default 20), `legacy_user_id` (set by the phase 2 backfill), soft delete with `deleted_at`.
+- `dua_workspace_members`: (workspace_id, user_id), role `owner`, `admin` or `member`, exactly one owner per workspace.
+- RLS: a signed-in user reads only the workspaces they belong to and their member lists. Nobody writes with a token; only the service role and the backfill write.
+- Helpers: `dua_workspace_role(workspace)` (the caller's role or null), `dua_ai_owner()` and `dua_is_dua_ai_owner()` (read the per-request setting `dua.ai_owner_user_id`; missing means false). Nothing calls them yet.
+
+**Deploy order:** none needed. The live API ignores these tables.
+
+Rollback: `supabase/rollbacks/202612150001_dua_workspaces.rollback.sql` drops both tables and the three functions. Roll back the later workspace files first; it refuses while any table still has `workspace_id`.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
