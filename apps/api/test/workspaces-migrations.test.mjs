@@ -21,3 +21,29 @@ test('dua_ensure_owner_workspace is callable by service_role only', async () => 
   assert.match(sql, /grant\s+execute\s+on\s+function\s+public\.dua_ensure_owner_workspace\(uuid\)\s+to\s+service_role;/i);
   assert.doesNotMatch(sql, /grant\s+execute\s+on\s+function\s+public\.dua_ensure_owner_workspace[^;]*authenticated/i);
 });
+
+const PHASE3 = '202612150003_dua_workspace_id_columns.sql';
+const listed = sql => {
+  const block = sql.match(/foreach\s+t\s+in\s+array\s+array\[([\s\S]*?)\]\s+loop/i);
+  assert.ok(block, 'table list not found');
+  return [...block[1].matchAll(/'([a-z_]+)'/g)].map(m => m[1]).sort();
+};
+
+test('workspace_id is added to, and rolled back from, every owner_id table', async () => {
+  const forward = await readFile(MIGRATIONS + PHASE3, 'utf8');
+  const rollback = await readFile(new URL('../../../supabase/rollbacks/202612150003_dua_workspace_id_columns.rollback.sql', import.meta.url), 'utf8');
+  assert.deepEqual(listed(forward), OWNER_TABLES);
+  assert.deepEqual(listed(rollback), OWNER_TABLES);
+});
+
+test('workspace_id follows owner_id: the trigger ignores a client value, the column stays nullable, deletes are restricted', async () => {
+  const sql = await readFile(MIGRATIONS + PHASE3, 'utf8');
+  const fn = sql.match(/function\s+public\.dua_set_workspace_id\(\)[\s\S]*?\$\$([\s\S]*?)\$\$/i);
+  assert.ok(fn, 'trigger function not found');
+  assert.match(fn[1], /new\.workspace_id\s*:=\s*public\.dua_ensure_owner_workspace\(new\.owner_id\)/i);
+  assert.doesNotMatch(fn[1], /\bif\b/i, 'the trigger must always derive workspace_id, never keep a client value');
+  assert.match(sql, /before\s+insert\s+or\s+update\s+of\s+owner_id,\s*workspace_id/i);
+  assert.match(sql, /references\s+public\.dua_workspaces\s*\(id\)\s+on\s+delete\s+restrict/i);
+  assert.doesNotMatch(sql, /set\s+not\s+null/i, 'not null waits for a later phase');
+  assert.doesNotMatch(sql.replace(/^\s*--.*$/gm, ''), /create\s+policy|drop\s+policy/i, 'policies stay on owner_id in this phase');
+});

@@ -337,6 +337,18 @@ Apply `supabase/migrations/202612150002_dua_workspaces_backfill.sql` once, after
 
 Rollback: `supabase/rollbacks/202612150002_dua_workspaces_backfill.rollback.sql` deletes the workspaces that have a `legacy_user_id` with their memberships and drops the function. Roll back 1t first if applied.
 
+## 1t. Workspaces, phase 3: `workspace_id` on every owner-scoped table
+
+Apply `supabase/migrations/202612150003_dua_workspace_id_columns.sql` once, after 1s, pasted into the Supabase SQL Editor. It is safe to run again. If it stops with a lock timeout, nothing was applied: run it again.
+
+- Adds a nullable `workspace_id` (foreign key to `dua_workspaces`, `on delete restrict`, indexed) to the 28 tables that carry `owner_id`, and fills it from each owner's workspace. It prints how many rows it filled per table.
+- A `before insert or update of owner_id, workspace_id` trigger on each table sets `workspace_id` to the owner's workspace (created on first use). A client value is ignored.
+- Policies, `on_conflict` targets, primary keys and API responses do not change; the API never sends or reads `workspace_id`.
+
+**Deploy order:** none needed. The API that is live today keeps working, and every row it writes gets its `workspace_id` from the trigger.
+
+Rollback: `supabase/rollbacks/202612150003_dua_workspace_id_columns.rollback.sql` drops the 28 triggers and columns and `dua_set_workspace_id`. The values can be recomputed by applying the forward file again.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
