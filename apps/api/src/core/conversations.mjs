@@ -33,6 +33,7 @@ import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
 import { LEGACY_CONVERSATION_AGENT_ID, OFFICIAL_AGENTS } from './agents-skills.mjs';
 import { memberStore, storeCall } from './members.mjs';
 import { loadCircleProfiles } from './invites.mjs';
+import { notifyCircleRecipients } from './notifications.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -290,7 +291,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
 
     // A conversation this account can see: its own, or a group it is a member of (RLS).
     const visibleConversation = async () => {
-      const found = await db('dua_conversations', `?select=id,owner_id,kind&id=eq.${encodeURIComponent(id.toLowerCase())}&limit=1`, { method: 'GET' });
+      const found = await db('dua_conversations', `?select=id,owner_id,kind,title&id=eq.${encodeURIComponent(id.toLowerCase())}&limit=1`, { method: 'GET' });
       if (!found.ok) throw upstreamFailure(found.status);
       const rows = await rowsOf(found);
       if (!rows) throw noStore(`${FEATURE} returned an invalid list.`, 502);
@@ -314,6 +315,18 @@ export async function handleConversations(request, { env = process.env, fetcher 
       if (!response.ok) return upstreamFailure(response.status);
       const stored = (await rowsOf(response))?.[0];
       if (!stored) return noStore(`${FEATURE} did not confirm the save.`, 502);
+      await notifyConversationMessage({
+        readMembers: () => db('dua_conversation_members',
+          `?select=user_id&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&limit=100`, { method: 'GET' }),
+        conversation,
+        conversationId: id.toLowerCase(),
+        owner,
+        content: stored.content || content,
+        messageId: stored.id,
+        env,
+        fetcher,
+        signal: request.signal,
+      });
       return ok({ message: presentMessage(stored) }, 201);
     }
 
@@ -572,6 +585,59 @@ export function usageTokenCount(usage) {
   return input + output || null;
 }
 
+/** Best-effort alert for other members of a shared group or DM (never notifies the sender or private chats). */
+async function notifyConversationMessage({
+  readMembers,
+  conversation,
+  conversationId,
+  owner,
+  content,
+  messageId = null,
+  agentId = null,
+  agentName = '',
+  env,
+  fetcher,
+  signal,
+}) {
+  try {
+    const res = await readMembers();
+    if (!res?.ok) return 0;
+    const rows = await res.json().catch(() => null);
+    if (!Array.isArray(rows)) return 0;
+    const memberIds = rows.map(r => r?.user_id).filter(Boolean);
+    if (!memberIds.length && conversation.kind !== 'dm') return 0;
+    const recipients = [conversation.owner_id, ...memberIds];
+    const isDm = conversation.kind === 'dm';
+    const convTitle = typeof conversation.title === 'string' && conversation.title.trim()
+      ? conversation.title.trim().slice(0, 80)
+      : 'Group chat';
+    const senderName = agentId
+      ? (agentName || agentId)
+      : (owner.user.displayName || 'Someone');
+    const title = isDm ? senderName : `${senderName} in ${convTitle}`;
+    const type = agentId ? 'group_agent_reply' : isDm ? 'dm_message' : 'group_message';
+    return await notifyCircleRecipients({
+      env,
+      fetcher,
+      recipients,
+      me: owner.user.id,
+      title,
+      body: String(content || '').slice(0, 300),
+      data: {
+        type,
+        conversationId,
+        ...(messageId ? { messageId: String(messageId) } : {}),
+        ...(agentId ? { agentId } : { senderId: owner.user.id.toLowerCase() }),
+      },
+      conversationId,
+      agentId,
+      signal,
+    });
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * True when the conversation has at least one member besides its owner (a shared group), so other
  * people read its AI replies. Read with the caller's token: the owner policy lets the owner see the
@@ -625,7 +691,7 @@ export async function prepareConversationChat(request, data, { env = process.env
   const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
   const conversationFilter = `id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
 
-  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,agent_id,kind&${conversationFilter}&limit=1`, {
+  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,owner_id,agent_id,kind,title&${conversationFilter}&limit=1`, {
     method: 'GET',
     headers,
     redirect: 'error',
@@ -805,6 +871,27 @@ export async function prepareConversationChat(request, data, { env = process.env
         env,
         fetcher,
       });
+      if (sharedGroup) {
+        const agentName = availableAgents.find(a => a.id === rowAgentId)?.name || rowAgentId;
+        await notifyConversationMessage({
+          readMembers: () => fetcher(`${base}/rest/v1/dua_conversation_members?select=user_id&conversation_id=eq.${encodeURIComponent(conversationId)}&limit=100`, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(5000)]),
+          }),
+          conversation: { ...conv, owner_id: conv.owner_id || owner.user.id },
+          conversationId,
+          owner,
+          content: text,
+          messageId: Array.isArray(saved) ? saved[0]?.id : null,
+          agentId: rowAgentId,
+          agentName,
+          env,
+          fetcher,
+          signal,
+        });
+      }
       return Array.isArray(saved) ? saved[0] : null;
     },
   };
