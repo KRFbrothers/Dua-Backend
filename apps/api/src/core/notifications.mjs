@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
+import { memberStore, storeCall } from './members.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -341,5 +342,99 @@ export async function dispatchPushNotification({ ownerId, ownerToken, notificati
     return { dispatched: sentCount > 0, count: sentCount };
   } catch {
     return { dispatched: false, reason: 'dispatch_error', count: 0 };
+  }
+}
+
+async function pushToCircleDevices({ store, projectId, targetIds, inserted, title, body, data, env, fetcher, signal }) {
+  try {
+    const tokensRes = await storeCall(
+      store,
+      `/rest/v1/dua_device_tokens?select=owner_id,token,platform&owner_id=in.(${targetIds.join(',')})`,
+      { fetcher, signal },
+    );
+    const tokens = tokensRes.response.ok && Array.isArray(tokensRes.data) ? tokensRes.data : [];
+    if (!tokens.length) return;
+    const accessToken = await getGoogleOAuth2AccessToken({ env, fetcher });
+    if (!accessToken) return;
+    const pushedOwners = new Set();
+    for (const item of tokens) {
+      if (!item?.token) continue;
+      const payload = buildFcmV1Payload({ token: item.token, title, body, data });
+      try {
+        const sendRes = await sendFcmV1Message({ projectId, accessToken, messagePayload: payload, fetcher });
+        if (sendRes.ok && item.owner_id) pushedOwners.add(String(item.owner_id).toLowerCase());
+      } catch {}
+    }
+    if (pushedOwners.size && Array.isArray(inserted)) {
+      const sentIds = inserted
+        .filter(row => row?.id && pushedOwners.has(String(row.owner_id || '').toLowerCase()))
+        .map(row => row.id);
+      if (sentIds.length) {
+        await storeCall(store, `/rest/v1/dua_notifications?id=in.(${sentIds.join(',')})`, {
+          method: 'PATCH',
+          body: { status: 'sent', sent_at: new Date().toISOString() },
+          prefer: 'return=minimal',
+          fetcher,
+          signal,
+        }).catch(() => {});
+      }
+    }
+  } catch {}
+}
+
+/**
+ * Writes `dua_notifications` rows for circle recipients (never the sender `me`) via service_role,
+ * and dispatches FCM HTTP v1 push notifications when `FCM_PROJECT_ID` is configured. Best effort.
+ */
+export async function notifyCircleRecipients({
+  env = process.env,
+  fetcher = fetch,
+  recipients,
+  me,
+  title,
+  body,
+  data = {},
+  conversationId = null,
+  agentId = null,
+  signal,
+} = {}) {
+  const meId = typeof me === 'string' ? me.toLowerCase() : '';
+  const targetIds = [...new Set((Array.isArray(recipients) ? recipients : [])
+    .map(id => (typeof id === 'string' ? id.toLowerCase() : ''))
+    .filter(id => id && id !== meId && UUID_REGEX.test(id)))];
+  if (!targetIds.length) return 0;
+
+  const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
+  if (!store) return 0;
+
+  const cleanTitle = String(title || '').trim().slice(0, 200) || 'New update';
+  const cleanBody = String(body || '').trim().slice(0, 4000);
+  const rows = targetIds.map(ownerId => ({
+    owner_id: ownerId,
+    conversation_id: conversationId || null,
+    ...(agentId ? { agent_id: agentId } : {}),
+    title: cleanTitle,
+    body: cleanBody,
+    data: data && typeof data === 'object' ? data : {},
+    status: 'pending',
+  }));
+
+  try {
+    const projectId = String(env.FCM_PROJECT_ID || '').trim();
+    const { response, data: inserted } = await storeCall(store, '/rest/v1/dua_notifications', {
+      method: 'POST',
+      body: rows,
+      prefer: projectId ? 'return=representation' : 'return=minimal',
+      fetcher,
+      signal,
+    });
+    if (!response.ok) return 0;
+
+    if (projectId) {
+      await pushToCircleDevices({ store, projectId, targetIds, inserted, title: cleanTitle, body: cleanBody, data, env, fetcher, signal });
+    }
+    return rows.length;
+  } catch {
+    return 0;
   }
 }

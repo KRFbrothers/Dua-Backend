@@ -19,8 +19,8 @@
 // notification is written.
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
-import { memberStore, storeCall } from './members.mjs';
 import { presentArtifact, UUID_REGEX } from './artifacts-memories.mjs';
+import { notifyCircleRecipients } from './notifications.mjs';
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const COMMENT_MAX = 2000;
@@ -69,21 +69,6 @@ const presentComment = (row, me) => ({
   createdAt: row.created_at,
   mine: row.author_id === me,
 });
-
-/** Notification rows for `recipients` (never the caller), written with the service role. Best effort. */
-async function notify({ env, fetcher, recipients, me, title, body, data, conversationId = null }) {
-  const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
-  const rows = [...new Set(recipients)].filter(id => id && id !== me && UUID_REGEX.test(id)).map(ownerId => ({
-    owner_id: ownerId, conversation_id: conversationId, title: title.slice(0, 200), body: body.slice(0, 4000), data, status: 'pending',
-  }));
-  if (!store || rows.length === 0) return 0;
-  try {
-    const { response } = await storeCall(store, '/rest/v1/dua_notifications', { method: 'POST', body: rows, prefer: 'return=minimal' });
-    return response.ok ? rows.length : 0;
-  } catch {
-    return 0;
-  }
-}
 
 export async function handleArtifactShares(request, { env = process.env, fetcher = fetch } = {}) {
   const url = new URL(request.url);
@@ -192,8 +177,8 @@ export async function handleArtifactShares(request, { env = process.env, fetcher
         ...((conv.ok ? await rows(conv) : null) || []).map(row => row.owner_id),
         ...((members.ok ? await rows(members) : null) || []).map(row => row.user_id),
       ];
-      const notified = await notify({
-        env, fetcher, recipients, me, conversationId,
+      const notified = await notifyCircleRecipients({
+        env, fetcher, recipients, me, conversationId, signal: request.signal,
         title: 'New artifact in your group',
         body: artifact.title,
         data: { type: 'artifact_share', artifactId: route.artifactId, ownerId: me, conversationId },
@@ -229,8 +214,8 @@ export async function handleArtifactShares(request, { env = process.env, fetcher
     if (!res.ok) return failure(res.status);
     const saved = (await rows(res))?.[0];
     if (!saved) return noStore('Comment returned an invalid row.', 502);
-    await notify({
-      env, fetcher, recipients: [postOwner], me,
+    await notifyCircleRecipients({
+      env, fetcher, recipients: [postOwner], me, signal: request.signal,
       title: 'New comment on your artifact',
       body,
       data: { type: 'artifact_comment', artifactId: route.artifactId, ownerId: postOwner, commentId: saved.id },
