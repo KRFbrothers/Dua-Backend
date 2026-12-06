@@ -100,9 +100,9 @@ test('rejects private, loopback, link-local, CGNAT, ULA, documentation, and mism
 });
 
 test('rejects DNS rebinding hostname mismatch inside pinned lookup callback', async () => {
-  const request = fakeRequest((options, _req, res, onResponse) => {
+  const request = fakeRequest((options, req, res, onResponse) => {
     options.lookup('other-host.org', { all: true }, err => {
-      if (err) return;
+      if (err) { req.emit('error', err); return; }
       sendBody(res, onResponse, ['ok']);
     });
   });
