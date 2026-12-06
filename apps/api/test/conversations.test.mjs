@@ -110,7 +110,7 @@ function database() {
         conversationAgents.push(row);
         return Response.json([row], { status: 201 });
       }
-      const row = { id: body.id || crypto.randomUUID(), agent_id: 'dua-agent', title: 'New chat', pinned: false,
+      const row = { id: body.id || crypto.randomUUID(), agent_id: 'dua-ai', title: 'New chat', pinned: false,
         last_message_preview: '', last_message_at: stamp(), created_at: stamp(), ...body };
       if (rows.some(existing => existing.id === row.id)) {
         if (query.get('on_conflict') === 'id' && /ignore-duplicates/.test(new Headers(init.headers).get('prefer'))) return Response.json([], { status: 201 });
@@ -147,7 +147,7 @@ function database() {
     return Response.json({ error: 'unexpected' }, { status: 500 });
   }]];
   const addConversation = (fields = {}) => {
-    const row = { id: crypto.randomUUID(), owner_id: UID, agent_id: 'dua-agent', title: 'New chat', pinned: false,
+    const row = { id: crypto.randomUUID(), owner_id: UID, agent_id: 'dua-ai', title: 'New chat', pinned: false,
       last_message_preview: '', last_message_at: stamp(), created_at: stamp(), ...fields };
     conversations.push(row);
     return row;
@@ -170,7 +170,7 @@ test('conversations: create, list, pin and delete round-trip with the documented
   const db = database();
   const fetcher = router(db.routes);
 
-  const created = await handleService(call('POST', '/api/conversations', { title: '  Trip plan  ', agentId: 'dua-work' }), { env, fetcher });
+  const created = await handleService(call('POST', '/api/conversations', { title: '  Trip plan  ', agentId: 'dua-ai' }), { env, fetcher });
   assert.equal(created.status, 201);
   assert.equal(created.headers.get('cache-control'), 'no-store');
   const { conversation } = await created.json();
@@ -179,13 +179,13 @@ test('conversations: create, list, pin and delete round-trip with the documented
   assert.equal(conversation.kind, 'chat');
   assert.equal(conversation.peerId, null);
   assert.equal(conversation.title, 'Trip plan');
-  assert.equal(conversation.agentId, 'dua-work');
+  assert.equal(conversation.agentId, 'dua-ai');
   assert.equal(conversation.pinned, false);
   assert.equal(db.conversations[0].owner_id, UID);
 
   const defaults = await (await handleService(call('POST', '/api/conversations', {}), { env, fetcher })).json();
   assert.equal(defaults.conversation.title, 'New chat');
-  assert.equal(defaults.conversation.agentId, 'dua-agent');
+  assert.equal(defaults.conversation.agentId, 'dua-ai');
 
   const pinned = await handleService(call('PUT', `/api/conversations/${conversation.id}/pin`, { pinned: true }), { env, fetcher });
   assert.equal(pinned.status, 200);
@@ -287,7 +287,7 @@ test('invalid create and pin bodies are refused before any database call', async
     ['POST', '/api/conversations', { title: '   ' }, 'Invalid title.'],
     ['POST', '/api/conversations', { title: 'x'.repeat(201) }, 'Invalid title.'],
     ['POST', '/api/conversations', { title: 7 }, 'Invalid title.'],
-    ['POST', '/api/conversations', { agentId: 'Dua Agent' }, 'Invalid agentId.'],
+    ['POST', '/api/conversations', { agentId: 'Dua AI' }, 'Invalid agentId.'],
     ['POST', '/api/conversations', [], 'Invalid request.'],
     ['POST', '/api/conversations', '{oops', 'Invalid request.'],
     ['PUT', `/api/conversations/${C1}/pin`, { pinned: 'yes' }, 'Invalid pinned.'],
@@ -421,15 +421,15 @@ test('validateChat validates conversation_id, conversationId, agent_id and confl
   assert.equal(validateChat({ ...base, conversationId: C1.toUpperCase() }), null);
   assert.equal(validateChat({ ...base, conversation_id: 'bad-id' })?.[0], 'Invalid conversation_id.');
   assert.equal(validateChat({ ...base, conversationId: '123' })?.[0], 'Invalid conversation_id.');
-  assert.equal(validateChat({ ...base, agent_id: 'dua-work' }), null);
-  assert.equal(validateChat({ ...base, agentId: 'dua-agent' }), null);
+  assert.equal(validateChat({ ...base, agent_id: 'dua-ai' }), null);
+  assert.equal(validateChat({ ...base, agentId: 'dua-ai' }), null);
   assert.equal(validateChat({ ...base, agent_id: 'Invalid Agent!' })?.[0], 'Invalid agent_id.');
   assert.equal(validateChat({ ...base, conversation_id: C1, persistence: {} })?.[0], 'Choose conversation_id or persistence, not both.');
 });
 
 test('POST /api/chat with conversation_id persists user turn before stream and assistant turn on done', async () => {
   const db = database();
-  const conv = db.addConversation({ id: C1, title: 'Trip Planning', agent_id: 'dua-agent' });
+  const conv = db.addConversation({ id: C1, title: 'Trip Planning', agent_id: 'dua-ai' });
   const geminiRoutes = [
     [url => url.includes(':streamGenerateContent'), () => sseResponse([
       sse({ candidates: [{ content: { parts: [{ text: 'Paris is ' }] } }] }),
@@ -468,7 +468,7 @@ test('POST /api/chat with conversation_id persists user turn before stream and a
   assert.equal(assistantMsg.owner_id, UID);
   assert.equal(assistantMsg.role, 'assistant');
   assert.equal(assistantMsg.content, 'Paris is wonderful!');
-  assert.equal(assistantMsg.agent_id, 'dua-agent');
+  assert.equal(assistantMsg.agent_id, 'dua-ai');
   assert.equal(assistantMsg.model, env.GEMINI_MODEL, 'the real provider model id is stored, not the picker label');
   assert.equal(assistantMsg.token_count, 18);
   assert.deepEqual(assistantMsg.usage, { inputTokens: 12, outputTokens: 6 });
@@ -495,7 +495,7 @@ test('POST /api/chat with conversation_id persists user turn before stream and a
 
 test('POST /api/chat with conversation_id persists both turns in non-streaming mode', async () => {
   const db = database();
-  const conv = db.addConversation({ id: C2, title: 'Quick Q', agent_id: 'dua-work' });
+  const conv = db.addConversation({ id: C2, title: 'Quick Q', agent_id: 'dua-ai' });
   const geminiRoutes = [
     [url => url.includes(':generateContent'), () => Response.json({
       candidates: [{ content: { parts: [{ text: 'Direct answer.' }] }, finishReason: 'STOP' }],
@@ -521,7 +521,7 @@ test('POST /api/chat with conversation_id persists both turns in non-streaming m
   assert.equal(db.messages[0].content, 'Quick question?');
   assert.equal(db.messages[1].role, 'assistant');
   assert.equal(db.messages[1].content, 'Direct answer.');
-  assert.equal(db.messages[1].agent_id, 'dua-work');
+  assert.equal(db.messages[1].agent_id, 'dua-ai');
   assert.equal(conv.last_message_preview, 'Direct answer.');
 });
 
@@ -575,16 +575,16 @@ test('POST /api/chat stream failure keeps user message but skips assistant messa
 
 test('Phase 4A: parseMentions correctly extracts agent IDs and names', () => {
   const candidates = [
-    { id: 'dua-work', name: 'Dua Work' },
-    { id: 'dua-agent', name: 'Dua Agent' },
+    { id: 'dua-ai', name: 'Dua AI' },
+    { id: 'research-bot', name: 'Research Bot' },
     { id: 'code-assistant', name: 'Code Assistant' },
     { id: 'frontend-dev', name: 'Frontend Developer' },
   ];
 
   // Matches @slug and @Name case-insensitively
-  const r1 = parseMentions('Hello @dua-work and @CodeAssistant please review', candidates);
+  const r1 = parseMentions('Hello @dua-ai and @CodeAssistant please review', candidates);
   assert.equal(r1.length, 2);
-  assert.equal(r1[0].id, 'dua-work');
+  assert.equal(r1[0].id, 'dua-ai');
   assert.equal(r1[1].id, 'code-assistant');
 
   // Matches @Name without hyphens/spaces
@@ -593,14 +593,14 @@ test('Phase 4A: parseMentions correctly extracts agent IDs and names', () => {
   assert.equal(r2[0].id, 'frontend-dev');
 
   // Ignores email addresses (preceded by alphanumeric chars)
-  const r3 = parseMentions('Send feedback to test@example.com or ping @dua-agent', candidates);
+  const r3 = parseMentions('Send feedback to test@example.com or ping @dua-ai', candidates);
   assert.equal(r3.length, 1);
-  assert.equal(r3[0].id, 'dua-agent');
+  assert.equal(r3[0].id, 'dua-ai');
 
   // Deduplicates repeated mentions
-  const r4 = parseMentions('@dua-agent hello @dua-agent are you there?', candidates);
+  const r4 = parseMentions('@dua-ai hello @dua-ai are you there?', candidates);
   assert.equal(r4.length, 1);
-  assert.equal(r4[0].id, 'dua-agent');
+  assert.equal(r4[0].id, 'dua-ai');
 
   // Unmatched mention returns empty
   const r5 = parseMentions('Hello @unknown-agent', candidates);
@@ -621,10 +621,10 @@ test('Phase 4A: /api/conversations/:id/agents CRUD round-trip', async () => {
   assert.deepEqual((await emptyRes.json()).agents, []);
 
   // 2. Add an official agent
-  const addRes1 = await handleService(call('POST', `/api/conversations/${conv.id}/agents`, { agentId: 'dua-work' }), { env, fetcher });
+  const addRes1 = await handleService(call('POST', `/api/conversations/${conv.id}/agents`, { agentId: 'dua-ai' }), { env, fetcher });
   assert.equal(addRes1.status, 201);
   const { agent: agent1 } = await addRes1.json();
-  assert.equal(agent1.agentId, 'dua-work');
+  assert.equal(agent1.agentId, 'dua-ai');
   assert.equal(agent1.conversationId, conv.id);
 
   // 3. Add a custom agent that exists in dua_agents
@@ -641,7 +641,7 @@ test('Phase 4A: /api/conversations/:id/agents CRUD round-trip', async () => {
   assert.equal(listRes.status, 200);
   const { agents } = await listRes.json();
   assert.equal(agents.length, 2);
-  assert.deepEqual(agents.map(a => a.agentId), ['dua-work', 'code-helper']);
+  assert.deepEqual(agents.map(a => a.agentId), ['dua-ai', 'code-helper']);
 
   // 6. Delete agent from conversation
   const delRes = await handleService(call('DELETE', `/api/conversations/${conv.id}/agents/code-helper`), { env, fetcher });
@@ -658,9 +658,9 @@ test('Phase 4A: /api/conversations/:id/agents CRUD round-trip', async () => {
 
 test('Phase 4A: Multi-Agent streaming chat tags events with agentId and saves turns', async () => {
   const db = database();
-  const conv = db.addConversation({ id: C1, agent_id: 'dua-work' });
+  const conv = db.addConversation({ id: C1, agent_id: 'dua-ai' });
   db.customAgents.push({ id: 'code-helper', owner_id: UID, name: 'Code Helper', mode: 'auto', system_prompt: '' });
-  db.addConversationAgent(conv.id, 'dua-work');
+  db.addConversationAgent(conv.id, 'dua-ai');
   db.addConversationAgent(conv.id, 'code-helper');
 
   const geminiRoutes = [
@@ -674,7 +674,7 @@ test('Phase 4A: Multi-Agent streaming chat tags events with agentId and saves tu
   // User mentions both agents in the prompt
   const response = await handleService(call('POST', '/api/chat', {
     model: 'Dua',
-    messages: [{ role: 'user', text: '@DuaWork and @CodeHelper please give your views' }],
+    messages: [{ role: 'user', text: '@DuaAI and @CodeHelper please give your views' }],
     conversation_id: conv.id,
     stream: true,
   }), { env, fetcher });
@@ -686,12 +686,12 @@ test('Phase 4A: Multi-Agent streaming chat tags events with agentId and saves tu
   // Verify tagged events
   const textEvents = events.filter(e => e.type === 'text');
   assert.ok(textEvents.length >= 2, 'Expected text events from multiple agents');
-  assert.ok(textEvents.some(e => e.agentId === 'dua-work'));
+  assert.ok(textEvents.some(e => e.agentId === 'dua-ai'));
   assert.ok(textEvents.some(e => e.agentId === 'code-helper'));
 
   const agentDoneEvents = events.filter(e => e.type === 'agent_done');
   assert.equal(agentDoneEvents.length, 2);
-  assert.ok(agentDoneEvents.some(e => e.agentId === 'dua-work'));
+  assert.ok(agentDoneEvents.some(e => e.agentId === 'dua-ai'));
   assert.ok(agentDoneEvents.some(e => e.agentId === 'code-helper'));
 
   // Final stream done
@@ -703,14 +703,14 @@ test('Phase 4A: Multi-Agent streaming chat tags events with agentId and saves tu
   assert.equal(db.messages[1].role, 'assistant');
   assert.equal(db.messages[2].role, 'assistant');
   const agentIds = [db.messages[1].agent_id, db.messages[2].agent_id].sort();
-  assert.deepEqual(agentIds, ['code-helper', 'dua-work']);
+  assert.deepEqual(agentIds, ['code-helper', 'dua-ai']);
 });
 
 test('Phase 4A: group chat without a mention dispatches every assigned agent', async () => {
   const db = database();
-  const conv = db.addConversation({ id: C1, agent_id: 'dua-work' });
+  const conv = db.addConversation({ id: C1, agent_id: 'dua-ai' });
   db.customAgents.push({ id: 'code-helper', owner_id: UID, name: 'Code Helper', mode: 'auto', system_prompt: '' });
-  db.addConversationAgent(conv.id, 'dua-work');
+  db.addConversationAgent(conv.id, 'dua-ai');
   db.addConversationAgent(conv.id, 'code-helper');
 
   let callCount = 0;
@@ -735,9 +735,9 @@ test('Phase 4A: group chat without a mention dispatches every assigned agent', a
   assert.equal(response.status, 200);
   const data = await response.json();
   assert.equal(data.replies.length, 2);
-  assert.deepEqual(data.replies.map(reply => reply.agentId), ['dua-work', 'code-helper']);
+  assert.deepEqual(data.replies.map(reply => reply.agentId), ['dua-ai', 'code-helper']);
   assert.equal(db.messages.length, 3);
-  assert.deepEqual([db.messages[1].agent_id, db.messages[2].agent_id], ['dua-work', 'code-helper']);
+  assert.deepEqual([db.messages[1].agent_id, db.messages[2].agent_id], ['dua-ai', 'code-helper']);
 
   const membershipRead = fetcher.calls.find(call => call.method === 'GET' && call.url.includes('/rest/v1/dua_conversation_agents'));
   assert.ok(membershipRead, 'group chat must read dua_conversation_agents');
@@ -753,9 +753,9 @@ test('Phase 4A: group chat without a mention dispatches every assigned agent', a
 
 test('Phase 4A: Multi-Agent non-streaming chat returns replies and saves turns', async () => {
   const db = database();
-  const conv = db.addConversation({ id: C2, title: 'Group Chat', agent_id: 'dua-work' });
+  const conv = db.addConversation({ id: C2, title: 'Group Chat', agent_id: 'dua-ai' });
   db.customAgents.push({ id: 'code-helper', owner_id: UID, name: 'Code Helper', mode: 'auto', system_prompt: '' });
-  db.addConversationAgent(conv.id, 'dua-work');
+  db.addConversationAgent(conv.id, 'dua-ai');
   db.addConversationAgent(conv.id, 'code-helper');
 
   let callCount = 0;
@@ -772,7 +772,7 @@ test('Phase 4A: Multi-Agent non-streaming chat returns replies and saves turns',
 
   const reqBody = {
     model: 'Dua',
-    messages: [{ role: 'user', text: '@DuaWork and @CodeHelper answer together' }],
+    messages: [{ role: 'user', text: '@DuaAI and @CodeHelper answer together' }],
     conversation_id: conv.id,
     stream: false,
   };
@@ -782,7 +782,7 @@ test('Phase 4A: Multi-Agent non-streaming chat returns replies and saves turns',
   const data = await response.json();
   assert.ok(Array.isArray(data.replies));
   assert.equal(data.replies.length, 2);
-  assert.equal(data.replies[0].agentId, 'dua-work');
+  assert.equal(data.replies[0].agentId, 'dua-ai');
   assert.equal(data.replies[1].agentId, 'code-helper');
 
   // Verify that dua_messages saved both assistant turns
@@ -790,7 +790,7 @@ test('Phase 4A: Multi-Agent non-streaming chat returns replies and saves turns',
   assert.equal(db.messages[0].role, 'user');
   assert.equal(db.messages[1].role, 'assistant');
   assert.equal(db.messages[2].role, 'assistant');
-  assert.deepEqual([db.messages[1].agent_id, db.messages[2].agent_id].sort(), ['code-helper', 'dua-work']);
+  assert.deepEqual([db.messages[1].agent_id, db.messages[2].agent_id].sort(), ['code-helper', 'dua-ai']);
   assert.equal(db.messages[1].model, env.GEMINI_MODEL);
   assert.equal(data.notice, undefined);
 });
@@ -819,7 +819,7 @@ test('PR D: a chat refused by a preflight check writes no orphan user message', 
 
 test('PR D: unknown agent_id is refused with 400; official and owner agents are accepted', async () => {
   const db = database();
-  const conv = db.addConversation({ id: C1, agent_id: 'dua-agent' });
+  const conv = db.addConversation({ id: C1, agent_id: 'dua-ai' });
   db.customAgents.push({ id: 'code-helper', owner_id: UID, name: 'Code Helper', mode: 'auto', system_prompt: '' });
   const gemini = [url => url.includes(':generateContent'), () => Response.json({ candidates: [{ content: { parts: [{ text: 'Hi.' }] }, finishReason: 'STOP' }] })];
   const fetcher = router([...db.routes, gemini]);
@@ -834,24 +834,20 @@ test('PR D: unknown agent_id is refused with 400; official and owner agents are 
   assert.equal(custom.status, 200);
   assert.equal(db.messages.at(-1).agent_id, 'code-helper');
 
-  const official = await handleService(call('POST', '/api/chat', { ...body, agent_id: 'dua-work' }), { env, fetcher });
+  const official = await handleService(call('POST', '/api/chat', { ...body, agent_id: 'dua-ai' }), { env, fetcher });
   assert.equal(official.status, 200);
-  assert.equal(db.messages.at(-1).agent_id, 'dua-work');
+  assert.equal(db.messages.at(-1).agent_id, 'dua-ai');
 
-  const legacy = await handleService(call('POST', '/api/chat', { ...body, agent_id: 'dua-agent' }), { env, fetcher });
-  assert.equal(legacy.status, 200);
-  assert.equal(db.messages.at(-1).agent_id, 'dua-agent');
-
-  const fresh = db.addConversation({ id: C2, agent_id: 'dua-work' });
-  const retiredOnNew = await handleService(call('POST', '/api/chat', {
-    model: 'Dua',
-    messages: [{ role: 'user', text: 'Hello' }],
-    conversation_id: fresh.id,
-    agent_id: 'dua-agent',
-  }), { env, fetcher });
-  assert.equal(retiredOnNew.status, 400);
-  assert.equal((await retiredOnNew.json()).error, 'Unknown agent_id.');
-  assert.equal(db.messages.some(message => message.conversation_id === fresh.id), false);
+  // The retired ids dua-work and dua-agent are unknown now, on old and new conversations alike.
+  const fresh = db.addConversation({ id: C2, agent_id: 'dua-ai' });
+  // Two calls only: the per-minute chat limit is shared with the tests that follow.
+  for (const [retired, conversationId] of [['dua-work', conv.id], ['dua-agent', fresh.id]]) {
+    const before = db.messages.length;
+    const refused = await handleService(call('POST', '/api/chat', { ...body, conversation_id: conversationId, agent_id: retired }), { env, fetcher });
+    assert.equal(refused.status, 400);
+    assert.equal((await refused.json()).error, 'Unknown agent_id.');
+    assert.equal(db.messages.length, before);
+  }
 });
 
 test('PR D: a custom agent_id is not called unknown while dua_agents is unreadable (503, nothing written)', async () => {
@@ -898,7 +894,7 @@ test('PR D: a JSON reply whose save fails returns 200 with the text and a notice
 test('PR D: multi-agent JSON keeps every reply when the first agent save fails', async () => {
   const db = database();
   const conv = db.addConversation({ id: C2 });
-  db.addConversationAgent(conv.id, 'dua-work');
+  db.addConversationAgent(conv.id, 'dua-ai');
   db.addConversationAgent(conv.id, 'code-helper');
   let n = 0;
   const gemini = [url => url.includes(':generateContent'), () => Response.json({ candidates: [{ content: { parts: [{ text: `Reply ${++n}` }] }, finishReason: 'STOP' }] })];

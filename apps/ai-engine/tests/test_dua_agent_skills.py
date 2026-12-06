@@ -21,18 +21,18 @@ def test_enabled_skills_follow_the_super_agent_prompt_in_catalog_order():
     assert "You are a backend system architect" not in text
     assert "Enabled skill: frontend-developer (Frontend Developer)" in text
     assert "Enabled skill: code-reviewer (Code Reviewer)" in text
-    assert "You remain Dua Work" in text
-    assert "Orhan" in SKILL_IDENTITY_GUARD
+    assert "You remain Dua AI" in text
+    assert "another name" in SKILL_IDENTITY_GUARD
 
 
 def test_system_text_starts_with_dua_work_identity_before_skills():
     system = engine.system_text({"mode": "agent", "skills": ["api-tester"]})
     assert system.startswith(engine.SYSTEM_PROMPT)
-    assert system.startswith("You are **Dua Work**")
+    assert system.startswith("You are **Dua AI**")
     assert system.index(engine.SYSTEM_PROMPT) < system.index(SKILL_IDENTITY_GUARD)
     assert system.index(SKILL_IDENTITY_GUARD) < system.index("You are API Tester")
     assert system.index("You are API Tester") < system.index(SKILL_INSTRUCTION_END)
-    assert "You remain Dua Work" in system
+    assert "You remain Dua AI" in system
 
 
 def test_system_text_adds_skills_only_for_agent_mode():
@@ -58,7 +58,7 @@ def test_without_skill_instruction_keeps_identity_and_memory():
     assert "skill-creator" not in casual
     assert SKILL_IDENTITY_GUARD not in casual
     assert "User likes tea" in casual
-    assert without_skill_instruction("You are **Dua Work**. No skills here.") == "You are **Dua Work**. No skills here."
+    assert without_skill_instruction("You are **Dua AI**. No skills here.") == "You are **Dua AI**. No skills here."
 
 
 def test_unknown_or_misplaced_skills_are_rejected():

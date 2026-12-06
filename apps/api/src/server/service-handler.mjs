@@ -10,7 +10,7 @@ import { handleFiles } from '../core/files.mjs';
 import { handleImagine } from '../core/imagine.mjs';
 import { handleVoice } from '../core/voice.mjs';
 import { handleWorkflowRuns } from '../core/workflow-runs.mjs';
-import { handleOrhanTasks } from '../core/orhan-tasks.mjs';
+import { handleTasks } from '../core/tasks.mjs';
 import { handleWorkflowExecution } from '../core/workflow-execution.mjs';
 import { handleWorkflowAutomation } from '../core/workflow-automation.mjs';
 import { handleMailInbound } from '../core/mail-inbound.mjs';
@@ -80,12 +80,12 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  const paused=switchResponse(path,env);
  if(paused)return paused;
  if(path==='/api/web/chat')return handleWebChat(request,{env,fetcher});
- // Native Dua Work / Agent chat gateway (one gate for every AI request): circle membership, minute and daily
+ // Native Dua AI chat gateway (one gate for every AI request): circle membership, minute and daily
  // quota here, then the engine. Checked after the kill switches above, so maintenance is refused first.
  if(path==='/api/agent/chat')return handleNativeAgentChat(request,{env,fetcher});
  if(path==='/api/web/agent/action')return handleWebAgentAction(request,{env,fetcher});
  if(path==='/api/workflow-runs')return handleWorkflowRuns(request,{env,fetcher});
- if(path.startsWith('/api/orhan/tasks'))return handleOrhanTasks(request,{env,fetcher});
+ if(path==='/api/tasks'||path.startsWith('/api/tasks/'))return handleTasks(request,{env,fetcher});
  if(path==='/api/workflow-executions'||path.startsWith('/api/workflow-executions/'))return handleWorkflowExecution(request,{env,fetcher});
  if(path==='/api/workflow-automation'||path.startsWith('/api/workflow-automation/'))return handleWorkflowAutomation(request,{env,fetcher});
  if(path==='/api/channels/mail/inbound'||path.startsWith('/api/channels/mail/inbound/'))return handleMailInbound(request,{env,fetcher});
@@ -200,17 +200,17 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  try{const json=await upstream.json();if(typeof json?.error==='string')message=json.error.slice(0,300);}catch{}
  return withAccess(noStore(message,upstream.ok?502:upstream.status),access);
 }
-// Native agent gateway (Option A, one gate for every AI request). The Android app sends its Dua Work
+// Native agent gateway (Option A, one gate for every AI request). The Android app sends its Dua AI
 // request here instead of straight to the engine. dua-api checks the Supabase session, friend-circle
 // membership, the per-minute limit and the daily request quota (guardChatAccess, the same policy as
 // /api/chat), then forwards the body unchanged to the engine with the caller's own bearer token and the
 // server-only X-Dua-Gateway-Token. The engine still verifies the token itself; the gateway header only tells
-// it that this gate already admitted the account, so friends get Dua Work with a safe tool set.
+// it that this gate already admitted the account, so friends get Dua AI with a safe tool set.
 const NATIVE_AGENT_MAX_BYTES=5*1024*1024; // the engine's MAX_CONTENT_LENGTH
 export async function handleNativeAgentChat(request,{env=process.env,fetcher=fetch}={}){
  if(request.method!=='POST')return noStore('Method not allowed.',405);
  const match=/^Bearer ([A-Za-z0-9._=-]{1,10000})$/i.exec(request.headers.get('authorization')||'');
- if(!match)return noStore('Sign in from Profile before using Dua Work.',401);
+ if(!match)return noStore('Sign in from Profile before using Dua AI.',401);
  const target=engineUrl(env);
  if(!target)return noStore('Chat engine is not configured.',503);
  const tooLarge=()=>noStore('Conversation too large. Start a new chat.',413);

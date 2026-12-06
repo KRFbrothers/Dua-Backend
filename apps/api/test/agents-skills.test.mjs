@@ -177,8 +177,8 @@ test('starter skills load from dua_agent_prompts.json and official agents are de
   assert.deepEqual(starterIds, ['frontend-developer', 'backend-architect', 'api-tester', 'devops-automator', 'code-reviewer']);
 
   assert.equal(OFFICIAL_AGENTS.length, 1);
-  assert.equal(OFFICIAL_AGENTS[0].id, 'dua-work');
-  assert.equal(OFFICIAL_AGENTS[0].name, 'Dua Work');
+  assert.equal(OFFICIAL_AGENTS[0].id, 'dua-ai');
+  assert.equal(OFFICIAL_AGENTS[0].name, 'Dua AI');
   assert.equal(OFFICIAL_AGENTS[0].description, 'Fast everyday chat, tools, skills, and multi-step execution.');
   assert.equal(OFFICIAL_AGENTS[0].mode, 'agent');
   assert.equal(OFFICIAL_AGENTS[0].pinned, true);
@@ -198,8 +198,8 @@ test('GET /api/agents returns official agents merged with custom agents', async 
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.agents.length, 1);
-  assert.equal(data.agents[0].id, 'dua-work');
-  assert.equal(data.agents[0].name, 'Dua Work');
+  assert.equal(data.agents[0].id, 'dua-ai');
+  assert.equal(data.agents[0].name, 'Dua AI');
   assert.equal(data.agents[0].isOfficial, true);
   assert.equal(data.agents[0].pinned, true);
 });
@@ -209,7 +209,7 @@ test('POST /api/agents creates a custom agent and rejects invalid or official id
   const fetcher = router(db.routes);
 
   // Reject official id
-  const badOfficial = await handleService(call('POST', '/api/agents', { id: 'dua-work', name: 'Fake' }), { env, fetcher });
+  const badOfficial = await handleService(call('POST', '/api/agents', { id: 'dua-ai', name: 'Fake' }), { env, fetcher });
   assert.equal(badOfficial.status, 400);
 
   // Reject invalid mode
@@ -239,9 +239,9 @@ test('GET /api/agents/:id returns agent details or 404', async () => {
   const fetcher = router(db.routes);
 
   // Official agent returns without DB record
-  const official = await handleService(call('GET', '/api/agents/dua-work'), { env, fetcher });
+  const official = await handleService(call('GET', '/api/agents/dua-ai'), { env, fetcher });
   assert.equal(official.status, 200);
-  assert.equal((await official.json()).agent.id, 'dua-work');
+  assert.equal((await official.json()).agent.id, 'dua-ai');
 
   // Unknown agent returns 404
   const unknown = await handleService(call('GET', '/api/agents/unknown-agent'), { env, fetcher });
@@ -253,17 +253,17 @@ test('PUT and DELETE /api/agents/:id respects official protection', async () => 
   const fetcher = router(db.routes);
 
   // Official agent cannot be deleted
-  const delOfficial = await handleService(call('DELETE', '/api/agents/dua-work'), { env, fetcher });
+  const delOfficial = await handleService(call('DELETE', '/api/agents/dua-ai'), { env, fetcher });
   assert.equal(delOfficial.status, 400);
 
   // Official agent can be customized via PUT
-  const putOfficial = await handleService(call('PUT', '/api/agents/dua-work', {
-    description: 'Customized Dua Work',
+  const putOfficial = await handleService(call('PUT', '/api/agents/dua-ai', {
+    description: 'Customized Dua AI',
     systemPrompt: 'Be super helpful.'
   }), { env, fetcher });
   assert.equal(putOfficial.status, 200);
   const updatedOfficial = (await putOfficial.json()).agent;
-  assert.equal(updatedOfficial.description, 'Customized Dua Work');
+  assert.equal(updatedOfficial.description, 'Customized Dua AI');
   assert.equal(updatedOfficial.systemPrompt, 'Be super helpful.');
 
   // Custom agent create, update, delete
@@ -376,42 +376,42 @@ test('Phase 4C: Proactive Agents — Instructions CRUD (GET, POST, PUT, DELETE)'
   const fetcher = router(db.routes);
 
   // 1. POST instruction
-  const postRes = await handleService(call('POST', '/api/agents/dua-work/instructions', {
+  const postRes = await handleService(call('POST', '/api/agents/dua-ai/instructions', {
     instruction: 'Always format Kotlin code with official style guidelines',
     isActive: true,
   }), { env, fetcher });
   assert.equal(postRes.status, 201);
   const { instruction } = await postRes.json();
   assert.ok(instruction.id);
-  assert.equal(instruction.agentId, 'dua-work');
+  assert.equal(instruction.agentId, 'dua-ai');
   assert.equal(instruction.instruction, 'Always format Kotlin code with official style guidelines');
   assert.equal(instruction.isActive, true);
 
   // 2. GET instructions list
-  const listRes = await handleService(call('GET', '/api/agents/dua-work/instructions'), { env, fetcher });
+  const listRes = await handleService(call('GET', '/api/agents/dua-ai/instructions'), { env, fetcher });
   assert.equal(listRes.status, 200);
   const listJson = await listRes.json();
   assert.equal(listJson.instructions.length, 1);
   assert.equal(listJson.instructions[0].id, instruction.id);
 
   // 3. GET single instruction
-  const getSingle = await handleService(call('GET', `/api/agents/dua-work/instructions/${instruction.id}`), { env, fetcher });
+  const getSingle = await handleService(call('GET', `/api/agents/dua-ai/instructions/${instruction.id}`), { env, fetcher });
   assert.equal(getSingle.status, 200);
   assert.equal((await getSingle.json()).instruction.id, instruction.id);
 
   // 4. PUT instruction (deactivate)
-  const putRes = await handleService(call('PUT', `/api/agents/dua-work/instructions/${instruction.id}`, {
+  const putRes = await handleService(call('PUT', `/api/agents/dua-ai/instructions/${instruction.id}`, {
     isActive: false,
   }), { env, fetcher });
   assert.equal(putRes.status, 200);
   assert.equal((await putRes.json()).instruction.isActive, false);
 
   // 5. DELETE instruction
-  const delRes = await handleService(call('DELETE', `/api/agents/dua-work/instructions/${instruction.id}`), { env, fetcher });
+  const delRes = await handleService(call('DELETE', `/api/agents/dua-ai/instructions/${instruction.id}`), { env, fetcher });
   assert.equal(delRes.status, 204);
 
   // 6. Verify empty list
-  const emptyList = await handleService(call('GET', '/api/agents/dua-work/instructions'), { env, fetcher });
+  const emptyList = await handleService(call('GET', '/api/agents/dua-ai/instructions'), { env, fetcher });
   assert.equal(emptyList.status, 200);
   assert.equal((await emptyList.json()).instructions.length, 0);
 });
@@ -421,7 +421,7 @@ test('Phase 4C: Proactive Agents — Triggers CRUD & Run (GET, POST, PUT, DELETE
   const fetcher = router(db.routes);
 
   // 1. POST trigger
-  const postRes = await handleService(call('POST', '/api/agents/dua-work/triggers', {
+  const postRes = await handleService(call('POST', '/api/agents/dua-ai/triggers', {
     triggerType: 'schedule',
     cronExpr: '0 9 * * 1-5',
     prompt: 'Summarize unread GitHub PRs and morning tasks',
@@ -430,7 +430,7 @@ test('Phase 4C: Proactive Agents — Triggers CRUD & Run (GET, POST, PUT, DELETE
   assert.equal(postRes.status, 201);
   const { trigger } = await postRes.json();
   assert.ok(trigger.id);
-  assert.equal(trigger.agentId, 'dua-work');
+  assert.equal(trigger.agentId, 'dua-ai');
   assert.equal(trigger.triggerType, 'schedule');
   assert.equal(trigger.cronExpr, '0 9 * * 1-5');
   assert.equal(trigger.prompt, 'Summarize unread GitHub PRs and morning tasks');
@@ -438,19 +438,19 @@ test('Phase 4C: Proactive Agents — Triggers CRUD & Run (GET, POST, PUT, DELETE
   assert.equal(trigger.lastRunAt, null);
 
   // 2. GET triggers list
-  const listRes = await handleService(call('GET', '/api/agents/dua-work/triggers'), { env, fetcher });
+  const listRes = await handleService(call('GET', '/api/agents/dua-ai/triggers'), { env, fetcher });
   assert.equal(listRes.status, 200);
   const listJson = await listRes.json();
   assert.equal(listJson.triggers.length, 1);
   assert.equal(listJson.triggers[0].id, trigger.id);
 
   // 3. GET single trigger
-  const getSingle = await handleService(call('GET', `/api/agents/dua-work/triggers/${trigger.id}`), { env, fetcher });
+  const getSingle = await handleService(call('GET', `/api/agents/dua-ai/triggers/${trigger.id}`), { env, fetcher });
   assert.equal(getSingle.status, 200);
   assert.equal((await getSingle.json()).trigger.id, trigger.id);
 
   // 4. PUT trigger (update cron and prompt)
-  const putRes = await handleService(call('PUT', `/api/agents/dua-work/triggers/${trigger.id}`, {
+  const putRes = await handleService(call('PUT', `/api/agents/dua-ai/triggers/${trigger.id}`, {
     cronExpr: '0 10 * * 1-5',
     prompt: 'Updated morning summary',
   }), { env, fetcher });
@@ -460,7 +460,7 @@ test('Phase 4C: Proactive Agents — Triggers CRUD & Run (GET, POST, PUT, DELETE
   assert.equal(updatedTrigger.prompt, 'Updated morning summary');
 
   // 5. POST run trigger manually
-  const runRes = await handleService(call('POST', `/api/agents/dua-work/triggers/${trigger.id}/run`), { env: workflowEnv, fetcher });
+  const runRes = await handleService(call('POST', `/api/agents/dua-ai/triggers/${trigger.id}/run`), { env: workflowEnv, fetcher });
   assert.equal(runRes.status, 200);
   const runJson = await runRes.json();
   assert.equal(runJson.triggered, true);
@@ -470,11 +470,11 @@ test('Phase 4C: Proactive Agents — Triggers CRUD & Run (GET, POST, PUT, DELETE
   assert.ok(runJson.runId);
 
   // 6. DELETE trigger
-  const delRes = await handleService(call('DELETE', `/api/agents/dua-work/triggers/${trigger.id}`), { env, fetcher });
+  const delRes = await handleService(call('DELETE', `/api/agents/dua-ai/triggers/${trigger.id}`), { env, fetcher });
   assert.equal(delRes.status, 204);
 
   // 7. Verify empty list
-  const emptyList = await handleService(call('GET', '/api/agents/dua-work/triggers'), { env, fetcher });
+  const emptyList = await handleService(call('GET', '/api/agents/dua-ai/triggers'), { env, fetcher });
   assert.equal(emptyList.status, 200);
   assert.equal((await emptyList.json()).triggers.length, 0);
 });
@@ -520,9 +520,9 @@ test('K6: trigger run queues a real agent run for the worker and sends no push a
 test('K6: trigger run needs the workflow worker flag and never enqueues without it', async () => {
   const db = database();
   const fetcher = router(db.routes);
-  const created = await handleService(call('POST', '/api/agents/dua-work/triggers', { triggerType: 'webhook', prompt: 'Pending summary' }), { env, fetcher });
+  const created = await handleService(call('POST', '/api/agents/dua-ai/triggers', { triggerType: 'webhook', prompt: 'Pending summary' }), { env, fetcher });
   const { trigger } = await created.json();
-  const res = await handleService(call('POST', `/api/agents/dua-work/triggers/${trigger.id}/run`), { env, fetcher });
+  const res = await handleService(call('POST', `/api/agents/dua-ai/triggers/${trigger.id}/run`), { env, fetcher });
   assert.equal(res.status, 503);
   assert.equal(db.enqueued.length, 0);
   assert.equal(db.notifications.length, 0);
@@ -538,18 +538,18 @@ test('Phase 4C: Proactive Agents — Validation & 404s for nonexistent agents or
   assert.equal(noAgent.status, 404);
 
   // Empty instruction -> 400
-  const emptyInst = await handleService(call('POST', '/api/agents/dua-work/instructions', { instruction: '   ' }), { env, fetcher });
+  const emptyInst = await handleService(call('POST', '/api/agents/dua-ai/instructions', { instruction: '   ' }), { env, fetcher });
   assert.equal(emptyInst.status, 400);
 
   // Invalid triggerType -> 400
-  const badTriggerType = await handleService(call('POST', '/api/agents/dua-work/triggers', {
+  const badTriggerType = await handleService(call('POST', '/api/agents/dua-ai/triggers', {
     triggerType: 'invalid_type',
     prompt: 'Do something',
   }), { env, fetcher });
   assert.equal(badTriggerType.status, 400);
 
   // Schedule trigger without cronExpr -> 400
-  const noCron = await handleService(call('POST', '/api/agents/dua-work/triggers', {
+  const noCron = await handleService(call('POST', '/api/agents/dua-ai/triggers', {
     triggerType: 'schedule',
     prompt: 'Do something',
   }), { env, fetcher });
@@ -557,7 +557,7 @@ test('Phase 4C: Proactive Agents — Validation & 404s for nonexistent agents or
 
   // Nonexistent trigger run -> 404
   const fakeId = '00000000-0000-0000-0000-000000000000';
-  const badRun = await handleService(call('POST', `/api/agents/dua-work/triggers/${fakeId}/run`), { env, fetcher });
+  const badRun = await handleService(call('POST', `/api/agents/dua-ai/triggers/${fakeId}/run`), { env, fetcher });
   assert.equal(badRun.status, 404);
 });
 
@@ -608,8 +608,8 @@ function catalogSetup() {
 
 test('GET /api/skills/catalog pages lightweight metadata with q, category, limit and offset and an accurate installed flag', async () => {
   const { db, fetcher } = catalogSetup();
-  db.skills.push({ id: 'pdf-summarizer', owner_id: UID, agent_id: 'dua-agent', title: 'PDF Summarizer', summary: '', body: 'x', enabled: true });
-  db.skills.push({ id: 'meeting-notes', owner_id: OTHER, agent_id: 'dua-agent', title: 'Other person', summary: '', body: 'x', enabled: true });
+  db.skills.push({ id: 'pdf-summarizer', owner_id: UID, agent_id: 'dua-ai', title: 'PDF Summarizer', summary: '', body: 'x', enabled: true });
+  db.skills.push({ id: 'meeting-notes', owner_id: OTHER, agent_id: 'dua-ai', title: 'Other person', summary: '', body: 'x', enabled: true });
 
   const all = await handleService(call('GET', '/api/skills/catalog'), { env, fetcher });
   assert.equal(all.status, 200);
@@ -667,7 +667,7 @@ test('GET /api/skills/catalog/:slug returns the full bodyMd, 404 for an unknown 
   assert.equal(skill.sourceUrl, 'https://example.com/pdf');
   assert.equal(skill.installed, false);
 
-  db.skills.push({ id: 'sql-tuner', owner_id: UID, agent_id: 'dua-agent', title: 'SQL Tuner', summary: '', body: 'x', enabled: true });
+  db.skills.push({ id: 'sql-tuner', owner_id: UID, agent_id: 'dua-ai', title: 'SQL Tuner', summary: '', body: 'x', enabled: true });
   const installed = await (await handleService(call('GET', '/api/skills/catalog/sql-tuner'), { env, fetcher })).json();
   assert.equal(installed.skill.installed, true);
   assert.equal(installed.skill.sourceUrl, null);
@@ -848,7 +848,7 @@ test('POST /api/agents/install copies a catalog agent into the caller dua_agents
   assert.equal((await handleService(call('POST', '/api/agents/install', { slug: 'missing-agent' }), { env, fetcher })).status, 404);
   assert.equal((await handleService(call('POST', '/api/agents/install', { slug: 'Bad Slug' }), { env, fetcher })).status, 400);
   assert.equal((await handleService(call('POST', '/api/agents/install', {}), { env, fetcher })).status, 400);
-  for (const reserved of ['dua-work', 'dua-agent', 'catalog', 'install'])
+  for (const reserved of ['dua-ai', 'catalog', 'install', 'generate-prompt'])
     assert.equal((await handleService(call('POST', '/api/agents/install', { slug: reserved }), { env, fetcher })).status, 409, reserved);
   assert.equal((await handleService(call('GET', '/api/agents/install'), { env, fetcher })).status, 405);
 });

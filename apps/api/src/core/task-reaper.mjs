@@ -1,13 +1,13 @@
 // Background task reaper (Phase 3 item 2.1).
 //
-// Before this module, a task's time limit was lazy: expireOverdue() in orhan-tasks.mjs
+// Before this module, a task's time limit was lazy: expireOverdue() in tasks.mjs
 // only ran when someone read or started a task. A task the user closed the app on stayed
 // `running` in the database forever, and the one-running-task-per-owner rule then blocked
 // every new task.
 //
 // This reaper runs on a timer, independent of any request, and moves abandoned tasks to
 // failed/timeout. It is safe to run in more than one process: the database function
-// dua_orhan_tasks_reap() does the conditional UPDATE, so a task is reaped once.
+// dua_tasks_reap() does the conditional UPDATE, so a task is reaped once.
 //
 // It needs the service role key because it acts without a user request. It never reads
 // prompt text or step output, only ids and timestamps.
@@ -46,7 +46,7 @@ export async function reapOnce({ env = process.env, fetcher = fetch, signal, max
 
   let reaped = [];
   try {
-    const response = await db('/rest/v1/rpc/dua_orhan_tasks_reap', {
+    const response = await db('/rest/v1/rpc/dua_tasks_reap', {
       method: 'POST',
       body: JSON.stringify({ p_max_minutes: Math.max(1, Math.trunc(maxMinutes)) }),
     });

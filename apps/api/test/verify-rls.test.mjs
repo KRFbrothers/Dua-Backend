@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { verifyRls, main, DEFAULT_TABLES } from '../scripts/verify-rls.mjs';
+import { migrationTables } from './migration-tables.mjs';
 
 const MIGRATIONS = fileURLToPath(new URL('../../../supabase/migrations/', import.meta.url));
 const ROLLBACKS = fileURLToPath(new URL('../../../supabase/rollbacks/', import.meta.url));
@@ -15,14 +16,7 @@ const ROLLBACK_FILES = [
 ];
 
 test('DEFAULT_TABLES matches every table created by the migrations', async () => {
-  const files = (await readdir(MIGRATIONS)).filter(f => f.endsWith('.sql'));
-  assert.ok(files.length > 0, 'no migrations found');
-  const created = new Set();
-  for (const file of files) {
-    const sql = await readFile(MIGRATIONS + file, 'utf8');
-    for (const match of sql.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?([a-z_][a-z0-9_]*)/gi))
-      created.add(match[1].toLowerCase());
-  }
+  const created = await migrationTables();
   assert.deepEqual([...created].sort(), [...DEFAULT_TABLES].sort(),
     'DEFAULT_TABLES drifted from supabase/migrations \u2014 update scripts/verify-rls.mjs');
 });

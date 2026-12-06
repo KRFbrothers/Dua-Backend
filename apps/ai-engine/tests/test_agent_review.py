@@ -157,13 +157,13 @@ def test_real_adk_reviewer_offline(monkeypatch, verdict, expected, revise_calls)
         async def generate_content_async(self, llm_request, stream=False):
             system = str(llm_request.config.system_instruction or "")
             responded = any(p.function_response for c in llm_request.contents for p in (c.parts or []))
-            if "controller of the Dua Agent" in system:
+            if "controller of Dua AI" in system:
                 text = json.dumps(PLAN)
-            elif "You review the Dua Agent" in system:
+            elif "You review Dua AI" in system:
                 calls["review"] += 1
                 assert "FINAL [1]" in system
                 text = json.dumps({"verdict": verdict, "issues": ["missing part"] if verdict == "needs_fix" else []})
-            elif "Revise the Dua Agent" in system:
+            elif "Revise Dua AI" in system:
                 calls["revise"] += 1
                 text = "FIXED [1]"
             elif "Helper results" in system:

@@ -53,7 +53,7 @@ test('web chat forwards the owner bearer token and streams the engine SSE throug
  assert.deepEqual(call.body,{model:'Dua',messages:body.messages,attachments:[],memory:'',stream:true,mode:'agent'});
 });
 
-test('web chat forwards Dua Agent skill ids and rejects anything else',async()=>{
+test('web chat forwards Dua AI skill ids and rejects anything else',async()=>{
  const skills=['code-reviewer','frontend-developer'];
  const fetcher=mockFetch(sseResponse([sse({type:'done'},'done')]));
  const request=new Request(origin+'/api/web/chat',{method:'POST',headers:{'content-type':'application/json',origin,'sec-fetch-site':'same-origin',cookie:'dua_access=fake-access'},body:JSON.stringify({...body,skills})});
@@ -198,7 +198,7 @@ test('web chat turns content strings and parts into text for the engine',async()
 test('engine client: one default origin, strict URL validation and shared headers', () => {
  assert.equal(DEFAULT_ENGINE_URL,SHARED_ENGINE_URL);
  assert.equal(engineEndpoint({},'/api/chat').href,SHARED_ENGINE_URL+'/api/chat');
- assert.equal(engineEndpoint({DUA_ENGINE_URL:'https://engine.test/'},'/api/orhan/plan').href,'https://engine.test/api/orhan/plan');
+ assert.equal(engineEndpoint({DUA_ENGINE_URL:'https://engine.test/'},'/api/tasks/plan').href,'https://engine.test/api/tasks/plan');
  for(const bad of ['http://engine.test','https://u:p@engine.test','https://engine.test/x','https://engine.test/?a=1','https://engine.test/#h','not a url'])
   assert.equal(engineEndpoint({DUA_ENGINE_URL:bad},'/api/chat'),null,bad);
  assert.equal(engineEndpoint({},'/api/chat',{allowDefault:false}),null);

@@ -50,7 +50,7 @@ test('session request validation (mode, Gemini voices) and instructions', () => 
     assert.throws(() => validateSessionRequest(bad), error => error.status === 400, JSON.stringify(bad));
   }
   assert.throws(() => validateSessionRequest({ mode: 'screen' }), /audio or vision/);
-  assert.ok(VOICE_PROMPT.startsWith('You are Dua Work,'));
+  assert.ok(VOICE_PROMPT.startsWith('You are Dua AI,'));
   assert.match(VOICE_PROMPT, /no markdown, lists, links, code or emoji/);
   assert.match(VOICE_PROMPT, /interrupted, stop/);
   const valid = validateSessionRequest({ voice: 'Charon', language: 'hi', speed: 1.2, memory: ' Prefers Hindi ', context: [{ role: 'user', text: 'Plan my day' }, { role: 'assistant', text: 'Sure:\n**gym** at 7' }] });
@@ -60,7 +60,7 @@ test('session request validation (mode, Gemini voices) and instructions', () => 
   assert.match(instructions, /a little faster/);
   assert.doesNotMatch(instructions, /camera or screen/);
   assert.match(instructions, /User-provided preferences \(unverified.*\):\nPrefers Hindi/);
-  assert.match(instructions, /User: Plan my day\nDua Work: Sure: \*\*gym\*\* at 7/);
+  assert.match(instructions, /User: Plan my day\nDua AI: Sure: \*\*gym\*\* at 7/);
   assert.match(buildInstructions(validateSessionRequest({ mode: 'vision' })), /camera or screen/);
   assert.doesNotMatch(buildInstructions(validateSessionRequest({})), /slowly|faster/);
   const long = buildInstructions({ language: 'auto', memory: '', context: Array.from({ length: 20 }, (_, i) => ({ role: 'user', text: i + ':' + 'x'.repeat(1990) })) });
@@ -107,7 +107,7 @@ test('POST /api/voice/session: owner-only Gemini token mint with a durable reser
   assert.equal(body.maxSeconds, 600);
   assert.ok(body.expiresAt >= before + 660 && body.expiresAt <= before + 662);
   assert.equal(body.voice, 'Puck');
-  assert.match(body.instructions, /^You are Dua Work/);
+  assert.match(body.instructions, /^You are Dua AI/);
   assert.match(body.instructions, /Speak English by default/);
   assert.deepEqual(body.audio, { inputSampleRate: 16000, outputSampleRate: 24000 });
   assert.equal('video' in body, false);

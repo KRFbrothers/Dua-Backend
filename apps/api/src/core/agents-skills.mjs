@@ -8,7 +8,7 @@
 // They are not seeded into the database. dua_agent_skills stores user-created skills plus starter
 // overrides (e.g. enable/disable).
 //
-// One official pinned agent ('dua-work') cannot be deleted.
+// One official pinned agent (OFFICIAL_AGENT_ID, 'dua-ai') cannot be deleted.
 import { readFileSync } from 'node:fs';
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
@@ -26,10 +26,14 @@ export const TRIGGER_TYPES = new Set(['schedule', 'webhook', 'missed_summary']);
 const MAX_BODY = 64 * 1024;
 const MODES = new Set(['auto', 'agent', 'reasoning', 'build']);
 
+/** The single official agent. Every default agent id in the API comes from here. */
+export const OFFICIAL_AGENT_ID = 'dua-ai';
+export const OFFICIAL_AGENT_NAME = 'Dua AI';
+
 export const OFFICIAL_AGENTS = Object.freeze([
   {
-    id: 'dua-work',
-    name: 'Dua Work',
+    id: OFFICIAL_AGENT_ID,
+    name: OFFICIAL_AGENT_NAME,
     description: 'Fast everyday chat, tools, skills, and multi-step execution.',
     mode: 'agent',
     systemPrompt: '',
@@ -38,9 +42,6 @@ export const OFFICIAL_AGENTS = Object.freeze([
     isOfficial: true,
   },
 ]);
-
-/** Older dua_conversations rows, and the column default, still store this id. */
-export const LEGACY_CONVERSATION_AGENT_ID = 'dua-agent';
 
 let STARTER_SKILLS = null;
 export function getStarterSkills() {
@@ -79,7 +80,7 @@ const presentAgent = row => ({
 
 const presentSkill = (row, isStarter = false) => ({
   id: row.id,
-  agentId: row.agent_id || 'dua-agent',
+  agentId: row.agent_id || OFFICIAL_AGENT_ID,
   title: row.title,
   summary: row.summary || '',
   body: row.body || '',
@@ -721,10 +722,10 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         const overrideMap = new Map(rows.map(r => [r.id, r]));
         const mergedStarters = starters.map(starter => {
           const override = overrideMap.get(starter.id);
-          if (!override) return { ...starter, agentId: 'dua-agent', enabled: true, isStarter: true, createdAt: null, updatedAt: null };
+          if (!override) return { ...starter, agentId: OFFICIAL_AGENT_ID, enabled: true, isStarter: true, createdAt: null, updatedAt: null };
           return {
             id: starter.id,
-            agentId: override.agent_id || 'dua-agent',
+            agentId: override.agent_id || OFFICIAL_AGENT_ID,
             title: override.title || starter.title,
             summary: override.summary !== undefined ? override.summary : starter.summary,
             body: override.body !== undefined ? override.body : starter.body,
@@ -759,7 +760,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         const body = typeof data.body === 'string' ? data.body : '';
         if (body.length > 50000) return noStore('Invalid body.', 400);
 
-        const agentId = typeof data.agentId === 'string' && SLUG_REGEX.test(data.agentId.trim()) ? data.agentId.trim() : 'dua-agent';
+        const agentId = typeof data.agentId === 'string' && SLUG_REGEX.test(data.agentId.trim()) ? data.agentId.trim() : OFFICIAL_AGENT_ID;
         const enabled = data.enabled !== false;
         const now = new Date().toISOString();
         const row = {
@@ -797,7 +798,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         if (!stored) {
           if (isStarter) {
             const starter = starterMap.get(id);
-            return ok({ skill: { ...starter, agentId: 'dua-agent', enabled: true, isStarter: true, createdAt: null, updatedAt: null } });
+            return ok({ skill: { ...starter, agentId: OFFICIAL_AGENT_ID, enabled: true, isStarter: true, createdAt: null, updatedAt: null } });
           }
           return noStore('That skill was not found.', 404);
         }
@@ -843,7 +844,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
           const upsertRow = {
             id,
             owner_id: owner.user.id,
-            agent_id: patch.agent_id || 'dua-agent',
+            agent_id: patch.agent_id || OFFICIAL_AGENT_ID,
             title: patch.title || starter.title,
             summary: patch.summary !== undefined ? patch.summary : starter.summary,
             body: patch.body !== undefined ? patch.body : starter.body,
@@ -1042,7 +1043,7 @@ export const AGENT_CATALOG_CATEGORIES = Object.freeze([
 ]);
 const AGENT_CATALOG_LIST_FIELDS = 'slug,name,description,category,mode,version';
 const AGENT_CATALOG_DETAIL_FIELDS = 'slug,name,description,category,mode,version,system_prompt,source_url,created_at,updated_at';
-const RESERVED_AGENT_SLUGS = new Set(['catalog', 'install', 'generate-prompt', LEGACY_CONVERSATION_AGENT_ID]);
+const RESERVED_AGENT_SLUGS = new Set(['catalog', 'install', 'generate-prompt']);
 
 function agentCatalogFailure(status) {
   if (status === 404) return noStore('Agent catalog is not set up. Apply the dua_agent_catalog migration.', 503);
@@ -1226,7 +1227,7 @@ async function handleGenerateSkill(request, { env = process.env, fetcher = fetch
     return noStore('Invalid description.', 400);
   }
 
-  const prompt = `You are an expert AI skill designer. Given the user's description, create a specialized skill specification for Dua Agent.\nReturn a JSON object with exactly these fields:\n- "title": A concise title for the skill (max 50 chars)\n- "summary": A 1-2 sentence summary of what the skill does and when to use it (max 200 chars)\n- "body": Detailed instructions, steps, and guidelines for the skill in Markdown format.\n\nReturn ONLY the raw JSON object without markdown fences or other text.\n\nSkill Title: ${data.title || ''}\nDescription:\n${data.description.trim()}`;
+  const prompt = `You are an expert AI skill designer. Given the user's description, create a specialized skill specification for Dua AI.\nReturn a JSON object with exactly these fields:\n- "title": A concise title for the skill (max 50 chars)\n- "summary": A 1-2 sentence summary of what the skill does and when to use it (max 200 chars)\n- "body": Detailed instructions, steps, and guidelines for the skill in Markdown format.\n\nReturn ONLY the raw JSON object without markdown fences or other text.\n\nSkill Title: ${data.title || ''}\nDescription:\n${data.description.trim()}`;
 
   const key = env.GEMINI_API_KEY;
   const model = geminiModel(env);

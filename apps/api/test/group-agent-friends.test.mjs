@@ -14,8 +14,8 @@ const TOKENS = { 'owner-token': OWNER, 'friend-token': FRIEND, 'second-token': O
 
 function world() {
   const conversations = [
-    { id: GROUP, owner_id: OWNER.id, kind: 'chat', title: 'Study Group', agent_id: 'dua-work' },
-    { id: DM, owner_id: OWNER.id, kind: 'dm', title: 'Direct message', dm_user_a: OWNER.id, dm_user_b: FRIEND.id, agent_id: 'dua-work' },
+    { id: GROUP, owner_id: OWNER.id, kind: 'chat', title: 'Study Group', agent_id: 'dua-ai' },
+    { id: DM, owner_id: OWNER.id, kind: 'dm', title: 'Direct message', dm_user_a: OWNER.id, dm_user_b: FRIEND.id, agent_id: 'dua-ai' },
   ];
   const groupMembers = [
     { conversation_id: GROUP, user_id: FRIEND.id },

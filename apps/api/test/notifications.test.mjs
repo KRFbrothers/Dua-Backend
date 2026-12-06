@@ -268,7 +268,7 @@ test('Phase 5B: Notifications — list notifications and mark as read', async ()
     id: notifId,
     owner_id: UID,
     conversation_id: null,
-    agent_id: 'dua-agent',
+    agent_id: 'dua-ai',
     title: 'Daily Summary Ready',
     body: 'Your automated morning summary has finished.',
     data: { triggerType: 'schedule' },

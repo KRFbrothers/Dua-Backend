@@ -34,15 +34,15 @@ CORS preflight is `OPTIONS` with `Access-Control-Request-Method`. A listed origi
 
 Sign-in for a listed browser origin returns the access token in JSON, but **never the refresh token**. The refresh token is set as an `HttpOnly; Secure; SameSite=None; Path=/api` cookie named `dua_refresh`, so page scripts cannot read it. `POST /api/account/refresh` for a listed origin reads that cookie and ignores any `refreshToken` in the body. Only a client that sends **no `Origin` at all** (the Android app) receives `session.refreshToken` in JSON; sending `X-Dua-Native: 1` from a browser does not switch it into native mode.
 
-Cookie-only routes stay same-origin: `POST /api/web/chat` and `POST /api/web/agent/action`. A separate UI should not use those two. The Android app sends Dua Work / Agent chat to `POST /api/agent/chat` (the agent gateway, below); calling the engine directly still works for the owner only.
+Cookie-only routes stay same-origin: `POST /api/web/chat` and `POST /api/web/agent/action`. A separate UI should not use those two. The Android app sends Dua AI agent chat to `POST /api/agent/chat` (the agent gateway, below); calling the engine directly still works for the owner only.
 
 Errors are JSON `{ "error": "..." }` with `Cache-Control: no-store`, unless a row below shows another body. `401` means sign in again. `403` means the origin or the owner email was refused. `503` with `{ "maintenance": true }` or `{ "paused": "agent"|"imagine"|"voice" }` means a kill switch.
 
 ## Pinned agents
 
-One official role is pinned and cannot be deleted (`dua-work`, Dua Work). Custom agents and skills can be created, updated, and deleted via `/api/agents` and `/api/skills`. A conversation row may still store `agent_id` `dua-agent`. Chat accepts that stored id, including when the request repeats it, so older chats do not return `400`.
+One official role is pinned and cannot be deleted (`dua-ai`, Dua AI). Custom agents and skills can be created, updated, and deleted via `/api/agents` and `/api/skills`. The retired ids `dua-work` and `dua-agent` were moved to `dua-ai` by migration `202612130001_dua_ai_and_tasks_clean.sql` and are no longer accepted: chat answers `400 Unknown agent_id.` for them like for any other unknown id.
 
-**Dua Work.** Fast everyday chat, tools, skills, and multi-step execution (`mode: "agent"`). Everyday chat through the configured provider uses the engine `SYSTEM_PROMPT` in `apps/ai-engine/app.py`, which starts with `You are **Dua Work**, Fareed's personal AI collaborator inside **Dua Gen AI**.` The client may add `personality` (max 1000 characters), `systemInstruction` (max 20000 characters), and `memory`. Those are appended under the server prompt and cannot replace it. The client sends skill ids in `skills`. The server appends an identity guard, the Super Agent prompt and active skill bodies; skill text is an expertise mode and cannot rename the agent (you remain Dua Work, never a skill name or Orhan). On the casual or greeting route the engine drops those skill bodies and does not dump notes for a short message such as `hi`. 5 starter skills are built-in from `dua_agent_prompts.json`:
+**Dua AI.** Fast everyday chat, tools, skills, and multi-step execution (`mode: "agent"`). Everyday chat through the configured provider uses the engine `SYSTEM_PROMPT` in `apps/ai-engine/app.py`, which starts with `You are **Dua AI**, the user's personal AI collaborator inside **Dua Gen AI**.` The client may add `personality` (max 1000 characters), `systemInstruction` (max 20000 characters), and `memory`. Those are appended under the server prompt and cannot replace it. The client sends skill ids in `skills`. The server appends an identity guard, the Super Agent prompt and active skill bodies; skill text is an expertise mode and cannot rename the agent (you remain Dua AI, never a skill name or another name). On the casual or greeting route the engine drops those skill bodies and does not dump notes for a short message such as `hi`. 5 starter skills are built-in from `dua_agent_prompts.json`:
 
 | Id | Title |
 |---|---|
@@ -122,7 +122,7 @@ Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats
 
 ### Chat, search, GitHub read
 
-`POST /api/chat` is everyday chat and Build chat through the configured provider. It does not accept `skills` or `mode: "agent"`. Use `POST /api/agent/chat` (the agent gateway) for Dua Work when the client sends skill ids.
+`POST /api/chat` is everyday chat and Build chat through the configured provider. It does not accept `skills` or `mode: "agent"`. Use `POST /api/agent/chat` (the agent gateway) for Dua AI agent mode when the client sends skill ids.
 
 Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mode`, `context`, `xSearch`, `code`, `repository`, `projectId`, `persistence`, `personality`, `conversation_id` (or `conversationId`), `agent_id` (or `agentId`).
 
@@ -177,7 +177,7 @@ Owner-only relational chat history (`dua_conversations`, `dua_messages`). The AP
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/conversations?q=&limit=50&offset=0` | none. `q` matches titles literally (max 100 characters), `limit` 1–100, `offset` 0–10000 | `{ "conversations": [ conversation ], "limit": 50, "offset": 0, "hasMore": false }`, pinned first, then most recent |
-| `POST /api/conversations` | `{ "id"?: "uuid", "title"?: "", "agentId"?: "dua-work" }` title 1–200 characters | `201` `{ "conversation": conversation }`. Repeating a client `id` returns the saved row; an id owned elsewhere is `409`. Omitting `agentId` stores the column default `dua-agent` |
+| `POST /api/conversations` | `{ "id"?: "uuid", "title"?: "", "agentId"?: "dua-ai" }` title 1–200 characters | `201` `{ "conversation": conversation }`. Repeating a client `id` returns the saved row; an id owned elsewhere is `409`. Omitting `agentId` stores the column default `dua-agent` |
 | `GET /api/conversations/:id/messages?limit=200&before=ISO&beforeId=uuid` | none. `limit` 1–500, `before` an ISO-8601 timestamp, optional `beforeId` a message UUID (only with `before`: otherwise `400` `beforeId needs before.`; not a UUID is `400` `Invalid beforeId.`) | `{ "messages": [ message ], "hasMore": false }`, oldest first; `404` when the conversation is not the owner's |
 | `PUT /api/conversations/:id/pin` | `{ "pinned": true }` | `{ "conversation": conversation }`, `404` when not found |
 | `DELETE /api/conversations/:id` | none | `204`, `404` when not found. Its messages are deleted too |
@@ -187,21 +187,21 @@ Owner-only relational chat history (`dua_conversations`, `dua_messages`). The AP
 
 ```json
 {
-  "conversation": { "id": "uuid", "agentId": "dua-agent", "title": "New chat", "pinned": false,
+  "conversation": { "id": "uuid", "agentId": "dua-ai", "title": "New chat", "pinned": false,
     "lastMessagePreview": "", "lastMessageAt": "ISO-8601", "createdAt": "ISO-8601" },
   "message": { "id": "uuid", "conversationId": "uuid", "agentId": null, "role": "user", "content": "",
     "model": null, "tokenCount": null, "usage": null, "createdAt": "ISO-8601" },
-  "conversationAgent": { "conversationId": "uuid", "agentId": "dua-agent", "addedAt": "ISO-8601" }
+  "conversationAgent": { "conversationId": "uuid", "agentId": "dua-ai", "addedAt": "ISO-8601" }
 }
 ```
 
-For older messages, pass the first message's `createdAt` as `before` (the string exactly as returned, with its microseconds), and optionally its `id` as `beforeId` so messages that share the same `createdAt` are not skipped; `before` alone works as before. `lastMessagePreview` always shows the newest message (by `createdAt`): an older message saved later does not replace it. Message `id` and `createdAt` are always set by the database. `POST /api/chat` accepts an optional `conversation_id`: it saves the user turn before generation starts, and saves the assistant turn with `agent_id`, `model` and usage on completion (PR D). The user turn is written only after every request check passes, so a refused request (`4xx`/`503`) leaves no message behind. An explicit `agent_id` must be the official agent (`dua-work`) or one of the owner's agents, otherwise `400` `Unknown agent_id.`; without it the conversation's agent is used. Repeating `agent_id` `dua-agent` is accepted when that conversation row is already stored as `dua-agent`. `model` holds the provider model id that answered (for example `gemini-…`), not the picker label. If the reply was generated but saving it fails, the reply is still delivered: a stream sends a `notice` event and then `done`, and a JSON reply is `200` with its text plus `notice` (group replies also carry `notice` on the affected `replies[]` entry).
+For older messages, pass the first message's `createdAt` as `before` (the string exactly as returned, with its microseconds), and optionally its `id` as `beforeId` so messages that share the same `createdAt` are not skipped; `before` alone works as before. `lastMessagePreview` always shows the newest message (by `createdAt`): an older message saved later does not replace it. Message `id` and `createdAt` are always set by the database. `POST /api/chat` accepts an optional `conversation_id`: it saves the user turn before generation starts, and saves the assistant turn with `agent_id`, `model` and usage on completion (PR D). The user turn is written only after every request check passes, so a refused request (`4xx`/`503`) leaves no message behind. An explicit `agent_id` must be the official agent (`dua-ai`) or one of the owner's agents, otherwise `400` `Unknown agent_id.`; without it the conversation's agent is used. The retired ids `dua-work` and `dua-agent` are unknown ids too. `model` holds the provider model id that answered (for example `gemini-…`), not the picker label. If the reply was generated but saving it fails, the reply is still delivered: a stream sends a `notice` event and then `done`, and a JSON reply is `200` with its text plus `notice` (group replies also carry `notice` on the affected `replies[]` entry).
 
 **Multi-Agent Group Chat & @mention (Phase 4A):**
 - A conversation can have multiple participating agents via `dua_conversation_agents`.
 - When a user includes `@AgentName` or `@agent-id` in a turn, the backend parses the mentions and dispatches **only** those targeted agents in parallel.
 - If no `@mention` is present in a group thread, all assigned group agents (up to 3) are dispatched concurrently.
-- In SSE streaming mode (`"stream": true`), stream events include `agentId` and `agentName` (e.g. `{ "type": "text", "delta": "...", "agentId": "dua-work", "agentName": "Dua Work" }`). Each agent emits an `agent_done` event upon completing.
+- In SSE streaming mode (`"stream": true`), stream events include `agentId` and `agentName` (e.g. `{ "type": "text", "delta": "...", "agentId": "dua-ai", "agentName": "Dua AI" }`). Each agent emits an `agent_done` event upon completing.
 - Each responding agent commits its own assistant message turn to `dua_messages` tagged with its `agent_id`.
 - `/api/cloud` is unchanged.
 
@@ -308,7 +308,7 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
 
 **Auto-extraction:** After each assistant reply inside a `conversation_id` chat, the server non-blockingly extracts up to 2 durable facts/preferences from the turn and saves them as `global` or `group:<conversation_id>` memories. Each one also gets a `topic` the model picks; the owner's 20 most used existing topics are offered to it first so it reuses them. A topic that looks like a secret is stored as `""`. The extraction is silent on failure.
 
-**Two separate stores, by design:** `dua_memories` is the app's user-visible, user-approved Memory (this API, the Memory screen, `/api/chat` context injection). The Python engine's `agent_notes` table holds the Dua Agent's own self-learning notes, used by the engine's agent tools (plus its `/api/agent/notes/reindex` and `/api/agent/notes/status` maintenance routes); it is not served or merged by these Memory endpoints. Neither store reads or writes the other.
+**Two separate stores, by design:** `dua_memories` is the app's user-visible, user-approved Memory (this API, the Memory screen, `/api/chat` context injection). The Python engine's `agent_notes` table holds Dua AI's own self-learning notes, used by the engine's agent tools (plus its `/api/agent/notes/reindex` and `/api/agent/notes/status` maintenance routes); it is not served or merged by these Memory endpoints. Neither store reads or writes the other.
 
 **Reorganize (step 5):** `POST /api/memories/reorganize`, and once a night at 03:00 IST from the workflow worker for its owner when `DUA_MEMORY_REORGANIZE_NIGHTLY=1`. Runs with the caller's token (RLS applies). In order: (1) memories in the same scope whose titles match after lowercasing and dropping punctuation become one; the keeper is the longest body, then the newest, and takes the others' tags (up to 10), summary and topic when it has none; a duplicate is deleted only when its body is empty or equal to the keeper's; different scopes are never merged. (2) Topic spellings that differ only in case or spacing become the most used one (a tie goes to the one with capitals); up to 60 `global` memories without a topic get one from the model. (3) Two memory pages with fixed ids are upserted: `mem_profile` (title `My profile`, `category` `profile`, markdown sections of short points, ending `_Built from N memories._`) and `mem_next_actions` (title `Next actions`, `category` `next_actions`, 5 or 6 bullets). Both are `scope` `global` with no topic, and are built from the newest 80 `global` memories only: a `group:<id>` memory is never sent to the model and never reaches either page. Steps (2, model part) and (3) need `GEMINI_API_KEY`; without it `aiSkipped` is `true` and the pages are left as they were. The generated pages are ordinary memories: the app may edit or delete them, and the next pass overwrites them.
 
@@ -354,7 +354,7 @@ Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated |
-| `POST /api/agents` | `{ "id"?: "slug", "name": "Name", "description"?: "", "mode"?: "auto"\|"agent"\|"reasoning"\|"build", "systemPrompt"?: "", "model"?: null, "pinned"?: false }` | `201` `{ "agent": agent }`. The official agent ID (`dua-work`) cannot be created via POST |
+| `POST /api/agents` | `{ "id"?: "slug", "name": "Name", "description"?: "", "mode"?: "auto"\|"agent"\|"reasoning"\|"build", "systemPrompt"?: "", "model"?: null, "pinned"?: false }` | `201` `{ "agent": agent }`. The official agent ID (`dua-ai`) cannot be created via POST |
 | `GET /api/agents/:id` | none | `{ "agent": agent }`, `404` when not found |
 | `PUT /api/agents/:id` | `{ "name"?: "", "description"?: "", "mode"?: "", "systemPrompt"?: "", "model"?: null, "pinned"?: false }` | `{ "agent": agent }`. For official agents, custom overrides are persisted; mode and id are immutable |
 | `DELETE /api/agents/:id` | none | `204`, `404` when not found. Official agents cannot be deleted (`400`) |
@@ -384,7 +384,7 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills |
-| `POST /api/skills` | `{ "id"?: "slug", "agentId"?: "dua-agent", "title": "Title", "summary"?: "", "body"?: "", "enabled"?: true }` | `201` `{ "skill": skill }`. Starter skill IDs cannot be created via POST (`409`, use PUT) |
+| `POST /api/skills` | `{ "id"?: "slug", "agentId"?: "dua-ai", "title": "Title", "summary"?: "", "body"?: "", "enabled"?: true }` | `201` `{ "skill": skill }`. Starter skill IDs cannot be created via POST (`409`, use PUT) |
 | `GET /api/skills/:id` | none | `{ "skill": skill }`, `404` when not found |
 | `PUT /api/skills/:id` | `{ "title"?: "", "summary"?: "", "body"?: "", "enabled"?: true, "agentId"?: "" }` | `{ "skill": skill }`. For starter skills, overrides (e.g. enable/disable) are persisted |
 | `DELETE /api/skills/:id` | none | `204`, `404` when not found. Starter skills cannot be deleted (`400`, disable them instead) |
@@ -394,7 +394,7 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 {
   "skill": {
     "id": "frontend-developer",
-    "agentId": "dua-agent",
+    "agentId": "dua-ai",
     "title": "Frontend Developer",
     "summary": "Specialized in UI components and styling",
     "body": "Markdown instructions...",
@@ -437,7 +437,7 @@ A shared, read-only catalog of ready-made agents (`dua_agent_catalog`, migration
 |---|---|---|
 | `GET /api/agents/catalog` | query `q`?, `category`?, `limit`? (default `25`, max `50`, larger values are capped), `offset`? (default `0`) | `{ "agents": [ agentCatalogItem ], "total": 12, "limit": 25, "offset": 0, "categories": [ "productivity", "engineering", "design", "content", "marketing", "sales", "finance", "research", "education", "support", "life" ] }`. Ordered by `slug`. `q` is reduced to letters, digits and spaces (max 100 characters) and matched with English full-text search over slug, name and description. An unknown `category`, or a non-numeric `limit`/`offset`, is `400`. An `offset` past the end returns an empty `agents` list with the real `total`. The list never carries `systemPrompt` |
 | `GET /api/agents/catalog/:slug` | none | `{ "agent": agentCatalogItem + { "systemPrompt": "...", "sourceUrl": null, "createdAt": "ISO-8601", "updatedAt": "ISO-8601" } }` for the preview. An invalid slug is `400`, an unknown one `404` |
-| `POST /api/agents/install` | `{ "slug": "code-reviewer" }` | `200` `{ "installed": true, "version": "1.0.0", "agent": agent }` (the `agent` shape from Agents above). Copies the entry into the caller's own `dua_agents` row (`id` = slug, `name`, `description`, `mode`, `systemPrompt`, `isOfficial: false`). Installing again refreshes those four fields to the catalog's current text, keeps `pinned` and `model`, and overwrites an own custom agent that has the same id. An invalid slug is `400`, an unknown one `404`, `dua-work`, `dua-agent`, `catalog`, `install` or `generate-prompt` is `409` |
+| `POST /api/agents/install` | `{ "slug": "code-reviewer" }` | `200` `{ "installed": true, "version": "1.0.0", "agent": agent }` (the `agent` shape from Agents above). Copies the entry into the caller's own `dua_agents` row (`id` = slug, `name`, `description`, `mode`, `systemPrompt`, `isOfficial: false`). Installing again refreshes those four fields to the catalog's current text, keeps `pinned` and `model`, and overwrites an own custom agent that has the same id. An invalid slug is `400`, an unknown one `404`, `dua-ai`, `catalog`, `install` or `generate-prompt` is `409` |
 
 `installed` is `true` when the caller has a `dua_agents` row with that slug. Uninstall is the existing `DELETE /api/agents/:id`.
 
@@ -464,7 +464,7 @@ A team is an ordinary group chat with up to 3 catalog agents assigned to it and,
 | `GET /api/teams/templates` | query `category`? (one of the agent catalog categories, else `400`) | `{ "templates": [ teamTemplate ], "categories": [ ... ] }`, ordered by the template's sort order, at most 100 |
 | `POST /api/teams` | `{ "templateSlug"?: "launch-crew", "title"?: "Launch crew", "agentSlugs"?: ["launch-planner"], "memberIds"?: ["uuid"] }` | `201` `{ "conversation": conversation, "templateSlug": "launch-crew" \| null, "agents": [ { "slug": "...", "name": "..." } ], "members": [ "uuid" ] }` |
 
-`POST /api/teams` rules: a `templateSlug` or `agentSlugs` is required; without a template, `title` is required. `title` is trimmed with inner spaces collapsed, 1 to 100 characters, and defaults to the template's name. `agentSlugs` (1 to 3 distinct catalog slugs) overrides the template's agents. `memberIds` is at most 19 distinct user ids from the friend circle, never yourself. Unknown fields, bad shapes or a reserved agent slug (`dua-work`, `catalog`, `install`, ...) are `400`; an unknown template `404`; a template or list with an agent the catalog no longer has `409`; someone outside the circle `403`; members without `SUPABASE_SERVICE_ROLE_KEY` on the server `503`. Every refusal happens before anything is written.
+`POST /api/teams` rules: a `templateSlug` or `agentSlugs` is required; without a template, `title` is required. `title` is trimmed with inner spaces collapsed, 1 to 100 characters, and defaults to the template's name. `agentSlugs` (1 to 3 distinct catalog slugs) overrides the template's agents. `memberIds` is at most 19 distinct user ids from the friend circle, never yourself. Unknown fields, bad shapes or a reserved agent slug (`dua-ai`, `catalog`, `install`, ...) are `400`; an unknown template `404`; a template or list with an agent the catalog no longer has `409`; someone outside the circle `403`; members without `SUPABASE_SERVICE_ROLE_KEY` on the server `503`. Every refusal happens before anything is written.
 
 What a create does, in order: installs each agent into the caller's own `dua_agents` (the same upsert as `POST /api/agents/install`), creates the conversation (its `agentId` is the first agent), assigns the agents in the chosen order (`GET /api/conversations/:id/agents`), and adds the members (service key, like `POST /api/conversations/:id/members`). If assigning or adding fails, the new conversation is deleted again (its agent and member rows go with it); agents already installed stay installed. After that the team is a normal group: `POST /api/chat` with its `conversation_id` dispatches the assigned agents (or the `@mentioned` ones), and a shared group gets only its own memories (see Memories, Context injection).
 
@@ -501,7 +501,7 @@ Owner-only instructions for autonomous and proactive agent behavior (`dua_agent_
 {
   "instruction": {
     "id": "uuid",
-    "agentId": "dua-work",
+    "agentId": "dua-ai",
     "instruction": "Always respond in concise Kotlin",
     "isActive": true,
     "createdAt": "ISO-8601"
@@ -526,7 +526,7 @@ Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the age
 {
   "trigger": {
     "id": "uuid",
-    "agentId": "dua-agent",
+    "agentId": "dua-ai",
     "conversationId": null,
     "triggerType": "schedule",
     "cronExpr": "0 9 * * 1-5",
@@ -581,7 +581,7 @@ Clients subscribe using standard Supabase client channels: `supabase.channel('pu
   "notification": {
     "id": "uuid",
     "conversationId": null,
-    "agentId": "dua-agent",
+    "agentId": "dua-ai",
     "title": "Daily Summary Ready",
     "body": "Your automated morning summary has finished.",
     "data": { "triggerType": "schedule" },
@@ -594,19 +594,19 @@ Clients subscribe using standard Supabase client channels: `supabase.channel('pu
 
 Push notifications are dispatched via **FCM HTTP v1** (`https://fcm.googleapis.com/v1/projects/${FCM_PROJECT_ID}/messages:send`) using Google OAuth2 credentials. The legacy FCM endpoint (`fcm.googleapis.com/fcm/send`) is strictly prohibited and never used.
 
-### Dua Work tasks (legacy Orhan routes)
+### Dua AI tasks
 
-Dua Work tasks keep the legacy `/api/orhan/*` route names and the `dua_orhan_tasks` table for Android compatibility. One running task. Research, then Checker, then Writer. Max 12 steps and 10 minutes.
+Dua AI tasks live at `/api/tasks*` and in the `dua_tasks` table (renamed from the old task table by migration `202612130001_dua_ai_and_tasks_clean.sql`; there is no alias for the old paths). One running task. Research, then Checker, then Writer. Max 12 steps and 10 minutes.
 
 | Path | Request | Response |
 |---|---|---|
-| `GET /api/orhan/tasks` | none | `{ "tasks": [ task ] }` |
-| `GET /api/orhan/tasks/:id` | none | `{ "task": task }` |
-| `POST /api/orhan/tasks` | `{ "prompt": "", "team": null, "requestId": "uuid" }` prompt max 4000 characters; `requestId` optional | `{ "task": task }` |
-| `POST /api/orhan/tasks/:id/start` | none | `{ "task": task }` |
-| `POST /api/orhan/tasks/:id/continue` | none | `{ "task": task }` |
-| `POST /api/orhan/tasks/:id/cancel` | none | `{ "task": task }` |
-| `POST /api/orhan/tasks/:id/retry` | none | `{ "task": task }` |
+| `GET /api/tasks` | none | `{ "tasks": [ task ] }` |
+| `GET /api/tasks/:id` | none | `{ "task": task }` |
+| `POST /api/tasks` | `{ "prompt": "", "team": null, "requestId": "uuid" }` prompt max 4000 characters; `requestId` optional | `{ "task": task }` |
+| `POST /api/tasks/:id/start` | none | `{ "task": task }` |
+| `POST /api/tasks/:id/continue` | none | `{ "task": task }` |
+| `POST /api/tasks/:id/cancel` | none | `{ "task": task }` |
+| `POST /api/tasks/:id/retry` | none | `{ "task": task }` |
 
 `:id` is a UUID. Task:
 
@@ -654,7 +654,7 @@ Errors are `{ "error": "" }`. Missing sign-in is `401`. An `:id` that is not a U
 Idempotency:
 
 - `requestId` is an optional UUID chosen by the client (case-insensitive, stored lower-case). It becomes the task `id`. Any other value (not a UUID string) is `400` `{ "error": "Invalid requestId." }`.
-- Repeating `POST /api/orhan/tasks` with the same `requestId` and the same `prompt` returns `200` `{ "task": task }` with the task already saved, in its current state, without a new plan. This also holds when two such requests race: the one that loses the insert returns the saved task.
+- Repeating `POST /api/tasks` with the same `requestId` and the same `prompt` returns `200` `{ "task": task }` with the task already saved, in its current state, without a new plan. This also holds when two such requests race: the one that loses the insert returns the saved task.
 - The same `requestId` with a different `prompt` is `409` `{ "error": "This requestId was already used for a different job." }`. `team` is not compared.
 - Without `requestId`, every create makes a new task, as before.
 - `cancel` on a task that is already `cancelled` returns `200` with the task unchanged (same `stoppedAtMs`).
@@ -664,19 +664,18 @@ Control-plane actions map onto existing routes:
 | Action | Route |
 |---|---|
 | `direct_reply` | `POST /api/chat` |
-| `create_task` | `POST /api/orhan/tasks` |
-| `get_task_status` | `GET /api/orhan/tasks/:id` |
-| `stop_task` | `POST /api/orhan/tasks/:id/cancel` |
+| `create_task` | `POST /api/tasks` |
+| `get_task_status` | `GET /api/tasks/:id` |
+| `stop_task` | `POST /api/tasks/:id/cancel` |
 
-Provenance: the action names are defined in `AGENTS.md` (section `## Initial Control-Plane Actions`), and each row above maps to a route that exists in `apps/api/src`. Every line below was read in the file, not inferred from the route name.
+Provenance: the action names are defined in `AGENTS.md` (section `## Initial Control-Plane Actions`), and each row above maps to a route that exists in `apps/api/src`. Every row below names the function that handles it, read in the file, not inferred from the route name.
 
 | Action | Route | Implementation |
 |---|---|---|
-| `direct_reply` | `POST /api/chat` | `apps/api/src/server/service-handler.mjs:102` matches the path and `:108` dispatches to `handleChat`, defined at `apps/api/src/core/providers.mjs:246`. |
-| `create_task` | `POST /api/orhan/tasks` | `apps/api/src/server/service-handler.mjs:76` routes every `/api/orhan/tasks*` request to `handleOrhanTasks`, and `createTask` is at `apps/api/src/core/orhan-tasks.mjs:101`. |
-| `get_task_status` | `GET /api/orhan/tasks/:id` | `apps/api/src/server/service-handler.mjs:76`, then `getTask` at `apps/api/src/core/orhan-tasks.mjs:211`, reached from the GET branch at `apps/api/src/core/orhan-tasks.mjs:64`. |
-| `stop_task` | `POST /api/orhan/tasks/:id/cancel` | `apps/api/src/server/service-handler.mjs:76`, then `cancelTask` at `apps/api/src/core/orhan-tasks.mjs:314`. |
-
+| `direct_reply` | `POST /api/chat` | `handleService` in `apps/api/src/server/service-handler.mjs` dispatches the path to `handleChat` in `apps/api/src/core/providers.mjs`. |
+| `create_task` | `POST /api/tasks` | `handleService` routes `/api/tasks` and every `/api/tasks/*` path to `handleTasks` in `apps/api/src/core/tasks.mjs`, which calls `createTask`. |
+| `get_task_status` | `GET /api/tasks/:id` | `handleTasks`, then `getTask` in `apps/api/src/core/tasks.mjs`. |
+| `stop_task` | `POST /api/tasks/:id/cancel` | `handleTasks`, then `cancelTask` in `apps/api/src/core/tasks.mjs`. |
 
 ### Workflows
 
@@ -760,7 +759,7 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
 }
 ```
 
-`conversation_id` (or `conversationId`) is optional. When present and non-empty it must be a UUID (`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`), otherwise the engine returns `400` `{ "error": "Invalid conversation_id." }`. The engine does not check that the conversation exists before answering. On a streamed reply (`"stream": true`) with a valid id and an owner bearer token it saves the turn in `dua_messages`, like Node: the newest user turn before generation and the full reply text (with `agent_id` `dua-work` in Agent mode) after the `done` event. Rows are written with the owner's token under RLS, and the `(conversation_id, owner_id)` foreign key rejects a conversation the owner does not have. Saving fails open: a missing conversation, a refused insert or a storage error leaves the turn unsaved and never changes the reply. A resumed run (`resumeRun`) is not saved again.
+`conversation_id` (or `conversationId`) is optional. When present and non-empty it must be a UUID (`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`), otherwise the engine returns `400` `{ "error": "Invalid conversation_id." }`. The engine does not check that the conversation exists before answering. On a streamed reply (`"stream": true`) with a valid id and an owner bearer token it saves the turn in `dua_messages`, like Node: the newest user turn before generation and the full reply text (with `agent_id` `dua-ai` in Agent mode) after the `done` event. Rows are written with the owner's token under RLS, and the `(conversation_id, owner_id)` foreign key rejects a conversation the owner does not have. Saving fails open: a missing conversation, a refused insert or a storage error leaves the turn unsaved and never changes the reply. A resumed run (`resumeRun`) is not saved again.
 
 **Scoped memory injection.** On every `POST /api/chat` with an owner bearer token, the engine reads the owner's 10 newest `dua_memories` rows itself (no Node hop): `scope` `global` plus `group:<conversation_id>` when a valid id is sent, otherwise `global` only. When that conversation has members (a shared group, read from `dua_conversation_members` with the same token; an unreadable answer counts as shared), it reads `group:<conversation_id>` only. It uses the owner's token plus the anon/publishable key (`SUPABASE_PUBLISHABLE_KEY`, else `SUPABASE_ANON_KEY`), so RLS keeps it owner-only; the service-role key is never used. Rows use the same lines as Node (`- [global|thread (category)] title: summary`), capped at 4000 characters, and are added as a separate system block after the client `memory` (so the `memory` size limit is unchanged); Agent mode also exposes them to the `recall` tool. Missing Supabase config, a non-200 reply, a body over 1 MB, a network error or the 5 second timeout all skip the block and the chat continues normally. The request and response shapes do not change.
 
@@ -797,11 +796,11 @@ The engine router is server-side only and does not change any request or respons
 | `GET /api/agent/workspaces` | none | `{ "checkpoints": [{ "id": "", "revision": 0, "base_sha": "", "updated": 0, "expires": 0 }] }` |
 | `POST /api/imagine/image` | same image body as the Node route | same stored-image JSON the Node route returns |
 
-### Dua Work engine routes (legacy Orhan routes)
+### Dua AI task engine routes
 
 The Node task API calls these. A UI can also call them with the owner bearer token.
 
-`POST /api/orhan/plan` body `{ "prompt": "", "team": null }`. Response:
+`POST /api/tasks/plan` body `{ "prompt": "", "team": null }`. Response:
 
 ```json
 {
@@ -815,4 +814,4 @@ The Node task API calls these. A UI can also call them with the owner bearer tok
 }
 ```
 
-`POST /api/orhan/step` body `{ "agent": "research"|"checker"|"writer", "prompt": "", "inputs": { "research": "", "check": "" } }`. Response `{ "status": "completed", "output": "" }` or `{ "status": "failed", "error": "" }`. Any other agent id is refused.
+`POST /api/tasks/step` body `{ "agent": "research"|"checker"|"writer", "prompt": "", "inputs": { "research": "", "check": "" } }`. Response `{ "status": "completed", "output": "" }` or `{ "status": "failed", "error": "" }`. Any other agent id is refused.

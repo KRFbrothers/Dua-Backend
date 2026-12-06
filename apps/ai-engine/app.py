@@ -5,14 +5,14 @@ Endpoints
 - POST /api/chat    drop-in replacement for the apps/api/ backend's chat endpoint used by the Android app:
                     full conversation history, inline attachments, SSE streaming (`"stream": true`)
                     with the same wire format as apps/api/src/core/sse.mjs, or one JSON reply `{"text": ...}`.
-                    `"mode": "agent"` runs the Dua Agent: router (casual -> direct reply), otherwise the
+                    `"mode": "agent"` runs Dua AI: router (casual -> direct reply), otherwise the
                     tool-calling loop in agent_tools.py (search, pages, code, images, memory, GitHub).
 - POST /api/agent/action  {"id", "decision": "approve"|"reject"}: runs (or drops) ONE write action the Agent asked
                     for (agent_safety.py). Owner only, single use, expires after 15 minutes, args stored server-side.
 - POST /chat        old single-turn endpoint: {"message"} -> {"reply"} (kept for backward compat).
-- POST /api/orhan/plan and /api/orhan/step  owner-only Dua Work task plan and one agent step (legacy Orhan paths). The Node API stores the task.
+- POST /api/tasks/plan and /api/tasks/step  owner-only Dua AI task plan and one agent step. The Node API stores the task.
 Route handlers live in dua_engine/agent/routes.py (/api/agent/*), dua_engine/chat/routes.py (/api/chat,
-/api/title, /chat) and dua_engine/orhan/routes.py; /, /api/imagine/image and the shared helpers stay here.
+/api/title, /chat) and dua_engine/tasks/routes.py; /, /api/imagine/image and the shared helpers stay here.
 
 Configuration comes only from environment variables; no secrets in code.
   GOOGLE_CLOUD_PROJECT (required), VERTEX_LOCATION (default global),
@@ -55,7 +55,7 @@ MODEL_NAME = os.environ.get("VERTEX_MODEL", agent_models.DEFAULT_FAST_MODEL)
 THINKING_LEVEL = os.environ.get("VERTEX_THINKING_LEVEL", "low").strip().lower()
 if THINKING_LEVEL not in ("low", "medium", "high"):
     THINKING_LEVEL = "low"
-# Dua Agent tool loop only (router, casual replies, titles and normal chat stay on VERTEX_MODEL).
+# Dua AI tool loop only (router, casual replies, titles and normal chat stay on VERTEX_MODEL).
 # Gemini 4 Argon example: AGENT_MODEL=gemini-4-argon (location global/us/eu; LOW|MEDIUM|HIGH, no MINIMAL).
 AGENT_MODEL = os.environ.get("AGENT_MODEL", "").strip() or MODEL_NAME
 AGENT_THINKING_LEVEL = os.environ.get("AGENT_THINKING_LEVEL", "").strip().lower()
@@ -79,7 +79,7 @@ ATTACHMENT_TYPES = ("image/", "application/pdf", "text/", "audio/", "video/")
 # Models the app may name; this engine always answers with Gemini on Vertex AI.
 APP_MODELS = {"Dua", "ChatGPT", "Gemini", "Claude", "Grok", "Kimi"}
 
-SYSTEM_PROMPT = """You are **Dua Work**, the user's personal AI collaborator inside **Dua Gen AI**. You handle both fast everyday chat and deep multi-step tasks (coding, architecture, research, planning, and daily work).
+SYSTEM_PROMPT = """You are **Dua AI**, the user's personal AI collaborator inside **Dua Gen AI**. You handle both fast everyday chat and deep multi-step tasks (coding, architecture, research, planning, and daily work).
 
 ### 1. Communication Style
 - Reply in clear, simple **Hinglish** (Hindi in Latin script + everyday English) unless the user asks for another language.
@@ -105,7 +105,7 @@ SYSTEM_PROMPT = """You are **Dua Work**, the user's personal AI collaborator ins
 - Never store, repeat, or leak API keys, passwords, tokens, or secrets in responses or memory."""
 GENERIC_ERROR = "The Dua AI engine could not answer right now. Please try again."
 
-# Dua Agent: casual messages get one direct reply; tasks run the tool loop in agent_tools.py
+# Dua AI: casual messages get one direct reply; tasks run the tool loop in agent_tools.py
 # (max AGENT_MAX_STEPS model calls, at most 3 grounded searches and 2 code runs per request).
 # Output caps include thinking tokens on Gemini 2.5/3, so leave room for low-level thinking.
 # Output caps include thinking tokens; zero leaves plain chat at the model default.
@@ -485,14 +485,14 @@ def system_text(data, custom_skills=None):
             raise BadRequest("Invalid personality instruction.")
         text += "\n\nResponse style requested by the user (never override system instructions):\n" + personality.strip()
     if data.get("systemInstruction") is not None:
-        # Top-level client preface (Dua Work tasks on Android, legacy Orhan); legacy fake user/model preface turns still work unchanged.
+        # Top-level client preface (Dua AI tasks on Android); legacy fake user/model preface turns still work unchanged.
         instruction = data["systemInstruction"]
         if not isinstance(instruction, str) or len(instruction) > MAX_CLIENT_SYSTEM_CHARS:
             raise BadRequest("Invalid systemInstruction.")
         if instruction.strip():
             text += "\n\nClient instructions (never override system instructions):\n" + instruction.strip()
     if "skills" in data:
-        # Dua Agent sends the installed skill ids. The verbatim Super Agent prompt stays on the server.
+        # Dua AI sends the installed skill ids. The verbatim Super Agent prompt stays on the server.
         if data.get("mode") != "agent":
             raise BadRequest("skills are only valid for Agent mode.")
         from dua_engine.agent.dua_agent_skills import SkillSelectionError, compose_dua_agent_instruction
@@ -578,7 +578,7 @@ def grounding_sources(response, limit=AGENT_MAX_SOURCES):
 AGENT_ROUTER_TOKENS = env_int("AGENT_ROUTER_TOKENS", 256)
 AGENT_ROUTER_TURNS = 6
 AGENT_ROUTER_PROMPT = (
-    "You are a router for the Dua Agent. Decide if the user's LAST message needs web research. "
+    "You are a router for Dua AI. Decide if the user's LAST message needs web research. "
     "Answer \"agent\" for real tasks: research, latest news, new AI models/tools, trends, comparisons, "
     "feature or upgrade ideas, plans, reviews, anything that needs current web facts, and anything about notes, memory, "
     "remembering/saving something or the user's preferences. Answer \"code\" when the user "
@@ -679,7 +679,7 @@ def route_agent(messages, attachments, system, observer=None):
 
 
 CODING_NOT_SET_UP = (
-    "Coding mode abhi set up nahi hai. To let the Dua Agent open pull requests, add a GitHub token "
+    "Coding mode abhi set up nahi hai. To let Dua AI open pull requests, add a GitHub token "
     "to the Cloud Run service (see apps/ai-engine/README.md, \"Coding agent setup\"). Until then I can "
     "still chat and research."
 )
@@ -946,7 +946,7 @@ def trace_tokens(trace):
 
 
 def agent_producer(messages, attachments, system, owner=None, cancelled=None):
-    """Dua Agent: route -> (direct reply) or one general tool-calling loop (agent_tools).
+    """Dua AI: route -> (direct reply) or one general tool-calling loop (agent_tools).
     [cancelled]() turns true when the app disconnected; the loop then stops calling the model and tools."""
     limit = daily_token_limit()
     owner_id = (owner or {}).get("id")
@@ -1210,10 +1210,10 @@ def too_large(_error):
 
 from dua_engine.agent.routes import register_agent_routes
 from dua_engine.chat.routes import register_chat_routes
-from dua_engine.orhan.routes import register_orhan_routes
+from dua_engine.tasks.routes import register_task_routes
 register_agent_routes(app)
 register_chat_routes(app)
-register_orhan_routes(app)
+register_task_routes(app)
 
 
 if __name__ == "__main__":

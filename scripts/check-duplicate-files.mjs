@@ -43,7 +43,7 @@ const ALLOWLIST = [
   { check: 'same-name', name: 'Dockerfile', severity: 'ok', reason: 'one per deployable service' },
   { check: 'same-name', name: 'requirements.txt', severity: 'ok', reason: 'api engine and coding-runner have separate dependency sets' },
   { check: 'same-name', name: '__init__.py', severity: 'ok', reason: 'Python package marker, one per package by definition' },
-  { check: 'same-name', name: 'routes.py', severity: 'ok', reason: 'one router per engine sub-package (agent, chat, orhan)' },
+  { check: 'same-name', name: 'routes.py', severity: 'ok', reason: 'one router per engine sub-package (agent, chat, tasks)' },
   { check: 'same-name', name: 'LICENSE', severity: 'ok', reason: 'root project licence plus a vendored third-party licence' },
   { check: 'same-name', name: 'README.md', severity: 'ok', reason: 'root project README plus apps/api/scripts/README.md for the scripts folder' },
   { check: 'same-name', name: 'agent_automation.py', severity: 'ok', reason: 'dua_engine/agent copy is a 230 B re-export shim, not a second implementation' },

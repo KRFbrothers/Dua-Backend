@@ -5,7 +5,7 @@ import { gatewayHeaders } from '../src/core/engine-client.mjs';
 import { PAUSED } from '../src/core/kill-switches.mjs';
 import { mockFetch, sseResponse, sse } from './helpers.mjs';
 
-// Option A: the native Dua Work request goes through dua-api (one gate), then to the engine.
+// Option A: the native Dua AI request goes through dua-api (one gate), then to the engine.
 const origin = 'https://dua.test';
 const SUPA = 'https://project.supabase.co';
 const GATEWAY = 'g'.repeat(40);

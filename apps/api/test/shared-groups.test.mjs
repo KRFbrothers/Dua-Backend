@@ -50,7 +50,7 @@ function supabase() {
     if (table === 'dua_conversations') {
       if (method === 'POST') {
         if (body.owner_id !== me) return json({ message: 'rls' }, 403);
-        const row = { id: body.id || crypto.randomUUID(), agent_id: 'dua-agent', title: 'New chat', pinned: false, last_message_preview: '', last_message_at: stamp(), created_at: stamp(), ...body };
+        const row = { id: body.id || crypto.randomUUID(), agent_id: 'dua-ai', title: 'New chat', pinned: false, last_message_preview: '', last_message_at: stamp(), created_at: stamp(), ...body };
         conversations.push(row);
         return json([row], 201);
       }
@@ -184,7 +184,7 @@ test('a member cannot pin, delete, remove others or add agents; they can leave',
   assert.equal((await api(db, 'friend-token', 'PUT', `/api/conversations/${GROUP}/pin`, { pinned: true })).status, 404);
   assert.equal((await api(db, 'friend-token', 'DELETE', `/api/conversations/${GROUP}`)).status, 404);
   assert.equal((await api(db, 'friend-token', 'DELETE', `/api/conversations/${GROUP}/members/${OTHER_FRIEND.id}`)).status, 403);
-  assert.equal((await api(db, 'friend-token', 'POST', `/api/conversations/${GROUP}/agents`, { agentId: 'dua-agent' })).status, 404);
+  assert.equal((await api(db, 'friend-token', 'POST', `/api/conversations/${GROUP}/agents`, { agentId: 'dua-ai' })).status, 404);
   assert.equal(db.conversations.length, 1);
   assert.equal(db.conversations[0].pinned, false);
 

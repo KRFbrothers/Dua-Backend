@@ -1,4 +1,4 @@
-"""Dua Agent: one general tool-calling loop on Gemini (function calling).
+"""Dua AI: one general tool-calling loop on Gemini (function calling).
 
 The model decides which tools to call; every tool runs here on the server with its own caps. Safety lives in code:
 - Web pages: http(s) only, ports 80/443, every resolved IP must be public (no private, loopback, link-local or
@@ -78,7 +78,7 @@ MAX_SOURCES = 12
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30), "IST")
 
 AGENT_PROMPT = (
-    "You are the Dua Agent inside the user's own Dua AI app. Use tools when they help: google_search for current "
+    "You are Dua AI inside the user's own Dua AI app. Use tools when they help: google_search for current "
     "facts, fetch_url to read a specific page, run_python for exact calculations or data work, calculator for quick "
     "math, current_time for today's date/time in India (IST), generate_image when the user wants a picture, "
     "remember/recall for short personal facts the user asks you to keep{github}. Plan briefly, call only the tools "

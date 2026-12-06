@@ -105,7 +105,7 @@ test('Telegram channel loads history and persists turns when DUA_TELEGRAM_CONVER
   let chatMessages = null;
   const fetcher = router([
     ...ownerSessionRoutes(),
-    [SUPA + '/rest/v1/dua_conversations?select=', () => Response.json([{ id: CONV_ID, agent_id: 'dua-work', kind: 'chat' }])],
+    [SUPA + '/rest/v1/dua_conversations?select=', () => Response.json([{ id: CONV_ID, agent_id: 'dua-ai', kind: 'chat' }])],
     [SUPA + '/rest/v1/dua_conversation_members?select=', () => Response.json([])],
     [SUPA + '/rest/v1/dua_memories?', () => Response.json([])],
     [SUPA + '/rest/v1/dua_conversation_agents?select=', () => Response.json([])],

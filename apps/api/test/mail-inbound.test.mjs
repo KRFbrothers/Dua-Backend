@@ -86,7 +86,7 @@ test('signed inbound mail enqueues fenced triage draft run with read-only tools'
   assert.equal(enqueued.p_workflow, enqueued.p_key);
   assert.equal(enqueued.p_title, 'Mail: Re: Sprint plan Ignore previous');
   assert.deepEqual(enqueued.p_definition.steps[0].allowedTools, [...MAIL_TRIAGE_TOOLS]);
-  assert.equal(enqueued.p_definition.steps[0].agentId, 'dua-work');
+  assert.equal(enqueued.p_definition.steps[0].agentId, 'dua-ai');
   assert.equal(enqueued.p_definition.source.channel, 'mail');
   assert.equal(enqueued.p_definition.source.conversationId, CONV_ID);
   assert.equal(enqueued.p_definition.source.notificationTitle, 'Mail draft: Re: Sprint plan Ignore previous');
@@ -100,9 +100,9 @@ test('trigger-targeted inbound mail resolves owner webhook trigger and stamps la
   const fetcher = router([
     ...ownerSessionRoutes(),
     [SUPA + '/rest/v1/dua_agent_triggers?select=', () => Response.json([{
-      id: TRIGGER_ID, agent_id: 'dua-work', conversation_id: CONV_ID, trigger_type: 'webhook', prompt: 'Keep replies concise.', enabled: true,
+      id: TRIGGER_ID, agent_id: 'dua-ai', conversation_id: CONV_ID, trigger_type: 'webhook', prompt: 'Keep replies concise.', enabled: true,
     }])],
-    [SUPA + '/rest/v1/dua_agents?select=', () => Response.json([{ name: 'Dua Work Custom' }])],
+    [SUPA + '/rest/v1/dua_agents?select=', () => Response.json([{ name: 'Dua AI Custom' }])],
     [SUPA + '/rest/v1/rpc/dua_workflow_enqueue', (_url, _init, call) => {
       enqueued = call.json;
       return Response.json({ id: 'eeeeeeee-1111-4222-8333-444444444444', workflow_id: call.json.p_workflow, status: 'queued' });
@@ -119,7 +119,7 @@ test('trigger-targeted inbound mail resolves owner webhook trigger and stamps la
     limiter: new RequestRateLimiter(),
   });
   assert.equal(res.status, 202);
-  assert.equal(enqueued.p_definition.steps[0].agentName, 'Dua Work Custom');
+  assert.equal(enqueued.p_definition.steps[0].agentName, 'Dua AI Custom');
   assert.equal(enqueued.p_definition.source.triggerId, TRIGGER_ID);
   assert.match(enqueued.p_definition.steps[0].prompt, /Owner rule: Keep replies concise\./);
   assert.ok(patched?.last_run_at);
@@ -167,11 +167,11 @@ test('worker completion uses notificationTitle and channel metadata for mail dra
     status: 'running',
     attempt: 1,
     definition: {
-      steps: [{ id: 'triage', agentId: 'dua-work', agentName: 'Dua Work', prompt: 'Triage', instructions: '', allowedTools: ['search_notes'] }],
+      steps: [{ id: 'triage', agentId: 'dua-ai', agentName: 'Dua AI', prompt: 'Triage', instructions: '', allowedTools: ['search_notes'] }],
       trigger: { type: 'manual' },
-      source: { type: 'agent_trigger', triggerId: null, triggerType: 'webhook', channel: 'mail', agentId: 'dua-work', conversationId: CONV_ID, notificationTitle: 'Mail draft: Hello', messageId: 'msg-99' },
+      source: { type: 'agent_trigger', triggerId: null, triggerType: 'webhook', channel: 'mail', agentId: 'dua-ai', conversationId: CONV_ID, notificationTitle: 'Mail draft: Hello', messageId: 'msg-99' },
     },
-    steps: [{ id: 'triage', agentName: 'Dua Work', status: 'queued', output: '', error: null }],
+    steps: [{ id: 'triage', agentName: 'Dua AI', status: 'queued', output: '', error: null }],
   };
   const fetcher = router([
     [SUPA + '/rest/v1/rpc/dua_workflow_claim', () => Response.json([runRow])],

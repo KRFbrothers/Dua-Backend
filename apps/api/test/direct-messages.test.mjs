@@ -49,7 +49,7 @@ function supabase() {
     }
     if (table === 'dua_conversations') {
       if (method === 'POST') {
-        const row = { id: body.id || crypto.randomUUID(), agent_id: 'dua-agent', title: 'New chat', pinned: false, last_message_preview: '',
+        const row = { id: body.id || crypto.randomUUID(), agent_id: 'dua-ai', title: 'New chat', pinned: false, last_message_preview: '',
           last_message_at: stamp(), created_at: stamp(), kind: 'chat', dm_user_a: null, dm_user_b: null, ...body };
         if (!service && (row.owner_id !== me || row.kind !== 'chat')) return json({ message: 'rls' }, 403); // insert_own + insert_chat_only
         if (row.kind === 'dm') {
@@ -222,7 +222,7 @@ test('a DM stays two people: no add, remove, leave or agents, and no AI replies'
   assert.equal((await api(db, 'owner-token', 'POST', `/api/conversations/${dm.id}/members`, { userId: OTHER_FRIEND.id })).status, 409);
   assert.equal((await api(db, 'owner-token', 'DELETE', `/api/conversations/${dm.id}/members/${FRIEND.id}`)).status, 409);
   assert.equal((await api(db, 'friend-token', 'DELETE', `/api/conversations/${dm.id}/members/${FRIEND.id}`)).status, 409);
-  assert.equal((await api(db, 'owner-token', 'POST', `/api/conversations/${dm.id}/agents`, { agentId: 'dua-work' })).status, 409);
+  assert.equal((await api(db, 'owner-token', 'POST', `/api/conversations/${dm.id}/agents`, { agentId: 'dua-ai' })).status, 409);
   const ai = await api(db, 'owner-token', 'POST', '/api/chat', { model: 'Dua', messages: [{ role: 'user', text: 'hi' }], conversation_id: dm.id });
   assert.equal(ai.status, 409);
   assert.match((await ai.json()).error, /not available in a DM/);

@@ -266,10 +266,10 @@ def test_personality_support_is_advertised(client):
 
 
 def test_top_level_system_instruction_reaches_system_config(client, fake):
-    response = client.post('/api/chat', json={'messages': HISTORY, 'systemInstruction': 'Reply as Orhan.'})
+    response = client.post('/api/chat', json={'messages': HISTORY, 'systemInstruction': 'Reply as Zara.'})
     assert response.status_code == 200
     system = fake.systems[-1]
-    assert system.startswith(engine.SYSTEM_PROMPT) and 'Reply as Orhan.' in system
+    assert system.startswith(engine.SYSTEM_PROMPT) and 'Reply as Zara.' in system
     assert fake.calls[0][0][-1]['parts'] == [('text', 'My name?')]
 
 
@@ -435,7 +435,7 @@ def test_agent_reply_is_saved_with_the_dua_work_agent_id(client, fake, memories,
         "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID})
     assert r.status_code == 200 and events(r)[-1] == {"type": "done"}
     assert _posted_rows(memories)[-1] == {"owner_id": "verified-owner", "conversation_id": CONV_ID,
-                                          "role": "assistant", "content": "Fareed", "agent_id": "dua-work"}
+                                          "role": "assistant", "content": "Fareed", "agent_id": "dua-ai"}
 
 
 def test_without_conversation_id_or_owner_token_nothing_is_saved(client, fake, memories):
@@ -505,14 +505,14 @@ def test_detect_chat_artifact_titles_an_untitled_page_from_the_users_first_line(
 
 def test_save_chat_artifact_writes_a_chat_row_and_version_one_with_the_owner_token(memories):
     artifact_id = agent_context.save_chat_artifact("verified-owner", "owner-token-xyz", CONV_ID.upper(),
-                                                   "```html\n" + ARTIFACT_PAGE + "\n```", "bakery", agent_id="dua-work")
+                                                   "```html\n" + ARTIFACT_PAGE + "\n```", "bakery", agent_id="dua-ai")
     assert artifact_id and artifact_id.startswith("art_") and len(artifact_id) == 24
     posts = [r for r in memories.requests if r.get_method() == "POST"]
     assert [p.full_url for p in posts] == ["https://example.supabase.co/rest/v1/dua_artifacts",
                                            "https://example.supabase.co/rest/v1/dua_artifact_versions"]
     row, version = (json.loads(p.data) for p in posts)
     assert row["source"] == "chat" and row["kind"] == "website" and row["saved"] is False
-    assert row["conversation_id"] == CONV_ID and row["agent_id"] == "dua-work" and row["owner_id"] == "verified-owner"
+    assert row["conversation_id"] == CONV_ID and row["agent_id"] == "dua-ai" and row["owner_id"] == "verified-owner"
     assert row["size_bytes"] == len(ARTIFACT_PAGE.encode()) and row["title"] == "Bakery Landing"
     assert row["preview"] and "<" not in row["preview"] and len(row["preview"]) <= agent_context.ARTIFACT_PREVIEW_MAX
     assert version == {"owner_id": "verified-owner", "artifact_id": artifact_id, "version_num": 1,
@@ -555,7 +555,7 @@ def test_streamed_reply_with_a_page_is_saved_to_the_library_after_the_message(cl
     urls = [p.full_url.rsplit("/", 1)[-1] for p in memories.requests if p.get_method() == "POST"]
     assert urls == ["dua_messages", "dua_messages", "dua_artifacts", "dua_artifact_versions"]
     artifact = _posted_rows(memories)[2]
-    assert artifact["agent_id"] == "dua-work" and artifact["conversation_id"] == CONV_ID and artifact["source"] == "chat"
+    assert artifact["agent_id"] == "dua-ai" and artifact["conversation_id"] == CONV_ID and artifact["source"] == "chat"
 
 
 def test_artifact_preview_matches_the_node_rules():

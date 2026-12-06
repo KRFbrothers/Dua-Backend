@@ -124,7 +124,7 @@ def test_create_issue_adds_footer_validates_labels_and_caps_one():
     assert "Approval needed" in text and results == [(True, f"Issue created: #9 \u2014 https://github.com/{REPO}/issues/9")]
     posted = [b for m, p, b, q in g.opener.calls if m == "POST"]
     assert posted == [{"title": "Dark mode bug", "body": "Steps..." + ca.ISSUE_FOOTER, "labels": ["bug"]}]
-    assert "Created by Dua Agent" in ca.ISSUE_FOOTER
+    assert "Created by Dua AI" in ca.ISSUE_FOOTER
     assert "Creating issue\u2026" not in progress  # no "doing it" chip before approval
 
 

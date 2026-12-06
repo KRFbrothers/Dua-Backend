@@ -1,4 +1,4 @@
-"""Dua Agent phase 2: coding on the owner's GitHub repository through a locked-down GitHub client.
+"""Dua AI phase 2: coding on the owner's GitHub repository through a locked-down GitHub client.
 
 Safety is enforced here on the server, not by the model:
 - Only one repository (env DUA_REPO, default KRFbrothers/Dua-ai).
@@ -45,7 +45,7 @@ REPO_RULES = """Repository rules (must follow):
 - Never put secrets, keys or tokens in code."""
 
 CODING_PROMPT = (
-    "You are the Dua Agent coding step for the GitHub repository {repo}. "
+    "You are the Dua AI coding step for the GitHub repository {repo}. "
     "For a new PR start workspace_status to pin main; for an existing agent PR fix start open_pr_workspace(number). "
     "Use search_workspace for literal matches in pinned/staged source; search_code is only a live GitHub index hint. "
     "Read scoped AGENTS.md guidance with "
@@ -100,8 +100,8 @@ def scoped_search(query, repo):
 
 # Issue tools are locked to this one repository, even if DUA_REPO points elsewhere.
 ISSUES_REPO = "KRFbrothers/Dua-ai"
-ISSUE_FOOTER = "\n\n---\n_Created by Dua Agent_"
-COMMENT_FOOTER = "\n\n---\n_Comment by Dua Agent_"
+ISSUE_FOOTER = "\n\n---\n_Created by Dua AI_"
+COMMENT_FOOTER = "\n\n---\n_Comment by Dua AI_"
 MAX_ISSUE_TITLE = 200
 MAX_ISSUE_BODY = 20_000
 MAX_ISSUE_TEXT = 4_000        # per issue/comment body returned to the model
@@ -775,20 +775,20 @@ def finish(github, emit, args, request_text, flow=None):
     if args.get("pr_target") is not None:
         raise CodingError("Existing PR repairs require propose_pr_fix approval.")
     files = validate_changes(args.get("files") or [])
-    title = " ".join(str(args.get("title") or "Dua Agent change").split())[:120]
+    title = " ".join(str(args.get("title") or "Dua AI change").split())[:120]
     description = str(args.get("description") or "").strip()[:6000]
     if not files:
         return (description or "No change was needed.") + "\n\n(No pull request was opened.)"
     branch = f"{BRANCH_PREFIX}{slugify(title)}-{int(time.time()) % 100000}"
     emit(f"\n**Opening pull request** on `{branch}` ({len(files)} file(s))\n")
-    body = (f"{description}\n\n---\nOpened by the Dua Agent for: \u201c{request_text[:500]}\u201d\n"
+    body = (f"{description}\n\n---\nOpened by Dua AI for: \u201c{request_text[:500]}\u201d\n"
             "Review the changes and CI before merging. The agent never merges.")
     snapshot = args.get("base_sha")
     if snapshot is not None:
         if args.get("repository") != github.repo:
             raise CodingError("Workspace repository changed since approval. Ask for a new proposal.")
         body += f"\n\nWorkspace base: `{snapshot}`."
-    number, url = github.open_pull_request(files, f"Dua Agent: {title}", body, branch,
+    number, url = github.open_pull_request(files, f"Dua AI: {title}", body, branch,
                                            **({"base_sha": snapshot} if snapshot is not None else {}))
     if flow is not None:
         flow.pr = {"number": number, "url": url, "branch": branch, "title": title,

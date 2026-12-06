@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { envInteger } from './adapters.mjs';
+import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME } from './agents-skills.mjs';
 import { RequestRateLimiter } from './request-rate-limit.mjs';
 import { verifySignedDelivery } from './workflow-automation.mjs';
 import { enqueueExecution, executionConfig, requireEnabled, WorkflowError } from './workflow-execution.mjs';
@@ -107,7 +108,7 @@ export function buildMailTriagePrompt(mail, triggerPrompt = '') {
 async function resolveMailTarget(triggerId, session, { env, fetcher, signal }) {
   if (!triggerId) {
     const defaultConv = UUID.test(env.DUA_MAIL_CONVERSATION_ID || '') ? env.DUA_MAIL_CONVERSATION_ID : null;
-    return { triggerId: null, agentId: 'dua-work', agentName: 'Dua Work', conversationId: defaultConv, triggerPrompt: '' };
+    return { triggerId: null, agentId: OFFICIAL_AGENT_ID, agentName: OFFICIAL_AGENT_NAME, conversationId: defaultConv, triggerPrompt: '' };
   }
   const { base, key } = executionConfig(env);
   const headers = { apikey: key, Authorization: `Bearer ${session.token}`, 'Content-Type': 'application/json' };

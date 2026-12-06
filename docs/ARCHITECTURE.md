@@ -89,7 +89,7 @@ router library and no route table object. A new route is a new branch in `servic
 | Models and providers | `providers.mjs`, `gemini.mjs`, `gemini-files.mjs`, `adapters.mjs`, `engine-client.mjs` |
 | Connectors and search | `github.mjs`, `github-write.mjs`, `github-validation.mjs`, `advanced-integrations.mjs`, `native-search.mjs`, `page-reader.mjs`, `search.mjs`, `sheets.mjs`, `spreadsheet-formats.mjs`, `spreadsheet-xml.mjs` |
 | Workflows | `workflow-runs.mjs`, `workflow-execution.mjs`, `workflow-automation.mjs`, `workflow-identity.mjs`, `workflow-runtime.mjs`, `workflow-worker.mjs` |
-| Tasks | `orhan-tasks.mjs`, `task-events.mjs`, `task-reaper.mjs`, `worker-health.mjs` |
+| Tasks | `tasks.mjs`, `task-events.mjs`, `task-reaper.mjs`, `worker-health.mjs` |
 | Media | `imagine.mjs`, `imagine-jobs.mjs`, `imagine-providers.mjs`, `imagine-usage.mjs`, `voice.mjs`, `voice-live.mjs`, `voice-tts.mjs`, `transcribe.mjs` |
 | Build and code | `build-chat.mjs`, `build-pr.mjs`, `code-execution.mjs`, `projects.mjs` |
 | Ops | `health.mjs`, `kill-switches.mjs`, `request-logging.mjs`, `setup.mjs`, `limited-json.mjs` |
@@ -110,7 +110,7 @@ router library and no route table object. A new route is a new branch in `servic
 | `chat/` | 2 Python files: chat turn handling and routes |
 | `coding/` | 15 Python files: coding runs, profiles, checkpoints, PR flow, and sandbox runner |
 | `automation/` | 5 Python files: device automation tools and drivers |
-| `orhan/` | 3 Python files: legacy Orhan task execution |
+| `tasks/` | 3 Python files: task plan and step execution (`/api/tasks/plan`, `/api/tasks/step`) |
 
 `agent/agent_adk.py` is the orchestration core. It builds an `adk.SequentialAgent` named `dua_root`
 whose stages are a planner, a helpers stage, a merger, and optionally a reviewer and a reviser. The
@@ -159,7 +159,7 @@ on `public` tables plus 3 policies on `storage.objects` (`dua-files` bucket).
 | `dua_memory_versions` | yes | 1 |
 | `dua_messages` | yes | 4 |
 | `dua_notifications` | yes | 4 |
-| `dua_orhan_tasks` | yes | 3 |
+| `dua_tasks` | yes | 3 |
 | `dua_skill_catalog` | no | 1 |
 | `dua_task_events` | yes | 2 |
 | `dua_team_templates` | no | 1 |
@@ -249,8 +249,8 @@ which store and whether the vector path is enabled.
 time. `dua_workflow_automation` holds interval and webhook triggers. `dua_workflow_deliveries` is the
 idempotency table for webhook events, keyed on `(trigger_id, event_id)`.
 
-`dua_orhan_tasks` is the legacy task table, kept because the Android app calls `/api/orhan/*`. It is
-not renamed and not removed. `dua_task_events` is the append-only event log for a task, and
+`dua_tasks` is the task table behind `/api/tasks*` (renamed from the old task table by migration
+`202612130001_dua_ai_and_tasks_clean.sql`). `dua_task_events` is the append-only event log for a task, and
 `dua_workers` is the worker registry with heartbeat and drain.
 
 `workflow-runtime.mjs` and `workflow-worker.mjs` are separate processes started by their own npm

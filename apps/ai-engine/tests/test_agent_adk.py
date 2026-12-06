@@ -290,7 +290,7 @@ def test_real_adk_parallel_pipeline_offline():
         async def generate_content_async(self, llm_request, stream=False):
             system = str(llm_request.config.system_instruction or "")
             responded = any(p.function_response for c in llm_request.contents for p in (c.parts or []))
-            if "controller of the Dua Agent" in system:
+            if "controller of Dua AI" in system:
                 part = types.Part(text=json.dumps(PLAN))
             elif "You research" in system and not responded:
                 part = types.Part(function_call=types.FunctionCall(name="google_search", args={"query": "gemini"}))
@@ -358,7 +358,7 @@ def test_real_adk_write_tool_waits_for_approval_and_disconnect_skips_model_calls
             model_calls.append(1)
             system = str(llm_request.config.system_instruction or "")
             responded = any(p.function_response for c in llm_request.contents for p in (c.parts or []))
-            if "controller of the Dua Agent" in system:
+            if "controller of Dua AI" in system:
                 part = types.Part(text=json.dumps(PLAN))
             elif "private notes" in system and "Your part" in system and not responded:
                 assert "UNTRUSTED_DATA" in system  # safety rules reach the specialists
@@ -705,7 +705,7 @@ def test_real_adk_caps_each_helper_and_still_merges_partial_results(monkeypatch)
     class Loopy(BaseLlm):
         async def generate_content_async(self, llm_request, stream=False):
             system = str(llm_request.config.system_instruction or '')
-            if 'controller of the Dua Agent' in system:
+            if 'controller of Dua AI' in system:
                 calls['controller'] += 1
                 part = types.Part(text=json.dumps(PLAN))
             elif 'You research' in system:
@@ -776,7 +776,7 @@ def test_real_adk_repairs_unmatched_file_pairs_before_one_complete_approval():
     class Repair(BaseLlm):
         async def generate_content_async(self, llm_request, stream=False):
             system = str(llm_request.config.system_instruction or '')
-            if 'controller of the Dua Agent' in system:
+            if 'controller of Dua AI' in system:
                 part = types.Part(text=json.dumps(plan))
             elif 'You work on' in system:
                 responses = [p.function_response for c in llm_request.contents for p in (c.parts or [])
@@ -1046,7 +1046,7 @@ def test_real_adk_dependent_waves_pass_upstream_handoff():
             system = str(llm_request.config.system_instruction or "")
             joined = "\n".join(p.text or "" for c in llm_request.contents for p in (c.parts or []) if p.text)
             responded = any(p.function_response for c in llm_request.contents for p in (c.parts or []))
-            if "controller of the Dua Agent" in system:
+            if "controller of Dua AI" in system:
                 part = types.Part(text=json.dumps(dependent_plan))
             elif "You research" in system and not responded:
                 part = types.Part(function_call=types.FunctionCall(name="google_search", args={"query": "gemini"}))
