@@ -967,7 +967,7 @@ def agent_producer(messages, attachments, system, owner=None, cancelled=None):
     owner_id = (owner or {}).get("id")
     inner = _agent_producer(messages, attachments, system, owner, cancelled, observe=limit > 0 and bool(owner_id))
     if limit <= 0 or not owner_id:
-        return inner
+        return _with_agent_suggestion(inner, messages, owner)
 
     def produce(enqueue):
         if tokens_used_today(owner_id) >= limit:
@@ -979,7 +979,26 @@ def agent_producer(messages, attachments, system, owner=None, cancelled=None):
             inner(enqueue)
         finally:
             add_tokens(owner_id, trace_tokens(inner.trace) if getattr(inner, "trace", None) is not None else 0)
-    return produce
+    return _with_agent_suggestion(produce, messages, owner)
+
+
+def _suggest_generate(prompt, schema):
+    import dua_engine.agent.agent_suggest as agent_suggest
+    response = get_model(agent_suggest.SUGGEST_PROMPT).generate_content(
+        build_contents([{"role": "user", "text": prompt}], []),
+        generation_config={"max_output_tokens": agent_suggest.SUGGEST_TOKENS, "temperature": 0.0, "thinking_level": "low",
+                           "response_mime_type": "application/json", "response_schema": schema})
+    return chunk_text(response)
+
+
+def _with_agent_suggestion(produce, messages, owner):
+    """#3: Dua AI may suggest one of the user's own agents (agent_suggest.py). A resumed run never does."""
+    owner = owner or {}
+    if owner.get("adk_resume") or not owner.get("suggest_agents"):
+        return produce
+    import dua_engine.agent.agent_suggest as agent_suggest
+    return agent_suggest.with_suggestion(produce, last_user_text(messages), owner["suggest_agents"], _suggest_generate,
+                                         log=app.logger.warning)
 
 
 def _agent_producer(messages, attachments, system, owner=None, cancelled=None, observe=False):
