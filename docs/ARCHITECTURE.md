@@ -24,19 +24,19 @@ Two services, one database, one client.
 Neither service serves a website. There is no build step, no linter, no formatter and no type
 checker in this repository. The two test suites are the only automated checks.
 
-Size, counted with `find` and `wc -l`:
+Size, counted with `find` and `wc -l` on 2026-12-07 (main after PR #123):
 
 | Measure | Count |
 |---|---|
-| `apps/api` `.mjs` files | 158 |
-| `apps/api` `.mjs` lines | 29,232 |
+| `apps/api` `.mjs` files | 164 |
+| `apps/api` `.mjs` lines | 30,650 |
 | `apps/ai-engine` `.py` files | 103 |
 | `apps/ai-engine` `.py` lines | 21,249 |
-| `supabase/migrations` `.sql` lines | 3,293 |
-| Migrations | 41 |
-| Tables created | 37 |
-| `create policy` statements | 79 |
-| `apps/api` test files | 75 |
+| `supabase/migrations` `.sql` lines | 4,030 |
+| Migrations | 49 |
+| Tables created | 40 (38 live: `dua_workspaces` and `dua_workspace_members` were dropped by `202612160001`) |
+| `create policy` statements | 82 |
+| `apps/api` test files | 80 |
 | `apps/ai-engine` test files | 41 |
 
 ---

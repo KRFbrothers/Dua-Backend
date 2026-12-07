@@ -114,17 +114,27 @@ export const presentTeamAgentReadOnly = row => ({ ...presentAgent(row), kind: 't
  */
 export async function loadTeamAgents({ env = process.env, fetcher = fetch, signal = null, id = null } = {}) {
   const aiOwnerId = duaAiOwnerId(env);
-  const store = aiOwnerId ? memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher }) : null;
-  if (!store) return [];
+  if (!aiOwnerId) return [];
+  const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
+  if (!store) {
+    // Config, not an outage: friends see no team agents until the key is set. Logged, never thrown.
+    console.warn('[dua-agents] team agents unavailable: SUPABASE_SERVICE_ROLE_KEY is not set.');
+    return [];
+  }
   if (id !== null && !SLUG_REGEX.test(String(id))) return [];
   const idFilter = id !== null ? `&id=eq.${encodeURIComponent(id)}` : '';
   try {
     const { response, data } = await storeCall(store,
       `/rest/v1/dua_agents?select=*&owner_id=eq.${aiOwnerId}&kind=eq.team&is_official=eq.false${idFilter}&order=pinned.desc,updated_at.desc,id.asc&limit=200`,
       { fetcher, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) });
-    if (!response.ok || !Array.isArray(data)) return [];
+    if (!response.ok || !Array.isArray(data)) {
+      // 400 here usually means migration 202612170001 (dua_agents.kind) is not applied yet.
+      console.warn(`[dua-agents] team agents unavailable (HTTP ${response.status}).`);
+      return [];
+    }
     return data.filter(row => row && row.kind === 'team' && String(row.owner_id).toLowerCase() === aiOwnerId);
-  } catch {
+  } catch (error) {
+    console.warn(`[dua-agents] team agents unavailable (${error?.name || 'error'}).`);
     return [];
   }
 }

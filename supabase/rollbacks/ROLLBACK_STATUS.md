@@ -44,9 +44,10 @@ judged against a known baseline instead of a guess.
 | Unknown | 0 |
 | Rollback file present | 24 |
 
-Read the counts as: 38 files can be undone with a written down script, 6 cannot be undone
-without losing data or without re-applying an earlier migration's function bodies. None is
-unknown, because every file was read in full.
+Read the counts as: 43 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 24 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+written in their row below. A NO file cannot be undone without losing data or without re-applying an
+earlier migration's function bodies. None is unknown, because every file was read in full.
 
 ## How this was produced
 

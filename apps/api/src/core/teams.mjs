@@ -28,7 +28,8 @@ const noStore = (error, status) => Response.json({ error }, { status, headers: {
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-export const TEAM_MAX_AGENTS = 3; // a group dispatches at most three agents (prepareConversationChat)
+// Owner decision 2026-12-07: a group takes any number of agents. The request body limit bounds the list.
+// Without an @mention only the first three still reply (prepareConversationChat); @mention reaches any.
 export const TEAM_MAX_MEMBERS = MAX_GROUP_MEMBERS; // same cap as adding people to a group later
 const TEAM_TITLE_MAX = 100;
 const MAX_BODY = 16 * 1024;
@@ -80,8 +81,8 @@ export function parseTeamRequest(data, ownerId) {
 
   let agentSlugs = null;
   if (data.agentSlugs !== undefined && data.agentSlugs !== null) {
-    if (!Array.isArray(data.agentSlugs) || data.agentSlugs.length < 1 || data.agentSlugs.length > TEAM_MAX_AGENTS) {
-      return { error: `Choose 1 to ${TEAM_MAX_AGENTS} agents.` };
+    if (!Array.isArray(data.agentSlugs) || data.agentSlugs.length < 1) {
+      return { error: 'Choose at least 1 agent.' };
     }
     if (data.agentSlugs.some(slug => typeof slug !== 'string' || !SLUG.test(slug))) return { error: 'Invalid agentSlugs.' };
     if (new Set(data.agentSlugs).size !== data.agentSlugs.length) return { error: 'Invalid agentSlugs.' };
@@ -172,7 +173,7 @@ export async function handleTeams(request, { env = process.env, fetcher = fetch 
       const template = (await rowsOf(found))?.[0];
       if (!template) return noStore('That team template was not found.', 404);
       title ??= String(template.name).slice(0, TEAM_TITLE_MAX);
-      agentSlugs ??= (Array.isArray(template.agent_slugs) ? template.agent_slugs : []).slice(0, TEAM_MAX_AGENTS);
+      agentSlugs ??= Array.isArray(template.agent_slugs) ? [...template.agent_slugs] : [];
     }
     if (!agentSlugs?.length || agentSlugs.some(slug => !SLUG.test(slug))) return noStore('That team has no valid agents.', 409);
     if (agentSlugs.some(isReservedAgentSlug)) return noStore('That agent cannot be added to a team.', 400);
@@ -214,9 +215,15 @@ export async function handleTeams(request, { env = process.env, fetcher = fetch 
     if (!conversation?.id) return noStore('Conversations did not confirm the save.', 502);
     const conversationId = String(conversation.id).toLowerCase();
 
+    // Compensating delete. It never hides the caller's error, but a failure is logged: it leaves a
+    // half-created group behind that the owner has to delete by hand.
     const undo = async () => {
-      await db('dua_conversations', `?id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, { method: 'DELETE' })
-        .catch(() => null);
+      try {
+        const removed = await db('dua_conversations', `?id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, { method: 'DELETE' });
+        if (!removed.ok) console.error(`[dua-teams] partial write: undo of group ${conversationId} failed (HTTP ${removed.status}).`);
+      } catch (error) {
+        console.error(`[dua-teams] partial write: undo of group ${conversationId} failed (${error?.name || 'error'}).`);
+      }
     };
 
     try {
