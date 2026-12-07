@@ -313,42 +313,6 @@ Apply `supabase/migrations/202612130001_dua_ai_and_tasks_clean.sql` once, pasted
 
 Rollback: `supabase/rollbacks/202612130001_dua_ai_and_tasks_clean.rollback.sql` restores every old name and the old defaults. Deploy the previous API and engine first. It cannot tell `dua-work` from `dua-agent` any more, so every `dua-ai` row becomes `dua-work`, which the old API accepts.
 
-## 1r. Workspaces, phase 1: tables and helpers (`dua_workspaces`, `dua_workspace_members`)
-
-Apply `supabase/migrations/202612150001_dua_workspaces.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. Owner request 2026-12-06 (workspace plan). It is additive: no existing table, policy or function changes, and no API code reads the new tables yet.
-
-- `dua_workspaces`: id, slug, name, `kind` (`workspace` or `personal`), `max_members` (default 20), `legacy_user_id` (set by the phase 2 backfill), soft delete with `deleted_at`.
-- `dua_workspace_members`: (workspace_id, user_id), role `owner`, `admin` or `member`, exactly one owner per workspace.
-- RLS: a signed-in user reads only the workspaces they belong to and their member lists. Nobody writes with a token; only the service role and the backfill write.
-- Helpers: `dua_workspace_role(workspace)` (the caller's role or null), `dua_ai_owner()` and `dua_is_dua_ai_owner()` (read the per-request setting `dua.ai_owner_user_id`; missing means false). Nothing calls them yet.
-
-**Deploy order:** none needed. The live API ignores these tables.
-
-Rollback: `supabase/rollbacks/202612150001_dua_workspaces.rollback.sql` drops both tables and the three functions. Roll back the later workspace files first; it refuses while any table still has `workspace_id`.
-
-## 1s. Workspaces, phase 2: backfill (one workspace per owner)
-
-Apply `supabase/migrations/202612150002_dua_workspaces_backfill.sql` once, after 1r, pasted into the Supabase SQL Editor. It is safe to run again. It prints a notice with how many owners got a workspace and how many `owner_id` values are not in `auth.users` (those rows get no workspace).
-
-- Adds `dua_ensure_owner_workspace(user)` (service_role only): the user's workspace, created on first use with the user as its only `owner`.
-- Gives every user who owns rows today their own workspace. Friends in `dua_members` are not added to anyone's workspace: each user keeps exactly today's privacy. Sharing one workspace between friends is a later owner decision.
-
-**Deploy order:** none needed. The live API ignores workspaces.
-
-Rollback: `supabase/rollbacks/202612150002_dua_workspaces_backfill.rollback.sql` deletes the workspaces that have a `legacy_user_id` with their memberships and drops the function. Roll back 1t first if applied.
-
-## 1t. Workspaces, phase 3: `workspace_id` on every owner-scoped table
-
-Apply `supabase/migrations/202612150003_dua_workspace_id_columns.sql` once, after 1s, pasted into the Supabase SQL Editor. It is safe to run again. If it stops with a lock timeout, nothing was applied: run it again.
-
-- Adds a nullable `workspace_id` (foreign key to `dua_workspaces`, `on delete restrict`, indexed) to the 28 tables that carry `owner_id`, and fills it from each owner's workspace. It prints how many rows it filled per table.
-- A `before insert or update of owner_id, workspace_id` trigger on each table sets `workspace_id` to the owner's workspace (created on first use). A client value is ignored.
-- Policies, `on_conflict` targets, primary keys and API responses do not change; the API never sends or reads `workspace_id`.
-
-**Deploy order:** none needed. The API that is live today keeps working, and every row it writes gets its `workspace_id` from the trigger.
-
-Rollback: `supabase/rollbacks/202612150003_dua_workspace_id_columns.rollback.sql` drops the 28 triggers and columns and `dua_set_workspace_id`. The values can be recomputed by applying the forward file again.
-
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
