@@ -35,13 +35,19 @@ if (['iam', 'artifacts'].includes(args[0]) && args.includes('describe') && proce
 if (args[0] === 'builds' && process.env.MOCK_BUILD_FAILURE === '1') process.exit(17);
 if (args[0] === 'run' && args[1] === 'services') console.log('https://dua-api.example.run.app');
 `, { mode: 0o755 });
+    // curl stub for the post-deploy smoke check: answers MOCK_READYZ (default 200).
+    writeFileSync(join(dir, 'curl'), `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.GCLOUD_CALLS, JSON.stringify(['curl', ...process.argv.slice(2)]) + '\\n');
+process.stdout.write(process.env.MOCK_READYZ || '200');
+`, { mode: 0o755 });
     // .mjs isn't required: the temporary directory opts into ESM for the gcloud stub.
     writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
     const result = spawnSync('bash', [join(dir, 'deploy-cloudrun.sh')], {
       env: { PROJECT_ID: 'dua-test-project', GCLOUD_CALLS: log,
         MOCK_SECRET_NAMES: JSON.stringify(secrets), MOCK_SECRET_VERSION: version,
         MOCK_LIST_FAILURE: listFailure ? '1' : '0', MOCK_BUILD_FAILURE: buildFailure ? '1' : '0',
-        MOCK_RESOURCES_EXIST: resourcesExist ? '1' : '0', ...settings, PATH: dir + ':' + (settings.PATH || process.env.PATH) }, encoding: 'utf8', timeout: 15000
+        MOCK_RESOURCES_EXIST: resourcesExist ? '1' : '0', DUA_SMOKE_RETRY_SECONDS: '0', ...settings, PATH: dir + ':' + (settings.PATH || process.env.PATH) }, encoding: 'utf8', timeout: 15000
     });
     assert.ifError(result.error);
     return { ...result, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [], leaked: existsSync(log + '.leaked') };
@@ -215,4 +221,22 @@ testPosix('DUA_REMOVE_SECRETS removes exactly the named bindings and protects ki
     assert.notEqual(refused.status, 0, bad);
     assert.ok(!refused.calls.some(args => args[0] === 'run'), bad);
   }
+});
+
+testPosix('Cloud Run deployment fails when the new revision does not answer /readyz with 200, and can skip the check', () => {
+  const passed = deployment();
+  assert.equal(passed.status, 0, passed.stderr);
+  const probes = passed.calls.filter(args => args[0] === 'curl');
+  assert.equal(probes.length, 1);
+  assert.ok(probes[0].includes('https://dua-api.example.run.app/readyz'));
+  assert.match(passed.stdout, /Smoke check passed/);
+
+  const failed = deployment({ settings: { MOCK_READYZ: '503' } });
+  assert.equal(failed.status, 1);
+  assert.equal(failed.calls.filter(args => args[0] === 'curl').length, 6);
+  assert.match(failed.stderr, /Smoke check failed: https:\/\/dua-api\.example\.run\.app\/readyz answered '503'/);
+
+  const skipped = deployment({ settings: { MOCK_READYZ: '503', DUA_SKIP_SMOKE_CHECK: '1' } });
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.equal(skipped.calls.filter(args => args[0] === 'curl').length, 0);
 });

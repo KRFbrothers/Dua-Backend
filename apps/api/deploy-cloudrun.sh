@@ -212,5 +212,24 @@ gcloud run deploy "$service" --project "$PROJECT_ID" --region "$region" --image 
   --startup-probe="httpGet.path=/healthz,httpGet.port=8080,initialDelaySeconds=5,timeoutSeconds=3,periodSeconds=5,failureThreshold=12" \
   --liveness-probe="httpGet.path=/healthz,httpGet.port=8080,timeoutSeconds=3,periodSeconds=30,failureThreshold=3" \
   --allow-unauthenticated "${deploy_args[@]}" --quiet
+url="$(gcloud run services describe "$service" --project "$PROJECT_ID" --region "$region" --format='value(status.url)')"
 echo "dua-api URL:"
-gcloud run services describe "$service" --project "$PROJECT_ID" --region "$region" --format='value(status.url)'
+echo "$url"
+# Smoke check (audit H-5): the new revision must answer /readyz with 200 (Supabase reachable).
+# /healthz is not used here: Cloud Run's front end answers 404 for it from outside.
+# DUA_SKIP_SMOKE_CHECK=1 skips it, for example where the deployer has no network to run.app.
+if [[ "${DUA_SKIP_SMOKE_CHECK:-0}" == 1 ]]; then
+  echo "Smoke check skipped (DUA_SKIP_SMOKE_CHECK=1)."
+else
+  code=""
+  for attempt in 1 2 3 4 5 6; do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${url}/readyz" || true)"
+    [[ "$code" == 200 ]] && break
+    sleep "${DUA_SMOKE_RETRY_SECONDS:-5}"
+  done
+  if [[ "$code" != 200 ]]; then
+    echo "Smoke check failed: ${url}/readyz answered '${code:-no response}' after 6 tries. Check the revision logs, then roll back with: gcloud run services update-traffic $service --region $region --to-revisions=<previous>=100" >&2
+    exit 1
+  fi
+  echo "Smoke check passed: /readyz 200."
+fi

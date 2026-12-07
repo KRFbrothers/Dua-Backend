@@ -11,6 +11,20 @@ function requestOrigin(headers) {
   return proto + '://' + (headers.host || 'localhost');
 }
 
+/** Body size limit for a path: the cloud snapshot, small JSON routes, or the chat default. */
+export function requestLimit(pathname) {
+  if (pathname === '/api/cloud') return 4 * 1024 * 1024 + 1024;
+  if (pathname.startsWith('/api/account/') || pathname.startsWith('/api/files/')) return 65536;
+  return MAX_REQUEST_BYTES;
+}
+
+/** The 413 message that matches the limit that was hit (M-5: avatar uploads used to say "Message history"). */
+export function requestTooLargeMessage(pathname) {
+  if (pathname === '/api/cloud') return 'Cloud snapshot is too large.';
+  if (pathname.startsWith('/api/account/') || pathname.startsWith('/api/files/')) return 'Request is too large (64 KB max).';
+  return 'Message history is too large.';
+}
+
 function json(res, code, data) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
   res.end(JSON.stringify(data));
@@ -36,7 +50,7 @@ export function makeServer({ key = process.env.GEMINI_API_KEY, model = process.e
         const chunks = []; let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
-          if (size > (url.pathname === '/api/cloud' ? 4 * 1024 * 1024 + 1024 : url.pathname.startsWith('/api/account/') || url.pathname.startsWith('/api/files/') ? 65536 : MAX_REQUEST_BYTES)) return json(res, 413, { error: 'Message history is too large.' });
+          if (size > requestLimit(url.pathname)) return json(res, 413, { error: requestTooLargeMessage(url.pathname) });
           chunks.push(chunk);
         }
         const body = Buffer.concat(chunks).toString('utf8');

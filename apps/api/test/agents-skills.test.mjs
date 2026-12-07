@@ -1032,3 +1032,21 @@ test('chat dispatch: team agents join every member\'s list, and the member\'s ow
   assert.equal(down.customUnavailable, true);
   assert.ok(down.some(a => a.id === 'planner'), 'team agents still work while the own list is down');
 });
+
+test('team agents: a missing service key or column is logged as a warning, never thrown (audit N-4)', async () => {
+  const { loadTeamAgents } = await import('../src/core/agents-skills.mjs');
+  const warnings = [];
+  const original = console.warn;
+  console.warn = message => warnings.push(String(message));
+  try {
+    await loadTeamAgents({ env: { ...env, DUA_AI_OWNER_USER_ID: OTHER, SUPABASE_SERVICE_ROLE_KEY: '' } });
+    const missingColumn = router([[`${SUPA}/rest/v1/dua_agents`, () => Response.json({ message: 'no kind' }, { status: 400 })]]);
+    await loadTeamAgents({ env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, fetcher: missingColumn });
+    await loadTeamAgents({ env }); // no Dua AI owner: team agents are simply off, nothing to warn about
+  } finally {
+    console.warn = original;
+  }
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /SUPABASE_SERVICE_ROLE_KEY is not set/);
+  assert.match(warnings[1], /HTTP 400/);
+});

@@ -24,7 +24,7 @@ const TEMPLATES = [
   { slug: 'broken-team', name: 'Broken team', description: 'Has a removed agent.', category: 'productivity', tags: [], agent_slugs: ['launch-planner', 'gone-agent'], sort_order: 20 },
 ];
 
-function supabase({ failAgents = false, failMembers = false } = {}) {
+function supabase({ failAgents = false, failMembers = false, failUndo = false } = {}) {
   const agents = [];
   const conversations = [];
   const assigned = [];
@@ -84,6 +84,7 @@ function supabase({ failAgents = false, failMembers = false } = {}) {
         return json([row], 201);
       }
       if (method === 'DELETE') {
+        if (failUndo) return json({ message: 'down' }, 503);
         const doomed = conversations.filter(row => row.id === eq(q, 'id') && row.owner_id === me && eq(q, 'owner_id') === me);
         for (const row of doomed) {
           conversations.splice(conversations.indexOf(row), 1);
@@ -236,7 +237,7 @@ test('parseTeamRequest refuses bad bodies', () => {
     null, [], 'x', {}, { extra: 1, templateSlug: 'a' },
     { templateSlug: 'Bad Slug' }, { title: '' }, { title: 'x'.repeat(101), agentSlugs: ['a'] },
     { title: 'x' }, { agentSlugs: ['a'] },
-    { title: 'x', agentSlugs: [] }, { title: 'x', agentSlugs: ['a', 'b', 'c', 'd'] }, { title: 'x', agentSlugs: ['a', 'a'] },
+    { title: 'x', agentSlugs: [] }, { title: 'x', agentSlugs: ['a', 'a'] },
     { title: 'x', agentSlugs: ['a'], memberIds: ['nope'] },
     { title: 'x', agentSlugs: ['a'], memberIds: [FRIEND.id, FRIEND.id.toUpperCase()] },
     { title: 'x', agentSlugs: ['a'], memberIds: [OWNER.id] },
@@ -245,4 +246,22 @@ test('parseTeamRequest refuses bad bodies', () => {
   for (const data of bad) assert.ok(parseTeamRequest(data, OWNER.id).error, JSON.stringify(data));
   assert.deepEqual(parseTeamRequest({ templateSlug: 'launch-crew' }, OWNER.id).request,
     { templateSlug: 'launch-crew', title: null, agentSlugs: null, memberIds: [] });
+  // Owner decision 2026-12-07: no upper limit on agents in a team.
+  const many = Array.from({ length: 12 }, (_, i) => `agent-${i}`);
+  assert.deepEqual(parseTeamRequest({ title: 'x', agentSlugs: many }, OWNER.id).request.agentSlugs, many);
+});
+
+test('a failed undo is logged as a partial write, and the caller still gets the original error (audit H-4)', async () => {
+  const db = supabase({ failMembers: true, failUndo: true });
+  const errors = [];
+  const original = console.error;
+  console.error = message => errors.push(String(message));
+  try {
+    const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew', memberIds: [FRIEND.id] }), { env, fetcher: db.fetcher });
+    assert.equal(response.status, 502);
+  } finally {
+    console.error = original;
+  }
+  assert.equal(db.conversations.length, 1, 'the half-made group is left behind');
+  assert.ok(errors.some(line => /\[dua-teams\] partial write: undo of group .* failed \(HTTP 503\)/.test(line)), errors.join('\n'));
 });

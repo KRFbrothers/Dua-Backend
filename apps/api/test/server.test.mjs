@@ -147,3 +147,13 @@ test('local server streams chunks to the client as they are produced', async () 
   } finally { server.close(); }
 });
 
+
+test('413 messages match the limit that was hit (audit M-5)', async () => {
+  const { requestLimit, requestTooLargeMessage } = await import('../src/server/server.mjs');
+  assert.equal(requestLimit('/api/account/avatar'), 65536);
+  assert.equal(requestTooLargeMessage('/api/account/avatar'), 'Request is too large (64 KB max).');
+  assert.equal(requestTooLargeMessage('/api/files/upload'), 'Request is too large (64 KB max).');
+  assert.equal(requestTooLargeMessage('/api/cloud'), 'Cloud snapshot is too large.');
+  assert.equal(requestTooLargeMessage('/api/chat'), 'Message history is too large.');
+  assert.ok(requestLimit('/api/cloud') > requestLimit('/api/chat'));
+});
