@@ -360,6 +360,17 @@ Apply `supabase/migrations/202612160001_dua_workspaces_remove.sql` once, after 1
 
 Rollback: apply 1r, 1s and 1t again (`supabase/rollbacks/202612160001_dua_workspaces_remove.rollback.sql` explains).
 
+## 1v. Team agents (`dua_agents.kind`, `202612170001`)
+
+Apply `supabase/migrations/202612170001_dua_agents_kind.sql` once, after 1u, pasted into the Supabase SQL Editor. It is safe to run again. Owner decisions 2026-12-07 (A3, A5, A6/A7).
+
+- Adds `dua_agents.kind`: `personal` (default, every existing row) or `team`, with `dua_agents_kind_check`, `dua_agents_official_personal_check` (Dua AI is never a team row) and the partial index `dua_agents_team_idx`.
+- No RLS change. Only the Dua AI owner (`DUA_AI_OWNER_USER_ID`) creates team agents, as their own rows. The API reads them for friends with the service role, only where `kind = 'team'` and `owner_id` is the Dua AI owner, and shows them read only (no prompt, no model, no edit, no instructions or triggers).
+
+**Deploy order:** migration first, then the API. An API deployed first shows no team agents and saves personal agents as before; it never breaks.
+
+Rollback: `supabase/rollbacks/202612170001_dua_agents_kind.rollback.sql`.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:

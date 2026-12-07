@@ -30,7 +30,7 @@ import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } from './artifacts-memories.mjs';
 import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
-import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId } from './agents-skills.mjs';
+import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId, isTeamAgentId, loadTeamAgents } from './agents-skills.mjs';
 import { memberStore, storeCall } from './members.mjs';
 import { loadCircleProfiles } from './invites.mjs';
 import { notifyCircleRecipients } from './notifications.mjs';
@@ -437,7 +437,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
           const agentCheck = await db('dua_agents', `?select=id&id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&limit=1`, { method: 'GET' });
           if (!agentCheck.ok) return upstreamFailure(agentCheck.status);
           const checked = await rowsOf(agentCheck);
-          if (!checked || !checked.length) return noStore('Agent not found.', 404);
+          if ((!checked || !checked.length) && !await isTeamAgentId(agentId, { env, fetcher, signal: request.signal })) {
+            return noStore('Agent not found.', 404);
+          }
         }
 
         const insertRow = {
@@ -542,11 +544,19 @@ export function parseMentions(text, candidates = []) {
  * Phase 4A: Loads all agents available to this owner (official + custom from dua_agents).
  * When the custom list cannot be read, the official list is returned with `customUnavailable` set.
  */
-export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = null, fetcher = fetch, signal = null }) {
+export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = null, teamAgents = [], fetcher = fetch, signal = null }) {
+  // Team agents (rows from loadTeamAgents) join every list; the owner's own agent with the same id wins.
+  const team = (Array.isArray(teamAgents) ? teamAgents : [])
+    .filter(r => r && r.id && r.id !== OFFICIAL_AGENT_ID)
+    .map(r => ({ id: r.id, name: r.name, mode: r.mode || 'auto', systemPrompt: r.system_prompt || '', kind: 'team' }));
+  const withTeam = list => {
+    for (const t of team) if (!list.some(a => a.id === t.id)) list.push(t);
+    return list;
+  };
   const official = [
     { id: OFFICIAL_AGENT_ID, name: OFFICIAL_AGENT_NAME, mode: 'agent', systemPrompt: '' },
   ];
-  const officialOnly = () => Object.defineProperty([...official], 'customUnavailable', { value: true });
+  const officialOnly = () => Object.defineProperty(withTeam([...official]), 'customUnavailable', { value: true });
   if (!base || !headers || !ownerId) return officialOnly();
 
   try {
@@ -573,7 +583,7 @@ export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = 
       if (idx >= 0) { if (customizesOfficial) merged[idx] = { ...merged[idx], ...c }; }
       else merged.push(c);
     }
-    return merged;
+    return withTeam(merged);
   } catch {
     return officialOnly();
   }
@@ -763,9 +773,13 @@ export async function prepareConversationChat(request, data, { env = process.env
   } catch {}
 
   const agentHeaders = adminStore ? { apikey: adminStore.key, Authorization: `Bearer ${adminStore.key}`, Accept: 'application/json' } : headers;
-  const loadedAgents = await loadAvailableAgents({ base, headers: agentHeaders, ownerId: convOwnerId, aiOwnerId: duaAiOwnerId(env), fetcher, signal: request.signal });
-  // A non-owner group member can only invoke the official agent or agents explicitly assigned to this group.
-  const allowedGroupAgentIds = new Set([...OFFICIAL_AGENTS.map(a => a.id), ...assignedAgentIds]);
+  // Team agents (A3): every member may use and @mention them. Only the Dua AI owner in their own chat
+  // skips the read: their own rows already hold them, and nothing filters their list.
+  const aiOwnerId = duaAiOwnerId(env);
+  const teamAgents = aiOwnerId && (isGroupMember || aiOwnerId !== convOwnerId) ? await loadTeamAgents({ env, fetcher, signal: request.signal }) : [];
+  const loadedAgents = await loadAvailableAgents({ base, headers: agentHeaders, ownerId: convOwnerId, aiOwnerId, teamAgents, fetcher, signal: request.signal });
+  // A non-owner group member can only invoke the official agent, team agents, or agents explicitly assigned to this group.
+  const allowedGroupAgentIds = new Set([...OFFICIAL_AGENTS.map(a => a.id), ...teamAgents.map(a => a.id), ...assignedAgentIds]);
   const availableAgents = isGroupMember
     ? Object.assign(loadedAgents.filter(a => allowedGroupAgentIds.has(a.id)), loadedAgents.customUnavailable ? { customUnavailable: true } : {})
     : loadedAgents;

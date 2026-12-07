@@ -11,6 +11,12 @@
 // One official pinned agent (OFFICIAL_AGENT_ID, 'dua-ai') cannot be deleted. Only the Dua AI owner
 // (DUA_AI_OWNER_USER_ID, owner decision 2026-12-07) can change its name, description, prompt or model;
 // everyone else reads and uses the default, and any dua-ai row of theirs is ignored. Unset: nobody can.
+//
+// Team agents (owner decisions A3, A5, A6/A7, 2026-12-07): `dua_agents.kind` is 'personal' (default)
+// or 'team'. Only the Dua AI owner creates team agents, as rows of their own. Every friend sees and
+// uses them read only (no prompt, no model, no edit/delete, no instructions/triggers); they are read
+// with the service role and only where owner_id is the Dua AI owner, so no other row is ever shared.
+// Personal agents stay private to their owner.
 import { readFileSync } from 'node:fs';
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
@@ -18,6 +24,7 @@ import { guardChatAccess } from './access-policy.mjs';
 import { extractReply } from './adapters.mjs';
 import { geminiModel } from './gemini.mjs';
 import { agentTriggerDefinition, enqueueExecution, requireEnabled, WorkflowError } from './workflow-execution.mjs';
+import { memberStore, storeCall } from './members.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -88,9 +95,44 @@ const presentAgent = row => ({
   model: row.model ?? null,
   pinned: row.pinned === true,
   isOfficial: row.is_official === true,
+  kind: row.kind === 'team' ? 'team' : 'personal',
+  editable: true,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
+
+export const AGENT_KINDS = new Set(['personal', 'team']);
+export const TEAM_AGENT_EDIT_ERROR = 'Only the owner can change a team agent.';
+
+/** A team agent as a friend sees it: usable, read only, without its prompt or model. */
+export const presentTeamAgentReadOnly = row => ({ ...presentAgent(row), kind: 'team', editable: false, systemPrompt: '', model: null });
+
+/**
+ * The Dua AI owner's team agents, read with the service role. Only rows with kind = 'team' AND
+ * owner_id = DUA_AI_OWNER_USER_ID, so nobody else's agent is ever shared. [] when the owner id,
+ * the service key or the `kind` column (before 202612170001) is missing, or on any failure.
+ */
+export async function loadTeamAgents({ env = process.env, fetcher = fetch, signal = null, id = null } = {}) {
+  const aiOwnerId = duaAiOwnerId(env);
+  const store = aiOwnerId ? memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher }) : null;
+  if (!store) return [];
+  if (id !== null && !SLUG_REGEX.test(String(id))) return [];
+  const idFilter = id !== null ? `&id=eq.${encodeURIComponent(id)}` : '';
+  try {
+    const { response, data } = await storeCall(store,
+      `/rest/v1/dua_agents?select=*&owner_id=eq.${aiOwnerId}&kind=eq.team&is_official=eq.false${idFilter}&order=pinned.desc,updated_at.desc,id.asc&limit=200`,
+      { fetcher, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) });
+    if (!response.ok || !Array.isArray(data)) return [];
+    return data.filter(row => row && row.kind === 'team' && String(row.owner_id).toLowerCase() === aiOwnerId);
+  } catch {
+    return [];
+  }
+}
+
+/** True when `id` names one of the Dua AI owner's team agents. */
+export async function isTeamAgentId(id, { env = process.env, fetcher = fetch, signal = null } = {}) {
+  return (await loadTeamAgents({ env, fetcher, signal, id })).length > 0;
+}
 
 const presentSkill = (row, isStarter = false) => ({
   id: row.id,
@@ -257,7 +299,12 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         });
 
         const customAgents = rows.filter(r => !OFFICIAL_AGENTS.some(o => o.id === r.id)).map(presentAgent);
-        return ok({ agents: [...mergedOfficial, ...customAgents] });
+        // Team agents of the Dua AI owner, read only. The owner already has them in their own rows;
+        // a friend's own agent with the same id wins.
+        const teamAgents = editable ? [] : (await loadTeamAgents({ env, fetcher, signal: request.signal }))
+          .filter(r => !customMap.has(r.id) && !OFFICIAL_AGENTS.some(o => o.id === r.id))
+          .map(presentTeamAgentReadOnly);
+        return ok({ agents: [...mergedOfficial, ...customAgents, ...teamAgents] });
       }
 
       // POST /api/agents
@@ -286,6 +333,13 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         const model = typeof data.model === 'string' && data.model.trim() ? data.model.trim() : null;
         if (model && model.length > 120) return noStore('Invalid model.', 400);
 
+        let kind = 'personal';
+        if (data.kind !== undefined) {
+          kind = typeof data.kind === 'string' ? data.kind.trim().toLowerCase() : '';
+          if (!AGENT_KINDS.has(kind)) return noStore('Invalid kind.', 400);
+        }
+        if (kind === 'team' && !isDuaAiOwner(owner.user.id, env)) return noStore('Only the owner can create team agents.', 403);
+
         const pinned = data.pinned === true;
         const now = new Date().toISOString();
         const row = {
@@ -298,6 +352,8 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
           model,
           pinned,
           is_official: false,
+          // Sent only for a team agent, so a personal save also works before 202612170001.
+          ...(kind === 'team' ? { kind } : {}),
           created_at: now,
           updated_at: now,
         };
@@ -321,7 +377,11 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
           const chk = await db('dua_agents', `?select=id&id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&limit=1`, { method: 'GET' });
           if (!chk.ok) return upstreamFailure(chk.status, 'Agents');
           const found = await rowsOf(chk);
-          if (!found || !found.length) return noStore('That agent was not found.', 404);
+          if (!found || !found.length) {
+            // A5: a team agent's instructions and triggers are the owner's alone.
+            if (await isTeamAgentId(agentId, { env, fetcher, signal: request.signal })) return noStore(TEAM_AGENT_EDIT_ERROR, 403);
+            return noStore('That agent was not found.', 404);
+          }
         }
 
         const subResource = parts[3];
@@ -632,6 +692,8 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
             const official = OFFICIAL_AGENTS.find(o => o.id === id);
             return ok({ agent: { ...official, editable: true, createdAt: null, updatedAt: null } });
           }
+          const [team] = await loadTeamAgents({ env, fetcher, signal: request.signal, id });
+          if (team) return ok({ agent: presentTeamAgentReadOnly(team) });
           return noStore('That agent was not found.', 404);
         }
         return ok({ agent: isOfficial ? { ...presentAgent(stored), editable: true } : presentAgent(stored) });
@@ -702,6 +764,13 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
           if (typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
           patch.pinned = data.pinned;
         }
+        if (data.kind !== undefined) {
+          const kind = typeof data.kind === 'string' ? data.kind.trim().toLowerCase() : '';
+          if (!AGENT_KINDS.has(kind)) return noStore('Invalid kind.', 400);
+          // Only the Dua AI owner shares or unshares; anyone else may only keep their agent personal.
+          if (isDuaAiOwner(owner.user.id, env)) patch.kind = kind;
+          else if (kind === 'team') return noStore('Only the owner can create team agents.', 403);
+        }
 
         const response = await db('dua_agents', `?select=*&id=eq.${encodeURIComponent(id)}&${ownerFilter}`, {
           method: 'PATCH',
@@ -710,7 +779,10 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         });
         if (!response.ok) return upstreamFailure(response.status, 'Agents');
         const rows = await rowsOf(response);
-        if (!rows || !rows.length) return noStore('That agent was not found.', 404);
+        if (!rows || !rows.length) {
+          if (await isTeamAgentId(id, { env, fetcher, signal: request.signal })) return noStore(TEAM_AGENT_EDIT_ERROR, 403);
+          return noStore('That agent was not found.', 404);
+        }
         return ok({ agent: presentAgent(rows[0]) });
       }
 
@@ -722,7 +794,10 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
       });
       if (!response.ok) return upstreamFailure(response.status, 'Agents');
       const removed = await rowsOf(response);
-      if (!removed || !removed.length) return noStore('That agent was not found.', 404);
+      if (!removed || !removed.length) {
+        if (await isTeamAgentId(id, { env, fetcher, signal: request.signal })) return noStore(TEAM_AGENT_EDIT_ERROR, 403);
+        return noStore('That agent was not found.', 404);
+      }
       return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
     }
 

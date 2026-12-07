@@ -27,6 +27,7 @@ function world() {
   const customAgents = [
     { id: 'group-tutor', owner_id: OWNER.id, name: 'Group Tutor', mode: 'auto', system_prompt: 'GROUP_TUTOR_PROMPT' },
     { id: 'private-owner-agent', owner_id: OWNER.id, name: 'Private Agent', mode: 'auto', system_prompt: 'TOP_SECRET_OWNER_PROMPT' },
+    { id: 'team-coach', owner_id: OWNER.id, name: 'Team Coach', mode: 'auto', system_prompt: 'TEAM_COACH_PROMPT', kind: 'team' },
   ];
   const memories = [
     { memory_id: 'm1', owner_id: OWNER.id, title: 'Secret', summary: 'OWNER_PRIVATE_MEMORY', category: 'personal', scope: 'global', updated_at_ms: 10 },
@@ -89,7 +90,7 @@ function world() {
     }
     if (table === 'dua_agents') {
       const ownerFilter = service ? eq(q, 'owner_id') : me;
-      return Response.json(customAgents.filter(a => a.owner_id === ownerFilter));
+      return Response.json(customAgents.filter(a => a.owner_id === ownerFilter && (!q.has('kind') || (a.kind || 'personal') === eq(q, 'kind'))));
     }
     if (table === 'dua_memories') {
       return Response.json(memories.filter(m => m.owner_id === me));
@@ -119,13 +120,13 @@ function world() {
   return { fetcher, messages, notifications, quotaCalls, geminiBodies, groupMembers };
 }
 
-const chat = (db, token, body) => handleService(
+const chat = (db, token, body, extraEnv = {}) => handleService(
   new Request('https://dua.test/api/chat', {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'Dua', stream: false, ...body }),
   }),
-  { env: { ...filesEnv, DUA_FRIEND_EMAILS: '', DUA_FRIEND_DAILY_REQUEST_LIMIT: '50', DISABLE_MEMORY_EXTRACTION: '1', DISABLE_ARTIFACT_AUTOSAVE: '1' }, fetcher: db.fetcher },
+  { env: { ...filesEnv, DUA_FRIEND_EMAILS: '', DUA_FRIEND_DAILY_REQUEST_LIMIT: '50', DISABLE_MEMORY_EXTRACTION: '1', DISABLE_ARTIFACT_AUTOSAVE: '1', ...extraEnv }, fetcher: db.fetcher },
 );
 
 test('Phase 5: group member @mentions an assigned group agent; caller quota pays, group gets reply + alert, and private memories/agents never leak', async () => {
@@ -201,4 +202,28 @@ test('Phase 5 privacy: member cannot invoke unassigned private agent, non-member
   // DM stays 409 for both owner and friend
   assert.equal((await chat(db, 'friend-token', { conversation_id: DM, messages: [{ role: 'user', text: 'hi' }] })).status, 409);
   assert.equal((await chat(db, 'owner-token', { conversation_id: DM, messages: [{ role: 'user', text: 'hi' }] })).status, 409);
+});
+
+test('team agents (A3): a group member @mentions an unassigned team agent; private agents stay out', async () => {
+  const db = world();
+  const teamEnv = { DUA_AI_OWNER_USER_ID: OWNER.id };
+  const res = await chat(db, 'friend-token', {
+    conversation_id: GROUP,
+    messages: [{ role: 'user', text: '@TeamCoach plan our week' }],
+  }, teamEnv);
+  assert.equal(res.status, 200);
+  assert.equal(db.messages.at(-1).agent_id, 'team-coach');
+  const promptText = JSON.stringify(db.geminiBodies.at(-1));
+  assert.match(promptText, /TEAM_COACH_PROMPT/);
+  assert.doesNotMatch(promptText, /TOP_SECRET_OWNER_PROMPT|OWNER_PRIVATE_MEMORY/);
+
+  // Picking the team agent by id works too; the private agent is still refused.
+  const byId = await chat(db, 'friend-token', { conversation_id: GROUP, agent_id: 'team-coach', messages: [{ role: 'user', text: 'hi' }] }, teamEnv);
+  assert.equal(byId.status, 200);
+  const privateAgent = await chat(db, 'friend-token', { conversation_id: GROUP, agent_id: 'private-owner-agent', messages: [{ role: 'user', text: 'hi' }] }, teamEnv);
+  assert.equal(privateAgent.status, 400);
+
+  // Without DUA_AI_OWNER_USER_ID there are no team agents: the unassigned agent is refused.
+  const noOwner = await chat(db, 'friend-token', { conversation_id: GROUP, agent_id: 'team-coach', messages: [{ role: 'user', text: 'hi' }] });
+  assert.equal(noOwner.status, 400);
 });
