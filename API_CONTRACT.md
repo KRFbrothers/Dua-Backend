@@ -754,6 +754,7 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
   "model": "Dua",
   "messages": [{ "role": "user", "text": "", "attachments": [] }],
   "mode": "agent",
+  "agentMode": "auto",
   "stream": true,
   "skills": ["code-reviewer"],
   "personality": "",
@@ -768,6 +769,8 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
   "conversation_id": null
 }
 ```
+
+`agentMode` is optional and valid only with `"mode": "agent"` (Dua AI's composer: Auto / Instant / Agentic). `"auto"` (the default when omitted) lets `route_agent` decide; `"instant"` always gives the direct reply with no tools and skips the router; `"agentic"` never takes the direct-reply shortcut (a router answer of `chat` becomes the research and tool loop, `code` stays `code`). A resumed run (`resumeRun`) always continues as Agent. Any other value, or `agentMode` without Agent mode, returns `400` `{ "error": "agentMode must be auto, instant or agentic in Agent mode." }`. The response shape does not change. The Node gateway `POST /api/agent/chat` forwards the field unchanged.
 
 `conversation_id` (or `conversationId`) is optional. When present and non-empty it must be a UUID (`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`), otherwise the engine returns `400` `{ "error": "Invalid conversation_id." }`. The engine does not check that the conversation exists before answering. On a streamed reply (`"stream": true`) with a valid id and an owner bearer token it saves the turn in `dua_messages`, like Node: the newest user turn before generation and the full reply text (with `agent_id` `dua-ai` in Agent mode) after the `done` event. Rows are written with the owner's token under RLS, and the `(conversation_id, owner_id)` foreign key rejects a conversation the owner does not have. Saving fails open: a missing conversation, a refused insert or a storage error leaves the turn unsaved and never changes the reply. A resumed run (`resumeRun`) is not saved again.
 
@@ -788,7 +791,7 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
 The engine router is server-side only and does not change any request or response shape.
 
 - **Plain chat model (`CHAT_MODEL_ROUTER`, default `0` = off).** With `CHAT_MODEL_ROUTER=1`, plain (non-agent) engine chat runs `classify_complexity` on the request `mode` and the last user message. Complex requests (`mode: "reasoning"`, coding/debug/PR or deep-analysis keywords, or more than 400 words) use `AGENT_MODEL`, with one fallback to `VERTEX_MODEL` if that model is missing or not permitted. Everything else stays on `VERTEX_MODEL`. Client fields never choose the tier (a `task` field is ignored). With the flag off, every plain chat uses `VERTEX_MODEL`. Agent mode keeps `AGENT_MODEL`, and OpenRouter free models are unchanged. The tier is written to the server log only.
-- **Intent (Agent mode).** `route_agent` decides `chat` (direct reply, no tools), `agent` (research and tool loop) or `code` (coding agent) for each Agent request: greetings and clear task, note or coding words first, then one low-cost model call, with a word-count fallback.
+- **Intent (Agent mode).** `route_agent` decides `chat` (direct reply, no tools), `agent` (research and tool loop) or `code` (coding agent) for each Agent request: greetings and clear task, note or coding words first, then one low-cost model call, with a word-count fallback. The client's `agentMode` (`agent_route` in `apps/ai-engine/app.py`) can force `chat` (`instant`) or rule it out (`agentic`).
 - Not routed by the engine: Claude or other providers (unless configured through `ADK_MODELS_JSON`), and Node work such as titles, memory extraction, `@mention` group replies and `/revise`. A streamed engine reply with a valid `conversation_id` is written to `dua_messages` (see the `conversation_id` paragraph above); a non-stream reply is not. `AGENT_DAILY_TOKEN_LIMIT` (when set) still applies to Agent runs only.
 - `classify_complexity` keyword lists overlap the thinking-level router (`pick_thinking_level`); both are kept as they are.
 

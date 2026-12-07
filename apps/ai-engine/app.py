@@ -645,6 +645,21 @@ def pick_thinking_level(data, route=None):
     return levels[min(levels.index(level), levels.index(THINKING_MAX_LEVEL))]
 
 
+# Dua AI composer modes (request field `agentMode`, Agent mode only). "auto" lets route_agent decide;
+# "instant" always gives the direct reply (no tools); "agentic" never takes the direct-reply shortcut.
+AGENT_MODES = ("auto", "instant", "agentic")
+
+
+def agent_route(agent_mode, decide):
+    """Apply the composer mode to the intent router. [decide]() runs route_agent only when it is needed."""
+    if agent_mode == "instant":
+        return "chat"
+    route = decide()
+    if agent_mode == "agentic" and route == "chat":
+        return "agent"
+    return route
+
+
 def route_agent(messages, attachments, system, observer=None):
     """Returns "chat" (direct reply, no Search) or "agent" (full pipeline).
 
@@ -984,10 +999,14 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             current_owner["trace"] = trace
             produce.trace = trace
         model = get_model(system)
-        if current_owner.get("adk_resume") or (agent_adk.enabled() and agent_models.routes()):
+        if current_owner.get("adk_resume"):
             route = "agent"
+        elif agent_adk.enabled() and agent_models.routes():
+            route = agent_route(current_owner.get("agent_mode"), lambda: "agent")
         else:
-            route = route_agent(messages, attachments, system, observer=trace) if trace else route_agent(messages, attachments, system)
+            route = agent_route(current_owner.get("agent_mode"), lambda: (
+                route_agent(messages, attachments, system, observer=trace) if trace
+                else route_agent(messages, attachments, system)))
         app.logger.info("agent route: %s", route)
         level = pick_thinking_level({"messages": messages}, route=route)
         app.logger.info("thinking level: %s", level)
