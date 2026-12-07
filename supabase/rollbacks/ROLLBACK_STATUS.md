@@ -7,7 +7,7 @@ directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
 `supabase/rollbacks/` for every migration. `AGENTS.md` 4.11 also records the current fact:
-46 migrations exist, twenty-one have a rollback file (`202611280001_dua_function_history.rollback.sql`,
+47 migrations exist, twenty-two have a rollback file (`202611280001_dua_function_history.rollback.sql`,
 `202611280002_dua_quota_rpc_dispatch.rollback.sql`,
 `202611280003_dua_task_links_event_backfill.rollback.sql`,
 `202611280004_dua_task_lineage_event_backfill.rollback.sql`,
@@ -26,8 +26,9 @@ directory would run as a forward migration or collide on the shared timestamp.
 `202612130001_dua_ai_and_tasks_clean.rollback.sql`,
 `202612140001_dua_conversation_agents_owner_fk.rollback.sql`,
 `202612150001_dua_workspaces.rollback.sql`,
-`202612150002_dua_workspaces_backfill.rollback.sql` and
-`202612150003_dua_workspace_id_columns.rollback.sql`).
+`202612150002_dua_workspaces_backfill.rollback.sql`,
+`202612150003_dua_workspace_id_columns.rollback.sql` and
+`202612160001_dua_workspaces_remove.rollback.sql`).
 This file is the record of that gap, one row per migration, so the next schema change can be
 judged against a known baseline instead of a guess.
 
@@ -35,11 +36,11 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 46 |
-| Rollback possible (YES) | 40 |
+| Total migrations | 47 |
+| Rollback possible (YES) | 41 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 21 |
+| Rollback file present | 22 |
 
 Read the counts as: 36 files can be undone with a written down script, 6 cannot be undone
 without losing data or without re-applying an earlier migration's function bodies. None is
@@ -118,6 +119,7 @@ into `supabase/rollbacks/`.
 | 44 | `202612150001_dua_workspaces.sql` | Workspaces phase 1: creates `dua_workspaces` (slug, name, kind, max_members, legacy_user_id, soft delete) and `dua_workspace_members` (role owner/admin/member, one owner per workspace), select-only RLS for members, no write grant for `authenticated`, and helpers `dua_workspace_role`, `dua_ai_owner`, `dua_is_dua_ai_owner` | YES | `supabase/rollbacks/202612150001_dua_workspaces.rollback.sql`: drops both tables and the three functions; refuses while any table still has `workspace_id` | Data loss: workspaces and memberships only. Roll back later workspace files first |
 | 45 | `202612150002_dua_workspaces_backfill.sql` | Workspaces phase 2: adds `dua_ensure_owner_workspace(user)` (service_role only; creates the user's workspace with them as owner, null for unknown users) and calls it for every distinct `owner_id` in the 28 owner-scoped tables. `dua_members` is not mapped | YES | `supabase/rollbacks/202612150002_dua_workspaces_backfill.rollback.sql`: deletes workspaces with a `legacy_user_id` (and their members) and drops the function; refuses while any table still has `workspace_id` | Data loss: those workspaces and memberships only. No owner_id row is touched |
 | 46 | `202612150003_dua_workspace_id_columns.sql` | Workspaces phase 3: adds nullable `workspace_id` (FK to `dua_workspaces`, `on delete restrict`, index) to the 28 owner-scoped tables, fills it from the owner's workspace with each table's own triggers off during the fill, and adds a `before insert or update of owner_id, workspace_id` trigger (`dua_set_workspace_id`) that always derives it from `owner_id` | YES | `supabase/rollbacks/202612150003_dua_workspace_id_columns.rollback.sql`: drops the 28 triggers and columns and the function | None that matters: the values are derived from `owner_id` and come back by re-applying the forward file. Roll back before any later phase reads `workspace_id` |
+| 47 | `202612160001_dua_workspaces_remove.sql` | Owner decision 2026-12-07, no workspaces: drops the 28 `_set_workspace_id` triggers and `workspace_id` columns, the five workspace functions and both workspace tables. No `owner_id` column, policy or row changes | YES | `supabase/rollbacks/202612160001_dua_workspaces_remove.rollback.sql`: re-apply `202612150001`, `202612150002`, `202612150003` in order | Workspace ids and names come back as new values; nothing read them |
 
 ## The six that cannot be rolled back
 

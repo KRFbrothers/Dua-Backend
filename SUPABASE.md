@@ -313,7 +313,7 @@ Apply `supabase/migrations/202612130001_dua_ai_and_tasks_clean.sql` once, pasted
 
 Rollback: `supabase/rollbacks/202612130001_dua_ai_and_tasks_clean.rollback.sql` restores every old name and the old defaults. Deploy the previous API and engine first. It cannot tell `dua-work` from `dua-agent` any more, so every `dua-ai` row becomes `dua-work`, which the old API accepts.
 
-## 1r. Workspaces, phase 1: tables and helpers (`dua_workspaces`, `dua_workspace_members`)
+## 1r. Workspaces, phase 1: tables and helpers (`dua_workspaces`, `dua_workspace_members`; removed by 1u)
 
 Apply `supabase/migrations/202612150001_dua_workspaces.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is safe to run again. Owner request 2026-12-06 (workspace plan). It is additive: no existing table, policy or function changes, and no API code reads the new tables yet.
 
@@ -348,6 +348,17 @@ Apply `supabase/migrations/202612150003_dua_workspace_id_columns.sql` once, afte
 **Deploy order:** none needed. The API that is live today keeps working, and every row it writes gets its `workspace_id` from the trigger.
 
 Rollback: `supabase/rollbacks/202612150003_dua_workspace_id_columns.rollback.sql` drops the 28 triggers and columns and `dua_set_workspace_id`. The values can be recomputed by applying the forward file again.
+
+## 1u. Remove workspaces (`202612160001`)
+
+Apply `supabase/migrations/202612160001_dua_workspaces_remove.sql` once, after 1t, pasted into the Supabase SQL Editor. It is safe to run again, and safe where 1r to 1t never ran. Owner decision 2026-12-07: no workspaces.
+
+- Drops the 28 `<table>_set_workspace_id` triggers and `workspace_id` columns, the functions `dua_set_workspace_id`, `dua_ensure_owner_workspace`, `dua_workspace_role`, `dua_is_dua_ai_owner`, `dua_ai_owner`, and the tables `dua_workspace_members` and `dua_workspaces`.
+- Every `owner_id` column, policy and row stays as it is.
+
+**Deploy order:** none needed. The API never used workspaces.
+
+Rollback: apply 1r, 1s and 1t again (`supabase/rollbacks/202612160001_dua_workspaces_remove.rollback.sql` explains).
 
 ## 2. Configure the shared backend
 

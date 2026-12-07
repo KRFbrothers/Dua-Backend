@@ -221,7 +221,7 @@ shipped behaviour; this file describes the target and the order of work.
 
 - Applying a migration or running a deploy without the owner.
 - Moving or deleting data in `dua_cloud_snapshots`.
-- Billing, payments, multi-region or 1000-user scale work. (Workspaces: approved 2026-12-06, section 6.)
+- Billing, payments, multi-region or 1000-user scale work. Workspaces were added and removed again (section 6).
 
 ## 5. Social plan (friend circle, 6 phases)
 
@@ -243,19 +243,21 @@ Rules for every phase: a migration ships its rollback and a local Postgres run (
 a sharing change ships a non-member test (`AGENTS.md` 4.16), and the owner applies the migration before
 the deploy.
 
-## 6. Workspaces (owner request 2026-12-06)
+## 6. Workspaces: added 2026-12-06, removed 2026-12-07
 
-The owner asked to move data from `owner_id` (one user) to `workspace_id` (a workspace of up to 20
-people) in phases, one PR per phase, each merged only with `Project checks` green. Applying each
-migration and deploying stay the owner's steps (`AGENTS.md` 4.12, 4.13).
+The owner asked on 2026-12-06 to move data from `owner_id` to `workspace_id`. Phases 1 to 3 shipped
+(PRs #116 to #118, migrations `202612150001` to `202612150003`) and were applied live. On 2026-12-07 the
+owner decided against workspaces, and `202612160001_dua_workspaces_remove.sql` removes every object they
+added. Owner decisions that stand:
 
-| Phase | What | Status |
-|---|---|---|
-| 1 | Tables `dua_workspaces`, `dua_workspace_members`, helpers (`202612150001`) | Merged (PR #116) |
-| 2 | Backfill: one workspace per existing owner, owner as `owner` member (`202612150002`); friends not mapped | Merged (PR #117) |
-| 3 | Nullable `workspace_id` on every owner-scoped table, filled by backfill and an insert trigger (`202612150003`) | This PR |
-| 4 | API reads the caller's workspace | Waits for owner decisions |
-| 5 | RLS switches from `owner_id` to workspace membership | Waits for owner decisions and a live cross-tenant run |
-| 6 | Drop `owner_id` | Waits for phase 5 in production |
-
-Until phase 5 ships, nothing a user can see or reach changes: every policy still checks `owner_id`.
+- One shared friend circle: `dua_members`, the owner plus at most 20 friends (`MAX_FRIENDS` 20).
+- Private chats, messages, memories, daily usage, device tokens and notifications stay on `owner_id` and
+  `dua_conversation_members`; friends never see each other's private rows. No `owner_id` drop and no
+  generic workspace RLS.
+- Team agents: members can see and use them in chat and @mention them, read-only. Only the owner or an
+  admin edits agent instructions and triggers. Any member can make their own personal agents (many),
+  visible only to them, shown with a "Personal" badge. (Not built yet.)
+- Dua AI: only `DUA_AI_OWNER_USER_ID` edits its prompt and model; nobody deletes it (PR #119).
+- Never add a unique index of one personal agent per user, and never a foreign key from
+  `dua_conversation_agents` to `dua_agents` (`dua-ai` is served from `OFFICIAL_AGENTS` and often has no row).
+- Run `npm run verify:rls:cross` against the live project before any RLS change.

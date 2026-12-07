@@ -10,8 +10,8 @@ assumption as a fact.
 
 **Goal.** Dua Gen AI is a private app for the owner and a friend circle of at most 20 people. It is not on
 the Play Store, has no billing and no public sign-up. Build for that size: no payments,
-multi-region or 1000-user scale work unless the owner asks for it. Workspaces were asked for on
-2026-12-06 and ship in phases (`docs/MASTER_PLAN.md`, section 6); never skip a phase or its owner review.
+multi-region or 1000-user scale work unless the owner asks for it. No workspaces either: they were
+added on 2026-12-06 and removed on 2026-12-07 by owner decision (`docs/MASTER_PLAN.md`, section 6).
 
 ## 1. Shape
 
