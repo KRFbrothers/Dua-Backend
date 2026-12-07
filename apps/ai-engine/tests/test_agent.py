@@ -388,6 +388,38 @@ def test_agentic_mode_runs_tools_for_a_casual_message(model, monkeypatch):
     assert ["TOOLS"] in [c["tools"] for c in model.calls]
 
 
+def test_context_actions_force_the_tool_loop_and_add_the_instruction():
+    msgs = [{"role": "user", "text": "Mera birthday 5 March hai"}]
+    route, out = engine.with_context_actions("chat", msgs, ["recall", "remember"])
+    assert route == "agent"
+    assert out[-1]["text"].startswith("Mera birthday 5 March hai\n\n[The user tapped Memory")
+    assert "call recall" in out[-1]["text"] and msgs[-1]["text"] == "Mera birthday 5 March hai"
+    # A coding route stays coding; no actions changes nothing.
+    assert engine.with_context_actions("code", msgs, ["recall"])[0] == "code"
+    assert engine.with_context_actions("chat", msgs, []) == ("chat", msgs)
+
+
+def test_memory_tap_runs_tools_even_in_instant_mode(model, monkeypatch):
+    monkeypatch.setattr(engine, "route_agent", lambda *a, **k: pytest.fail("Instant must not run the router"))
+    r = engine.app.test_client().post("/api/chat", json={**BODY, "agentMode": "instant", "contextActions": ["remember"]})
+    assert events(r)[-1]["type"] == "done"
+    tool_calls = [c for c in model.calls if c["tools"] == ["TOOLS"]]
+    assert tool_calls, "Memory must reach the tool loop"
+    assert "tapped Memory" in json.dumps(tool_calls[0]["contents"], default=str)
+
+
+@pytest.mark.parametrize("body", [
+    {**BODY, "contextActions": ["forget"]},
+    {**BODY, "contextActions": "recall"},
+    {**BODY, "contextActions": ["recall", "recall"]},
+    {**BODY, "mode": "auto", "contextActions": ["recall"]},
+])
+def test_context_actions_are_validated(model, body):
+    r = engine.app.test_client().post("/api/chat", json=body)
+    assert r.status_code == 400 and "contextActions" in r.get_json()["error"]
+    assert model.calls == []
+
+
 @pytest.mark.parametrize("body", [
     {**BODY, "agentMode": "turbo"},
     {**BODY, "agentMode": None},

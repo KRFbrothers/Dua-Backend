@@ -67,6 +67,13 @@ def register_chat_routes(app):
         agent_mode = data.get("agentMode", "auto")
         if "agentMode" in data and (not agent or agent_mode not in engine.AGENT_MODES):
             return engine.no_store(jsonify({"error": "agentMode must be auto, instant or agentic in Agent mode."}), 400)
+        # Dua AI composer Quick Actions Memory / Recall (#4); Agent mode only.
+        context_actions = data.get("contextActions", [])
+        if "contextActions" in data and (
+                not agent or not isinstance(context_actions, list) or len(context_actions) > len(engine.CONTEXT_ACTIONS) or
+                any(action not in engine.CONTEXT_ACTIONS for action in context_actions) or
+                len(set(context_actions)) != len(context_actions)):
+            return engine.no_store(jsonify({"error": "contextActions must list remember and/or recall in Agent mode."}), 400)
         allowed_tools = None
         if "allowedTools" in data:
             selected = data.get("allowedTools")
@@ -207,6 +214,7 @@ def register_chat_routes(app):
                  "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,
                  "friend": friend,
                  "agent_mode": agent_mode,
+                 "context_actions": list(context_actions),
                  # #3: the caller's own agents Dua AI may suggest, added by dua-api's gateway (agent_suggest.py).
                  "suggest_agents": agent_suggest.clean_agents(data.get("agents")) if agent else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,

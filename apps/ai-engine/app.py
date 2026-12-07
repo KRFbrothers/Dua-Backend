@@ -650,6 +650,25 @@ def pick_thinking_level(data, route=None):
 AGENT_MODES = ("auto", "instant", "agentic")
 
 
+# Dua AI composer Quick Actions (#4): the user tapped Memory and/or Recall for this turn.
+CONTEXT_ACTIONS = ("remember", "recall")
+CONTEXT_ACTION_HINTS = {
+    "remember": ("[The user tapped Memory for this message: before answering, call remember with the one to three "
+                 "most important facts about the user from this message. The app asks them to confirm each one.]"),
+    "recall": ("[The user tapped Recall for this message: before answering, call recall with a short query about "
+               "this message and use what it returns; say so if nothing relevant is saved.]"),
+}
+
+
+def with_context_actions(route, messages, actions):
+    """A turn with Memory/Recall always takes the tool loop, and its last user turn carries the instruction."""
+    actions = [a for a in CONTEXT_ACTIONS if a in (actions or ())]
+    if not actions:
+        return route, messages
+    hint = " ".join(CONTEXT_ACTION_HINTS[a] for a in actions)
+    return ("agent" if route == "chat" else route), with_last_user_suffix(messages, hint)
+
+
 def agent_route(agent_mode, decide):
     """Apply the composer mode to the intent router. [decide]() runs route_agent only when it is needed."""
     if agent_mode == "instant":
@@ -1026,15 +1045,18 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             route = agent_route(current_owner.get("agent_mode"), lambda: (
                 route_agent(messages, attachments, system, observer=trace) if trace
                 else route_agent(messages, attachments, system)))
+        turn = messages
+        if not current_owner.get("adk_resume"):
+            route, turn = with_context_actions(route, messages, current_owner.get("context_actions"))
         app.logger.info("agent route: %s", route)
-        level = pick_thinking_level({"messages": messages}, route=route)
+        level = pick_thinking_level({"messages": turn}, route=route)
         app.logger.info("thinking level: %s", level)
         if route == "chat":
             # Casual message: one streamed reply with full history, no Search/tools. The owner's notes (cheap, capped)
             # are still loaded, and lessons are learned after the reply.
             import dua_engine.agent.agent_notes as agent_notes
             notes = None if current_owner.get("friend") else agent_notes.for_owner(current_owner)
-            last = last_user_text(messages)
+            last = last_user_text(turn)
             block = agent_notes.load_prompt(notes, last)
             # Casual replies keep identity, memory and notes, but not the full skill bodies.
             from dua_engine.agent.dua_agent_skills import without_skill_instruction
@@ -1043,7 +1065,7 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             if trace:
                 casual = ObservedModel(casual, trace)
             parts = []
-            for chunk in casual.generate_content(build_contents(messages, attachments),
+            for chunk in casual.generate_content(build_contents(turn, attachments),
                                                  generation_config={"max_output_tokens": AGENT_ANSWER_TOKENS, **({"thinking_level": level} if THINKING_ROUTER != "0" else {})}, stream=True):
                 parts.append(chunk_text(chunk))
                 if not enqueue("chunk", chunk):
@@ -1059,7 +1081,7 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             return
         if cancelled is not None and cancelled():
             return
-        tool_loop(messages, attachments, system, enqueue, current_owner, coding=route == "code", cancelled=cancelled)
+        tool_loop(turn, attachments, system, enqueue, current_owner, coding=route == "code", cancelled=cancelled)
     return produce
 
 
