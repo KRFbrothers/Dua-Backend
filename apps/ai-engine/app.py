@@ -688,6 +688,18 @@ def with_context_actions(route, messages, actions):
     return ("agent" if route == "chat" else route), with_last_user_suffix(messages, hint)
 
 
+# Dua AI chat info drawer "Reply language" (#7). A fixed list, never free text, so it cannot carry an instruction.
+REPLY_LANGUAGES = ("English", "Hindi", "Hinglish", "Urdu", "Bengali", "Arabic", "Spanish", "French", "German",
+                   "Portuguese", "Russian", "Turkish", "Indonesian", "Chinese", "Japanese", "Korean")
+
+
+def with_reply_language(messages, language):
+    """The last user turn also asks for the chosen reply language; no language leaves the history as it is."""
+    if language not in REPLY_LANGUAGES:
+        return messages
+    return with_last_user_suffix(messages, f"Reply in {language}, whatever language the message is written in.")
+
+
 def agent_route(agent_mode, decide):
     """Apply the composer mode to the intent router. [decide]() runs route_agent only when it is needed."""
     if agent_mode == "instant":
@@ -1068,6 +1080,7 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
         turn = messages
         if not current_owner.get("adk_resume"):
             route, turn = with_context_actions(route, messages, current_owner.get("context_actions"))
+            turn = with_reply_language(turn, current_owner.get("reply_language"))
         app.logger.info("agent route: %s", route)
         level = pick_thinking_level({"messages": turn, "thinkingLevel": current_owner.get("thinking_level")}, route=route)
         if route == "chat":
