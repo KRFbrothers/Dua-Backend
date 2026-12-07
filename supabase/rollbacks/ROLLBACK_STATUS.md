@@ -7,7 +7,7 @@ directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
 `supabase/rollbacks/` for every migration. `AGENTS.md` 4.11 also records the current fact:
-48 migrations exist, twenty-three have a rollback file (`202611280001_dua_function_history.rollback.sql`,
+49 migrations exist, twenty-four have a rollback file (`202611280001_dua_function_history.rollback.sql`,
 `202611280002_dua_quota_rpc_dispatch.rollback.sql`,
 `202611280003_dua_task_links_event_backfill.rollback.sql`,
 `202611280004_dua_task_lineage_event_backfill.rollback.sql`,
@@ -28,8 +28,9 @@ directory would run as a forward migration or collide on the shared timestamp.
 `202612150001_dua_workspaces.rollback.sql`,
 `202612150002_dua_workspaces_backfill.rollback.sql`,
 `202612150003_dua_workspace_id_columns.rollback.sql`,
-`202612160001_dua_workspaces_remove.rollback.sql` and
-`202612170001_dua_agents_kind.rollback.sql`).
+`202612160001_dua_workspaces_remove.rollback.sql`,
+`202612170001_dua_agents_kind.rollback.sql` and
+`202612180001_dua_conversation_agents_pk_owner.rollback.sql`).
 This file is the record of that gap, one row per migration, so the next schema change can be
 judged against a known baseline instead of a guess.
 
@@ -37,13 +38,13 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 48 |
-| Rollback possible (YES) | 42 |
+| Total migrations | 49 |
+| Rollback possible (YES) | 43 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 23 |
+| Rollback file present | 24 |
 
-Read the counts as: 37 files can be undone with a written down script, 6 cannot be undone
+Read the counts as: 38 files can be undone with a written down script, 6 cannot be undone
 without losing data or without re-applying an earlier migration's function bodies. None is
 unknown, because every file was read in full.
 
@@ -122,6 +123,7 @@ into `supabase/rollbacks/`.
 | 46 | `202612150003_dua_workspace_id_columns.sql` | Workspaces phase 3: adds nullable `workspace_id` (FK to `dua_workspaces`, `on delete restrict`, index) to the 28 owner-scoped tables, fills it from the owner's workspace with each table's own triggers off during the fill, and adds a `before insert or update of owner_id, workspace_id` trigger (`dua_set_workspace_id`) that always derives it from `owner_id` | YES | `supabase/rollbacks/202612150003_dua_workspace_id_columns.rollback.sql`: drops the 28 triggers and columns and the function | None that matters: the values are derived from `owner_id` and come back by re-applying the forward file. Roll back before any later phase reads `workspace_id` |
 | 47 | `202612160001_dua_workspaces_remove.sql` | Owner decision 2026-12-07, no workspaces: drops the 28 `_set_workspace_id` triggers and `workspace_id` columns, the five workspace functions and both workspace tables. No `owner_id` column, policy or row changes | YES | `supabase/rollbacks/202612160001_dua_workspaces_remove.rollback.sql`: re-apply `202612150001`, `202612150002`, `202612150003` in order | Workspace ids and names come back as new values; nothing read them |
 | 48 | `202612170001_dua_agents_kind.sql` | Team agents (owner decisions A3, A5, A6/A7): adds `dua_agents.kind` ('personal' default or 'team'), checks `dua_agents_kind_check` and `dua_agents_official_personal_check`, and the partial index `dua_agents_team_idx`. No RLS change | YES | `supabase/rollbacks/202612170001_dua_agents_kind.rollback.sql`: drops the index, both checks and the column | Lossy in one way: which agents were shared as team agents. They stay in the owner's own list as plain agents |
+| 49 | `202612180001_dua_conversation_agents_pk_owner.sql` | Owner review 2026-12-07: `dua_conversation_agents` primary key becomes (conversation_id, agent_id, owner_id), so a row from someone else can never block the owner even if the 202612140001 foreign key is gone. No data, policy or grant change | YES | `supabase/rollbacks/202612180001_dua_conversation_agents_pk_owner.rollback.sql`: restores the (conversation_id, agent_id) key; refuses while two rows share that pair | None |
 
 ## The six that cannot be rolled back
 
