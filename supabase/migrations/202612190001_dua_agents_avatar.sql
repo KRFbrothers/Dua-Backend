@@ -2,7 +2,8 @@
 --
 -- Adds `dua_agents.avatar`, one nullable text value:
 --   - null: no avatar chosen, the app draws the generated one (colour from the id, robot or initials).
---   - 'preset:<icon>:<colour 0-9>': an icon and tint the app already ships (for example 'preset:book:3').
+--   - 'look:<part>.<part>...': a character look the app draws from its own parts (preset, mood, background,
+--     headwear, eyewear, handheld item), for example 'look:designer.smile.pink.beret.none.palette'.
 --   - 'data:image/(jpeg|png|webp);base64,...': a small picture the app shrank before sending.
 -- The API validates the shape (`parseAgentAvatar` in agents-skills.mjs); the check below is only the
 -- size guard (30000 characters, about 22 KB of image).

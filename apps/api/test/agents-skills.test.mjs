@@ -1056,10 +1056,10 @@ test('agent avatars: presets and small pictures are saved, changed and cleared; 
   const fetcher = router(db.routes);
   const picture = 'data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==';
 
-  const created = await handleService(call('POST', '/api/agents', { name: 'Looker', avatar: 'preset:book:3' }), { env, fetcher });
+  const created = await handleService(call('POST', '/api/agents', { name: 'Looker', avatar: 'look:designer.smile.pink.beret.none.palette' }), { env, fetcher });
   assert.equal(created.status, 201);
-  assert.equal((await created.json()).agent.avatar, 'preset:book:3');
-  assert.equal(db.agents[0].avatar, 'preset:book:3');
+  assert.equal((await created.json()).agent.avatar, 'look:designer.smile.pink.beret.none.palette');
+  assert.equal(db.agents[0].avatar, 'look:designer.smile.pink.beret.none.palette');
 
   const plain = await (await handleService(call('POST', '/api/agents', { name: 'Plain' }), { env, fetcher })).json();
   assert.equal(plain.agent.avatar, null, 'no avatar means the app draws the generated one');
@@ -1076,7 +1076,7 @@ test('agent avatars: presets and small pictures are saved, changed and cleared; 
   const cleared = await (await handleService(call('PUT', '/api/agents/looker', { avatar: null }), { env, fetcher })).json();
   assert.equal(cleared.agent.avatar, null);
 
-  for (const bad of ['http://x.test/a.png', 'preset:Book:3', 'preset:book:33', 'data:image/svg+xml;base64,AAAA', 'data:text/html;base64,AAAA', 42, 'data:image/png;base64,' + 'A'.repeat(30000)]) {
+  for (const bad of ['http://x.test/a.png', 'look:Designer', 'look:a.b.c.d.e.f.g.h.i', 'preset:book:3', 'data:image/svg+xml;base64,AAAA', 'data:text/html;base64,AAAA', 42, 'data:image/png;base64,' + 'A'.repeat(30000)]) {
     assert.equal((await handleService(call('PUT', '/api/agents/looker', { avatar: bad }), { env, fetcher })).status, 400, `rejects ${String(bad).slice(0, 30)}`);
     assert.equal((await handleService(call('POST', '/api/agents', { name: 'Bad', avatar: bad }), { env, fetcher })).status, 400);
   }
@@ -1086,15 +1086,15 @@ test('agent avatars: Dua AI avatar is the Dua AI owner\'s only, and a friend can
   const friend = teamSetup();
   const seen = await (await handleService(call('GET', '/api/agents'), { env: friend.teamEnv, fetcher: friend.fetcher })).json();
   assert.equal(seen.agents.find(a => a.id === 'research').avatar, null, 'a team agent without an avatar shows none');
-  assert.equal((await handleService(call('PUT', '/api/agents/research', { avatar: 'preset:star:1' }), { env: friend.teamEnv, fetcher: friend.fetcher })).status, 403);
-  assert.equal((await handleService(call('PUT', '/api/agents/dua-ai', { avatar: 'preset:star:1' }), { env: friend.teamEnv, fetcher: friend.fetcher })).status, 403);
+  assert.equal((await handleService(call('PUT', '/api/agents/research', { avatar: 'look:developer.calm.mint.headset.none.laptop' }), { env: friend.teamEnv, fetcher: friend.fetcher })).status, 403);
+  assert.equal((await handleService(call('PUT', '/api/agents/dua-ai', { avatar: 'look:developer.calm.mint.headset.none.laptop' }), { env: friend.teamEnv, fetcher: friend.fetcher })).status, 403);
 
   const owner = teamSetup({ aiOwner: UID, teamRows: [] });
-  const res = await handleService(call('PUT', '/api/agents/dua-ai', { avatar: 'preset:star:1' }), { env: owner.teamEnv, fetcher: owner.fetcher });
+  const res = await handleService(call('PUT', '/api/agents/dua-ai', { avatar: 'look:developer.calm.mint.headset.none.laptop' }), { env: owner.teamEnv, fetcher: owner.fetcher });
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).agent.avatar, 'preset:star:1');
+  assert.equal((await res.json()).agent.avatar, 'look:developer.calm.mint.headset.none.laptop');
   const list = await (await handleService(call('GET', '/api/agents'), { env: owner.teamEnv, fetcher: owner.fetcher })).json();
-  assert.equal(list.agents.find(a => a.id === 'dua-ai').avatar, 'preset:star:1');
+  assert.equal(list.agents.find(a => a.id === 'dua-ai').avatar, 'look:developer.calm.mint.headset.none.laptop');
 });
 
 test('202612190001 adds only the dua_agents.avatar column and its size check, and ships a rollback', async () => {
