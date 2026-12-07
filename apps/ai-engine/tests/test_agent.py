@@ -548,3 +548,77 @@ def test_reply_language_reaches_the_model_on_an_agent_turn(model, monkeypatch):
     r = engine.app.test_client().post("/api/chat", json={**BODY, "replyLanguage": "Hindi"})
     assert events(r)[-1]["type"] == "done"
     assert "Reply in Hindi" in json.dumps([c["contents"] for c in model.calls], default=str)
+
+
+def test_direct_reply_emits_done_before_notes_learn(model, monkeypatch):
+    """The stream must yield done while notes.learn is still running (join keeps the request open)."""
+    import threading
+    import dua_engine.agent.agent_notes as agent_notes
+
+    started, finished, release = threading.Event(), threading.Event(), threading.Event()
+
+    def learn(*args, **kwargs):
+        started.set()
+        release.wait(2)
+        finished.set()
+
+    monkeypatch.setattr(agent_notes, "for_owner", lambda owner: object())
+    monkeypatch.setattr(agent_notes, "load_prompt", lambda notes, last: "")
+    monkeypatch.setattr(agent_notes, "learn", learn)
+    response = engine.app.test_client().post(
+        "/api/chat", json={**BODY, "agentMode": "instant"}, buffered=False)
+    saw_done_while_learn_open = False
+    try:
+        for raw in response.response:
+            line = raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
+            if '"type": "done"' in line:
+                assert started.wait(2)
+                saw_done_while_learn_open = not finished.is_set()
+                release.set()
+        assert saw_done_while_learn_open
+        assert finished.wait(2)
+    finally:
+        release.set()
+        try:
+            response.close()
+        except Exception:
+            pass
+
+
+def test_direct_reply_trace_logs_thinking_level_and_tokens(monkeypatch):
+    """request.end on the existing Trace sink records the level sent to Gemini and thoughts_token_count."""
+    from dua_engine.agent.agent_observability import Trace
+
+    rows = []
+    usage = SimpleNamespace(prompt_token_count=10, candidates_token_count=4,
+                            cached_content_token_count=0, thoughts_token_count=7, total_token_count=21)
+
+    class ReplyModel:
+        def generate_content(self, contents, stream=False, generation_config=None, tools=None):
+            chunk = SimpleNamespace(text="A short joke.", candidates=[], usage_metadata=usage)
+            return iter([chunk]) if stream else SimpleNamespace(text="{}", usage_metadata=usage)
+
+    monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: ReplyModel())
+    monkeypatch.setattr(engine, "make_part", lambda text=None, data=None, mime_type=None: ("text", text))
+    monkeypatch.setattr(engine, "make_content", lambda role, parts: {"role": role, "parts": parts})
+    monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
+    monkeypatch.setattr(engine, "THINKING_ROUTER", "1")
+    monkeypatch.setattr(engine, "THINKING_MAX_LEVEL", "high")
+    import dua_engine.agent.agent_notes as agent_notes
+    monkeypatch.setattr(agent_notes, "for_owner", lambda owner: None)
+    owner = {"id": "owner-1", "agent_mode": "auto", "trace": Trace(sink=rows.append)}
+    produce = engine._agent_producer(
+        [{"role": "user", "text": "Kya tum mujhe ek chhota sa joke suna sakte ho?"}],
+        [], "sys", owner, observe=True)
+    kinds = []
+
+    def enqueue(kind, chunk=None):
+        kinds.append(kind if kind != "event" else chunk.get("type"))
+        return True
+
+    produce(enqueue)
+    assert kinds[-1] == "done"
+    end = next(row for row in rows if row.get("action") == "request.end")
+    assert end["thinking_level"] == "medium" and end["thinking_tokens"] == 7
+    assert "prompt" not in str(end)
+

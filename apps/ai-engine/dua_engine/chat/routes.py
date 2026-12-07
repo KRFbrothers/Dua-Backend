@@ -303,11 +303,13 @@ def register_chat_routes(app):
                         except Exception:
                             app.logger.exception("Vertex stream cleanup failed")
 
-            engine.threading.Thread(target=vertex_stream, name="dua-vertex-stream", daemon=True).start()
+            worker = engine.threading.Thread(target=vertex_stream, name="dua-vertex-stream", daemon=True)
+            worker.start()
             truncated = False
             sent = False
             plain_sources = []
             reply_parts = []
+            stream_done = False
 
             def keepalive():
                 # Comment keeps older clients and tests alive; Agent mode also sends the existing
@@ -368,11 +370,18 @@ def register_chat_routes(app):
                 if truncated:
                     yield engine.sse({"type": "notice", "message": engine.CONTINUE_HINT,
                                "truncated": True, "hint": engine.CONTINUE_HINT})
+                stream_done = True
                 yield engine.sse({"type": "done", **({"truncated": True} if truncated else {})})
                 # After "done", so saving never delays or changes the reply the app shows.
                 if save_reply is not None:
                     save_reply("".join(reply_parts))
             finally:
+                # After a completed stream, join so post-done work (notes.learn) still has CPU:
+                # Cloud Run allocates CPU only during the request. Mid-stream disconnect skips
+                # the wait and stops the worker immediately. stream_done is set before the
+                # yield so a client that closes on "done" still keeps this join in finally.
+                if stream_done:
+                    worker.join(timeout=60)
                 # On client disconnect (GeneratorExit at a yield) or normal end: stop enqueuing, close the iterator on its
                 # owning worker, and tell the Agent loop to stop calling the model and tools (stopped.is_set).
                 stopped.set()

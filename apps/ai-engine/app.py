@@ -1098,6 +1098,7 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             casual_system = without_skill_instruction(system)
             casual = get_model(casual_system + block) if block else get_model(casual_system)
             if trace:
+                from dua_engine.agent.agent_observability import ObservedModel
                 casual = ObservedModel(casual, trace)
             parts = []
             show_thoughts = CHAT_THINKING_EVENTS != "0"
@@ -1111,14 +1112,20 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
                     return
                 if not enqueue("chunk", chunk):
                     return
+            if trace:
+                summary = trace.summary()
+                with trace.lock:
+                    thinking_tokens = trace.calls[-1].get("thinking") if trace.calls else None
+                # Level actually sent in generation_config; thoughts_token_count of the reply call.
+                trace.emit("request.end", status="ok", calls=summary["calls"], usage_complete=summary["usageComplete"],
+                           thinking_level=level if THINKING_ROUTER != "0" else None, thinking_tokens=thinking_tokens)
+                enqueue("event", {"type": "usage", **summary})
+            enqueue("done")
+            # After "done" so the notes.learn Flash call cannot delay the client. The chat
+            # route joins this worker while the request is still open (Cloud Run CPU).
             if notes is not None:
                 learner = ObservedModel(get_model(NOTES_SYSTEM), trace) if trace else get_model(NOTES_SYSTEM)
                 agent_notes.learn(notes, learner, last, "", "".join(parts))
-            if trace:
-                summary = trace.summary()
-                trace.emit("request.end",status="ok",calls=summary["calls"],usage_complete=summary["usageComplete"])
-                enqueue("event",{"type":"usage",**summary})
-            enqueue("done")
             return
         if cancelled is not None and cancelled():
             return
