@@ -355,3 +355,45 @@ def test_default_agent_model_is_the_chat_model(monkeypatch):
     monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: "shared")
     assert engine.AGENT_MODEL == engine.MODEL_NAME
     assert engine.get_agent_model("sys") == "shared"
+
+
+def test_agent_route_applies_composer_mode():
+    asked = []
+
+    def decide(route):
+        return lambda: asked.append(route) or route
+    # Instant never asks the router and always gives the direct reply.
+    assert engine.agent_route("instant", decide("agent")) == "chat" and asked == []
+    # Agentic never takes the direct-reply shortcut; a coding route stays coding.
+    assert engine.agent_route("agentic", decide("chat")) == "agent"
+    assert engine.agent_route("agentic", decide("code")) == "code"
+    # Auto (and an old app that sends nothing) keeps the router's answer.
+    assert engine.agent_route("auto", decide("chat")) == "chat"
+    assert engine.agent_route(None, decide("agent")) == "agent"
+
+
+def test_instant_mode_answers_directly_without_tools(model, monkeypatch):
+    monkeypatch.setattr(engine, "route_agent", lambda *a, **k: pytest.fail("Instant must not run the router"))
+    r = engine.app.test_client().post("/api/chat", json={**BODY, "agentMode": "instant"})
+    evs = events(r)
+    assert evs[-1]["type"] == "done"
+    assert model.calls and all(c["tools"] is None for c in model.calls)
+    assert "".join(e.get("delta", "") for e in evs if e["type"] == "text") == "## Ideas\n1. Voice"
+
+
+def test_agentic_mode_runs_tools_for_a_casual_message(model, monkeypatch):
+    monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
+    r = engine.app.test_client().post("/api/chat", json={**BODY, "agentMode": "agentic"})
+    assert events(r)[-1]["type"] == "done"
+    assert ["TOOLS"] in [c["tools"] for c in model.calls]
+
+
+@pytest.mark.parametrize("body", [
+    {**BODY, "agentMode": "turbo"},
+    {**BODY, "agentMode": None},
+    {**BODY, "mode": "auto", "agentMode": "instant"},
+])
+def test_agent_mode_is_validated(model, body):
+    r = engine.app.test_client().post("/api/chat", json=body)
+    assert r.status_code == 400 and "agentMode" in r.get_json()["error"]
+    assert model.calls == []

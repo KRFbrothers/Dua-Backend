@@ -63,6 +63,10 @@ def register_chat_routes(app):
             return jsonify({"error": error.message}), error.status
 
         agent = data.get("mode") == "agent"
+        # Dua AI composer mode (Teamily-style Auto / Instant / Agentic); Agent mode only, default "auto".
+        agent_mode = data.get("agentMode", "auto")
+        if "agentMode" in data and (not agent or agent_mode not in engine.AGENT_MODES):
+            return engine.no_store(jsonify({"error": "agentMode must be auto, instant or agentic in Agent mode."}), 400)
         allowed_tools = None
         if "allowedTools" in data:
             selected = data.get("allowedTools")
@@ -201,6 +205,7 @@ def register_chat_routes(app):
                      data.get("memory") if isinstance(data.get("memory"), str) else "", scoped_memory) if part),
                  "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,
                  "friend": friend,
+                 "agent_mode": agent_mode,
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
                  "adk_request": _trim_adk_request(data)}
 
