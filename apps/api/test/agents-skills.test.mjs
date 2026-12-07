@@ -256,15 +256,42 @@ test('PUT and DELETE /api/agents/:id respects official protection', async () => 
   const delOfficial = await handleService(call('DELETE', '/api/agents/dua-ai'), { env, fetcher });
   assert.equal(delOfficial.status, 400);
 
-  // Official agent can be customized via PUT
+  // Owner decision 2026-12-07: only DUA_AI_OWNER_USER_ID may customize Dua AI. Unset fails closed.
+  const putUnset = await handleService(call('PUT', '/api/agents/dua-ai', { systemPrompt: 'x' }), { env, fetcher });
+  assert.equal(putUnset.status, 403);
+  assert.deepEqual(await putUnset.json(), { error: 'Only the Dua AI owner can edit Dua AI.' });
+  const putOther = await handleService(call('PUT', '/api/agents/dua-ai', { systemPrompt: 'x' }), { env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, fetcher });
+  assert.equal(putOther.status, 403);
+  assert.equal(db.agents.length, 0, 'a refused edit writes nothing');
+
+  // The Dua AI owner can customize it via PUT
+  const ownerEnv = { ...env, DUA_AI_OWNER_USER_ID: UID };
   const putOfficial = await handleService(call('PUT', '/api/agents/dua-ai', {
     description: 'Customized Dua AI',
     systemPrompt: 'Be super helpful.'
-  }), { env, fetcher });
+  }), { env: ownerEnv, fetcher });
   assert.equal(putOfficial.status, 200);
   const updatedOfficial = (await putOfficial.json()).agent;
   assert.equal(updatedOfficial.description, 'Customized Dua AI');
   assert.equal(updatedOfficial.systemPrompt, 'Be super helpful.');
+  assert.equal(updatedOfficial.editable, true);
+
+  // Owner sees the customization; anyone else gets the default, read-only, even with a stored row.
+  const ownerList = await (await handleService(call('GET', '/api/agents'), { env: ownerEnv, fetcher })).json();
+  assert.equal(ownerList.agents[0].systemPrompt, 'Be super helpful.');
+  assert.equal(ownerList.agents[0].editable, true);
+  const otherList = await (await handleService(call('GET', '/api/agents'), { env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, fetcher })).json();
+  assert.equal(otherList.agents[0].systemPrompt, '');
+  assert.equal(otherList.agents[0].description, OFFICIAL_AGENTS[0].description);
+  assert.equal(otherList.agents[0].editable, false);
+  assert.equal(otherList.agents.filter(a => a.id === 'dua-ai').length, 1);
+  const otherOne = await (await handleService(call('GET', '/api/agents/dua-ai'), { env, fetcher })).json();
+  assert.equal(otherOne.agent.systemPrompt, '');
+  assert.equal(otherOne.agent.editable, false);
+
+  // Nobody can delete it, the owner included
+  const delByOwner = await handleService(call('DELETE', '/api/agents/dua-ai'), { env: ownerEnv, fetcher });
+  assert.equal(delByOwner.status, 400);
 
   // Custom agent create, update, delete
   await handleService(call('POST', '/api/agents', { id: 'test-agent', name: 'Test Agent' }), { env, fetcher });
@@ -859,4 +886,25 @@ test('agent catalog answers 503 when the dua_agent_catalog migration is not appl
   const res = await handleService(call('GET', '/api/agents/catalog'), { env, fetcher });
   assert.equal(res.status, 503);
   assert.match((await res.json()).error, /dua_agent_catalog migration/);
+});
+
+test('chat dispatch uses a stored Dua AI prompt only for the Dua AI owner', async () => {
+  const { loadAvailableAgents } = await import('../src/core/conversations.mjs');
+  const rows = [
+    { id: 'dua-ai', name: 'My Dua', mode: 'agent', system_prompt: 'owner prompt' },
+    { id: 'helper', name: 'Helper', mode: 'auto', system_prompt: 'helper prompt' },
+  ];
+  const fetcher = async () => Response.json(rows);
+  const args = { base: SUPA, headers: { apikey: 'k' }, fetcher };
+
+  const owner = await loadAvailableAgents({ ...args, ownerId: UID, aiOwnerId: UID });
+  assert.equal(owner.find(a => a.id === 'dua-ai').systemPrompt, 'owner prompt');
+
+  for (const aiOwnerId of [OTHER, null]) {
+    const other = await loadAvailableAgents({ ...args, ownerId: UID, aiOwnerId });
+    const dua = other.find(a => a.id === 'dua-ai');
+    assert.equal(dua.systemPrompt, '');
+    assert.equal(dua.name, 'Dua AI');
+    assert.equal(other.find(a => a.id === 'helper').systemPrompt, 'helper prompt', 'own custom agents still work');
+  }
 });

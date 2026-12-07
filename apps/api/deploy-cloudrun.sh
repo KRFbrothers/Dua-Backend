@@ -69,7 +69,7 @@ while IFS= read -r line; do
     # to create a secret with the same name.
     # Never pin the rotating owner-session secret as a Cloud Run env binding; the
     # runtime reads Secret Manager :latest through the API after an approved IAM grant.
-    case "$name" in PORT|DUA_REQUIRE_LOGIN|DUA_CHAT_DEADLINE_SECONDS|DUA_WORKFLOWS_ENABLED|DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED|DUA_WORKFLOW_OWNER_ID|DUA_WORKFLOW_OWNER_SESSION|DUA_WORKFLOW_OWNER_SESSION_SECRET) continue ;; esac
+    case "$name" in PORT|DUA_REQUIRE_LOGIN|DUA_CHAT_DEADLINE_SECONDS|DUA_WORKFLOWS_ENABLED|DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED|DUA_WORKFLOW_OWNER_ID|DUA_AI_OWNER_USER_ID|DUA_WORKFLOW_OWNER_SESSION|DUA_WORKFLOW_OWNER_SESSION_SECRET) continue ;; esac
     # Remote kill switches are owned by `gcloud run services update --update-env-vars` (packages/contracts/KILL_SWITCHES.md).
     # The deployer never passes them, so they survive every deploy.
     if is_kill_switch "$name"; then continue; fi
@@ -180,6 +180,15 @@ if [[ -v DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED ]]; then
     settings+=("DUA_WORKFLOW_OWNER_ID=${DUA_WORKFLOW_OWNER_ID}")
   fi
   settings+=("DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED=${DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED}")
+fi
+# Dua AI owner (Supabase user UUID). Omitted keeps the current Cloud Run value; unset there means nobody
+# can edit Dua AI (fail closed).
+if [[ -v DUA_AI_OWNER_USER_ID ]]; then
+  if [[ ! "$DUA_AI_OWNER_USER_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+    echo "DUA_AI_OWNER_USER_ID must be a Supabase user UUID." >&2
+    exit 1
+  fi
+  settings+=("DUA_AI_OWNER_USER_ID=${DUA_AI_OWNER_USER_ID}")
 fi
 remove_env=()
 for flag in "${feature_flags[@]}"; do

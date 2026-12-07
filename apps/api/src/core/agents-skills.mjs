@@ -8,7 +8,9 @@
 // They are not seeded into the database. dua_agent_skills stores user-created skills plus starter
 // overrides (e.g. enable/disable).
 //
-// One official pinned agent (OFFICIAL_AGENT_ID, 'dua-ai') cannot be deleted.
+// One official pinned agent (OFFICIAL_AGENT_ID, 'dua-ai') cannot be deleted. Only the Dua AI owner
+// (DUA_AI_OWNER_USER_ID, owner decision 2026-12-07) can change its name, description, prompt or model;
+// everyone else reads and uses the default, and any dua-ai row of theirs is ignored. Unset: nobody can.
 import { readFileSync } from 'node:fs';
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
@@ -29,6 +31,18 @@ const MODES = new Set(['auto', 'agent', 'reasoning', 'build']);
 /** The single official agent. Every default agent id in the API comes from here. */
 export const OFFICIAL_AGENT_ID = 'dua-ai';
 export const OFFICIAL_AGENT_NAME = 'Dua AI';
+
+/** The Dua AI owner's user id from DUA_AI_OWNER_USER_ID, or null when unset or not a UUID (fail closed). */
+export function duaAiOwnerId(env = process.env) {
+  const value = String(env?.DUA_AI_OWNER_USER_ID || '').trim();
+  return UUID_REGEX.test(value) ? value.toLowerCase() : null;
+}
+
+/** True only when DUA_AI_OWNER_USER_ID is set and equals userId. */
+export function isDuaAiOwner(userId, env = process.env) {
+  const ownerId = duaAiOwnerId(env);
+  return !!ownerId && String(userId || '').toLowerCase() === ownerId;
+}
 
 export const OFFICIAL_AGENTS = Object.freeze([
   {
@@ -225,11 +239,14 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         if (!rows) return noStore('Agents returned an invalid list.', 502);
 
         const customMap = new Map(rows.map(r => [r.id, r]));
+        const editable = isDuaAiOwner(owner.user.id, env);
         const mergedOfficial = OFFICIAL_AGENTS.map(official => {
-          const custom = customMap.get(official.id);
-          if (!custom) return { ...official, createdAt: null, updatedAt: null };
+          // Only the Dua AI owner's own row customizes Dua AI; anyone else sees the default.
+          const custom = editable ? customMap.get(official.id) : null;
+          if (!custom) return { ...official, editable, createdAt: null, updatedAt: null };
           return {
             ...official,
+            editable,
             name: custom.name || official.name,
             description: custom.description || official.description,
             systemPrompt: custom.system_prompt || '',
@@ -603,21 +620,26 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
       // GET /api/agents/:id
       if (request.method === 'GET') {
+        if (isOfficial && !isDuaAiOwner(owner.user.id, env)) {
+          const official = OFFICIAL_AGENTS.find(o => o.id === id);
+          return ok({ agent: { ...official, editable: false, createdAt: null, updatedAt: null } });
+        }
         const response = await db('dua_agents', `?select=*&id=eq.${encodeURIComponent(id)}&${ownerFilter}&limit=1`, { method: 'GET' });
         if (!response.ok) return upstreamFailure(response.status, 'Agents');
         const stored = (await rowsOf(response))?.[0];
         if (!stored) {
           if (isOfficial) {
             const official = OFFICIAL_AGENTS.find(o => o.id === id);
-            return ok({ agent: { ...official, createdAt: null, updatedAt: null } });
+            return ok({ agent: { ...official, editable: true, createdAt: null, updatedAt: null } });
           }
           return noStore('That agent was not found.', 404);
         }
-        return ok({ agent: presentAgent(stored) });
+        return ok({ agent: isOfficial ? { ...presentAgent(stored), editable: true } : presentAgent(stored) });
       }
 
       // PUT /api/agents/:id
       if (request.method === 'PUT') {
+        if (isOfficial && !isDuaAiOwner(owner.user.id, env)) return noStore('Only the Dua AI owner can edit Dua AI.', 403);
         const { data, response: invalid } = await readBody(request);
         if (invalid) return invalid;
         if (!isObject(data)) return noStore('Invalid request.', 400);
@@ -668,7 +690,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
           });
           if (!response.ok) return upstreamFailure(response.status, 'Agents');
           const stored = (await rowsOf(response))?.[0];
-          return ok({ agent: presentAgent(stored || upsertRow) });
+          return ok({ agent: { ...presentAgent(stored || upsertRow), editable: true } });
         }
 
         if (data.mode !== undefined) {
