@@ -74,6 +74,10 @@ def register_chat_routes(app):
                 any(action not in engine.CONTEXT_ACTIONS for action in context_actions) or
                 len(set(context_actions)) != len(context_actions)):
             return engine.no_store(jsonify({"error": "contextActions must list remember and/or recall in Agent mode."}), 400)
+        # Dua AI chat info drawer "Reply language" (#7); Agent mode only, one of engine.REPLY_LANGUAGES.
+        reply_language = data.get("replyLanguage")
+        if "replyLanguage" in data and (not agent or reply_language not in engine.REPLY_LANGUAGES):
+            return engine.no_store(jsonify({"error": "replyLanguage must be one of the supported languages in Agent mode."}), 400)
         # Dua AI composer Think pill (Low / Medium / High); Agent mode only. Absent: the engine picks the level.
         thinking_hint = data.get("thinkingLevel")
         if "thinkingLevel" in data and (not agent or thinking_hint not in engine.THINKING_LEVELS):
@@ -219,6 +223,7 @@ def register_chat_routes(app):
                  "friend": friend,
                  "agent_mode": agent_mode,
                  "context_actions": list(context_actions),
+                 "reply_language": reply_language if agent else None,
                  "thinking_level": thinking_hint if agent else None,
                  # #3: the caller's own agents Dua AI may suggest, added by dua-api's gateway (agent_suggest.py).
                  "suggest_agents": agent_suggest.clean_agents(data.get("agents")) if agent else [],
