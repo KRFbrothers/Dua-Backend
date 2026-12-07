@@ -47,3 +47,16 @@ test('workspace_id follows owner_id: the trigger ignores a client value, the col
   assert.doesNotMatch(sql, /set\s+not\s+null/i, 'not null waits for a later phase');
   assert.doesNotMatch(sql.replace(/^\s*--.*$/gm, ''), /create\s+policy|drop\s+policy/i, 'policies stay on owner_id in this phase');
 });
+
+test('202612160001 removes every workspace object that 202612150001-202612150003 added', async () => {
+  // Owner decision 2026-12-07: no workspaces. The three files stay (they ran live); this one undoes them.
+  const sql = await readFile(MIGRATIONS + '202612160001_dua_workspaces_remove.sql', 'utf8');
+  assert.deepEqual(listed(sql), OWNER_TABLES);
+  assert.match(sql, /drop\s+trigger\s+if\s+exists\s+%I\s+on\s+public\.%I',\s*t\s*\|\|\s*'_set_workspace_id'/i);
+  assert.match(sql, /drop\s+column\s+if\s+exists\s+workspace_id/i);
+  for (const fn of ['dua_set_workspace_id()', 'dua_ensure_owner_workspace(uuid)', 'dua_workspace_role(uuid)', 'dua_is_dua_ai_owner()', 'dua_ai_owner()'])
+    assert.ok(sql.includes(`drop function if exists public.${fn};`), `${fn} not dropped`);
+  for (const table of ['dua_workspace_members', 'dua_workspaces'])
+    assert.ok(sql.includes(`drop table if exists public.${table};`), `${table} not dropped`);
+  assert.doesNotMatch(sql.replace(/^\s*--.*$/gm, ''), /owner_id|policy/i, 'owner_id columns and policies are not touched');
+});
