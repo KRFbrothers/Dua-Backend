@@ -199,6 +199,7 @@ def register_chat_routes(app):
                     clean[k] = raw[k]
             return clean
 
+        import dua_engine.agent.agent_suggest as agent_suggest
         owner = {"id": getattr(g, "owner_id", None), "token": getattr(g, "owner_token", ""),
                  "conversation_id": conversation_id,
                  "memory": "\n\n".join(part for part in (
@@ -206,6 +207,8 @@ def register_chat_routes(app):
                  "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,
                  "friend": friend,
                  "agent_mode": agent_mode,
+                 # #3: the caller's own agents Dua AI may suggest, added by dua-api's gateway (agent_suggest.py).
+                 "suggest_agents": agent_suggest.clean_agents(data.get("agents")) if agent else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
                  "adk_request": _trim_adk_request(data)}
 

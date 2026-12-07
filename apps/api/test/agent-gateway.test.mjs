@@ -54,7 +54,8 @@ test('agent gateway sends no gateway header when the secret is not configured', 
 });
 
 test('agent gateway admits a friend, counts the daily quota and reports what is left', async () => {
-  const fetcher = mockFetch(user('friend@example.com'), Response.json([{ user_id: '11111111-1111-4111-8111-111111111111' }]), usage(3), done());
+  // The fourth call is the caller's own agents list for Dua AI's suggestion (empty here).
+  const fetcher = mockFetch(user('friend@example.com'), Response.json([{ user_id: '11111111-1111-4111-8111-111111111111' }]), usage(3), Response.json([]), done());
   const response = await run(req(), fetcher, quotaEnv);
   assert.equal(response.status, 200);
   await response.text();
@@ -109,4 +110,40 @@ test('agent gateway passes engine JSON errors with their status and only the err
   assert.deepEqual(await json.json(), { text: 'ok' });
   const down = await run(req(), mockFetch(() => { throw new Error('offline'); }));
   assert.equal(down.status, 502);
+});
+
+test('agent gateway adds the caller agents for Dua AI suggestions and drops a client list', async () => {
+  const AI_OWNER = '33333333-3333-4333-8333-333333333333';
+  const rows = [
+    { id: 'writer', name: 'Writer', description: '  Writes   blog posts\nand captions ' },
+    { id: 'dua-ai', name: 'Dua AI', description: 'never suggested' },
+  ];
+  const team = [{ id: 'coach', name: 'Coach', description: 'Fitness plans', kind: 'team', owner_id: AI_OWNER, system_prompt: 'SECRET PROMPT' }];
+  const fetcher = mockFetch(user('owner@example.com'), Response.json(rows), Response.json(team), done());
+  const forged = { ...body, agents: [{ id: 'forged', name: 'Forged', about: 'x' }] };
+  const response = await run(req(forged), fetcher, { ...quotaEnv, DUA_AI_OWNER_USER_ID: AI_OWNER });
+  assert.equal(response.status, 200);
+  await response.text();
+  const agentsCall = fetcher.calls.find(c => c.url.includes('/rest/v1/dua_agents?select=id,name,description'));
+  assert.ok(agentsCall, 'personal agents read');
+  assert.equal(agentsCall.init.headers.Authorization, 'Bearer user.token');
+  assert.match(agentsCall.url, /owner_id=eq\.11111111-1111-4111-8111-111111111111/);
+  const engine = fetcher.calls.at(-1);
+  assert.equal(engine.url, 'https://engine.test/api/chat');
+  assert.deepEqual(engine.body.agents, [
+    { id: 'writer', name: 'Writer', about: 'Writes blog posts and captions' },
+    { id: 'coach', name: 'Coach', about: 'Fitness plans' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(engine.body), /SECRET PROMPT|forged/);
+});
+
+test('agent gateway sends no agents list outside Agent mode or without a signed-in user', async () => {
+  const forged = { ...body, agents: [{ id: 'forged', name: 'Forged', about: 'x' }] };
+  const open = mockFetch(done());
+  await (await run(req(forged), open)).text();
+  assert.equal(Object.hasOwn(open.calls[0].body, 'agents'), false);
+  const chat = mockFetch(user('owner@example.com'), Response.json({ text: 'ok' }));
+  await (await run(req({ ...forged, mode: 'auto', stream: false }), chat, quotaEnv)).json();
+  assert.equal(chat.calls.length, 2);
+  assert.equal(Object.hasOwn(chat.calls.at(-1).body, 'agents'), false);
 });

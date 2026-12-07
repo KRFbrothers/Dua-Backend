@@ -378,6 +378,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       let streamFailed = false;
       let doneEvent = null;
 
+      const label = conversationChat?.labelReplies && firstAgent ? { agentId: firstAgent.id, agentName: firstAgent.name } : null;
       const trackedSend = event => {
         if (event.type === 'text') assistantText += event.delta;
         if (event.type === 'error') streamFailed = true;
@@ -385,7 +386,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
           doneEvent = event;
           return;
         }
-        send(event);
+        send(label ? { ...event, ...label } : event);
       };
 
       const failed = await reply(streamSignal, conversationChat ? trackedSend : send);
@@ -398,8 +399,9 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       }
       if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
         const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model, usage: doneEvent.usage }, streamSignal);
-        if (saveNotice) send({ type: 'notice', message: saveNotice });
+        if (saveNotice) send({ type: 'notice', message: saveNotice, ...label });
       }
+      if (label && doneEvent) send({ type: 'agent_done', ...label, usage: doneEvent.usage || null });
       if (doneEvent) {
         send(doneEvent);
       }

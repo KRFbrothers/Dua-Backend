@@ -19,7 +19,7 @@ import { handleBuildPr } from '../core/build-pr.mjs';
 import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
 import { handleMemoryReorganize } from '../core/memory-reorganize.mjs';
 import { handleArtifactShares, shareRoute } from '../core/artifact-shares.mjs';
-import { handleConversations } from '../core/conversations.mjs';
+import { handleConversations, loadSuggestionAgents } from '../core/conversations.mjs';
 import { handleAgentsSkills } from '../core/agents-skills.mjs';
 import { handleTeams } from '../core/teams.mjs';
 import { handleNotifications } from '../core/notifications.mjs';
@@ -225,9 +225,17 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  if(data.mode==='agent'&&killSwitches(env).agent)return Response.json({error:PAUSED.agent,paused:'agent'},{status:503,headers:{'Cache-Control':'no-store'}});
  const access=await guardChatAccess(request,{env,fetcher});
  if(!access.allowed)return access.response;
+ // Agents Dua AI may suggest: read here from the caller's own rows plus team agents, never from the client.
+ delete data.agents;
+ if(data.mode==='agent'&&access.user?.id){
+  const agents=await loadSuggestionAgents({env,fetcher,token:match[1],userId:access.user.id,signal:request.signal});
+  if(agents.length)data.agents=agents;
+ }
+ let outgoing=JSON.stringify(data);
+ if(Buffer.byteLength(outgoing,'utf8')>NATIVE_AGENT_MAX_BYTES){delete data.agents;outgoing=JSON.stringify(data);}
  const headers={...engineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true}),...gatewayHeaders(env)};
  let upstream;
- try{upstream=await fetcher(target,{method:'POST',headers,body,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(agentDeadlineMs(env))])});}
+ try{upstream=await fetcher(target,{method:'POST',headers,body:outgoing,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(agentDeadlineMs(env))])});}
  catch{return withAccess(noStore('Chat engine is not reachable. Try again.',502),access);}
  const type=upstream.headers.get('content-type')||'';
  if(type.includes('text/event-stream')&&upstream.body)

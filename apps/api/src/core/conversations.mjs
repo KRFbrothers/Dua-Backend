@@ -591,6 +591,41 @@ export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = 
   }
 }
 
+export const SUGGESTION_AGENTS_MAX = 20;
+const SUGGESTION_ABOUT_MAX = 200;
+
+/**
+ * The agents Dua AI may suggest in its own chat: the caller's personal agents plus the team agents,
+ * as { id, name, about } only (never a system prompt). Dua AI itself is left out. Fails open to [].
+ */
+export async function loadSuggestionAgents({ env = process.env, fetcher = fetch, token, userId, signal = null }) {
+  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
+  const key = String(env.SUPABASE_ANON_KEY || '');
+  const user = String(userId || '').toLowerCase();
+  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_') || !token || !UUID.test(user)) return [];
+  const about = text => String(text || '').replace(/\s+/g, ' ').trim().slice(0, SUGGESTION_ABOUT_MAX);
+  const list = [];
+  const add = row => {
+    if (!row || typeof row.id !== 'string' || !AGENT_ID.test(row.id) || row.id === OFFICIAL_AGENT_ID) return;
+    if (list.some(a => a.id === row.id) || typeof row.name !== 'string' || !row.name.trim()) return;
+    list.push({ id: row.id, name: row.name.trim().slice(0, 100), about: about(row.description) });
+  };
+  try {
+    const res = await fetcher(`${base}/rest/v1/dua_agents?select=id,name,description&owner_id=eq.${encodeURIComponent(user)}&is_official=eq.false&order=pinned.desc,updated_at.desc,id.asc&limit=${SUGGESTION_AGENTS_MAX}`, {
+      method: 'GET',
+      headers: { apikey: key, Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+    });
+    const rows = res.ok ? await res.json().catch(() => null) : null;
+    if (Array.isArray(rows)) rows.forEach(add);
+  } catch {}
+  // Team agents (A3): every member may use them. The Dua AI owner's own rows already hold them.
+  const aiOwnerId = duaAiOwnerId(env);
+  if (aiOwnerId && aiOwnerId !== user) (await loadTeamAgents({ env, fetcher, signal })).forEach(add);
+  return list.slice(0, SUGGESTION_AGENTS_MAX);
+}
+
 /** One token count for dua_messages.token_count: totalTokens, else input + output, else null. */
 export function usageTokenCount(usage) {
   if (!usage || typeof usage !== 'object') return null;
@@ -853,6 +888,8 @@ export async function prepareConversationChat(request, data, { env = process.env
     agentId,
     targetAgents,
     isMultiAgent,
+    // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
+    labelReplies: mentionedAgents.length > 0,
     saveUserMessage,
     async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null }, signal) {
       await saveUserMessage(signal);
