@@ -171,3 +171,23 @@ def test_self_check_revision_stays_low_with_routing(monkeypatch, enabled):
         SimpleNamespace(generate_content=revise), lambda r: r.text, lambda *a: None, log=lambda *a: None)
     assert result == 'fixed'
     assert seen[0].get('thinking_level') == ('low' if enabled == '1' else None)
+
+
+@pytest.mark.parametrize('hint,route,expected', [
+    ('low', 'code', 'low'), ('high', None, 'high'), ('medium', 'agent', 'medium'), ('high', 'chat', 'high'),
+])
+def test_think_pill_hint_replaces_the_heuristic(hint, route, expected):
+    assert engine.pick_thinking_level({**data(), 'thinkingLevel': hint}, route) == expected
+
+
+@pytest.mark.parametrize('hint', [None, 'turbo', 'HIGH', 3])
+def test_missing_or_unknown_hint_keeps_the_heuristic(hint):
+    assert engine.pick_thinking_level({**data(), 'thinkingLevel': hint}, 'agent') == 'medium'
+
+
+def test_hint_is_capped_and_ignored_on_rollback(monkeypatch):
+    monkeypatch.setattr(engine, 'THINKING_MAX_LEVEL', 'medium')
+    assert engine.pick_thinking_level({**data(), 'thinkingLevel': 'high'}, 'chat') == 'medium'
+    monkeypatch.setattr(engine, 'THINKING_ROUTER', '0')
+    monkeypatch.setattr(engine, 'THINKING_LEVEL', 'low')
+    assert engine.pick_thinking_level({**data(), 'thinkingLevel': 'high'}, 'chat') == 'low'

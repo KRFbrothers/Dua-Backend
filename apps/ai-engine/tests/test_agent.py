@@ -429,3 +429,68 @@ def test_agent_mode_is_validated(model, body):
     r = engine.app.test_client().post("/api/chat", json=body)
     assert r.status_code == 400 and "agentMode" in r.get_json()["error"]
     assert model.calls == []
+
+
+@pytest.mark.parametrize("body", [
+    {**BODY, "thinkingLevel": "turbo"},
+    {**BODY, "thinkingLevel": None},
+    {**BODY, "thinkingLevel": "HIGH"},
+    {**BODY, "mode": "auto", "thinkingLevel": "low"},
+])
+def test_thinking_level_is_validated(model, body):
+    r = engine.app.test_client().post("/api/chat", json=body)
+    assert r.status_code == 400 and "thinkingLevel" in r.get_json()["error"]
+    assert model.calls == []
+
+
+class ThoughtModel(AgentModel):
+    """Direct reply whose stream carries Gemini thought-summary parts before the answer."""
+
+    def generate_content(self, contents, stream=False, generation_config=None, tools=None):
+        if not stream or tools:
+            return super().generate_content(contents, stream, generation_config, tools)
+        self.calls.append({"contents": contents, "stream": stream, "config": generation_config, "tools": tools})
+
+        def chunk(*parts):
+            return SimpleNamespace(text="".join(t for t, thought in parts if not thought),
+                                   candidates=[SimpleNamespace(content=SimpleNamespace(
+                                       parts=[SimpleNamespace(text=t, thought=thought) for t, thought in parts]))])
+        return iter([chunk(("Weighing options", True)), chunk((" carefully", True), ("Hi", False)), chunk((" there", False))])
+
+
+@pytest.fixture
+def thought_model(model, monkeypatch):
+    m = ThoughtModel()
+    monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: m)
+    monkeypatch.setattr(engine, "get_agent_model", lambda system: m)
+    monkeypatch.setattr(engine, "THINKING_ROUTER", "1")
+    monkeypatch.setattr(engine, "THINKING_MAX_LEVEL", "high")
+    return m
+
+
+def test_direct_reply_streams_thought_summaries_before_the_answer(thought_model, monkeypatch):
+    monkeypatch.setattr(engine, "CHAT_THINKING_EVENTS", "1")
+    r = engine.app.test_client().post("/api/chat", json={**BODY, "agentMode": "instant", "thinkingLevel": "high"})
+    evs = [e for e in events(r) if e["type"] in ("thinking", "text", "done")]
+    assert evs == [{"type": "thinking", "delta": "Weighing options"}, {"type": "thinking", "delta": " carefully"},
+                   {"type": "text", "delta": "Hi"}, {"type": "text", "delta": " there"}, {"type": "done"}]
+    config = thought_model.calls[0]["config"]
+    assert config["include_thoughts"] is True and config["thinking_level"] == "high"
+
+
+def test_direct_reply_thoughts_follow_the_rollback_flag(thought_model, monkeypatch):
+    monkeypatch.setattr(engine, "CHAT_THINKING_EVENTS", "0")
+    r = engine.app.test_client().post("/api/chat", json={**BODY, "agentMode": "instant"})
+    kinds = [e["type"] for e in events(r)]
+    assert "thinking" not in kinds and kinds[-1] == "done"
+    assert "include_thoughts" not in thought_model.calls[0]["config"]
+
+
+def test_think_pill_reaches_the_tool_loop_level(model, monkeypatch):
+    seen = []
+    real = engine.pick_thinking_level
+    monkeypatch.setattr(engine, "THINKING_ROUTER", "1")
+    monkeypatch.setattr(engine, "pick_thinking_level", lambda data, route=None: seen.append(data.get("thinkingLevel")) or real(data, route))
+    r = engine.app.test_client().post("/api/chat", json={**BODY, "agentMode": "agentic", "thinkingLevel": "low"})
+    assert events(r)[-1]["type"] == "done"
+    assert seen and all(level == "low" for level in seen)

@@ -74,6 +74,10 @@ def register_chat_routes(app):
                 any(action not in engine.CONTEXT_ACTIONS for action in context_actions) or
                 len(set(context_actions)) != len(context_actions)):
             return engine.no_store(jsonify({"error": "contextActions must list remember and/or recall in Agent mode."}), 400)
+        # Dua AI composer Think pill (Low / Medium / High); Agent mode only. Absent: the engine picks the level.
+        thinking_hint = data.get("thinkingLevel")
+        if "thinkingLevel" in data and (not agent or thinking_hint not in engine.THINKING_LEVELS):
+            return engine.no_store(jsonify({"error": "thinkingLevel must be low, medium or high in Agent mode."}), 400)
         allowed_tools = None
         if "allowedTools" in data:
             selected = data.get("allowedTools")
@@ -215,6 +219,7 @@ def register_chat_routes(app):
                  "friend": friend,
                  "agent_mode": agent_mode,
                  "context_actions": list(context_actions),
+                 "thinking_level": thinking_hint if agent else None,
                  # #3: the caller's own agents Dua AI may suggest, added by dua-api's gateway (agent_suggest.py).
                  "suggest_agents": agent_suggest.clean_agents(data.get("agents")) if agent else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
