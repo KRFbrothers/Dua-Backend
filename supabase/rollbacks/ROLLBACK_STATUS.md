@@ -39,14 +39,14 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 50 |
-| Rollback possible (YES) | 44 |
+| Total migrations | 51 |
+| Rollback possible (YES) | 45 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 25 |
+| Rollback file present | 26 |
 
 Read the counts as: 44 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 25 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+exists: 26 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
@@ -127,6 +127,7 @@ into `supabase/rollbacks/`.
 | 48 | `202612170001_dua_agents_kind.sql` | Team agents (owner decisions A3, A5, A6/A7): adds `dua_agents.kind` ('personal' default or 'team'), checks `dua_agents_kind_check` and `dua_agents_official_personal_check`, and the partial index `dua_agents_team_idx`. No RLS change | YES | `supabase/rollbacks/202612170001_dua_agents_kind.rollback.sql`: drops the index, both checks and the column | Lossy in one way: which agents were shared as team agents. They stay in the owner's own list as plain agents |
 | 49 | `202612180001_dua_conversation_agents_pk_owner.sql` | Owner review 2026-12-07: `dua_conversation_agents` primary key becomes (conversation_id, agent_id, owner_id), so a row from someone else can never block the owner even if the 202612140001 foreign key is gone. No data, policy or grant change | YES | `supabase/rollbacks/202612180001_dua_conversation_agents_pk_owner.rollback.sql`: restores the (conversation_id, agent_id) key; refuses while two rows share that pair | None |
 | 50 | `202612190001_dua_agents_avatar.sql` | Agent avatars: adds nullable `dua_agents.avatar` (character look string or small data-URL picture) and check `dua_agents_avatar_check` (30000 chars max). No RLS change | YES | `supabase/rollbacks/202612190001_dua_agents_avatar.rollback.sql`: drops the check and the column | Lossy: chosen avatars. Agents fall back to the generated one |
+| 51 | `202612200001_dua_task_events_account_delete.sql` | Account deletion fix: replaces the body of `dua_task_events_immutable()` so a DELETE on `dua_task_events` is allowed only once the owner row is gone from `auth.users` (the FK cascade) and is still refused while the owner exists. UPDATE is always refused. Trigger, grants, policies and FK unchanged | YES | `supabase/rollbacks/202612200001_dua_task_events_account_delete.rollback.sql`: restores the original function body that refuses every UPDATE and DELETE | None: no data changes. After a rollback, account deletion fails again for accounts that have task events |
 
 ## The six that cannot be rolled back
 

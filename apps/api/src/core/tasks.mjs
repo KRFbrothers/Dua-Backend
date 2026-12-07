@@ -266,7 +266,7 @@ async function continueTask(db, taskId, env, fetcher, token, log) {
   }
   const steps = current.steps.map(step => ({ ...step }));
   const step = nextStep(steps);
-  if (!step) return await finish(db, taskId, { ...current, steps }, outcome(steps), current.error, log);
+  if (!step) return await finish(db, taskId, { ...current, steps }, outcome(steps), current.error, 'error', log);
   const target = engineUrl(env, '/api/tasks/step');
   if (!target) return noStore('Dua AI\'s AI engine is not configured.', 503);
   await log(taskId, 'step_started', { stepId: step.id, stepIndex: step.id, runCount: Number(current.run_count) });
