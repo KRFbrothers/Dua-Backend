@@ -626,6 +626,10 @@ test('Phase 4A: /api/conversations/:id/agents CRUD round-trip', async () => {
   const { agent: agent1 } = await addRes1.json();
   assert.equal(agent1.agentId, 'dua-ai');
   assert.equal(agent1.conversationId, conv.id);
+  // 202612180001: the upsert names no on_conflict columns, so PostgREST uses the primary key, old or new.
+  const addCall = fetcher.calls.find(c => c.method === 'POST' && c.url.includes('/rest/v1/dua_conversation_agents'));
+  assert.ok(!new URL(addCall.url).searchParams.has('on_conflict'), 'add-agent must upsert on the primary key');
+  assert.match(addCall.headers.get('prefer'), /resolution=ignore-duplicates/);
 
   // 3. Add a custom agent that exists in dua_agents
   db.customAgents.push({ id: 'code-helper', owner_id: UID, name: 'Code Helper', mode: 'auto', system_prompt: '' });

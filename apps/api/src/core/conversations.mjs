@@ -447,7 +447,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
           agent_id: agentId,
           owner_id: owner.user.id,
         };
-        const response = await db('dua_conversation_agents', '?on_conflict=conversation_id,agent_id', {
+        // No on_conflict list: PostgREST upserts on the primary key, which is (conversation_id, agent_id)
+        // before 202612180001 and (conversation_id, agent_id, owner_id) after, so either deploy order works.
+        const response = await db('dua_conversation_agents', '', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates,return=representation' },
           body: JSON.stringify(insertRow),

@@ -371,6 +371,17 @@ Apply `supabase/migrations/202612170001_dua_agents_kind.sql` once, after 1u, pas
 
 Rollback: `supabase/rollbacks/202612170001_dua_agents_kind.rollback.sql`.
 
+## 1w. Group agents primary key (`202612180001`)
+
+Apply `supabase/migrations/202612180001_dua_conversation_agents_pk_owner.sql` once, after 1v, pasted into the Supabase SQL Editor. It is safe to run again. Owner review 2026-12-07.
+
+- The `dua_conversation_agents` primary key becomes (conversation_id, agent_id, owner_id). The 202612140001 foreign key already blocks agent slot squatting; this keeps it blocked even if that key is ever rolled back.
+- No row, policy or grant changes.
+
+**Deploy order:** either. The API's add-agent call upserts on whatever the primary key is.
+
+Rollback: `supabase/rollbacks/202612180001_dua_conversation_agents_pk_owner.rollback.sql`.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:

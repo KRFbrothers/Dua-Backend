@@ -60,3 +60,14 @@ test('202612160001 removes every workspace object that 202612150001-202612150003
     assert.ok(sql.includes(`drop table if exists public.${table};`), `${table} not dropped`);
   assert.doesNotMatch(sql.replace(/^\s*--.*$/gm, ''), /owner_id|policy/i, 'owner_id columns and policies are not touched');
 });
+
+test('202612180001 widens the dua_conversation_agents primary key with owner_id, and its rollback refuses on collisions', async () => {
+  const sql = await readFile(MIGRATIONS + '202612180001_dua_conversation_agents_pk_owner.sql', 'utf8');
+  assert.match(sql, /primary key \(conversation_id, agent_id, owner_id\)/);
+  assert.match(sql, /notify pgrst, 'reload schema'/);
+  assert.doesNotMatch(sql.replace(/^\s*--.*$/gm, ''), /drop constraint dua_conversation_agents_conversation_owner_fk|drop policy/i,
+    'the foreign key and policies stay');
+  const rollback = await readFile(MIGRATIONS + '../rollbacks/202612180001_dua_conversation_agents_pk_owner.rollback.sql', 'utf8');
+  assert.match(rollback, /primary key \(conversation_id, agent_id\)/);
+  assert.match(rollback, /having count\(\*\) > 1/);
+});
