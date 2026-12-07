@@ -7,6 +7,7 @@ import { maybeNightlyReorganize } from './memory-reorganize.mjs';
 import { dispatchPushNotification } from './notifications.mjs';
 import { createWorkflowIdentity } from './workflow-identity.mjs';
 import { engineEndpoint, engineHeaders } from './engine-client.mjs';
+import { OFFICIAL_AGENTS, isDuaAiOwner } from './agents-skills.mjs';
 
 function target(env, path) {
   // The worker never falls back to the default engine: DUA_ENGINE_URL must be set explicitly.
@@ -29,9 +30,11 @@ function ownerRest(path, owner, { env, fetcher, signal, method = 'GET', body, pr
 }
 
 // K6: an agent step runs with that agent's own persona (dua_agents.system_prompt, read with the owner's
-// token). Official agents without an owner row, or free-text agent IDs, have no persona.
+// token). Official agents without an owner row, or free-text agent IDs, have no persona. Dua AI keeps a
+// stored persona only for its owner (DUA_AI_OWNER_USER_ID); for anyone else it runs as the default.
 async function agentPersona(step, owner, opts) {
   if (typeof step.agentId !== 'string' || !step.agentId) return '';
+  if (OFFICIAL_AGENTS.some(agent => agent.id === step.agentId) && !isDuaAiOwner(owner.user.id, opts.env)) return '';
   const response = await ownerRest(`dua_agents?select=system_prompt&id=eq.${encodeURIComponent(step.agentId)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&limit=1`, owner, opts);
   if (!response.ok) throw new WorkflowError('Agent persona could not be loaded. Check the owner session and retry.');
   const rows = await response.json();

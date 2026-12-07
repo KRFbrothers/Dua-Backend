@@ -64,7 +64,8 @@ migration `202612130001_dua_ai_and_tasks_clean.sql`); never add an alias for the
 `apps/api/src/core/agents-skills.mjs` are the only source; `loadAvailableAgents` in
 `apps/api/src/core/conversations.mjs`, `mail-inbound.mjs` and `telegram-channel.mjs` import them. Never
 add a second pinned agent without an owner decision in `docs/MASTER_PLAN.md`, and never hardcode the id
-again. Any other agent id that is not the caller's own agent is `400 Unknown agent_id.`
+again. Any other agent id that is not the caller's own agent is `400 Unknown agent_id.` Only
+`DUA_AI_OWNER_USER_ID` edits Dua AI (`isDuaAiOwner`); unset means nobody, never everybody.
 **4.7 No starter skill catalogue.** No fixed set of 5 skills as a product rule; the owner enables
 skills per agent, with no fixed catalogue size. `FACT:` the code lags.
 `apps/ai-engine/dua_engine/agent/dua_agent_prompts.json` still ships `frontend-developer`,
