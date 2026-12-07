@@ -382,6 +382,17 @@ Apply `supabase/migrations/202612180001_dua_conversation_agents_pk_owner.sql` on
 
 Rollback: `supabase/rollbacks/202612180001_dua_conversation_agents_pk_owner.rollback.sql`.
 
+## 1x. Agent avatars (`dua_agents.avatar`, `202612190001`)
+
+Apply `supabase/migrations/202612190001_dua_agents_avatar.sql` once, after 1w, pasted into the Supabase SQL Editor. It is safe to run again. Owner decision 2026-12-07.
+
+- Adds nullable `dua_agents.avatar`: a preset (`preset:<icon>:<colour 0-9>`) or a small `data:image/...;base64,...` picture, with `dua_agents_avatar_check` (30000 characters at most). Null means the app draws the generated avatar.
+- No RLS change: the avatar lives on the agent row, so it is seen and edited by exactly the people who see and edit the agent.
+
+**Deploy order:** migration first, then the API. An API deployed first lists agents without avatars and rejects nothing it already accepted; only saving an avatar fails until the migration is in.
+
+Rollback: `supabase/rollbacks/202612190001_dua_agents_avatar.rollback.sql`.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:

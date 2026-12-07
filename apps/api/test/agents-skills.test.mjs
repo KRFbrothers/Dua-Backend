@@ -1050,3 +1050,61 @@ test('team agents: a missing service key or column is logged as a warning, never
   assert.match(warnings[0], /SUPABASE_SERVICE_ROLE_KEY is not set/);
   assert.match(warnings[1], /HTTP 400/);
 });
+
+test('agent avatars: presets and small pictures are saved, changed and cleared; anything else is 400', async () => {
+  const db = database();
+  const fetcher = router(db.routes);
+  const picture = 'data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==';
+
+  const created = await handleService(call('POST', '/api/agents', { name: 'Looker', avatar: 'preset:book:3' }), { env, fetcher });
+  assert.equal(created.status, 201);
+  assert.equal((await created.json()).agent.avatar, 'preset:book:3');
+  assert.equal(db.agents[0].avatar, 'preset:book:3');
+
+  const plain = await (await handleService(call('POST', '/api/agents', { name: 'Plain' }), { env, fetcher })).json();
+  assert.equal(plain.agent.avatar, null, 'no avatar means the app draws the generated one');
+  assert.ok(!('avatar' in db.agents[1]), 'a save without an avatar works before 202612190001');
+
+  const changed = await handleService(call('PUT', '/api/agents/looker', { avatar: picture }), { env, fetcher });
+  assert.equal(changed.status, 200);
+  assert.equal((await changed.json()).agent.avatar, picture);
+
+  const list = await (await handleService(call('GET', '/api/agents'), { env, fetcher })).json();
+  assert.equal(list.agents.find(a => a.id === 'looker').avatar, picture);
+  assert.equal(list.agents.find(a => a.id === 'dua-ai').avatar, null);
+
+  const cleared = await (await handleService(call('PUT', '/api/agents/looker', { avatar: null }), { env, fetcher })).json();
+  assert.equal(cleared.agent.avatar, null);
+
+  for (const bad of ['http://x.test/a.png', 'preset:Book:3', 'preset:book:33', 'data:image/svg+xml;base64,AAAA', 'data:text/html;base64,AAAA', 42, 'data:image/png;base64,' + 'A'.repeat(30000)]) {
+    assert.equal((await handleService(call('PUT', '/api/agents/looker', { avatar: bad }), { env, fetcher })).status, 400, `rejects ${String(bad).slice(0, 30)}`);
+    assert.equal((await handleService(call('POST', '/api/agents', { name: 'Bad', avatar: bad }), { env, fetcher })).status, 400);
+  }
+});
+
+test('agent avatars: Dua AI avatar is the Dua AI owner\'s only, and a friend cannot change a team agent\'s avatar', async () => {
+  const friend = teamSetup();
+  const seen = await (await handleService(call('GET', '/api/agents'), { env: friend.teamEnv, fetcher: friend.fetcher })).json();
+  assert.equal(seen.agents.find(a => a.id === 'research').avatar, null, 'a team agent without an avatar shows none');
+  assert.equal((await handleService(call('PUT', '/api/agents/research', { avatar: 'preset:star:1' }), { env: friend.teamEnv, fetcher: friend.fetcher })).status, 403);
+  assert.equal((await handleService(call('PUT', '/api/agents/dua-ai', { avatar: 'preset:star:1' }), { env: friend.teamEnv, fetcher: friend.fetcher })).status, 403);
+
+  const owner = teamSetup({ aiOwner: UID, teamRows: [] });
+  const res = await handleService(call('PUT', '/api/agents/dua-ai', { avatar: 'preset:star:1' }), { env: owner.teamEnv, fetcher: owner.fetcher });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).agent.avatar, 'preset:star:1');
+  const list = await (await handleService(call('GET', '/api/agents'), { env: owner.teamEnv, fetcher: owner.fetcher })).json();
+  assert.equal(list.agents.find(a => a.id === 'dua-ai').avatar, 'preset:star:1');
+});
+
+test('202612190001 adds only the dua_agents.avatar column and its size check, and ships a rollback', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { MIGRATIONS } = await import('./migration-tables.mjs');
+  const sql = (await readFile(MIGRATIONS + '202612190001_dua_agents_avatar.sql', 'utf8')).replace(/^\s*--.*$/gm, '');
+  assert.match(sql, /add column if not exists avatar text;/);
+  assert.match(sql, /dua_agents_avatar_check[\s\S]*char_length\(avatar\) <= 30000/);
+  assert.doesNotMatch(sql, /policy|grant|owner_id/i, 'no RLS or ownership change');
+  const rollback = await readFile(MIGRATIONS + '../rollbacks/202612190001_dua_agents_avatar.rollback.sql', 'utf8');
+  assert.match(rollback, /drop constraint if exists dua_agents_avatar_check/);
+  assert.match(rollback, /drop column if exists avatar/);
+});
