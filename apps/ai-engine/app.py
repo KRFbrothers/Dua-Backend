@@ -653,6 +653,17 @@ def pick_thinking_level(data, route=None):
     return levels[min(levels.index(level), levels.index(THINKING_MAX_LEVEL))]
 
 
+def direct_reply_level(level, agent_mode, hint, text):
+    """Auto-mode direct reply with no `thinkingLevel` hint thinks at least `medium` (so thought summaries show up).
+
+    Instant, an explicit hint, THINKING_ROUTER=0, greetings and name follow-ups keep [level]; THINKING_MAX_LEVEL still caps it."""
+    if (THINKING_ROUTER == "0" or hint is not None or agent_mode == "instant" or
+            _GREETING.match(text) or _IDENTITY_FOLLOWUP.match(text)):
+        return level
+    levels = THINKING_LEVELS
+    return levels[min(max(levels.index(level), levels.index("medium")), levels.index(THINKING_MAX_LEVEL))]
+
+
 # Dua AI composer modes (request field `agentMode`, Agent mode only). "auto" lets route_agent decide;
 # "instant" always gives the direct reply (no tools); "agentic" never takes the direct-reply shortcut.
 AGENT_MODES = ("auto", "instant", "agentic")
@@ -1059,6 +1070,8 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             route, turn = with_context_actions(route, messages, current_owner.get("context_actions"))
         app.logger.info("agent route: %s", route)
         level = pick_thinking_level({"messages": turn, "thinkingLevel": current_owner.get("thinking_level")}, route=route)
+        if route == "chat":
+            level = direct_reply_level(level, current_owner.get("agent_mode"), current_owner.get("thinking_level"), last_user_text(turn))
         app.logger.info("thinking level: %s", level)
         if route == "chat":
             # Casual message: one streamed reply with full history, no Search/tools. The owner's notes (cheap, capped)

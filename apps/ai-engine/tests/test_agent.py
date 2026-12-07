@@ -478,6 +478,34 @@ def test_direct_reply_streams_thought_summaries_before_the_answer(thought_model,
     assert config["include_thoughts"] is True and config["thinking_level"] == "high"
 
 
+@pytest.mark.parametrize("extra,text,max_level,router,expected", [
+    ({}, "Kya tum mujhe ek chhota sa joke suna sakte ho?", "high", "1", "medium"),
+    ({"agentMode": "instant"}, "Kya tum mujhe ek chhota sa joke suna sakte ho?", "high", "1", "low"),
+    ({"thinkingLevel": "low"}, "Kya tum mujhe ek chhota sa joke suna sakte ho?", "high", "1", "low"),
+    ({"thinkingLevel": "high"}, "Kya tum mujhe ek chhota sa joke suna sakte ho?", "high", "1", "high"),
+    ({}, "Kya tum mujhe ek chhota sa joke suna sakte ho?", "low", "1", "low"),
+    ({}, "hi", "high", "1", "low"),
+    ({}, "mera naam kya hai?", "high", "1", "low"),
+])
+def test_auto_direct_reply_thinks_at_least_medium(thought_model, monkeypatch, extra, text, max_level, router, expected):
+    monkeypatch.setattr(engine, "CHAT_THINKING_EVENTS", "1")
+    monkeypatch.setattr(engine, "THINKING_MAX_LEVEL", max_level)
+    monkeypatch.setattr(engine, "THINKING_ROUTER", router)
+    monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
+    body = {**BODY, "messages": [{"role": "user", "text": text}], **extra}
+    r = engine.app.test_client().post("/api/chat", json=body)
+    assert events(r)[-1]["type"] == "done"
+    assert thought_model.calls[0]["config"]["thinking_level"] == expected
+
+
+def test_auto_direct_reply_floor_is_off_with_the_router_rollback(thought_model, monkeypatch):
+    monkeypatch.setattr(engine, "THINKING_ROUTER", "0")
+    monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
+    body = {**BODY, "messages": [{"role": "user", "text": "Kya tum mujhe ek chhota sa joke suna sakte ho?"}]}
+    engine.app.test_client().post("/api/chat", json=body)
+    assert "thinking_level" not in thought_model.calls[0]["config"]
+
+
 def test_direct_reply_thoughts_follow_the_rollback_flag(thought_model, monkeypatch):
     monkeypatch.setattr(engine, "CHAT_THINKING_EVENTS", "0")
     r = engine.app.test_client().post("/api/chat", json={**BODY, "agentMode": "instant"})
