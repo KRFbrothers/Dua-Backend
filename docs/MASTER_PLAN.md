@@ -256,7 +256,9 @@ added. Owner decisions that stand:
   generic workspace RLS.
 - Team agents: members can see and use them in chat and @mention them, read-only. Only the owner or an
   admin edits agent instructions and triggers. Any member can make their own personal agents (many),
-  visible only to them, shown with a "Personal" badge. (Not built yet.)
+  visible only to them, shown with a "Personal" badge. Built with `dua_agents.kind` (`202612170001`):
+  team agents are the Dua AI owner's own rows with `kind = 'team'`, read for friends with the service role
+  only where `owner_id` is the Dua AI owner, so no RLS changed.
 - Dua AI: only `DUA_AI_OWNER_USER_ID` edits its prompt and model; nobody deletes it (PR #119).
 - Never add a unique index of one personal agent per user, and never a foreign key from
   `dua_conversation_agents` to `dua_agents` (`dua-ai` is served from `OFFICIAL_AGENTS` and often has no row).

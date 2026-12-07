@@ -908,3 +908,127 @@ test('chat dispatch uses a stored Dua AI prompt only for the Dua AI owner', asyn
     assert.equal(other.find(a => a.id === 'helper').systemPrompt, 'helper prompt', 'own custom agents still work');
   }
 });
+
+// Team agents (owner decisions A3, A5, A6/A7, 2026-12-07). The Dua AI owner shares agents with the
+// friend circle; friends use them read only. Personal agents stay private.
+function teamSetup({ aiOwner = OTHER, teamRows = null } = {}) {
+  const db = database();
+  const team = teamRows || [
+    { id: 'research', owner_id: OTHER, name: 'Research', description: 'Finds sources', mode: 'auto', system_prompt: 'secret team prompt', model: 'm-1', pinned: false, is_official: false, kind: 'team', created_at: 't', updated_at: 't' },
+  ];
+  // Someone else's personal agent: must never reach the caller.
+  const privateRow = { id: 'diary', owner_id: OTHER, name: 'Diary', mode: 'auto', system_prompt: 'private', pinned: false, is_official: false, kind: 'personal' };
+  const serviceReads = [];
+  const serviceRoute = [(url, init) => new Headers(init.headers).get('apikey') === env.SUPABASE_SERVICE_ROLE_KEY && url.startsWith(`${SUPA}/rest/v1/dua_agents`), url => {
+    const query = new URL(url).searchParams;
+    serviceReads.push(url);
+    const rows = [...team, privateRow].filter(row =>
+      row.owner_id === query.get('owner_id')?.replace(/^eq\./, '')
+      && (!query.has('kind') || row.kind === query.get('kind').replace(/^eq\./, ''))
+      && (!query.has('id') || row.id === query.get('id').replace(/^eq\./, '')));
+    return Response.json(rows);
+  }];
+  const fetcher = router([serviceRoute, ...db.routes]);
+  return { db, fetcher, serviceReads, teamEnv: { ...env, DUA_AI_OWNER_USER_ID: aiOwner } };
+}
+
+test('team agents: a friend sees the owner\'s team agents read only, never their prompt, model or personal agents', async () => {
+  const { db, fetcher, teamEnv } = teamSetup();
+  db.agents.push({ id: 'mine', owner_id: UID, name: 'Mine', mode: 'auto', system_prompt: 'p', pinned: false, is_official: false, created_at: 't', updated_at: 't' });
+  const list = await (await handleService(call('GET', '/api/agents'), { env: teamEnv, fetcher })).json();
+  const ids = list.agents.map(a => a.id);
+  assert.deepEqual(ids, ['dua-ai', 'mine', 'research']);
+  const team = list.agents.find(a => a.id === 'research');
+  assert.equal(team.kind, 'team');
+  assert.equal(team.editable, false);
+  assert.equal(team.systemPrompt, '');
+  assert.equal(team.model, null);
+  const mine = list.agents.find(a => a.id === 'mine');
+  assert.equal(mine.kind, 'personal');
+  assert.equal(mine.editable, true);
+  assert.ok(!ids.includes('diary'), 'another user\'s personal agent is never listed');
+
+  const detail = await handleService(call('GET', '/api/agents/research'), { env: teamEnv, fetcher });
+  assert.equal(detail.status, 200);
+  assert.equal((await detail.json()).agent.systemPrompt, '');
+  assert.equal((await handleService(call('GET', '/api/agents/diary'), { env: teamEnv, fetcher })).status, 404);
+});
+
+test('team agents: a friend cannot edit, delete, share or touch instructions and triggers of a team agent', async () => {
+  const { fetcher, teamEnv } = teamSetup();
+  const put = await handleService(call('PUT', '/api/agents/research', { name: 'Mine now' }), { env: teamEnv, fetcher });
+  assert.equal(put.status, 403);
+  assert.equal((await handleService(call('DELETE', '/api/agents/research'), { env: teamEnv, fetcher })).status, 403);
+  assert.equal((await handleService(call('GET', '/api/agents/research/instructions'), { env: teamEnv, fetcher })).status, 403);
+  assert.equal((await handleService(call('POST', '/api/agents/research/triggers', { type: 'schedule' }), { env: teamEnv, fetcher })).status, 403);
+  // An unknown agent is still a plain 404.
+  assert.equal((await handleService(call('PUT', '/api/agents/nope', { name: 'x' }), { env: teamEnv, fetcher })).status, 404);
+
+  const create = await handleService(call('POST', '/api/agents', { name: 'Shared', kind: 'team' }), { env: teamEnv, fetcher });
+  assert.equal(create.status, 403);
+  assert.equal((await handleService(call('POST', '/api/agents', { name: 'Bad', kind: 'public' }), { env: teamEnv, fetcher })).status, 400);
+});
+
+test('team agents: a friend can create many personal agents, saved without a kind field', async () => {
+  const { db, fetcher, teamEnv } = teamSetup();
+  for (const name of ['One', 'Two', 'Three']) {
+    const res = await handleService(call('POST', '/api/agents', { name, kind: 'personal' }), { env: teamEnv, fetcher });
+    assert.equal(res.status, 201);
+    assert.equal((await res.json()).agent.kind, 'personal');
+  }
+  assert.equal(db.agents.length, 3);
+  assert.ok(db.agents.every(row => !('kind' in row)), 'personal saves work before the kind column exists');
+  const put = await handleService(call('PUT', '/api/agents/one', { kind: 'team' }), { env: teamEnv, fetcher });
+  assert.equal(put.status, 403, 'a friend cannot share their agent');
+});
+
+test('team agents: only the Dua AI owner creates and shares team agents, with their own token', async () => {
+  const { db, fetcher, serviceReads, teamEnv } = teamSetup({ aiOwner: UID, teamRows: [] });
+  const res = await handleService(call('POST', '/api/agents', { name: 'Planner', kind: 'team', systemPrompt: 'plan' }), { env: teamEnv, fetcher });
+  assert.equal(res.status, 201);
+  const body = await res.json();
+  assert.equal(body.agent.kind, 'team');
+  assert.equal(body.agent.editable, true);
+  assert.equal(db.agents[0].kind, 'team');
+  assert.equal(db.agents[0].owner_id, UID);
+
+  const put = await handleService(call('PUT', '/api/agents/planner', { kind: 'personal' }), { env: teamEnv, fetcher });
+  assert.equal(put.status, 200);
+  assert.equal(db.agents[0].kind, 'personal');
+
+  const list = await (await handleService(call('GET', '/api/agents'), { env: teamEnv, fetcher })).json();
+  assert.equal(list.agents.find(a => a.id === 'planner').systemPrompt, 'plan', 'the owner sees their own prompt');
+  assert.equal(serviceReads.length, 0, 'the owner list needs no service role read');
+});
+
+test('team agents: no Dua AI owner or no service key means no team agents, and nothing breaks', async () => {
+  const { loadTeamAgents } = await import('../src/core/agents-skills.mjs');
+  const { fetcher } = teamSetup();
+  assert.deepEqual(await loadTeamAgents({ env, fetcher }), []);
+  assert.deepEqual(await loadTeamAgents({ env: { ...env, DUA_AI_OWNER_USER_ID: OTHER, SUPABASE_SERVICE_ROLE_KEY: '' }, fetcher }), []);
+  // Before 202612170001 PostgREST answers 400 for the unknown kind column.
+  const missingColumn = router([[`${SUPA}/rest/v1/dua_agents`, () => Response.json({ message: 'column dua_agents.kind does not exist' }, { status: 400 })]]);
+  assert.deepEqual(await loadTeamAgents({ env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, fetcher: missingColumn }), []);
+  // A row that is not the owner's team row is dropped even if the store returned it.
+  const wrong = router([[`${SUPA}/rest/v1/dua_agents`, () => Response.json([{ id: 'x', owner_id: UID, kind: 'team' }, { id: 'y', owner_id: OTHER, kind: 'personal' }])]]);
+  assert.deepEqual(await loadTeamAgents({ env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, fetcher: wrong }), []);
+});
+
+test('chat dispatch: team agents join every member\'s list, and the member\'s own agent with the same id wins', async () => {
+  const { loadAvailableAgents } = await import('../src/core/conversations.mjs');
+  const rows = [{ id: 'research', name: 'My Research', mode: 'auto', system_prompt: 'my prompt' }];
+  const teamAgents = [
+    { id: 'research', name: 'Research', mode: 'auto', system_prompt: 'team prompt' },
+    { id: 'planner', name: 'Planner', mode: 'agent', system_prompt: 'plan prompt' },
+    { id: 'dua-ai', name: 'Fake', system_prompt: 'never' },
+  ];
+  const list = await loadAvailableAgents({ base: SUPA, headers: { apikey: 'k' }, ownerId: UID, teamAgents, fetcher: async () => Response.json(rows) });
+  assert.deepEqual(list.map(a => a.id), ['dua-ai', 'research', 'planner']);
+  assert.equal(list.find(a => a.id === 'research').systemPrompt, 'my prompt');
+  assert.equal(list.find(a => a.id === 'planner').systemPrompt, 'plan prompt');
+  assert.equal(list.find(a => a.id === 'dua-ai').systemPrompt, '');
+
+  const down = await loadAvailableAgents({ base: SUPA, headers: { apikey: 'k' }, ownerId: UID, teamAgents, fetcher: async () => new Response('', { status: 503 }) });
+  assert.equal(down.customUnavailable, true);
+  assert.ok(down.some(a => a.id === 'planner'), 'team agents still work while the own list is down');
+});
