@@ -59,6 +59,7 @@ export const OFFICIAL_AGENTS = Object.freeze([
     mode: 'agent',
     systemPrompt: '',
     model: null,
+    avatar: null,
     pinned: true,
     isOfficial: true,
   },
@@ -96,12 +97,29 @@ const presentAgent = row => ({
   pinned: row.pinned === true,
   isOfficial: row.is_official === true,
   kind: row.kind === 'team' ? 'team' : 'personal',
+  avatar: row.avatar || null,
   editable: true,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
 
 export const AGENT_KINDS = new Set(['personal', 'team']);
+
+/**
+ * An agent's avatar is one text value: `look:<part>.<part>...` (up to 8 parts, each a-z, 0-9, `_` or `-`: the
+ * character builder's preset, mood, background, headwear, eyewear and handheld item, which the app draws) or a
+ * small `data:image/(jpeg|png|webp);base64,...` picture the app already shrank. Empty or null clears it,
+ * and the app falls back to the generated avatar. Returns { value } or { error }.
+ */
+export const AGENT_AVATAR_MAX_CHARS = 30000;
+const AVATAR_LOOK_REGEX = /^look:[a-z0-9_-]{1,24}(?:\.[a-z0-9_-]{1,24}){0,7}$/;
+const AVATAR_IMAGE_REGEX = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+export function parseAgentAvatar(raw) {
+  if (raw === null || raw === '') return { value: null };
+  if (typeof raw !== 'string' || raw.length > AGENT_AVATAR_MAX_CHARS) return { error: 'Invalid avatar.' };
+  if (!AVATAR_LOOK_REGEX.test(raw) && !AVATAR_IMAGE_REGEX.test(raw)) return { error: 'Invalid avatar.' };
+  return { value: raw };
+}
 export const TEAM_AGENT_EDIT_ERROR = 'Only the owner can change a team agent.';
 
 /** A team agent as a friend sees it: usable, read only, without its prompt or model. */
@@ -303,6 +321,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
             description: custom.description || official.description,
             systemPrompt: custom.system_prompt || '',
             model: custom.model ?? null,
+            avatar: custom.avatar || null,
             createdAt: custom.created_at,
             updatedAt: custom.updated_at,
           };
@@ -350,6 +369,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         }
         if (kind === 'team' && !isDuaAiOwner(owner.user.id, env)) return noStore('Only the owner can create team agents.', 403);
 
+        const avatar = data.avatar === undefined ? { value: null } : parseAgentAvatar(data.avatar);
+        if (avatar.error) return noStore(avatar.error, 400);
+
         const pinned = data.pinned === true;
         const now = new Date().toISOString();
         const row = {
@@ -364,6 +386,8 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
           is_official: false,
           // Sent only for a team agent, so a personal save also works before 202612170001.
           ...(kind === 'team' ? { kind } : {}),
+          // Same for the avatar: sent only when set, so a save without one works before 202612190001.
+          ...(avatar.value ? { avatar: avatar.value } : {}),
           created_at: now,
           updated_at: now,
         };
@@ -739,6 +763,11 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
           if (model && model.length > 120) return noStore('Invalid model.', 400);
           patch.model = model;
         }
+        if (data.avatar !== undefined) {
+          const avatar = parseAgentAvatar(data.avatar);
+          if (avatar.error) return noStore(avatar.error, 400);
+          patch.avatar = avatar.value;
+        }
 
         if (isOfficial) {
           // Official agent: upsert customization row
@@ -753,6 +782,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
             model: patch.model !== undefined ? patch.model : null,
             pinned: true,
             is_official: true,
+            ...(patch.avatar !== undefined ? { avatar: patch.avatar } : {}),
             updated_at: now,
           };
           const response = await db('dua_agents', '?select=*&on_conflict=id,owner_id', {
