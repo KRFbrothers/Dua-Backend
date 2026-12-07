@@ -357,7 +357,7 @@ def is_friend_request():
 
 
 def owner_access_error(allow_gateway=False):
-    """Owner-only by default. allow_gateway=True (chat route only) also admits an account that dua-api's
+    """Owner-only by default. allow_gateway=True (chat route and the read-only connectors list) also admits an account that dua-api's
     gateway already checked (friend circle + quota), proven by the server-only X-Dua-Gateway-Token."""
     if not app_token_matches():
         return unauthorized()

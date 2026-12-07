@@ -66,6 +66,22 @@ def register_agent_routes(app):
         except Exception:
             return engine.no_store(jsonify({"error": "ADK configuration is invalid or an optional adapter is missing."}), 503)
 
+    @app.route("/api/agent/connectors", methods=["GET"])
+    def agent_connectors():
+        """Names of the external MCP servers the operator configured (ADK_MCP_SERVERS), never URLs, headers or env."""
+        import app as engine
+        denied = engine.owner_access_error(allow_gateway=True)
+        if denied is not None:
+            return denied
+        import dua_engine.agent.agent_mcp as agent_mcp
+        try:
+            servers = agent_mcp.parse_servers(os.environ.get("ADK_MCP_SERVERS", ""))
+        except Exception:
+            servers = {}
+        return engine.no_store(jsonify({"connectors": [
+            {"name": name, "kind": server.get("kind", "research"), "write": bool(server.get("write"))}
+            for name, server in sorted(servers.items())]}))
+
     @app.route("/api/agent/workspaces", methods=["GET"])
     def agent_workspaces_api():
         import app as engine

@@ -24,6 +24,7 @@ import { handleAgentsSkills } from '../core/agents-skills.mjs';
 import { handleTeams } from '../core/teams.mjs';
 import { handleNotifications } from '../core/notifications.mjs';
 import { handleInvites, handleProfiles } from '../core/invites.mjs';
+import { resolveOwner, StorageError } from '../core/storage.mjs';
 import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
 import { handleHealth } from '../core/health.mjs';
 import { switchResponse, killSwitches, PAUSED } from '../core/kill-switches.mjs';
@@ -83,6 +84,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Native Dua AI chat gateway (one gate for every AI request): circle membership, minute and daily
  // quota here, then the engine. Checked after the kill switches above, so maintenance is refused first.
  if(path==='/api/agent/chat')return handleNativeAgentChat(request,{env,fetcher});
+ if(path==='/api/agent/connectors')return handleAgentConnectors(request,{env,fetcher});
  if(path==='/api/web/agent/action')return handleWebAgentAction(request,{env,fetcher});
  if(path==='/api/workflow-runs')return handleWorkflowRuns(request,{env,fetcher});
  if(path==='/api/tasks'||path.startsWith('/api/tasks/'))return handleTasks(request,{env,fetcher});
@@ -207,6 +209,23 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
 // server-only X-Dua-Gateway-Token. The engine still verifies the token itself; the gateway header only tells
 // it that this gate already admitted the account, so friends get Dua AI with a safe tool set.
 const NATIVE_AGENT_MAX_BYTES=5*1024*1024; // the engine's MAX_CONTENT_LENGTH
+// Names of the MCP servers the engine operator configured, for the composer's MCP sheet. Owner and friends,
+// no quota use; the engine returns names only (never URLs, headers or env).
+export async function handleAgentConnectors(request,{env=process.env,fetcher=fetch}={}){
+ if(request.method!=='GET')return noStore('Method not allowed.',405);
+ try{await resolveOwner(request,{env,fetcher,feature:'Dua AI',allowFriends:true});}
+ catch(error){return noStore(error instanceof StorageError?error.message:'Account verification is unavailable. Retry.',error.status||503);}
+ const target=engineEndpoint(env,'/api/agent/connectors');
+ if(!target)return noStore('Chat engine is not configured.',503);
+ const token=/^Bearer ([A-Za-z0-9._=-]{1,10000})$/i.exec(request.headers.get('authorization')||'')?.[1]||'';
+ let upstream;
+ try{upstream=await fetcher(target,{method:'GET',headers:{...engineHeaders(env,token,{native:true}),...gatewayHeaders(env)},redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)])});}
+ catch{return noStore('Chat engine is not reachable. Try again.',502);}
+ let json;try{json=await upstream.json();}catch{return noStore('Connectors could not be loaded.',502);}
+ if(!upstream.ok||!Array.isArray(json?.connectors))return noStore('Connectors could not be loaded.',upstream.ok?502:upstream.status);
+ const connectors=json.connectors.slice(0,50).map(c=>({name:String(c?.name||'').slice(0,16),kind:String(c?.kind||'').slice(0,16),write:c?.write===true})).filter(c=>c.name);
+ return Response.json({connectors},{headers:{'Cache-Control':'no-store'}});
+}
 export async function handleNativeAgentChat(request,{env=process.env,fetcher=fetch}={}){
  if(request.method!=='POST')return noStore('Method not allowed.',405);
  const match=/^Bearer ([A-Za-z0-9._=-]{1,10000})$/i.exec(request.headers.get('authorization')||'');

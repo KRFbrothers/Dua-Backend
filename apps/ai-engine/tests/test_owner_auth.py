@@ -311,3 +311,18 @@ def test_is_friend_request_fails_closed_when_role_is_unset():
         assert engine.is_friend_request() is True
         g.dua_role = "owner"
         assert engine.is_friend_request() is False
+
+
+def test_friend_lists_connector_names_through_the_gateway_without_secrets(friend, monkeypatch):
+    import dua_engine.agent.agent_mcp  # imported first: its module-level discovery must not see the fake server
+    monkeypatch.setenv("ADK_MCP_SERVERS", '{"docs":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer secret"},"allow":["search"],"kind":"research"}}')
+    response = engine.app.test_client().get("/api/agent/connectors", headers={
+        "Authorization": "Bearer owner.token", "X-Dua-Gateway-Token": GATEWAY})
+    assert response.status_code == 200
+    assert response.get_json() == {"connectors": [{"name": "docs", "kind": "research", "write": False}]}
+    assert "secret" not in response.get_data(as_text=True) and "example.com" not in response.get_data(as_text=True)
+
+
+def test_connector_list_needs_the_gateway_token_for_a_friend(friend):
+    response = engine.app.test_client().get("/api/agent/connectors", headers={"Authorization": "Bearer owner.token"})
+    assert response.status_code == 403

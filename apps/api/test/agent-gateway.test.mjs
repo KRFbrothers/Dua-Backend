@@ -147,3 +147,17 @@ test('agent gateway sends no agents list outside Agent mode or without a signed-
   assert.equal(chat.calls.length, 2);
   assert.equal(Object.hasOwn(chat.calls.at(-1).body, 'agents'), false);
 });
+
+test('connectors list is GET-only, needs sign-in, and forwards only names from the engine', async () => {
+  const get = (headers = {}, method = 'GET') => new Request(origin + '/api/agent/connectors', { method, headers: { authorization: 'Bearer user.token', 'x-dua-native': '1', ...headers } });
+  assert.equal((await run(get({}, 'POST'), mockFetch(), quotaEnv)).status, 405);
+  assert.equal((await run(get({ authorization: '' }), mockFetch(), quotaEnv)).status, 401);
+  const fetcher = mockFetch(user('owner@example.com'), Response.json({ connectors: [{ name: 'docs', kind: 'research', write: false, url: 'https://secret.example' }] }));
+  const response = await run(get(), fetcher, quotaEnv);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { connectors: [{ name: 'docs', kind: 'research', write: false }] });
+  const call = fetcher.calls.at(-1);
+  assert.equal(call.url, 'https://engine.test/api/agent/connectors');
+  assert.equal(call.init.headers.Authorization, 'Bearer user.token');
+  assert.equal(call.init.headers['X-Dua-Gateway-Token'], GATEWAY);
+});
