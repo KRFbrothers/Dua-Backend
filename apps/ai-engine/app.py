@@ -63,9 +63,12 @@ if AGENT_THINKING_LEVEL not in ("low", "medium", "high"):
     # Argon at medium can spend minutes per tool step; low keeps the Agent responsive (set the env var to change).
     AGENT_THINKING_LEVEL = "low" if AGENT_MODEL != MODEL_NAME else THINKING_LEVEL
 THINKING_ROUTER = os.environ.get("THINKING_ROUTER", "1").strip()
-# Plain (non-agent) streaming chat sends Gemini thought summaries as "thinking" SSE events. Rollback: "0".
+# Plain (non-agent) streaming chat and the Agent direct reply (route "chat") send Gemini thought summaries as
+# "thinking" SSE events. Rollback: "0".
 CHAT_THINKING_EVENTS = os.environ.get("CHAT_THINKING_EVENTS", "1").strip()
 THINKING_MAX_LEVEL = os.environ.get("THINKING_MAX_LEVEL", "high").strip().lower()
+# Dua AI composer Think pill (request field `thinkingLevel`, Agent mode only): Low / Medium / High.
+THINKING_LEVELS = ("low", "medium", "high")
 if THINKING_MAX_LEVEL not in ("low", "medium", "high"):
     THINKING_MAX_LEVEL = "high"
 MAX_MESSAGE_CHARS = 8000
@@ -631,17 +634,22 @@ _THINKING_WORDS = re.compile(
 
 
 def pick_thinking_level(data, route=None):
-    """Pure request heuristic; rollback preserves legacy levels without clamping."""
+    """Pure request heuristic; rollback preserves legacy levels without clamping.
+
+    A valid `thinkingLevel` (the Dua AI composer Think pill) replaces the heuristic; THINKING_MAX_LEVEL still caps it.
+    """
     if THINKING_ROUTER == "0":
         return AGENT_THINKING_LEVEL if route in ("agent", "code") else THINKING_LEVEL
     text = last_user_text(data.get("messages"))
-    if data.get("mode") == "reasoning" or route == "code":
+    if data.get("thinkingLevel") in THINKING_LEVELS:
+        level = data["thinkingLevel"]
+    elif data.get("mode") == "reasoning" or route == "code":
         level = "high"
     elif route == "agent" or _THINKING_WORDS.search(text) or len(text.split()) > 400:
         level = "medium"
     else:
         level = "low"
-    levels = ("low", "medium", "high")
+    levels = THINKING_LEVELS
     return levels[min(levels.index(level), levels.index(THINKING_MAX_LEVEL))]
 
 
@@ -791,7 +799,8 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
     import dua_engine.automation.agent_automation as agent_automation
     automation_hint = agent_automation.HINT if agent_automation.status()["configured"] and not friend else ""
     prompt += automation_hint
-    level = pick_thinking_level({"messages": messages}, route="code" if coding else "agent")
+    level = pick_thinking_level({"messages": messages, "thinkingLevel": owner.get("thinking_level")},
+                                route="code" if coding else "agent")
     level_token = _agent_request_level.set(level if THINKING_ROUTER != "0" else None)
     try:
         model = get_agent_model(system + "\n\n" + prompt)
@@ -1049,7 +1058,7 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
         if not current_owner.get("adk_resume"):
             route, turn = with_context_actions(route, messages, current_owner.get("context_actions"))
         app.logger.info("agent route: %s", route)
-        level = pick_thinking_level({"messages": turn}, route=route)
+        level = pick_thinking_level({"messages": turn, "thinkingLevel": current_owner.get("thinking_level")}, route=route)
         app.logger.info("thinking level: %s", level)
         if route == "chat":
             # Casual message: one streamed reply with full history, no Search/tools. The owner's notes (cheap, capped)
@@ -1065,9 +1074,15 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             if trace:
                 casual = ObservedModel(casual, trace)
             parts = []
+            show_thoughts = CHAT_THINKING_EVENTS != "0"
             for chunk in casual.generate_content(build_contents(turn, attachments),
-                                                 generation_config={"max_output_tokens": AGENT_ANSWER_TOKENS, **({"thinking_level": level} if THINKING_ROUTER != "0" else {})}, stream=True):
+                                                 generation_config={"max_output_tokens": AGENT_ANSWER_TOKENS, **({"thinking_level": level} if THINKING_ROUTER != "0" else {}),
+                                                                    **({"include_thoughts": True} if show_thoughts else {})}, stream=True):
                 parts.append(chunk_text(chunk))
+                # Same "thinking" event as plain chat (routes.py), sent before this chunk's answer text.
+                thought = chunk_thoughts(chunk) if show_thoughts else ""
+                if thought and not enqueue("event", {"type": "thinking", "delta": thought}):
+                    return
                 if not enqueue("chunk", chunk):
                     return
             if notes is not None:
