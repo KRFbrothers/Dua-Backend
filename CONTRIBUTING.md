@@ -147,15 +147,21 @@ gcloud run services update dua-ai-engine --project global-healer-m6shk --region 
 `deploy-adk.sh deploy` only when it is exported in the deploy shell. Otherwise the script warns and the
 service keeps its current value.
 
-**Engine concurrency (audit M3).** One engine instance is 1 gunicorn process with 8 request threads
-(`apps/ai-engine/adk_server.py`). A streamed chat/agent reply holds one thread until it ends, so one instance
-can serve 8 requests at once. `deploy-adk.sh deploy` sets the candidate revision's Cloud Run concurrency
+**Engine concurrency (audit M3).** One engine instance is 1 gunicorn process serving `ENGINE_CONCURRENCY`
+requests at once (default 8). A streamed chat/agent reply holds one thread until it ends. The process starts
+`ENGINE_CONCURRENCY + 2` threads (`gunicorn_threads` and `PROBE_HEADROOM_THREADS` in
+`apps/ai-engine/adk_server.py`): Cloud Run's `/healthz` startup and liveness probes do not count toward
+concurrency, so the 2 spare threads keep the liveness check answering when every request thread is busy with
+a long stream, instead of Cloud Run restarting the instance mid-reply. `deploy-adk.sh deploy` sets the candidate revision's Cloud Run concurrency
 (`--concurrency`, revision-level, Cloud Run default 80) and the container's `ENGINE_CONCURRENCY` env var from
 the same value (default 8, override `ENGINE_CONCURRENCY=N`, 1 to 1000). Extra requests then start another
 instance (up to the max-instances cap) instead of queueing inside the server. Total capacity is
 max instances x concurrency: 3 x 8 = 24 requests at once. Because concurrency is revision-level, a change
 goes through stage (0%) -> verify -> promote. `promote` does not change it. `deploy-adk.sh plan` prints the
-concurrency and thread setting currently on the service.
+concurrency and thread setting currently on the service. Rolling back to a revision staged before audit M3
+brings back that revision's own settings (Cloud Run default concurrency 80 with 8 threads) until the next
+deploy. `rollback` never checks `ENGINE_MAX_INSTANCES`, `ENGINE_CONCURRENCY` or `AGENT_DAILY_TOKEN_LIMIT`, so a
+bad value left in the shell cannot block it; `plan`, `deploy` and `promote` still refuse one.
 
 ---
 
