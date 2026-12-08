@@ -566,3 +566,49 @@ test('control plane: task errors are JSON { error } with no-store', async () => 
   }
 });
 // ---- end PR K4 ----
+
+// ---- Audit 2026-12-08: continue on a running task with no step left to run ----
+// The finish call in `continueTask` passed the event logger where `finish` expects `reason`,
+// so `log` was undefined: the row was saved but `await log(...)` threw and the API answered 502.
+function storeWithEvents(stepHandler) {
+  const { rows, fetcher: inner } = store(stepHandler);
+  const events = [];
+  let seq = 0;
+  const fetcher = async (url, init = {}) => {
+    url = String(url);
+    if (url.endsWith('/rest/v1/rpc/dua_task_events_next_seq')) return Response.json(++seq);
+    if (url.startsWith(SUPA + '/rest/v1/dua_task_events') && (init.method || 'GET') === 'POST') {
+      events.push(JSON.parse(init.body));
+      return new Response(null, { status: 201 });
+    }
+    return inner(url, init);
+  };
+  return { rows, events, fetcher };
+}
+
+for (const [label, stepStatus, expected] of [['all steps completed', 'completed', 'completed'], ['a step failed and the rest skipped', 'failed', 'failed']]) {
+  test(`continue finishes a running task with no step left (${label}) with 200 and writes the terminal event`, async () => {
+    const engineCalls = [];
+    const { rows, events, fetcher } = storeWithEvents((url, body) => {
+      engineCalls.push(body.agent || 'plan');
+      if (url.endsWith('/plan')) return Response.json({ title: 'Notes', agents, steps: planSteps });
+      return Response.json({ status: 'completed', output: 'should not run' });
+    });
+    const task = (await (await handleService(call('POST', '/api/tasks', { prompt: 'A job whose steps are done' }), { env, fetcher })).json()).task;
+    assert.equal((await handleService(call('POST', `/api/tasks/${task.id}/start`), { env, fetcher })).status, 200);
+    // Every step is already terminal, but the task row is still `running`.
+    rows[0].steps = rows[0].steps.map((step, i) => ({ ...step, status: i === 0 ? stepStatus : (stepStatus === 'failed' ? 'skipped' : 'completed'), output: 'done' }));
+    const before = events.length;
+
+    const response = await handleService(call('POST', `/api/tasks/${task.id}/continue`), { env, fetcher });
+    assert.equal(response.status, 200, 'continue must not answer 502');
+    const finished = (await response.json()).task;
+    assert.equal(finished.status, expected);
+    assert.equal(rows[0].status, expected);
+    if (expected === 'failed') assert.equal(rows[0].end_reason, 'error');
+    else assert.equal(rows[0].end_reason ?? null, null);
+    assert.ok(Number(rows[0].finished_at_ms) > 0, 'finished_at_ms is set');
+    assert.deepEqual(events.slice(before).map(e => e.event), [expected], 'the terminal event is written');
+    assert.deepEqual(engineCalls, ['plan'], 'the engine is not called');
+  });
+}
