@@ -22,7 +22,18 @@ if [[ ! "$engine_max" =~ ^[1-9][0-9]{0,3}$ ]]; then
 fi
 # AGENT_DAILY_TOKEN_LIMIT (engine code default 0 = off) is never turned on silently. When this shell has it,
 # deploy passes it through; when it is unset, the service keeps its current value and a warning is printed.
-engine_deploy_opts=(--max "$engine_max")
+# Audit M3 (engine concurrency). One engine instance is 1 gunicorn process with ENGINE_CONCURRENCY request
+# threads (apps/ai-engine/adk_server.py, default 8). Streamed chat/agent replies hold a thread until they end,
+# so Cloud Run must not send more requests to one instance than it has threads; otherwise the extra requests
+# queue inside the server (Cloud Run's default concurrency is 80). deploy therefore sets both from one value:
+# the revision's --concurrency and the container's ENGINE_CONCURRENCY env var. Concurrency is revision-level,
+# so it rides on the 0% candidate and reaches traffic only through promote.
+engine_concurrency="${ENGINE_CONCURRENCY:-8}"
+if [[ ! "$engine_concurrency" =~ ^[1-9][0-9]{0,3}$ ]] || (( 10#$engine_concurrency > 1000 )); then
+  echo "ENGINE_CONCURRENCY must be a whole number from 1 to 1000 (default 8, the engine's thread count)." >&2
+  exit 2
+fi
+engine_deploy_opts=(--max "$engine_max" --concurrency "$engine_concurrency")
 if [[ -v AGENT_DAILY_TOKEN_LIMIT && ! "$AGENT_DAILY_TOKEN_LIMIT" =~ ^[0-9]{1,12}$ ]]; then
   echo "AGENT_DAILY_TOKEN_LIMIT must be a whole number of tokens (0 = off)." >&2
   exit 2
@@ -36,13 +47,19 @@ d=json.load(sys.stdin)
 service_max=(d.get("metadata",{}).get("annotations") or {}).get("run.googleapis.com/maxScale")
 template=(d.get("spec",{}).get("template") or {})
 revision_max=((template.get("metadata") or {}).get("annotations") or {}).get("autoscaling.knative.dev/maxScale")
+concurrency=(template.get("spec") or {}).get("containerConcurrency")
+threads="unset"
 token="unset"
 for c in (template.get("spec") or {}).get("containers") or []:
     for e in c.get("env") or []:
         if e.get("name")=="AGENT_DAILY_TOKEN_LIMIT":
             token=e.get("value","(from secret)")
+        if e.get("name")=="ENGINE_CONCURRENCY":
+            threads=e.get("value","(from secret)")
 print(json.dumps({"serviceMaxInstances":service_max or "unset (no cap)",
                   "latestTemplateRevisionMaxInstances":revision_max or "unset",
+                  "latestTemplateRevisionConcurrency":concurrency if concurrency else "unset (Cloud Run default 80)",
+                  "engineThreadsEnvOnService":threads,
                   "agentDailyTokenLimitOnService":token}))
 '
 }
@@ -57,6 +74,7 @@ case "$adk_action" in
     python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps({"service":d["metadata"]["name"],"readyRevision":d["status"].get("latestReadyRevisionName"),"traffic":d["status"].get("traffic",[])}))' "$adk_plan_json"
     printf '%s' "$adk_plan_json" | engine_scaling_report
     echo "Requested service max instances for the next deploy/promote: ${engine_max} (ENGINE_MAX_INSTANCES overrides the default 3)."
+    echo "Requested candidate revision concurrency for the next deploy: ${engine_concurrency} (ENGINE_CONCURRENCY overrides the default 8). Total capacity: ${engine_max} x ${engine_concurrency} = $(( 10#$engine_max * 10#$engine_concurrency )) requests at once."
     engine_warn_token_limit
     ;;
   deploy)
@@ -71,6 +89,7 @@ case "$adk_action" in
     if [[ -v AGENT_DAILY_TOKEN_LIMIT ]]; then
       engine_deploy_env="${engine_deploy_env},AGENT_DAILY_TOKEN_LIMIT=${AGENT_DAILY_TOKEN_LIMIT}"
     fi
+    engine_deploy_env="${engine_deploy_env},ENGINE_CONCURRENCY=${engine_concurrency}"
     gcloud builds submit "$adk_root/apps/ai-engine" --project "$adk_project" \
       --config "$adk_root/apps/ai-engine/cloudbuild-adk.yaml" \
       --substitutions "_IMAGE=$ADK_IMAGE,_SOURCE_SHA=$(git -C "$adk_root" rev-parse HEAD)"
@@ -81,6 +100,7 @@ case "$adk_action" in
       "${engine_deploy_opts[@]}" \
       --update-env-vars "$engine_deploy_env"
     echo "Service max instances set to ${engine_max} (service-level, applies to every revision with traffic)."
+    echo "Candidate revision concurrency set to ${engine_concurrency} (= engine threads per instance). Total capacity: ${engine_max} x ${engine_concurrency} = $(( 10#$engine_max * 10#$engine_concurrency )) requests at once."
     engine_warn_token_limit
     echo "Candidate staged at 0% traffic. Rollback snapshot: $adk_snapshot"
     echo 'Verify candidate owner-only capabilities, migrations and the intended live flow before promote.'
