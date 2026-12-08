@@ -346,6 +346,7 @@ def register_chat_routes(app):
                         yield engine.sse(chunk)
                         continue
                     truncated = truncated or engine.finish_truncated(chunk)
+                    thought = ""
                     if not agent and not use_free:
                         engine.merge_chat_sources(plain_sources, chunk)
                         thought = engine.chunk_thoughts(chunk) if engine.CHAT_THINKING_EVENTS != "0" else ""
