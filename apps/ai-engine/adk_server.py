@@ -1,5 +1,6 @@
 """Validated container entry point; shell expansion is not needed for PORT."""
 import os
+import re
 import sys
 
 
@@ -18,7 +19,8 @@ PROBE_HEADROOM_THREADS = 2
 def server_threads(env=None):
     env = os.environ if env is None else env
     raw = str(env.get('ENGINE_CONCURRENCY', '')).strip() or str(DEFAULT_THREADS)
-    if not raw.isdigit() or not 1 <= int(raw) <= 1000:
+    # Same rule as deploy-adk.sh: ASCII digits, no leading zero, 1 to 1000.
+    if not re.fullmatch(r'[1-9][0-9]{0,3}', raw, re.ASCII) or int(raw) > 1000:
         raise ValueError('ENGINE_CONCURRENCY must be a whole number from 1 to 1000')
     return int(raw)
 

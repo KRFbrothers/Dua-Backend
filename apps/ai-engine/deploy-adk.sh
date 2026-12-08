@@ -71,6 +71,34 @@ print(json.dumps({"serviceMaxInstances":service_max or "unset (no cap)",
                   "agentDailyTokenLimitOnService":token}))
 '
 }
+# Audit M3 follow-up: rollback can move traffic back to a revision staged before M3 (Cloud Run default
+# concurrency 80 with 8 threads). Revision settings are immutable, so this only reads and warns, after the
+# traffic has moved: a failed read never blocks or undoes a rollback.
+engine_check_rollback_concurrency() {
+  local entry rev desc
+  for entry in ${1//,/ }; do
+    rev="${entry%%=*}"
+    desc="$(gcloud run revisions describe "$rev" --project "$adk_project" --region "$adk_region" --format=json 2>/dev/null)" || desc=''
+    printf '%s' "$desc" | python3 -c '
+import json,sys
+rev=sys.argv[1]
+try:
+    spec=(json.load(sys.stdin).get("spec") or {})
+except ValueError:
+    print(f"WARNING: could not read revision {rev}; check its concurrency with deploy-adk.sh plan.", file=sys.stderr); raise SystemExit
+concurrency=spec.get("containerConcurrency")
+threads=None
+for c in spec.get("containers") or []:
+    for e in c.get("env") or []:
+        if e.get("name")=="ENGINE_CONCURRENCY": threads=e.get("value")
+if not concurrency or threads is None or str(concurrency)!=str(threads):
+    print(f"WARNING: rolled-back revision {rev} has concurrency {concurrency or "unset (Cloud Run default 80)"} "
+          f"and ENGINE_CONCURRENCY {threads if threads is not None else "unset (8 threads, no probe headroom)"}. "
+          "It can queue requests and starve /healthz (audit M3). Traffic stays on it; to fix, stage a new "
+          "candidate with deploy-adk.sh deploy and promote it.", file=sys.stderr)
+' "$rev" || true
+  done
+}
 engine_warn_token_limit() {
   if [[ ! -v AGENT_DAILY_TOKEN_LIMIT ]]; then
     echo "WARNING: AGENT_DAILY_TOKEN_LIMIT is not set in this shell, so this run does not change it. If the service has none either, the engine's daily Agent token limit stays off (code default 0). To turn it on, export AGENT_DAILY_TOKEN_LIMIT=<tokens per owner per IST day> before deploy." >&2
@@ -134,6 +162,7 @@ print(','.join(r+'='+str(n) for r,n in traffic))
 PY
 )"
     gcloud run services update-traffic "$adk_service" --project "$adk_project" --region "$adk_region" --to-revisions "$adk_traffic"
+    engine_check_rollback_concurrency "$adk_traffic"
     ;;
   *) echo 'Usage: deploy-adk.sh plan|deploy|promote|rollback' >&2; exit 2 ;;
 esac

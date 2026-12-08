@@ -407,7 +407,8 @@ def test_rollback_restores_recorded_traffic_and_rejects_other_targets(tmp_path,m
     script=Path(__file__).resolve().parents[1]/'deploy-adk.sh'
     log=tmp_path/'commands.json'
     fake=tmp_path/'gcloud'
-    fake.write_text('#!'+sys.executable+'\nimport json,sys\nfrom pathlib import Path\nPath('+repr(str(log))+').write_text(json.dumps(sys.argv[1:]))\n')
+    # Appends one JSON line per call: rollback moves traffic, then only reads each target revision.
+    fake.write_text('#!'+sys.executable+'\nimport json,sys\nopen('+repr(str(log))+',"a").write(json.dumps(sys.argv[1:])+"\\n")\n')
     fake.chmod(0o755)
     snapshot=tmp_path/'rollback.json'
     state={'service':'dua-ai-engine','project':'global-healer-m6shk','region':'us-central1',
@@ -418,8 +419,11 @@ def test_rollback_restores_recorded_traffic_and_rejects_other_targets(tmp_path,m
     for name in ('PROJECT_ID','REGION','SERVICE'):monkeypatch.delenv(name,raising=False)
     result= subprocess.run(['bash',str(script),'rollback'],capture_output=True,text=True)
     assert result.returncode==0
-    args=json.loads(log.read_text())
+    calls=[json.loads(line) for line in log.read_text().splitlines()]
+    args=calls[0]
+    assert args[:3]==['run','services','update-traffic']
     assert args[-2:]==['--to-revisions','dua-ai-engine-old=60,dua-ai-engine-older=40']
+    assert all(c[:3]==['run','revisions','describe'] for c in calls[1:])
     log.unlink()
     state['project']='a-different-project'
     snapshot.write_text(json.dumps(state))

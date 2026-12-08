@@ -160,7 +160,10 @@ max instances x concurrency: 3 x 8 = 24 requests at once. Because concurrency is
 goes through stage (0%) -> verify -> promote. `promote` does not change it. `deploy-adk.sh plan` prints the
 concurrency and thread setting currently on the service. Rolling back to a revision staged before audit M3
 brings back that revision's own settings (Cloud Run default concurrency 80 with 8 threads) until the next
-deploy. `rollback` never checks `ENGINE_MAX_INSTANCES`, `ENGINE_CONCURRENCY` or `AGENT_DAILY_TOKEN_LIMIT`, so a
+deploy. After moving the traffic, `rollback` reads each target revision (read-only) and prints a warning when
+its concurrency and `ENGINE_CONCURRENCY` do not match; the fix is a fresh `deploy` and `promote`. A failed
+read only warns and never undoes the rollback. `ENGINE_CONCURRENCY` follows the same rule in the script and
+in `server_threads` (`adk_server.py`): ASCII digits, no leading zero, 1 to 1000. `rollback` never checks `ENGINE_MAX_INSTANCES`, `ENGINE_CONCURRENCY` or `AGENT_DAILY_TOKEN_LIMIT`, so a
 bad value left in the shell cannot block it; `plan`, `deploy` and `promote` still refuse one.
 
 ---
