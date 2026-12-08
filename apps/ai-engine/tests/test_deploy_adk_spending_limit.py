@@ -69,9 +69,10 @@ def test_plan_is_read_only_and_shows_current_and_requested_caps(tmp_path):
     lines = result.stdout.strip().splitlines()
     assert json.loads(lines[0])['traffic'][0]['revisionName'] == 'dua-ai-engine-00082-bef'
     scaling = json.loads(lines[1])
-    assert scaling['serviceMaxInstances'] == '5'
-    assert scaling['latestTemplateRevisionMaxInstances'] == 'unset'
-    assert scaling['agentDailyTokenLimitOnService'] == '200000'
+    # Full equality: a new, renamed or dropped key in the plan report fails here (review point 6).
+    assert scaling == {'serviceMaxInstances': '5', 'latestTemplateRevisionMaxInstances': 'unset',
+                       'latestTemplateRevisionConcurrency': 'unset (Cloud Run default 80)',
+                       'engineThreadsEnvOnService': 'unset', 'agentDailyTokenLimitOnService': '200000'}
     assert 'Requested service max instances for the next deploy/promote: 3' in result.stdout
     assert 'WARNING: AGENT_DAILY_TOKEN_LIMIT is not set' in result.stderr
 
