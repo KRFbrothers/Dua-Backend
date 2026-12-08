@@ -346,6 +346,7 @@ def register_chat_routes(app):
                         yield engine.sse(chunk)
                         continue
                     truncated = truncated or engine.finish_truncated(chunk)
+                    thought = ""
                     if not agent and not use_free:
                         engine.merge_chat_sources(plain_sources, chunk)
                         thought = engine.chunk_thoughts(chunk) if engine.CHAT_THINKING_EVENTS != "0" else ""
@@ -356,7 +357,7 @@ def register_chat_routes(app):
                         sent = True
                         reply_parts.append(text)
                         yield engine.sse({"type": "text", "delta": text})
-                    else:
+                    elif not thought:
                         # Metadata-only chunks must not reset queue polling without emitting any bytes.
                         yield from keepalive()
                 if not sent and not truncated:
@@ -372,19 +373,22 @@ def register_chat_routes(app):
                                "truncated": True, "hint": engine.CONTINUE_HINT})
                 stream_done = True
                 yield engine.sse({"type": "done", **({"truncated": True} if truncated else {})})
-                # After "done", so saving never delays or changes the reply the app shows.
-                if save_reply is not None:
-                    save_reply("".join(reply_parts))
             finally:
-                # After a completed stream, join so post-done work (notes.learn) still has CPU:
-                # Cloud Run allocates CPU only during the request. Mid-stream disconnect skips
-                # the wait and stops the worker immediately. stream_done is set before the
-                # yield so a client that closes on "done" still keeps this join in finally.
-                if stream_done:
-                    worker.join(timeout=60)
                 # On client disconnect (GeneratorExit at a yield) or normal end: stop enqueuing, close the iterator on its
                 # owning worker, and tell the Agent loop to stop calling the model and tools (stopped.is_set).
                 stopped.set()
+                # Save reply in finally so a client closing immediately on "done" (GeneratorExit)
+                # never skips Supabase persistence.
+                if stream_done and save_reply is not None and reply_parts:
+                    try:
+                        save_reply("".join(reply_parts))
+                    except Exception:
+                        app.logger.exception("post-done save_reply failed")
+                # After a completed stream, join so post-done work (notes.learn) still has CPU:
+                # Cloud Run allocates CPU only during the request. Mid-stream disconnect skips
+                # the wait and stops the worker immediately.
+                if stream_done:
+                    worker.join(timeout=15)
 
         return Response(stream_with_context(events()), headers=engine.SSE_HEADERS,
                         content_type="text/event-stream; charset=utf-8")
