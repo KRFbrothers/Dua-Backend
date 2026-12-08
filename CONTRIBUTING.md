@@ -125,7 +125,7 @@ Three actions need an explicit owner yes, every time, in the pull request thread
 
 Deploys are manual. There is no deploy workflow. Apply the migration before the deploy that reads it.
 
-### Spending limits (audit H-1)
+### Spending and concurrency limits (audits H-1, M3)
 
 Both deploy scripts set a **service-level** max-instances cap with gcloud `--max` (not the revision-level
 `--max-instances`, which deploys a new revision when changed):
@@ -146,6 +146,16 @@ gcloud run services update dua-ai-engine --project global-healer-m6shk --region 
 `AGENT_DAILY_TOKEN_LIMIT` (engine, daily per-owner Agent token cap, code default `0` = off) is passed by
 `deploy-adk.sh deploy` only when it is exported in the deploy shell. Otherwise the script warns and the
 service keeps its current value.
+
+**Engine concurrency (audit M3).** One engine instance is 1 gunicorn process with 8 request threads
+(`apps/ai-engine/adk_server.py`). A streamed chat/agent reply holds one thread until it ends, so one instance
+can serve 8 requests at once. `deploy-adk.sh deploy` sets the candidate revision's Cloud Run concurrency
+(`--concurrency`, revision-level, Cloud Run default 80) and the container's `ENGINE_CONCURRENCY` env var from
+the same value (default 8, override `ENGINE_CONCURRENCY=N`, 1 to 1000). Extra requests then start another
+instance (up to the max-instances cap) instead of queueing inside the server. Total capacity is
+max instances x concurrency: 3 x 8 = 24 requests at once. Because concurrency is revision-level, a change
+goes through stage (0%) -> verify -> promote. `promote` does not change it. `deploy-adk.sh plan` prints the
+concurrency and thread setting currently on the service.
 
 ---
 

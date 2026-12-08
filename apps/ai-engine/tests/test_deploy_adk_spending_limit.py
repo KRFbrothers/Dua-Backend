@@ -68,8 +68,9 @@ def test_plan_is_read_only_and_shows_current_and_requested_caps(tmp_path):
     lines = result.stdout.strip().splitlines()
     assert json.loads(lines[0])['traffic'][0]['revisionName'] == 'dua-ai-engine-00082-bef'
     scaling = json.loads(lines[1])
-    assert scaling == {'serviceMaxInstances': '5', 'latestTemplateRevisionMaxInstances': 'unset',
-                       'agentDailyTokenLimitOnService': '200000'}
+    assert scaling['serviceMaxInstances'] == '5'
+    assert scaling['latestTemplateRevisionMaxInstances'] == 'unset'
+    assert scaling['agentDailyTokenLimitOnService'] == '200000'
     assert 'Requested service max instances for the next deploy/promote: 3' in result.stdout
     assert 'WARNING: AGENT_DAILY_TOKEN_LIMIT is not set' in result.stderr
 
@@ -82,7 +83,7 @@ def test_deploy_stages_candidate_with_service_level_cap_default_3(tmp_path):
     assert flag_value(deploy, '--max') == '3'
     assert '--max-instances' not in deploy
     env = flag_value(deploy, '--update-env-vars')
-    assert env == f'AGENT_ENGINE=adk,ADK_PRODUCTION=1,DUA_BUILD_SHA={SHA}'
+    assert env == f'AGENT_ENGINE=adk,ADK_PRODUCTION=1,DUA_BUILD_SHA={SHA},ENGINE_CONCURRENCY=8'
     assert 'WARNING: AGENT_DAILY_TOKEN_LIMIT is not set' in result.stderr
 
 
@@ -91,7 +92,7 @@ def test_deploy_passes_token_limit_through_only_when_set(tmp_path):
     assert result.returncode == 0, result.stderr
     [deploy] = deploys(calls)
     assert flag_value(deploy, '--max') == '2'
-    assert flag_value(deploy, '--update-env-vars').endswith(',AGENT_DAILY_TOKEN_LIMIT=150000')
+    assert ',AGENT_DAILY_TOKEN_LIMIT=150000,' in flag_value(deploy, '--update-env-vars')
     assert 'WARNING' not in result.stderr
 
 
@@ -119,5 +120,56 @@ def test_rollback_is_unchanged(tmp_path):
 def test_invalid_values_stop_before_any_gcloud_call(tmp_path, name, value):
     for action in ('plan', 'deploy', 'promote'):
         result, calls = run(tmp_path, action, **{name: value})
+        assert result.returncode == 2, (action, result.stderr)
+        assert calls == []
+
+
+# --- Audit M3: engine concurrency matches the gunicorn thread count -------------------------------
+
+def revision_concurrency(call):
+    return flag_value(call, '--concurrency')
+
+
+def test_deploy_sets_candidate_concurrency_and_engine_threads_from_one_value(tmp_path):
+    result, calls = run(tmp_path, 'deploy')
+    assert result.returncode == 0, result.stderr
+    [deploy] = deploys(calls)
+    assert revision_concurrency(deploy) == '8'
+    assert flag_value(deploy, '--max') == '3', 'H-1 max-instances cap unchanged'
+    assert '--no-traffic' in deploy
+    assert 'ENGINE_CONCURRENCY=8' in flag_value(deploy, '--update-env-vars')
+    assert 'Total capacity: 3 x 8 = 24' in result.stdout
+
+
+def test_engine_concurrency_override_moves_both_values_together(tmp_path):
+    result, calls = run(tmp_path, 'deploy', ENGINE_CONCURRENCY='12', ENGINE_MAX_INSTANCES='2')
+    assert result.returncode == 0, result.stderr
+    [deploy] = deploys(calls)
+    assert revision_concurrency(deploy) == '12'
+    assert 'ENGINE_CONCURRENCY=12' in flag_value(deploy, '--update-env-vars')
+    assert 'Total capacity: 2 x 12 = 24' in result.stdout
+
+
+def test_plan_shows_current_and_requested_concurrency(tmp_path):
+    result, calls = run(tmp_path, 'plan')
+    assert result.returncode == 0, result.stderr
+    assert all(c[:3] == ['run', 'services', 'describe'] for c in calls)
+    scaling = json.loads(result.stdout.strip().splitlines()[1])
+    assert scaling['latestTemplateRevisionConcurrency'] == 'unset (Cloud Run default 80)'
+    assert scaling['engineThreadsEnvOnService'] == 'unset'
+    assert 'Requested candidate revision concurrency for the next deploy: 8' in result.stdout
+
+
+def test_promote_does_not_change_revision_concurrency(tmp_path):
+    result, calls = run(tmp_path, 'promote')
+    assert result.returncode == 0, result.stderr
+    assert not any('--concurrency' in arg for c in calls for arg in c)
+    assert not deploys(calls)
+
+
+@pytest.mark.parametrize('value', ['0', 'eight', '-4', '1001', '8.5'])
+def test_invalid_engine_concurrency_stops_before_any_gcloud_call(tmp_path, value):
+    for action in ('plan', 'deploy', 'promote'):
+        result, calls = run(tmp_path, action, ENGINE_CONCURRENCY=value)
         assert result.returncode == 2, (action, result.stderr)
         assert calls == []
