@@ -8,6 +8,18 @@ if [[ ! "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
   echo "PROJECT_ID must be a Google Cloud project ID, not its display name or number." >&2
   exit 1
 fi
+# Audit H-1 (spending limit): cap how many dua-api copies Cloud Run may start. gcloud's service-level
+# "--max" is used on purpose: it covers every revision that gets traffic and can be changed later with
+# "gcloud run services update --max=N" without a new revision. ("--max-instances" is revision-level and
+# a change to it deploys a new revision.) Override with API_MAX_INSTANCES=N. Default 3: enough for the
+# owner and friends, and a hard ceiling if a bug or a leaked login loops on requests.
+api_max="${API_MAX_INSTANCES:-3}"
+if [[ ! "$api_max" =~ ^[1-9][0-9]{0,3}$ ]]; then
+  echo "API_MAX_INSTANCES must be a whole number from 1 to 9999 (default 3)." >&2
+  exit 1
+fi
+echo "dua-api service max instances: ${api_max} (API_MAX_INSTANCES overrides the default 3)"
+
 deadline="${DUA_CHAT_DEADLINE_SECONDS:-780}"
 if [[ ! "$deadline" =~ ^[0-9]{2,3}$ ]] || (( 10#$deadline < 10 || 10#$deadline > 790 )); then
   echo "DUA_CHAT_DEADLINE_SECONDS must be 10\u2013790 (default 780; Cloud Run timeout is 900)." >&2
@@ -208,7 +220,7 @@ echo "Deploying dua-api in us-central1; application owner authentication remains
 # Liveness never touches the network, so a slow Supabase cannot restart a healthy revision.
 # Readiness returns 503 when Supabase is unreachable, so traffic moves to a healthy one.
 gcloud run deploy "$service" --project "$PROJECT_ID" --region "$region" --image "$image" \
-  --service-account "$runtime_account" --port=8080 --timeout=900s --min-instances=0 \
+  --service-account "$runtime_account" --port=8080 --timeout=900s --min-instances=0 --max="${api_max}" \
   --startup-probe="httpGet.path=/healthz,httpGet.port=8080,initialDelaySeconds=5,timeoutSeconds=3,periodSeconds=5,failureThreshold=12" \
   --liveness-probe="httpGet.path=/healthz,httpGet.port=8080,timeoutSeconds=3,periodSeconds=30,failureThreshold=3" \
   --allow-unauthenticated "${deploy_args[@]}" --quiet
