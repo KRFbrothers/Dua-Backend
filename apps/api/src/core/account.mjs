@@ -83,10 +83,10 @@ export async function handleAccount(req,env={}){
   if(!/^[1-9][0-9]*$/.test(text))return json({error:'Auth rate limit setup is invalid.'},503);
   const limit=Number(text);
   if(!Number.isSafeInteger(limit)||limit>100000)return json({error:'Auth rate limit setup is invalid.'},503);
-  const email=typeof parsed?.email==='string'?parsed.email.trim().toLowerCase().slice(0,254):'';
+  // Keyed by client address only: an email in the key let random emails fill the limiter and lock everyone out.
   const hop=String(req.headers.get('x-forwarded-for')||'').split(',').map(part=>part.trim()).filter(Boolean).at(-1)||'';
   const client=/^[0-9A-Za-z.:]{1,64}$/.test(hop)?hop:'unknown';
-  const burst=(env.authRateLimiter||authRateLimiter).consume(JSON.stringify(['auth',email,client]),limit);
+  const burst=(env.authRateLimiter||authRateLimiter).consume(JSON.stringify(['auth',client]),limit);
   if(!burst.allowed)return json({error:'Too many attempts. Wait before trying again.',retryAfter:burst.retryAfterSeconds},429,{'Retry-After':String(burst.retryAfterSeconds)});
   return null;
  };
