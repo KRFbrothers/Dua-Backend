@@ -137,6 +137,14 @@ test('email login stops after the auth attempt limit and does not call Supabase 
  assert.equal((await response.json()).error,'Too many attempts. Wait before trying again.');
  assert.equal(blocked.calls.length,0);
 });
+test('auth attempt limit is keyed by client address, so random emails cannot fill it and lock others out',async()=>{
+ const authRateLimiter=new RequestRateLimiter({clock:()=>0,maxAccounts:2});
+ const from=(address,body)=>handleAccount(req('email-login',body,'POST',{'x-forwarded-for':address}),{...env(mockFetch(settings(),Response.json(session()))),DUA_AUTH_MINUTE_LIMIT:'2',authRateLimiter});
+ for(let i=0;i<5;i++)await from('203.0.113.7',{email:`random${i}@example.com`,password:'test-password-only'});
+ assert.equal(authRateLimiter.accounts.size,1);
+ assert.equal((await from('203.0.113.7',credentials)).status,429);
+ assert.equal((await from('198.51.100.9',credentials)).status,200);
+});
 test('website email login passes Supabase rate limits through as 429 without cookies',async()=>{
  const fetcher=mockFetch(settings(),Response.json({message:'rate limited'},{status:429}));
  const response=await handleAccount(req('email-login',credentials,'POST',{'x-dua-native':'','origin':'https://dua.test'}),env(fetcher));

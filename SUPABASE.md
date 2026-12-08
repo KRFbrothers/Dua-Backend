@@ -72,7 +72,13 @@ Apply `supabase/migrations/202610080001_dua_files_storage.sql` once, using the [
 
 The backend talks to Storage with **your own access token** plus the public anon key, so RLS decides every access. No service-role key is used for files. The app uploads straight to Storage with a signed upload URL (valid 2 hours), which avoids the Node API's 4.5 MB request body limit.
 
-Because only your account should use this personal app, turn off new sign-ups after creating your account (Authentication → Providers → Google, and Email if enabled → "Allow new users to sign up" off). The backend refuses Google sign-in, session refresh, cloud snapshots, account deletion, chat and file routes for anyone except `DUA_ALLOWED_EMAIL`, but someone else who signed up could still upload to their own folder directly through Storage with the public key.
+Keep new sign-ups off (Authentication → Sign In / Providers → "Allow new users to sign up" off; on older dashboards it sits under each provider, Google and Email). With sign-ups on, anyone could create a Supabase account and upload to their own folder directly through Storage with the public key, even though the backend refuses them every Dua route. Friends join this way instead (owner decision, 2026-12-08):
+
+1. Before turning sign-ups off, check that every current friend is listed under Authentication → Users. Anyone missing should sign in once first.
+2. To add a friend: Authentication → Users → **Invite user** with their email, then add the same email to `DUA_FRIEND_EMAILS` on dua-api (at most 20 friends).
+3. The friend signs in with Google using that email. Supabase links the Google sign-in to the invited account, which works with sign-ups off.
+
+With sign-ups off, the app's email sign-up and invite codes can no longer create an account for someone you have not invited in Supabase first. To remove a friend, take their email out of `DUA_FRIEND_EMAILS`, and delete their user in Authentication → Users only if their saved data should go too.
 
 Stored-file variables (dua-api, Secret Manager):
 
