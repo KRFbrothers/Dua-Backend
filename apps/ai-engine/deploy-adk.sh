@@ -8,10 +8,56 @@ adk_service="${SERVICE:-dua-ai-engine}"
 adk_action="${1:-plan}"
 adk_snapshot="${ADK_SNAPSHOT:-/tmp/dua-adk-rollout.json}"
 adk_root="$(cd "$(dirname "$0")/../.." && pwd)"
+# Audit H-1 (spending limit). gcloud has two caps:
+#   --max            service-level: shared by every revision that gets traffic; changing it never creates a
+#                    revision and never moves traffic (annotation run.googleapis.com/maxScale).
+#   --max-instances  revision-level: stored on each revision; changing it deploys a new revision.
+# The engine is staged at 0% and promoted later, so the cap must be service-level: it then covers the
+# candidate, the serving revision and any rollback target. Override with ENGINE_MAX_INSTANCES=N.
+# Default 3: enough for the owner and friends; the engine runs 1 process x 8 threads per instance.
+engine_max="${ENGINE_MAX_INSTANCES:-3}"
+if [[ ! "$engine_max" =~ ^[1-9][0-9]{0,3}$ ]]; then
+  echo "ENGINE_MAX_INSTANCES must be a whole number from 1 to 9999 (default 3)." >&2
+  exit 2
+fi
+# AGENT_DAILY_TOKEN_LIMIT (engine code default 0 = off) is never turned on silently. When this shell has it,
+# deploy passes it through; when it is unset, the service keeps its current value and a warning is printed.
+engine_deploy_opts=(--max "$engine_max")
+if [[ -v AGENT_DAILY_TOKEN_LIMIT && ! "$AGENT_DAILY_TOKEN_LIMIT" =~ ^[0-9]{1,12}$ ]]; then
+  echo "AGENT_DAILY_TOKEN_LIMIT must be a whole number of tokens (0 = off)." >&2
+  exit 2
+fi
+
+# Read-only view of the caps now on the service.
+engine_scaling_report() {
+  python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+service_max=(d.get("metadata",{}).get("annotations") or {}).get("run.googleapis.com/maxScale")
+template=(d.get("spec",{}).get("template") or {})
+revision_max=((template.get("metadata") or {}).get("annotations") or {}).get("autoscaling.knative.dev/maxScale")
+token="unset"
+for c in (template.get("spec") or {}).get("containers") or []:
+    for e in c.get("env") or []:
+        if e.get("name")=="AGENT_DAILY_TOKEN_LIMIT":
+            token=e.get("value","(from secret)")
+print(json.dumps({"serviceMaxInstances":service_max or "unset (no cap)",
+                  "latestTemplateRevisionMaxInstances":revision_max or "unset",
+                  "agentDailyTokenLimitOnService":token}))
+'
+}
+engine_warn_token_limit() {
+  if [[ ! -v AGENT_DAILY_TOKEN_LIMIT ]]; then
+    echo "WARNING: AGENT_DAILY_TOKEN_LIMIT is not set in this shell, so this run does not change it. If the service has none either, the engine's daily Agent token limit stays off (code default 0). To turn it on, export AGENT_DAILY_TOKEN_LIMIT=<tokens per owner per IST day> before deploy." >&2
+  fi
+}
 case "$adk_action" in
   plan)
-    gcloud run services describe "$adk_service" --project "$adk_project" --region "$adk_region" --format=json |
-      python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"service":d["metadata"]["name"],"readyRevision":d["status"].get("latestReadyRevisionName"),"traffic":d["status"].get("traffic",[])}))'
+    adk_plan_json="$(gcloud run services describe "$adk_service" --project "$adk_project" --region "$adk_region" --format=json)"
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps({"service":d["metadata"]["name"],"readyRevision":d["status"].get("latestReadyRevisionName"),"traffic":d["status"].get("traffic",[])}))' "$adk_plan_json"
+    printf '%s' "$adk_plan_json" | engine_scaling_report
+    echo "Requested service max instances for the next deploy/promote: ${engine_max} (ENGINE_MAX_INSTANCES overrides the default 3)."
+    engine_warn_token_limit
     ;;
   deploy)
     test -n "${ADK_IMAGE:-}" || { echo 'Set ADK_IMAGE to the intended Artifact Registry image URL.' >&2; exit 2; }
@@ -21,6 +67,10 @@ case "$adk_action" in
     gcloud run services describe "$adk_service" --project "$adk_project" --region "$adk_region" --format=json |
       python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"service":d["metadata"]["name"],"project":sys.argv[1],"region":sys.argv[2],"traffic":d["status"]["traffic"]}))' "$adk_project" "$adk_region" > "$adk_snapshot"
     # Existing secret/env bindings and IAM stay on the service. No --set-* reset.
+    engine_deploy_env="AGENT_ENGINE=adk,ADK_PRODUCTION=1,DUA_BUILD_SHA=$(git -C "$adk_root" rev-parse HEAD)"
+    if [[ -v AGENT_DAILY_TOKEN_LIMIT ]]; then
+      engine_deploy_env="${engine_deploy_env},AGENT_DAILY_TOKEN_LIMIT=${AGENT_DAILY_TOKEN_LIMIT}"
+    fi
     gcloud builds submit "$adk_root/apps/ai-engine" --project "$adk_project" \
       --config "$adk_root/apps/ai-engine/cloudbuild-adk.yaml" \
       --substitutions "_IMAGE=$ADK_IMAGE,_SOURCE_SHA=$(git -C "$adk_root" rev-parse HEAD)"
@@ -28,13 +78,20 @@ case "$adk_action" in
       --timeout 900 --no-traffic --tag adk-candidate \
       --startup-probe="httpGet.path=/healthz,httpGet.port=8080,initialDelaySeconds=5,timeoutSeconds=3,periodSeconds=5,failureThreshold=12" \
       --liveness-probe="httpGet.path=/healthz,httpGet.port=8080,timeoutSeconds=3,periodSeconds=30,failureThreshold=3" \
-      --update-env-vars "AGENT_ENGINE=adk,ADK_PRODUCTION=1,DUA_BUILD_SHA=$(git -C "$adk_root" rev-parse HEAD)"
+      "${engine_deploy_opts[@]}" \
+      --update-env-vars "$engine_deploy_env"
+    echo "Service max instances set to ${engine_max} (service-level, applies to every revision with traffic)."
+    engine_warn_token_limit
     echo "Candidate staged at 0% traffic. Rollback snapshot: $adk_snapshot"
     echo 'Verify candidate owner-only capabilities, migrations and the intended live flow before promote.'
     ;;
   promote)
     test -n "${ADK_VERIFIED_REVISION:-}" || { echo 'Set ADK_VERIFIED_REVISION after checking the candidate.' >&2; exit 2; }
     [[ "$ADK_VERIFIED_REVISION" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || exit 2
+    # Make sure the spending cap is on before the candidate serves traffic (e.g. staged by another script).
+    # Service-level --max: no new revision, traffic unchanged by this call.
+    gcloud run services update "$adk_service" --project "$adk_project" --region "$adk_region" --max "$engine_max"
+    echo "Service max instances set to ${engine_max} (service-level, no new revision)."
     gcloud run services update-traffic "$adk_service" --project "$adk_project" --region "$adk_region" \
       --to-revisions "$ADK_VERIFIED_REVISION=100"
     ;;

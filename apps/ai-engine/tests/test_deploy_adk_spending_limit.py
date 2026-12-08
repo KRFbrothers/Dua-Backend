@@ -1,0 +1,123 @@
+"""Audit H-1: deploy-adk.sh caps service-level max instances and passes AGENT_DAILY_TOKEN_LIMIT through only when set.
+
+gcloud and git are stubbed, so nothing touches Google Cloud or the real checkout.
+"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Bash deployment script requires a POSIX environment')
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'deploy-adk.sh'
+SHA = 'a' * 40
+SERVICE_JSON = {
+    'metadata': {'name': 'dua-ai-engine', 'annotations': {'run.googleapis.com/maxScale': '5'}},
+    'spec': {'template': {'metadata': {'annotations': {}}, 'spec': {'containers': [{'env': [
+        {'name': 'AGENT_ENGINE', 'value': 'adk'},
+        {'name': 'AGENT_DAILY_TOKEN_LIMIT', 'value': '200000'},
+    ]}]}}},
+    'status': {'latestReadyRevisionName': 'dua-ai-engine-00082-bef',
+               'traffic': [{'revisionName': 'dua-ai-engine-00082-bef', 'percent': 100}]},
+}
+
+
+def run(tmp_path, action, **settings):
+    log = tmp_path / 'gcloud.jsonl'
+    gcloud = tmp_path / 'gcloud'
+    gcloud.write_text(
+        '#!' + sys.executable + '\nimport json,sys\n'
+        'args=sys.argv[1:]\n'
+        f'open({str(log)!r},"a").write(json.dumps(args)+"\\n")\n'
+        'if args[:3]==["run","services","describe"]: print(' + repr(json.dumps(SERVICE_JSON)) + ')\n')
+    gcloud.chmod(0o755)
+    git = tmp_path / 'git'
+    git.write_text('#!/usr/bin/env bash\n'
+                   'case "$*" in\n'
+                   '  *"status --porcelain"*) ;;\n'
+                   '  *"branch --show-current"*) echo main ;;\n'
+                   f'  *"rev-parse"*) echo {SHA} ;;\n'
+                   'esac\n')
+    git.chmod(0o755)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ('ENGINE_MAX_INSTANCES', 'AGENT_DAILY_TOKEN_LIMIT', 'PROJECT_ID', 'REGION', 'SERVICE')}
+    env.update(PATH=str(tmp_path) + os.pathsep + os.environ['PATH'], ADK_IMAGE='example/image:tag',
+               ADK_SNAPSHOT=str(tmp_path / 'rollback.json'), ADK_VERIFIED_REVISION='dua-ai-engine-00083-abc')
+    env.update(settings)
+    result = subprocess.run(['bash', str(SCRIPT), action], capture_output=True, text=True, env=env)
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    return result, calls
+
+
+def flag_value(args, flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def deploys(calls):
+    return [c for c in calls if c[:2] == ['run', 'deploy']]
+
+
+def test_plan_is_read_only_and_shows_current_and_requested_caps(tmp_path):
+    result, calls = run(tmp_path, 'plan')
+    assert result.returncode == 0, result.stderr
+    assert all(c[:3] == ['run', 'services', 'describe'] for c in calls)
+    assert len(calls) == 1
+    lines = result.stdout.strip().splitlines()
+    assert json.loads(lines[0])['traffic'][0]['revisionName'] == 'dua-ai-engine-00082-bef'
+    scaling = json.loads(lines[1])
+    assert scaling == {'serviceMaxInstances': '5', 'latestTemplateRevisionMaxInstances': 'unset',
+                       'agentDailyTokenLimitOnService': '200000'}
+    assert 'Requested service max instances for the next deploy/promote: 3' in result.stdout
+    assert 'WARNING: AGENT_DAILY_TOKEN_LIMIT is not set' in result.stderr
+
+
+def test_deploy_stages_candidate_with_service_level_cap_default_3(tmp_path):
+    result, calls = run(tmp_path, 'deploy')
+    assert result.returncode == 0, result.stderr
+    [deploy] = deploys(calls)
+    assert '--no-traffic' in deploy
+    assert flag_value(deploy, '--max') == '3'
+    assert '--max-instances' not in deploy
+    env = flag_value(deploy, '--update-env-vars')
+    assert env == f'AGENT_ENGINE=adk,ADK_PRODUCTION=1,DUA_BUILD_SHA={SHA}'
+    assert 'WARNING: AGENT_DAILY_TOKEN_LIMIT is not set' in result.stderr
+
+
+def test_deploy_passes_token_limit_through_only_when_set(tmp_path):
+    result, calls = run(tmp_path, 'deploy', AGENT_DAILY_TOKEN_LIMIT='150000', ENGINE_MAX_INSTANCES='2')
+    assert result.returncode == 0, result.stderr
+    [deploy] = deploys(calls)
+    assert flag_value(deploy, '--max') == '2'
+    assert flag_value(deploy, '--update-env-vars').endswith(',AGENT_DAILY_TOKEN_LIMIT=150000')
+    assert 'WARNING' not in result.stderr
+
+
+def test_promote_sets_cap_without_new_revision_before_moving_traffic(tmp_path):
+    result, calls = run(tmp_path, 'promote', ENGINE_MAX_INSTANCES='4')
+    assert result.returncode == 0, result.stderr
+    run_calls = [c for c in calls if c[0] == 'run']
+    assert [c[1:3] for c in run_calls] == [['services', 'update'], ['services', 'update-traffic']]
+    assert flag_value(run_calls[0], '--max') == '4'
+    assert not any(a.startswith('--update-env-vars') or a == '--image' for a in run_calls[0])
+    assert flag_value(run_calls[1], '--to-revisions') == 'dua-ai-engine-00083-abc=100'
+
+
+def test_rollback_is_unchanged(tmp_path):
+    snapshot = tmp_path / 'rollback.json'
+    snapshot.write_text(json.dumps({'service': 'dua-ai-engine', 'project': 'global-healer-m6shk', 'region': 'us-central1',
+                                    'traffic': [{'revisionName': 'dua-ai-engine-old', 'percent': 100}]}))
+    result, calls = run(tmp_path, 'rollback')
+    assert result.returncode == 0, result.stderr
+    assert [c[:3] for c in calls] == [['run', 'services', 'update-traffic']]
+
+
+@pytest.mark.parametrize('name,value', [('ENGINE_MAX_INSTANCES', '0'), ('ENGINE_MAX_INSTANCES', 'two'),
+                                        ('ENGINE_MAX_INSTANCES', '-1'), ('AGENT_DAILY_TOKEN_LIMIT', 'lots')])
+def test_invalid_values_stop_before_any_gcloud_call(tmp_path, name, value):
+    for action in ('plan', 'deploy', 'promote'):
+        result, calls = run(tmp_path, action, **{name: value})
+        assert result.returncode == 2, (action, result.stderr)
+        assert calls == []

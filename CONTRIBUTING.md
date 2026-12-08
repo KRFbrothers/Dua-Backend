@@ -125,6 +125,28 @@ Three actions need an explicit owner yes, every time, in the pull request thread
 
 Deploys are manual. There is no deploy workflow. Apply the migration before the deploy that reads it.
 
+### Spending limits (audit H-1)
+
+Both deploy scripts set a **service-level** max-instances cap with gcloud `--max` (not the revision-level
+`--max-instances`, which deploys a new revision when changed):
+
+| Service | Script | Override | Default |
+|---|---|---|---|
+| `dua-api` | `apps/api/deploy-cloudrun.sh` | `API_MAX_INSTANCES=N` | 3 |
+| `dua-ai-engine` | `apps/ai-engine/deploy-adk.sh` (`deploy` and `promote`) | `ENGINE_MAX_INSTANCES=N` | 3 |
+
+`deploy-adk.sh plan` prints the caps currently on the engine. To cap a service that is already running,
+without a redeploy or a traffic change:
+
+```bash
+gcloud run services update dua-api --project global-healer-m6shk --region us-central1 --max=3
+gcloud run services update dua-ai-engine --project global-healer-m6shk --region us-central1 --max=3
+```
+
+`AGENT_DAILY_TOKEN_LIMIT` (engine, daily per-owner Agent token cap, code default `0` = off) is passed by
+`deploy-adk.sh deploy` only when it is exported in the deploy shell. Otherwise the script warns and the
+service keeps its current value.
+
 ---
 
 ## 8. Where a fact lives

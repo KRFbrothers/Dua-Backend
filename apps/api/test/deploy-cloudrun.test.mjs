@@ -240,3 +240,26 @@ testPosix('Cloud Run deployment fails when the new revision does not answer /rea
   assert.equal(skipped.status, 0, skipped.stderr);
   assert.equal(skipped.calls.filter(args => args[0] === 'curl').length, 0);
 });
+
+testPosix('audit H-1: the deploy caps service-level max instances (default 3, API_MAX_INSTANCES overrides)', () => {
+  const byDefault = deployment();
+  assert.equal(byDefault.status, 0, byDefault.stderr);
+  const deploy = deployCall(byDefault);
+  assert.deepEqual(deploy.filter(arg => arg.startsWith('--max=')), ['--max=3']);
+  assert.ok(!deploy.some(arg => arg.startsWith('--max-instances')), 'revision-level --max-instances is not used');
+  assert.match(byDefault.stdout, /dua-api service max instances: 3/);
+
+  const overridden = deployment({ settings: { API_MAX_INSTANCES: '5' } });
+  assert.equal(overridden.status, 0, overridden.stderr);
+  const overrideDeploy = deployCall(overridden);
+  assert.deepEqual(overrideDeploy.filter(arg => arg.startsWith('--max=')), ['--max=5']);
+});
+
+testPosix('audit H-1: an invalid API_MAX_INSTANCES stops the deploy before any gcloud call', () => {
+  for (const bad of ['0', 'three', '-2', '1.5']) {
+    const refused = deployment({ settings: { API_MAX_INSTANCES: bad } });
+    assert.notEqual(refused.status, 0, bad);
+    assert.match(refused.stderr, /API_MAX_INSTANCES must be a whole number/);
+    assert.equal(refused.calls.length, 0, bad);
+  }
+});
