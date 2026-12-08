@@ -48,3 +48,11 @@ def test_gunicorn_command_uses_configured_threads(monkeypatch):
     argv = launched[0]
     assert argv[argv.index('--threads') + 1] == '12', '10 request threads + 2 for health probes'
     assert argv[argv.index('--workers') + 1] == '1'
+
+
+def test_procfile_uses_the_same_entry_point_as_the_dockerfile():
+    # One source for the thread count: a Procfile with its own gunicorn --threads would drift from adk_server.py.
+    from pathlib import Path
+    root = Path(adk_server.__file__).resolve().parent
+    assert (root / 'Procfile').read_text().strip() == 'web: python adk_server.py'
+    assert 'CMD ["python", "adk_server.py"]' in (root / 'Dockerfile').read_text()
