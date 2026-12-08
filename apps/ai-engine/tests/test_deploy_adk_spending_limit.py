@@ -25,14 +25,15 @@ SERVICE_JSON = {
 }
 
 
-def run(tmp_path, action, **settings):
+def run(tmp_path, action, revision=None, **settings):
     log = tmp_path / 'gcloud.jsonl'
     gcloud = tmp_path / 'gcloud'
     gcloud.write_text(
         '#!' + sys.executable + '\nimport json,sys\n'
         'args=sys.argv[1:]\n'
         f'open({str(log)!r},"a").write(json.dumps(args)+"\\n")\n'
-        'if args[:3]==["run","services","describe"]: print(' + repr(json.dumps(SERVICE_JSON)) + ')\n')
+        'if args[:3]==["run","services","describe"]: print(' + repr(json.dumps(SERVICE_JSON)) + ')\n'
+        'if args[:3]==["run","revisions","describe"]: print(' + repr(json.dumps(revision) if revision else '') + ')\n')
     gcloud.chmod(0o755)
     git = tmp_path / 'git'
     git.write_text('#!/usr/bin/env bash\n'
@@ -112,7 +113,9 @@ def test_rollback_is_unchanged(tmp_path):
                                     'traffic': [{'revisionName': 'dua-ai-engine-old', 'percent': 100}]}))
     result, calls = run(tmp_path, 'rollback')
     assert result.returncode == 0, result.stderr
-    assert [c[:3] for c in calls] == [['run', 'services', 'update-traffic']]
+    # Traffic moves first; after that rollback only reads the target revision (audit M3 follow-up).
+    assert [c[:3] for c in calls] == [['run', 'services', 'update-traffic'], ['run', 'revisions', 'describe']]
+    assert not any(c[:3] in (['run', 'deploy'], ['run', 'services', 'update']) for c in calls)
 
 
 @pytest.mark.parametrize('name,value', [('ENGINE_MAX_INSTANCES', '0'), ('ENGINE_MAX_INSTANCES', 'two'),
@@ -185,5 +188,59 @@ def test_rollback_runs_even_with_invalid_scaling_settings(tmp_path, name, value)
                                     'traffic': [{'revisionName': 'dua-ai-engine-old', 'percent': 100}]}))
     result, calls = run(tmp_path, 'rollback', **{name: value})
     assert result.returncode == 0, result.stderr
-    assert [c[:3] for c in calls] == [['run', 'services', 'update-traffic']]
+    assert [c[:3] for c in calls] == [['run', 'services', 'update-traffic'], ['run', 'revisions', 'describe']]
     assert flag_value(calls[0], '--to-revisions') == 'dua-ai-engine-old=100'
+
+
+# --- Rollback warns when the target revision predates audit M3 -----------------------------------
+
+def write_snapshot(tmp_path, *revisions):
+    share = 100 // len(revisions)
+    traffic = [{'revisionName': r, 'percent': share} for r in revisions]
+    traffic[0]['percent'] += 100 - share * len(revisions)
+    (tmp_path / 'rollback.json').write_text(json.dumps({
+        'service': 'dua-ai-engine', 'project': 'global-healer-m6shk', 'region': 'us-central1', 'traffic': traffic}))
+
+
+def revision_json(concurrency=None, threads=None):
+    env = [{'name': 'AGENT_ENGINE', 'value': 'adk'}]
+    if threads is not None:
+        env.append({'name': 'ENGINE_CONCURRENCY', 'value': threads})
+    spec = {'containers': [{'env': env}]}
+    if concurrency is not None:
+        spec['containerConcurrency'] = concurrency
+    return {'metadata': {'name': 'dua-ai-engine-old'}, 'spec': spec}
+
+
+def test_rollback_to_pre_m3_revision_warns_but_still_moves_traffic(tmp_path):
+    write_snapshot(tmp_path, 'dua-ai-engine-old')
+    result, calls = run(tmp_path, 'rollback', revision=revision_json(concurrency=80))
+    assert result.returncode == 0, result.stderr
+    assert calls[0][:3] == ['run', 'services', 'update-traffic']
+    assert flag_value(calls[1], '--project') == 'global-healer-m6shk'
+    assert calls[1][3] == 'dua-ai-engine-old'
+    assert 'WARNING: rolled-back revision dua-ai-engine-old has concurrency 80' in result.stderr
+    assert 'unset (8 threads, no probe headroom)' in result.stderr
+
+
+def test_rollback_to_matching_revision_does_not_warn(tmp_path):
+    write_snapshot(tmp_path, 'dua-ai-engine-old')
+    result, calls = run(tmp_path, 'rollback', revision=revision_json(concurrency=8, threads='8'))
+    assert result.returncode == 0, result.stderr
+    assert 'WARNING' not in result.stderr
+
+
+def test_rollback_checks_every_revision_in_the_split(tmp_path):
+    write_snapshot(tmp_path, 'dua-ai-engine-a', 'dua-ai-engine-b')
+    result, calls = run(tmp_path, 'rollback', revision=revision_json(concurrency=8, threads='8'))
+    assert result.returncode == 0, result.stderr
+    assert flag_value(calls[0], '--to-revisions') == 'dua-ai-engine-a=50,dua-ai-engine-b=50'
+    assert [c[3] for c in calls[1:]] == ['dua-ai-engine-a', 'dua-ai-engine-b']
+
+
+def test_rollback_survives_an_unreadable_revision(tmp_path):
+    write_snapshot(tmp_path, 'dua-ai-engine-old')
+    result, calls = run(tmp_path, 'rollback')  # stub prints nothing for revisions describe
+    assert result.returncode == 0, result.stderr
+    assert calls[0][:3] == ['run', 'services', 'update-traffic']
+    assert 'WARNING: could not read revision dua-ai-engine-old' in result.stderr

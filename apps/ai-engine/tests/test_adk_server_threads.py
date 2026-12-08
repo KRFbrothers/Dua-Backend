@@ -16,7 +16,7 @@ def test_engine_concurrency_env_sets_threads(value, expected):
     assert adk_server.server_threads({'ENGINE_CONCURRENCY': value}) == expected
 
 
-@pytest.mark.parametrize('value', ['0', 'eight', '-1', '1001'])
+@pytest.mark.parametrize('value', ['0', 'eight', '-1', '1001', '08', '0008', '8.5', '\u0663', '\uff18'])
 def test_invalid_engine_concurrency_fails_startup(value):
     with pytest.raises(ValueError):
         adk_server.server_threads({'ENGINE_CONCURRENCY': value})
