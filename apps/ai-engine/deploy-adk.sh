@@ -16,28 +16,36 @@ adk_root="$(cd "$(dirname "$0")/../.." && pwd)"
 # candidate, the serving revision and any rollback target. Override with ENGINE_MAX_INSTANCES=N.
 # Default 3: enough for the owner and friends; the engine runs 1 process x 8 threads per instance.
 engine_max="${ENGINE_MAX_INSTANCES:-3}"
-if [[ ! "$engine_max" =~ ^[1-9][0-9]{0,3}$ ]]; then
-  echo "ENGINE_MAX_INSTANCES must be a whole number from 1 to 9999 (default 3)." >&2
-  exit 2
-fi
 # AGENT_DAILY_TOKEN_LIMIT (engine code default 0 = off) is never turned on silently. When this shell has it,
 # deploy passes it through; when it is unset, the service keeps its current value and a warning is printed.
 # Audit M3 (engine concurrency). One engine instance is 1 gunicorn process with ENGINE_CONCURRENCY request
 # threads (apps/ai-engine/adk_server.py, default 8). Streamed chat/agent replies hold a thread until they end,
 # so Cloud Run must not send more requests to one instance than it has threads; otherwise the extra requests
 # queue inside the server (Cloud Run's default concurrency is 80). deploy therefore sets both from one value:
-# the revision's --concurrency and the container's ENGINE_CONCURRENCY env var. Concurrency is revision-level,
-# so it rides on the 0% candidate and reaches traffic only through promote.
+# the revision's --concurrency and the container's ENGINE_CONCURRENCY env var. adk_server.py starts
+# ENGINE_CONCURRENCY + 2 threads, so the /healthz probes always find a free thread. Concurrency is
+# revision-level, so it rides on the 0% candidate and reaches traffic only through promote.
 engine_concurrency="${ENGINE_CONCURRENCY:-8}"
-if [[ ! "$engine_concurrency" =~ ^[1-9][0-9]{0,3}$ ]] || (( 10#$engine_concurrency > 1000 )); then
-  echo "ENGINE_CONCURRENCY must be a whole number from 1 to 1000 (default 8, the engine's thread count)." >&2
-  exit 2
-fi
 engine_deploy_opts=(--max "$engine_max" --concurrency "$engine_concurrency")
-if [[ -v AGENT_DAILY_TOKEN_LIMIT && ! "$AGENT_DAILY_TOKEN_LIMIT" =~ ^[0-9]{1,12}$ ]]; then
-  echo "AGENT_DAILY_TOKEN_LIMIT must be a whole number of tokens (0 = off)." >&2
-  exit 2
-fi
+# Validates the scaling and token settings. Called by plan, deploy and promote only: rollback moves traffic
+# back to the snapshot and must never be blocked by an unrelated bad value left in the shell.
+engine_validate_settings() {
+  if [[ ! "$engine_max" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    echo "ENGINE_MAX_INSTANCES must be a whole number from 1 to 9999 (default 3)." >&2
+    exit 2
+  fi
+  if [[ ! "$engine_concurrency" =~ ^[1-9][0-9]{0,3}$ ]] || (( 10#$engine_concurrency > 1000 )); then
+    echo "ENGINE_CONCURRENCY must be a whole number from 1 to 1000 (default 8, requests per engine instance)." >&2
+    exit 2
+  fi
+  if [[ -v AGENT_DAILY_TOKEN_LIMIT && ! "$AGENT_DAILY_TOKEN_LIMIT" =~ ^[0-9]{1,12}$ ]]; then
+    echo "AGENT_DAILY_TOKEN_LIMIT must be a whole number of tokens (0 = off)." >&2
+    exit 2
+  fi
+}
+case "$adk_action" in
+  plan|deploy|promote) engine_validate_settings ;;
+esac
 
 # Read-only view of the caps now on the service.
 engine_scaling_report() {
@@ -100,7 +108,7 @@ case "$adk_action" in
       "${engine_deploy_opts[@]}" \
       --update-env-vars "$engine_deploy_env"
     echo "Service max instances set to ${engine_max} (service-level, applies to every revision with traffic)."
-    echo "Candidate revision concurrency set to ${engine_concurrency} (= engine threads per instance). Total capacity: ${engine_max} x ${engine_concurrency} = $(( 10#$engine_max * 10#$engine_concurrency )) requests at once."
+    echo "Candidate revision concurrency set to ${engine_concurrency} (= ENGINE_CONCURRENCY; the engine runs it + 2 threads for health probes). Total capacity: ${engine_max} x ${engine_concurrency} = $(( 10#$engine_max * 10#$engine_concurrency )) requests at once."
     engine_warn_token_limit
     echo "Candidate staged at 0% traffic. Rollback snapshot: $adk_snapshot"
     echo 'Verify candidate owner-only capabilities, migrations and the intended live flow before promote.'

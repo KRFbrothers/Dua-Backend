@@ -173,3 +173,17 @@ def test_invalid_engine_concurrency_stops_before_any_gcloud_call(tmp_path, value
         result, calls = run(tmp_path, action, ENGINE_CONCURRENCY=value)
         assert result.returncode == 2, (action, result.stderr)
         assert calls == []
+
+
+# --- Rollback is never blocked by scaling or token settings ---------------------------------------
+
+@pytest.mark.parametrize('name,value', [('ENGINE_MAX_INSTANCES', '0'), ('ENGINE_CONCURRENCY', '1001'),
+                                        ('ENGINE_CONCURRENCY', 'eight'), ('AGENT_DAILY_TOKEN_LIMIT', 'lots')])
+def test_rollback_runs_even_with_invalid_scaling_settings(tmp_path, name, value):
+    snapshot = tmp_path / 'rollback.json'
+    snapshot.write_text(json.dumps({'service': 'dua-ai-engine', 'project': 'global-healer-m6shk', 'region': 'us-central1',
+                                    'traffic': [{'revisionName': 'dua-ai-engine-old', 'percent': 100}]}))
+    result, calls = run(tmp_path, 'rollback', **{name: value})
+    assert result.returncode == 0, result.stderr
+    assert [c[:3] for c in calls] == [['run', 'services', 'update-traffic']]
+    assert flag_value(calls[0], '--to-revisions') == 'dua-ai-engine-old=100'
