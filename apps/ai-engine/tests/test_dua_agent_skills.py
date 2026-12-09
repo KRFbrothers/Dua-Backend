@@ -61,6 +61,33 @@ def test_without_skill_instruction_keeps_identity_and_memory():
     assert without_skill_instruction("You are **Dua AI**. No skills here.") == "You are **Dua AI**. No skills here."
 
 
+def test_super_agent_prompt_is_short_and_claims_no_tools_it_lacks():
+    from dua_engine.agent.dua_agent_skills import SUPER_AGENT_PROMPT
+    assert SUPER_AGENT_PROMPT.startswith("**`skill-creator`**")
+    assert len(SUPER_AGENT_PROMPT) < 2000
+    assert "only through the tools the server gives you" in SUPER_AGENT_PROMPT
+    for pasted in ("PostHog", "Langfuse", "planning-with-files", "dua-bug-analysis"):
+        assert pasted not in SUPER_AGENT_PROMPT
+
+
+def test_router_model_gets_no_skill_block(monkeypatch):
+    systems = []
+
+    class Model:
+        def generate_content(self, *args, **kwargs):
+            raise RuntimeError("no model in tests")
+
+    monkeypatch.setattr(engine, "get_model", lambda system=None: systems.append(system) or Model())
+    system = engine.system_text({"mode": "agent", "skills": ["api-tester"], "memory": "User likes tea"})
+    text = "can you think about whether my weekend plan for the family trip makes sense overall"
+    engine.route_agent([{"role": "user", "text": text}], [], system)
+    assert systems, "the router model was called"
+    assert systems[0].startswith(engine.SYSTEM_PROMPT)
+    assert "User likes tea" in systems[0]
+    assert SKILL_IDENTITY_GUARD not in systems[0]
+    assert "You are API Tester" not in systems[0]
+
+
 def test_unknown_or_misplaced_skills_are_rejected():
     with pytest.raises(engine.BadRequest):
         engine.system_text({"mode": "auto", "skills": ["frontend-developer"]})

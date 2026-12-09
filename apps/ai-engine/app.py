@@ -726,7 +726,10 @@ def route_agent(messages, attachments, system, observer=None):
         return "chat"
     fallback = "agent" if len(text.split()) > 12 else "chat"
     try:
-        model = get_model(system)
+        # The router only picks a route: it needs Dua AI's identity and memory,
+        # not the long skill block, which would cost tokens on every turn.
+        from dua_engine.agent.dua_agent_skills import without_skill_instruction
+        model = get_model(without_skill_instruction(system))
         if observer is not None:
             from dua_engine.agent.agent_observability import ObservedModel
             model = ObservedModel(model, observer)
