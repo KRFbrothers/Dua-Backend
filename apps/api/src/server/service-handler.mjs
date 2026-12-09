@@ -81,8 +81,8 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  const paused=switchResponse(path,env);
  if(paused)return paused;
  if(path==='/api/web/chat')return handleWebChat(request,{env,fetcher});
- // Native Dua AI chat gateway (one gate for every AI request): circle membership, minute and daily
- // quota here, then the engine. Checked after the kill switches above, so maintenance is refused first.
+ // Native Dua AI chat gateway (one gate for every AI request): owner only (Dua AI is locked to the owner),
+ // minute and daily quota here, then the engine. Checked after the kill switches above, so maintenance is refused first.
  if(path==='/api/agent/chat')return handleNativeAgentChat(request,{env,fetcher});
  if(path==='/api/agent/connectors')return handleAgentConnectors(request,{env,fetcher});
  if(path==='/api/web/agent/action')return handleWebAgentAction(request,{env,fetcher});
@@ -206,14 +206,14 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
 // request here instead of straight to the engine. dua-api checks the Supabase session, friend-circle
 // membership, the per-minute limit and the daily request quota (guardChatAccess, the same policy as
 // /api/chat), then forwards the body unchanged to the engine with the caller's own bearer token and the
-// server-only X-Dua-Gateway-Token. The engine still verifies the token itself; the gateway header only tells
-// it that this gate already admitted the account, so friends get Dua AI with a safe tool set.
+// server-only X-Dua-Gateway-Token. Dua AI is owner-only (owner decision 2026-12-09): a friend-circle account
+// gets 403 here before the quota, and the engine refuses friends too, whatever header they send.
 const NATIVE_AGENT_MAX_BYTES=5*1024*1024; // the engine's MAX_CONTENT_LENGTH
-// Names of the MCP servers the engine operator configured, for the composer's MCP sheet. Owner and friends,
-// no quota use; the engine returns names only (never URLs, headers or env).
+// Names of the MCP servers the engine operator configured, for the composer's MCP sheet. Owner only (Dua AI is
+// locked to the owner, owner decision 2026-12-09); no quota use; the engine returns names only (never URLs, headers or env).
 export async function handleAgentConnectors(request,{env=process.env,fetcher=fetch}={}){
  if(request.method!=='GET')return noStore('Method not allowed.',405);
- try{await resolveOwner(request,{env,fetcher,feature:'Dua AI',allowFriends:true});}
+ try{await resolveOwner(request,{env,fetcher,feature:'Dua AI'});}
  catch(error){return noStore(error instanceof StorageError?error.message:'Account verification is unavailable. Retry.',error.status||503);}
  const target=engineEndpoint(env,'/api/agent/connectors');
  if(!target)return noStore('Chat engine is not configured.',503);
@@ -242,7 +242,7 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  if(data.messages.length>WEB_CHAT_MAX_MESSAGES)return noStore('Conversation too long. Start a new chat.',413);
  // Agent kill switch: refuse before the quota so no daily request is used.
  if(data.mode==='agent'&&killSwitches(env).agent)return Response.json({error:PAUSED.agent,paused:'agent'},{status:503,headers:{'Cache-Control':'no-store'}});
- const access=await guardChatAccess(request,{env,fetcher});
+ const access=await guardChatAccess(request,{env,fetcher,ownerOnly:true});
  if(!access.allowed)return access.response;
  // Agents Dua AI may suggest: read here from the caller's own rows plus team agents, never from the client.
  delete data.agents;

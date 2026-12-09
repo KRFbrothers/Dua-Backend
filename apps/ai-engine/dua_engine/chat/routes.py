@@ -14,8 +14,8 @@ def register_chat_routes(app):
     @app.route("/api/chat", methods=["POST"])
     def api_chat():
         import app as engine
-        # The one engine route a friend-circle account may reach, and only through dua-api's gateway.
-        denied = engine.owner_access_error(allow_gateway=True)
+        # Owner only: Dua AI is locked to the owner, so dua-api's gateway header admits no friend here.
+        denied = engine.owner_access_error()
         if denied is not None:
             return denied
         data = request.get_json(silent=True)

@@ -39,7 +39,7 @@ import time
 
 from flask import Flask, g, jsonify, request
 import dua_engine.agent.agent_models as agent_models
-from owner_auth import OwnerAuthError, gateway_token_matches, verify_account, verify_owner
+from owner_auth import OwnerAuthError, verify_owner
 from env_config import env_int
 
 app = Flask(__name__)
@@ -356,17 +356,14 @@ def is_friend_request():
     return getattr(g, "dua_role", None) != "owner"
 
 
-def owner_access_error(allow_gateway=False):
-    """Owner-only by default. allow_gateway=True (chat route and the read-only connectors list) also admits an account that dua-api's
-    gateway already checked (friend circle + quota), proven by the server-only X-Dua-Gateway-Token."""
+def owner_access_error():
+    """Owner only, on every route. Dua AI is locked to the owner (owner decision 2026-12-09): dua-api's
+    X-Dua-Gateway-Token no longer admits a friend-circle account, so a friend gets 403 even on /api/chat."""
     if not app_token_matches():
         return unauthorized()
     try:
         authorization = request.headers.get("Authorization", "")
-        if allow_gateway and gateway_token_matches(request.headers.get("X-Dua-Gateway-Token", "")):
-            g.owner_id, g.dua_role = verify_account(authorization, gateway_member=True)
-        else:
-            g.owner_id, g.dua_role = verify_owner(authorization), "owner"
+        g.owner_id, g.dua_role = verify_owner(authorization), "owner"
     except OwnerAuthError as error:
         response = jsonify({"error": error.message})
         response.headers["Cache-Control"] = "no-store"
