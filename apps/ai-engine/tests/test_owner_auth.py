@@ -182,7 +182,7 @@ def test_health_does_not_require_owner_setup(auth, monkeypatch):
     assert auth == ([], [])
 
 
-# --- Option A gateway: dua-api admits friend-circle accounts on /api/chat only -----------------------------
+# --- Dua AI is owner-only (owner decision 2026-12-09): the gateway header admits no friend anywhere -------
 
 FRIEND = {**OWNER, "id": "7c1f2a33-5b6e-4c8d-9e0f-1a2b3c4d5e6f", "email": "friend@example.com"}
 GATEWAY = "g" * 40
@@ -229,11 +229,10 @@ def test_friend_is_denied_without_or_with_a_wrong_gateway_token(friend):
     assert friend[1] == []
 
 
-def test_friend_chats_through_the_gateway(friend):
+def test_friend_is_refused_even_with_the_gateway_token(friend):
     response = post_gateway()
-    assert response.status_code == 200
-    assert "Hello" in response.get_data(as_text=True)
-    assert len(friend[1]) == 1
+    assert response.status_code == 403
+    assert friend[1] == []
 
 
 def test_gateway_never_admits_a_friend_when_the_engine_has_no_gateway_secret(friend, monkeypatch):
@@ -252,10 +251,9 @@ def test_gateway_does_not_open_owner_only_routes_to_friends(friend):
     assert response.status_code == 403
 
 
-def test_friend_agent_mode_refuses_owner_only_tools(friend):
+def test_friend_agent_mode_is_refused_before_any_tool_check(friend):
     response = post_gateway(mode="agent", stream=True, allowedTools=["google_search", "propose_changes"])
-    assert response.status_code == 422
-    assert response.get_json()["tools"] == ["propose_changes"]
+    assert response.status_code == 403
     assert friend[1] == []
 
 
@@ -270,22 +268,13 @@ def test_friend_tool_set_has_no_owner_resources():
                                          "current_time", "remember", "recall"}
 
 
-def test_friend_agent_run_gets_only_the_safe_tool_set(friend, monkeypatch):
-    seen = {}
-
-    def producer(messages, attachments, system, owner, cancelled=None):
-        seen.update(owner)
-
-        def produce(enqueue):
-            enqueue("done")
-        return produce
-
-    monkeypatch.setattr(engine, "agent_producer", producer)
+def test_friend_agent_run_never_starts(friend, monkeypatch):
+    seen = []
+    monkeypatch.setattr(engine, "agent_producer", lambda *a, **k: seen.append(a) or (lambda enqueue: enqueue("done")))
     response = post_gateway(mode="agent", stream=True)
     response.get_data()
-    assert response.status_code == 200
-    assert seen["friend"] is True
-    assert set(seen["allowed_tools"]) == engine.FRIEND_AGENT_TOOLS
+    assert response.status_code == 403
+    assert seen == [] and friend[1] == []
 
 
 def test_owner_agent_run_is_not_marked_as_friend(auth, monkeypatch):
@@ -313,11 +302,16 @@ def test_is_friend_request_fails_closed_when_role_is_unset():
         assert engine.is_friend_request() is False
 
 
-def test_friend_lists_connector_names_through_the_gateway_without_secrets(friend, monkeypatch):
-    import dua_engine.agent.agent_mcp  # imported first: its module-level discovery must not see the fake server
-    monkeypatch.setenv("ADK_MCP_SERVERS", '{"docs":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer secret"},"allow":["search"],"kind":"research"}}')
+def test_friend_cannot_list_connectors_even_with_the_gateway_token(friend):
     response = engine.app.test_client().get("/api/agent/connectors", headers={
         "Authorization": "Bearer owner.token", "X-Dua-Gateway-Token": GATEWAY})
+    assert response.status_code == 403
+
+
+def test_owner_lists_connector_names_without_secrets(auth, monkeypatch):
+    import dua_engine.agent.agent_mcp  # imported first: its module-level discovery must not see the fake server
+    monkeypatch.setenv("ADK_MCP_SERVERS", '{"docs":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer secret"},"allow":["search"],"kind":"research"}}')
+    response = engine.app.test_client().get("/api/agent/connectors", headers={"Authorization": "Bearer owner.token"})
     assert response.status_code == 200
     assert response.get_json() == {"connectors": [{"name": "docs", "kind": "research", "write": False}]}
     assert "secret" not in response.get_data(as_text=True) and "example.com" not in response.get_data(as_text=True)

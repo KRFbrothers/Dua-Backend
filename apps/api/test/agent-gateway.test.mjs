@@ -53,10 +53,18 @@ test('agent gateway sends no gateway header when the secret is not configured', 
   assert.deepEqual(gatewayHeaders({ DUA_GATEWAY_TOKEN: '  ' }), {});
 });
 
-test('agent gateway admits a friend, counts the daily quota and reports what is left', async () => {
-  // The fourth call is the caller's own agents list for Dua AI's suggestion (empty here).
-  const fetcher = mockFetch(user('friend@example.com'), Response.json([{ user_id: '11111111-1111-4111-8111-111111111111' }]), usage(3), Response.json([]), done());
+test('agent gateway refuses a friend before the quota and the engine (Dua AI is owner-only)', async () => {
+  const fetcher = mockFetch(user('friend@example.com'), Response.json([{ user_id: '11111111-1111-4111-8111-111111111111' }]));
   const response = await run(req(), fetcher, quotaEnv);
+  assert.equal(response.status, 403);
+  assert.ok(!fetcher.calls.some(c => c.url.endsWith('/rest/v1/rpc/dua_consume_daily_request')));
+  assert.ok(!fetcher.calls.some(c => new URL(c.url).origin === 'https://engine.test'));
+});
+
+test('agent gateway admits the owner, counts the daily quota and reports what is left', async () => {
+  // The third call is the owner's own agents list for Dua AI's suggestion (empty here).
+  const fetcher = mockFetch(user('owner@example.com'), usage(3), Response.json([]), done());
+  const response = await run(req(), fetcher, { ...quotaEnv, DUA_DAILY_REQUEST_LIMIT: '50' });
   assert.equal(response.status, 200);
   await response.text();
   assert.equal(response.headers.get('x-dua-requests-remaining'), '47');
@@ -72,9 +80,8 @@ test('agent gateway refuses an account outside the circle before the engine', as
 });
 
 test('agent gateway returns 429 when the daily quota is used up', async () => {
-  const fetcher = mockFetch(user('friend@example.com'), Response.json([{ user_id: '11111111-1111-4111-8111-111111111111' }]),
-    Response.json({ allowed: false, used: 50, resetAt: Math.floor(Date.now() / 1000) + 3600 }));
-  const response = await run(req(), fetcher, quotaEnv);
+  const fetcher = mockFetch(user('owner@example.com'), Response.json({ allowed: false, used: 50, resetAt: Math.floor(Date.now() / 1000) + 3600 }));
+  const response = await run(req(), fetcher, { ...quotaEnv, DUA_DAILY_REQUEST_LIMIT: '50' });
   assert.equal(response.status, 429);
   assert.ok(!fetcher.calls.some(c => new URL(c.url).origin === 'https://engine.test'));
 });
@@ -160,4 +167,12 @@ test('connectors list is GET-only, needs sign-in, and forwards only names from t
   assert.equal(call.url, 'https://engine.test/api/agent/connectors');
   assert.equal(call.init.headers.Authorization, 'Bearer user.token');
   assert.equal(call.init.headers['X-Dua-Gateway-Token'], GATEWAY);
+});
+
+test('connectors list refuses a friend before the engine (Dua AI is owner-only)', async () => {
+  const get = new Request(origin + '/api/agent/connectors', { method: 'GET', headers: { authorization: 'Bearer user.token', 'x-dua-native': '1' } });
+  const fetcher = mockFetch(user('friend@example.com'), Response.json([{ user_id: '11111111-1111-4111-8111-111111111111' }]));
+  const response = await run(get, fetcher, { ...quotaEnv, DUA_FRIEND_EMAILS: 'friend@example.com' });
+  assert.equal(response.status, 403);
+  assert.ok(!fetcher.calls.some(c => new URL(c.url).origin === 'https://engine.test'));
 });
