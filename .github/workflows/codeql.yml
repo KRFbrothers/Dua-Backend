@@ -1,8 +1,8 @@
 name: CodeQL
 
 # Advanced CodeQL setup. GitHub refuses advanced uploads while the repository's
-# CodeQL "default setup" is enabled, so default setup must be turned off in
-# Settings > Code security before this workflow can upload results.
+# CodeQL "default setup" is enabled, so default setup must stay off in
+# Settings > Code security.
 
 on:
   push:
@@ -29,14 +29,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Both are interpreted languages: build-mode none, so no autobuild step.
-        language: [python, javascript-typescript]
+        # All interpreted (or workflow files): build-mode none, so no autobuild step.
+        language: [actions, python, javascript-typescript]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: none
-      - uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:${{ matrix.language }}
