@@ -14,10 +14,10 @@ from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import env_config  # noqa: E402
-import kill_switches  # noqa: E402
-from dua_engine import health as health_module  # noqa: E402
-from dua_engine.agent import agent_policy  # noqa: E402
+import env_config
+import kill_switches
+from dua_engine import health as health_module
+from dua_engine.agent import agent_policy
 
 GEMINI = "AIzaFAKE-gemini-key-0123456789abcdef"
 GATEWAY = "gw-fake-gateway-token-0123456789"
@@ -103,9 +103,7 @@ class _FakeConnection(_FakeCursor):
 
 
 def _fake_psycopg(connect):
-    module = types.ModuleType("psycopg")
-    module.connect = connect
-    return mock.patch.dict(sys.modules, {"psycopg": module})
+    return mock.patch.dict(sys.modules, {"psycopg": types.SimpleNamespace(connect=connect)})
 
 
 def test_session_db_ok_in_production_is_200_with_a_bounded_select():

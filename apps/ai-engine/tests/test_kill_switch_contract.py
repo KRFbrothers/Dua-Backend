@@ -2,15 +2,17 @@
 import ast
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 CONTRACT_PATH = ROOT / "packages/contracts/KILL_SWITCHES.md"
-CONTRACT = json.loads(re.search(r"```json\n(.*?)\n```", CONTRACT_PATH.read_text(), re.S).group(1))
+_CONTRACT_BLOCK = re.search(r"```json\n(.*?)\n```", CONTRACT_PATH.read_text(), re.DOTALL)
+assert _CONTRACT_BLOCK, "KILL_SWITCHES.md must keep its json block"
+CONTRACT = json.loads(_CONTRACT_BLOCK.group(1))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kill_switches
 
@@ -19,9 +21,10 @@ class KillSwitchContractTests(unittest.TestCase):
     def test_documented_and_implemented_flag_ownership(self):
         source = Path(kill_switches.__file__).read_text()
         tree = ast.parse(source)
-        documented = set(re.findall(r"\bDUA_[A-Z0-9_]+\b", ast.get_docstring(tree)))
+        docstring = ast.get_docstring(tree) or ""  # a missing docstring fails both assertions below
+        documented = set(re.findall(r"\bDUA_[A-Z0-9_]+\b", docstring))
         self.assertEqual(documented, set(CONTRACT["flags"]))
-        self.assertIn("packages/contracts/KILL_SWITCHES.md", ast.get_docstring(tree))
+        self.assertIn("packages/contracts/KILL_SWITCHES.md", docstring)
         implemented = {node.value for node in ast.walk(tree)
                        if isinstance(node, ast.Constant) and isinstance(node.value, str)
                        and re.fullmatch(r"DUA_[A-Z0-9_]+", node.value)}
@@ -60,7 +63,7 @@ class KillSwitchContractTests(unittest.TestCase):
             os.environ["DUA_MAINTENANCE_MESSAGE"] = " \x01Back\nsoon\x7f "
             self.assertEqual(kill_switches.maintenance_message(), "Back soon")
             os.environ["DUA_MAINTENANCE_MESSAGE"] = "x" * 500
-            self.assertEqual(len(kill_switches.maintenance_message()), CONTRACT["maintenanceMessageMaxLength"])
+            self.assertEqual(len(kill_switches.maintenance_message() or ""), CONTRACT["maintenanceMessageMaxLength"])
             os.environ["DUA_MAINTENANCE"] = "0"
             self.assertIsNone(kill_switches.maintenance_message())
 

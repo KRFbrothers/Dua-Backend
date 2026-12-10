@@ -16,7 +16,7 @@ MCP_SECRET_KEYS = ('authorization','token','api_key','apikey','secret','password
 MCP_SECRET_MAPS = ('headers','env')
 PATTERNS = (
     re.compile(r'\b(?:sk-|ghp_|github_pat_|AIza)[A-Za-z0-9_-]{12,}'),
-    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----',re.S),
+    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----',re.DOTALL),
 )
 
 

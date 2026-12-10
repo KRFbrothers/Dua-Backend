@@ -81,7 +81,7 @@ def engine():
 
 
 def tables():
-    from sqlalchemy import MetaData, Table, Column, String, Float, JSON, Integer, Index
+    from sqlalchemy import JSON, Column, Float, Index, Integer, MetaData, String, Table
     metadata = MetaData()
     table = Table('dua_agent_approvals', metadata,
                   Column('id', String(64), primary_key=True), Column('owner', String(128), nullable=False),
@@ -126,9 +126,10 @@ def initialize():
 
 class SqlPendingStore:
     def create(self, owner, name, args, request_text='', request_key=None):
-        import dua_engine.agent.agent_safety as agent_safety
-        from sqlalchemy import select, insert, func, delete
+        from sqlalchemy import delete, func, insert, select
         from sqlalchemy.exc import IntegrityError
+
+        from dua_engine.agent import agent_safety
         if not owner:
             raise agent_safety.ApprovalError('Owner authentication required.', 401)
         now = time.time()
@@ -172,8 +173,9 @@ class SqlPendingStore:
             db.dispose()
 
     def take(self, action_id, owner):
-        import dua_engine.agent.agent_safety as agent_safety
         from sqlalchemy import update
+
+        from dua_engine.agent import agent_safety
         if not owner or not isinstance(action_id, str):
             raise agent_safety.ApprovalError('Approval not found.', 404)
         _, table = tables()
@@ -192,7 +194,7 @@ class SqlPendingStore:
 
 
 def approvals():
-    import dua_engine.agent.agent_safety as agent_safety
+    from dua_engine.agent import agent_safety
     if database_url():
         return SqlPendingStore()
     import env_config
@@ -226,7 +228,7 @@ def status():
         return {'configured':True,'ready':needed <= names,
                 'reason':'ok' if needed <= names else 'migration_required',
                 'durableAcrossInstances':db.url.get_backend_name()=='postgresql'}
-    except Exception:
+    except Exception:  # noqa: BLE001 - a diagnostic: any DB failure is the same safe answer
         return {'configured':True,'ready':False,'reason':'unavailable','durableAcrossInstances':False}
     finally:
         db.dispose()
@@ -237,9 +239,10 @@ class TaskBusy(Exception):
 
 
 def acquire(owner,task_id,seconds=960):
-    from sqlalchemy import insert,update
-    from sqlalchemy.exc import IntegrityError
     import uuid
+
+    from sqlalchemy import insert, update
+    from sqlalchemy.exc import IntegrityError
     metadata,_=tables()
     table=metadata.tables['dua_agent_leases']
     holder=str(uuid.uuid4())

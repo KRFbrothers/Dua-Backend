@@ -24,7 +24,8 @@ import re
 import secrets
 import threading
 import time
-import dua_engine.automation.agent_automation as agent_automation
+
+from dua_engine.automation import agent_automation
 
 APPROVAL_SECONDS = int(os.environ.get("AGENT_APPROVAL_SECONDS", "300"))  # 5 minutes
 MAX_PENDING_PER_REQUEST = 3
@@ -135,7 +136,7 @@ def describe(name, args):
                          for i in range(0, len(rendered), 500))
         return "Approve " + name.replace("_", " "), lines
     if name == "propose_pr_fix":
-        import dua_engine.coding.coding_pr as coding_pr
+        from dua_engine.coding import coding_pr
         target, files, title = coding_pr.validate_proposal(args)
         lines = [f"Branch: {target['branch']}", f"Reviewed head: {target['head_sha']}"]
         lines += [f"{f['path']} ({len(f['content'].encode('utf-8'))} bytes)" for f in files]
@@ -174,8 +175,7 @@ def prepare(name, args):
     if name in ("propose_changes", "propose_pr_fix"):
         args.pop("preview_diff", None)
         args.pop("preview_diff_truncated", None)
-        import dua_engine.coding.coding_agent as coding_agent
-        import dua_engine.coding.pr_flow as pr_flow
+        from dua_engine.coding import coding_agent, pr_flow
         if name == "propose_changes":
             args.pop("pr_target", None)
         files = args.get("files") or []
@@ -199,18 +199,17 @@ def prepare(name, args):
         args["title"] = " ".join(str(args.get("title") or "Dua AI change").split())[:120]
         args["description"] = str(args.get("description") or "").strip()[:6000]
         if name == "propose_pr_fix":
-            import dua_engine.coding.coding_pr as coding_pr
+            from dua_engine.coding import coding_pr
             coding_pr.validate_proposal(args)
-        if "base_sha" in args:
-            if (not isinstance(args["base_sha"], str) or not re.fullmatch(r"[0-9a-f]{40}", args["base_sha"]) or
-                    not coding_agent.valid_repository(args.get("repository"))):
-                raise ValueError("Invalid workspace snapshot. Start a new task.")
+        if "base_sha" in args and (not isinstance(args["base_sha"], str)
+                                   or not re.fullmatch(r"[0-9a-f]{40}", args["base_sha"])
+                                   or not coding_agent.valid_repository(args.get("repository"))):
+            raise ValueError("Invalid workspace snapshot. Start a new task.")
     elif name in ("create_issue", "comment_on_issue"):
         if not str(args.get("body") or "").strip() or (name == "create_issue" and not str(args.get("title") or "").strip()):
             raise ValueError("Give a title and text.")
-    elif name == "save_note":
-        if not str(args.get("note") or "").strip():
-            raise ValueError("Nothing to save.")
+    elif name == "save_note" and not str(args.get("note") or "").strip():
+        raise ValueError("Nothing to save.")
     return args
 
 
@@ -232,7 +231,7 @@ class PendingStore:
         for key in [k for k, expires in self._used.items() if expires <= now]:
             del self._used[key]
         while len(self._used) > MAX_USED_KEYS:
-            del self._used[min(self._used, key=self._used.get)]
+            del self._used[min(self._used, key=lambda k: self._used[k])]
         while len(self._items) >= MAX_STORED:
             del self._items[min(self._items, key=lambda k: self._items[k]["created"])]
 
@@ -312,8 +311,8 @@ def pending_text(actions):
 # ---------------------------------------------------------------- run an approved action
 def execute(action, env):
     """Runs one approved action. Returns (ok, text). env: github, notes (same objects the agent loop uses)."""
-    import dua_engine.agent.agent_tools as agent_tools
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.agent import agent_tools
+    from dua_engine.coding import coding_agent
     name, args = action["tool"], action["args"]
     allowed = action.get("allowed_tools")
     if allowed is not None and name not in allowed:
@@ -341,7 +340,7 @@ def execute(action, env):
     if name not in WRITE_TOOLS:
         return False, "This approved tool is no longer installed. Nothing was executed."
     if name == "propose_pr_fix":
-        import dua_engine.coding.coding_pr as coding_pr
+        from dua_engine.coding import coding_pr
         github = env.get("github")
         if github is None:
             return False, "GitHub is not set up; the fix was not published."

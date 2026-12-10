@@ -38,7 +38,7 @@ _TIMEOUT = 4.0
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A probe must not follow a redirect: the answer is about this exact URL."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
@@ -106,13 +106,13 @@ def _check_session_db() -> dict:
         import psycopg
 
         # psycopg wants a plain libpq URL; strip a SQLAlchemy driver suffix such as "+asyncpg".
-        if url.startswith("postgresql+") or url.startswith("postgres+"):
+        if url.startswith(("postgresql+", "postgres+")):
             url = "postgresql" + url[url.index(":"):]
         timeout = max(int(_TIMEOUT), 1)
-        with psycopg.connect(url, connect_timeout=timeout, options=f"-c statement_timeout={timeout * 1000}") as conn:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT 1")
-                row = cursor.fetchone()
+        options = f"-c statement_timeout={timeout * 1000}"
+        with psycopg.connect(url, connect_timeout=timeout, options=options) as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            row = cursor.fetchone()
         return {"ok": True} if row and row[0] == 1 else {"ok": False, "reason": "unreachable"}
     except Exception:  # noqa: BLE001 - driver missing, auth, DNS or timeout: the same answer to a probe
         return {"ok": False, "reason": "unreachable"}

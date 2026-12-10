@@ -6,8 +6,10 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_safety as agent_safety  # noqa: E402
-import dua_engine.agent.agent_store as agent_store  # noqa: E402
+from dua_engine.agent import (
+    agent_safety,
+    agent_store,
+)
 
 
 def make_store(now):
@@ -105,7 +107,7 @@ def test_outside_production_the_in_memory_store_is_kept(monkeypatch):
 
 
 def test_agent_loop_turns_a_closed_store_into_a_model_message():
-    import dua_engine.agent.agent_tools as agent_tools
+    from dua_engine.agent import agent_tools
 
     run = agent_tools.AgentRun({"approvals": agent_safety.ClosedStore(), "owner_id": "owner-1",
                                 "notes": object(), "enqueue": lambda *a: True})

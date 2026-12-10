@@ -6,14 +6,14 @@ from env_config import validate_production_config
 # that import this module (without that variable) are unaffected.
 validate_production_config()
 
-from app import app  # noqa: E402
+from app import app
 
 # Phase 3 items 8.1, 8.2: /healthz (liveness) and /readyz (readiness).
 # Registered here because gunicorn loads `wsgi:app` (adk_server.py execs
 # `gunicorn ... wsgi:app`), so this is the production entry point. `/` is left
 # exactly as it was, because the app reads its capability flags from there.
-from dua_engine.health import health as health_blueprint  # noqa: E402
-from web_cors import CorsMiddleware  # noqa: E402
+from dua_engine.health import health as health_blueprint
+from web_cors import CorsMiddleware
 
 app.register_blueprint(health_blueprint)
 
