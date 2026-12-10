@@ -21,6 +21,7 @@ import os
 import re
 import time
 import uuid
+from typing import Any
 
 from env_config import env_int
 
@@ -33,11 +34,11 @@ CHIPS = ("sub_a", "sub_b", "sub_c")
 
 SPECIALISTS = {
     "research": ("Research", ("google_search", "fetch_url", "calculator", "current_time", "run_python", "recall"),
-                 "You research on the web. Use google_search/fetch_url, then write compact factual findings citing "
-                 "sources like [1] with the ids the tools return."),
+                 ("You research on the web. Use google_search/fetch_url, then write compact factual findings citing "
+                 "sources like [1] with the ids the tools return.")),
     "code": ("Code", ("update_plan", "workspace_status", "open_pr_workspace", "list_files", "read_file", "search_code", "search_workspace", "edit_file", "workspace_diff", "list_runner_profiles", "run_command",
                        "import_command_changes", "checkpoint_workspace", "list_workspaces", "restore_workspace", "inspect_pr_ci", "propose_changes", "propose_pr_fix"),
-             "You work on the user's GitHub repository. For multi-step work call update_plan with concise steps and keep statuses current. "
+             ("You work on the user's GitHub repository. For multi-step work call update_plan with concise steps and keep statuses current. "
              "A completed checklist is agent-reported, never proof that tests or external writes happened. "
              "For a new PR first call workspace_status to pin main. "
              "For repair, open_pr_workspace(number) pins an open same-repository dua-agent/ PR head. "
@@ -57,17 +58,17 @@ SPECIALISTS = {
              "read that head and scoped guidance, edit_file, inspect workspace_diff, then propose_pr_fix(title). "
              "That separate approval is required to commit to the existing branch; never use propose_changes on a PR workspace. "
              "Call propose_changes at most once, "
-             "only if the part asks for a change; the user approves it in the app, then it opens a pull request (never merges)."),
+             "only if the part asks for a change; the user approves it in the app, then it opens a pull request (never merges).")),
     "actions": ("Actions", ("generate_image", "remember", "recall", "current_time"),
-                "You handle quick personal actions: generate_image for a requested picture, remember to suggest one "
-                "short fact for the user's Memory (they confirm it in the app), recall to read saved Memory."),
+                ("You handle quick personal actions: generate_image for a requested picture, remember to suggest one "
+                "short fact for the user's Memory (they confirm it in the app), recall to read saved Memory.")),
     "notes": ("Notes", ("search_notes", "save_note"),
-              "You manage your private notes from earlier tasks: search_notes to look things up, save_note for a "
-              "durable lesson. Never store secrets or emails."),
+              ("You manage your private notes from earlier tasks: search_notes to look things up, save_note for a "
+              "durable lesson. Never store secrets or emails.")),
     "connectors": ("Connectors", (),
-                   "You work with connected external apps and MCP tools. Use read tools to gather accurate facts, "
+                   ("You work with connected external apps and MCP tools. Use read tools to gather accurate facts, "
                    "citing exact details returned. Only call write tools when the user explicitly asked for that "
-                   "change; write calls wait for the user's approval in the app."),
+                   "change; write calls wait for the user's approval in the app.")),
 }
 
 PLAN_PROMPT = (
@@ -323,14 +324,15 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
     while waiting for the next event, then close the async stream and runner on
     the same task/event loop on every exit (including session/model failures).
     """
-    import dua_engine.agent.agent_tools as agent_tools
+    from dua_engine.agent import agent_tools
 
     async def collect():
         database = None
         lease = None
         if session_options:
-            import dua_engine.agent.agent_store as agent_store
             from google.adk.apps import App, ResumabilityConfig
+
+            from dua_engine.agent import agent_store
             database = agent_store.service()
             runner = adk.Runner(app=App(name="dua-agent", root_agent=agent,
                 resumability_config=ResumabilityConfig(is_resumable=True)), session_service=database)
@@ -347,7 +349,7 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
                 raise agent_tools.Cancelled()
             user_id = session_options["owner"] if session_options else "owner"
             if session_options and session_options.get("resume"):
-                session = await database.get_session(app_name="dua-agent", user_id=user_id,
+                session = await database.get_session(app_name="dua-agent", user_id=user_id,  # pyright: ignore[reportOptionalMemberAccess] - set with session_options
                                                      session_id=session_options["id"])
                 if session is None:
                     raise ValueError("Owned session not found")
@@ -357,7 +359,7 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
             content = adk.types.Content(role="user", parts=[adk.types.Part(text=message)])
             config = {"max_llm_calls": max_calls}
             if hasattr(adk, "Runner"):
-                from google.adk.telemetry.context import TelemetryConfig, ContentCapturingMode
+                from google.adk.telemetry.context import ContentCapturingMode, TelemetryConfig
                 config["telemetry"] = TelemetryConfig(capture_message_content=ContentCapturingMode.NO_CONTENT)
             if on_text is not None and hasattr(adk, "StreamingMode"):
                 config["streaming_mode"] = adk.StreamingMode.SSE
@@ -418,7 +420,7 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
                             await database.close()
                         finally:
                             if lease:
-                                agent_store.release(session_options["owner"], session_options["id"], lease)
+                                agent_store.release(session_options["owner"], session_options["id"], lease)  # pyright: ignore[reportOptionalSubscript] - lease implies session_options
 
     async def invoke():
         # The resource owner also closes them, in the same asyncio task. The
@@ -520,7 +522,7 @@ def make_tools(names, call, documents=False, allowed_tools=None):
         """Discover configured image contracts/limits, not live dependency verification. No command executes."""
         return await call("list_runner_profiles", {})
 
-    async def run_command(argv: list[str], cwd: str = "", timeout_seconds: int = 30, export_paths: list[str] = [], profile: str = "python") -> dict:
+    async def run_command(argv: list[str], cwd: str = "", timeout_seconds: int = 30, export_paths: list[str] = [], profile: str = "python") -> dict:  # noqa: B006 -- ADK reads this signature as the tool schema; never mutated
         """Run argv in the configured sandbox. Optional export_paths retains selected text for explicit draft import."""
         return await call("run_command", {"argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds, "export_paths": list(export_paths), "profile": profile})
 
@@ -576,20 +578,20 @@ def make_tools(names, call, documents=False, allowed_tools=None):
 
     table = {f.__name__: f for f in (update_plan, import_command_changes, checkpoint_workspace, list_workspaces, restore_workspace, list_runner_profiles, run_command, workspace_status, edit_file, workspace_diff, search_documents, google_search, fetch_url, calculator, current_time, run_python, recall, generate_image, remember, list_files, read_file,
                                      search_code, search_workspace, propose_changes, propose_pr_fix, open_pr_workspace, inspect_pr_ci, check_pr_ci, search_notes, save_note)}
-    import dua_engine.automation.agent_automation as agent_automation
+    from dua_engine.automation import agent_automation
     if agent_automation.status()["configured"] and "current_time" in names:
         device_tools = agent_automation.adk_tools(call)
         table.update({f.__name__: f for f in device_tools})
         names = tuple(names) + tuple(f.__name__ for f in device_tools)
     if documents and "google_search" in names:
         names = tuple(names) + ("search_documents",)
-    import dua_engine.agent.agent_tools as agent_tools
+    from dua_engine.agent import agent_tools
     hidden = agent_tools.hidden_tools() if any(n in names for n in agent_tools.RUNNER_TOOLS + agent_tools.CHECKPOINT_TOOLS) else set()
     names = tuple(n for n in names if n not in hidden)
     if allowed_tools is not None:
         allowed = set(allowed_tools)
         names = tuple(n for n in names if n in allowed)
-    import dua_engine.coding.pr_flow as pr_flow
+    from dua_engine.coding import pr_flow
     if "propose_changes" in names and pr_flow.enabled() and (allowed_tools is None or "check_pr_ci" in allowed_tools):
         names = tuple(names) + ("check_pr_ci",)
     return [table[n] for n in names]
@@ -660,7 +662,7 @@ def token_cap_callbacks(adk, budget):
     """(gate, meter) wrappers for the per-run token cap shared by the controller, helpers and merger.
     gate(cb): before_model_callback that answers TOKEN_CAP_NOTE without calling the model once the cap is hit.
     meter(cb): after_model_callback that adds the response's usage (0 when missing), then runs cb."""
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.coding import coding_agent
 
     def gate(callback):
         if not budget.enabled:
@@ -686,7 +688,7 @@ def token_cap_callbacks(adk, budget):
 
 
 def with_pending(answer, shared):
-    import dua_engine.agent.agent_safety as agent_safety
+    from dua_engine.agent import agent_safety
     pending = agent_safety.pending_text(shared.pending) if shared.pending else ""
     if getattr(shared, "streamed", False):
         # Normal success appends only the approval footer; errors append an explicit
@@ -700,16 +702,15 @@ def with_pending(answer, shared):
 
 def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=print):
     """Returns (text, Result) or None (use the old loop)."""
-    import dua_engine.agent.agent_safety as agent_safety
-    import dua_engine.agent.agent_tools as agent_tools
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.agent import agent_safety, agent_tools
+    from dua_engine.coding import coding_agent
     try:
         adk = adk or load_adk()
     except ImportError:
         log("[dua-agent] ADK not installed; using the normal loop")
         return None
     progress, thinking = env["progress"], env["thinking"]
-    shared = agent_tools.AgentRun(env)
+    shared: Any = agent_tools.AgentRun(env)  # also carries ADK-only fields (streamed, trace)
     shared.streamed = False
     shared.trace = env.get("trace")
     if shared.trace is not None:
@@ -717,7 +718,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                                        **{k + "_agent": flash_model for k in SPECIALISTS}}
     if env.get("github") is not None:
         shared.coding = coding_agent.CodingSession(env["github"], lambda d: True, time.monotonic)
-    import dua_engine.agent.agent_models as agent_models
+    from dua_engine.agent import agent_models
     registry = env.get("custom_tools")
     selected_tools = env.get("allowed_tools")
     if selected_tools is not None and not selected_tools:
@@ -758,10 +759,10 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         return finished.is_set() or (app_cancelled is not None and app_cancelled())
 
     if shared.coding is not None:
-        shared.coding.cancelled = cancelled
+        shared.coding.cancelled = cancelled  # pyright: ignore[reportAttributeAccessIssue] - instance hook, set per run
         shared.coding.owner_id = env.get("owner_id")
 
-    import dua_engine.agent.agent_context as agent_context
+    from dua_engine.agent import agent_context
     def context(callback):
         base = agent_context.callback(env.get("adk_contents", []), env.get("adk_system", ""),
                                      callback, request_text=request_text, observer=shared.trace)
@@ -778,7 +779,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     shared.token_budget = budget
     gate, meter = token_cap_callbacks(adk, budget)
     stop_cb = gate(context(stop_model_callback(adk, cancelled)))
-    extra = {"before_model_callback": stop_cb} if stop_cb is not None else {}
+    extra: dict[str, Any] = {"before_model_callback": stop_cb} if stop_cb is not None else {}
     after_cb = meter(shared.trace.end_model if shared.trace is not None else None)
     if after_cb is not None:
         extra["after_model_callback"] = after_cb
@@ -794,7 +795,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
             if name in agent_safety.WRITE_TOOLS or (custom and custom.write):
                 label = "Waiting for your approval"
             progress(CHIPS[index], f"{title}: {label}\u2026")
-            import dua_engine.automation.agent_automation as agent_automation
+            from dua_engine.automation import agent_automation
             shown = ({"arguments": "private device operation"} if name in agent_automation.NAMES else
                      {k: (v if not isinstance(v, str) else v[:100]) for k, v in args.items() if k not in ("files",)})
             line = f"- {name} {json.dumps(shown, ensure_ascii=False)[:160]}\n"
@@ -812,8 +813,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         return call
 
     def pipeline():
-        import dua_engine.agent.agent_models as agent_models
-        import dua_engine.agent.agent_store as agent_store
+        from dua_engine.agent import agent_models, agent_store
         def model_for(role,default):
             model=agent_models.resolve(role,default)
             return agent_models.observed(model,shared.trace) if shared.trace is not None and hasattr(adk,"Runner") else model
@@ -879,19 +879,19 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                 task_fenced = f"Assigned task:\n```\n{sub['task']}\n```"
                 def attach_task(cb, task_text=task_fenced, sub_spec=sub):
                     def wrapped(callback_context=None, llm_request=None, **kwargs):
-                        if llm_request is not None and not getattr(llm_request, '_dua_helper_task_applied', False):
-                            if getattr(llm_request, 'contents', None) is not None:
-                                state = getattr(callback_context, 'state', None)
-                                handoff = _handoff_prefix(sub_spec, state)
-                                part = adk.types.Part(text=f"{handoff}{task_text}")
-                                llm_request.contents.append(adk.types.Content(role="user", parts=[part]))
-                                object.__setattr__(llm_request, '_dua_helper_task_applied', True)
+                        if (llm_request is not None and not getattr(llm_request, '_dua_helper_task_applied', False)
+                                and getattr(llm_request, 'contents', None) is not None):
+                            state = getattr(callback_context, 'state', None)
+                            handoff = _handoff_prefix(sub_spec, state)
+                            part = adk.types.Part(text=f"{handoff}{task_text}")
+                            llm_request.contents.append(adk.types.Content(role="user", parts=[part]))
+                            object.__setattr__(llm_request, '_dua_helper_task_applied', True)
                         return cb(callback_context=callback_context, llm_request=llm_request, **kwargs) if cb else None
                     return wrapped
                 agent_node = adk.LlmAgent(
                     name=f"{sub['kind']}_agent", model=model_for("helper", flash_model), include_contents="none",
                     generate_content_config=config_for(flash_model, SUB_TOKENS), output_key=f"{sub['kind']}_result",
-                    instruction=(lambda t: (lambda ctx: t))(text),
+                    instruction=(lambda t: (lambda ctx: t))(text),  # noqa: PLC3002 -- binds this loop's text
                     before_model_callback=gate(context(attach_task(helper_model_callback(adk, cancelled, SUB_STEPS, on_limit)))),
                     **({"after_model_callback": after_cb} if after_cb is not None else {}), tools=tools)
                 helpers.append(agent_node)
@@ -974,7 +974,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
             shared.streamed = True
             return env["stream_text"](delta)
         # A critic must see the full draft before any answer is published.
-        import dua_engine.agent.agent_verify as agent_verify
+        from dua_engine.agent import agent_verify
         live = stream_text if env.get("stream_text") is not None and not agent_verify.enabled() and not review else None
         session_options = None
         if agent_store.database_url() and env.get("owner_id"):
@@ -1003,7 +1003,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     def deadline_seconds():
         # The CI wait budget is added only once this request really uses the PR flow
         # (shared.prflow is created the first time a PR/CI tool runs), not for every request.
-        import dua_engine.coding.pr_flow as pr_flow
+        from dua_engine.coding import pr_flow
         uses_pr = pr_flow.enabled() and shared.prflow is not None
         return TOTAL_SECONDS + (pr_flow.CI_SECONDS if uses_pr else 0)
 
@@ -1023,7 +1023,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         elif shared.prflow is not None and shared.prflow.pr:
             answer += f"\n\nA pull request was opened: {shared.prflow.pr['url']}"
         return with_pending(answer, shared), Result(shared)
-    except Exception as error:  # any ADK problem: the old loop answers instead
+    except Exception as error:  # noqa: BLE001 -- any ADK problem: the old loop answers instead
         shared.status = "error"
         if shared.steps or pr_text or shared.streamed or env.get("adk_resume") or os.environ.get("ADK_MODELS_JSON"):  # work already ran: do not repeat side effects in the old loop
             log(f"[dua-agent] adk failed mid-run ({type(error).__name__})")
