@@ -14,6 +14,8 @@ pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Bash deployment
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'deploy-adk.sh'
 SHA = 'a' * 40
+STEP_1B_SETTINGS = ('ENGINE_SERVICE_ACCOUNT', 'ENGINE_INGRESS', 'ENGINE_REQUIRE_IAM', 'ENGINE_UPDATE_SECRETS',
+                    'ADK_PROMOTE_PERCENT')
 SERVICE_JSON = {
     'metadata': {'name': 'dua-ai-engine', 'annotations': {'run.googleapis.com/maxScale': '5'}},
     'spec': {'template': {'metadata': {'annotations': {}}, 'spec': {'containers': [{'env': [
@@ -44,11 +46,12 @@ def run(tmp_path, action, revision=None, **settings):
                    'esac\n')
     git.chmod(0o755)
     env = {k: v for k, v in os.environ.items()
-           if k not in ('ENGINE_MAX_INSTANCES', 'AGENT_DAILY_TOKEN_LIMIT', 'PROJECT_ID', 'REGION', 'SERVICE')}
+           if k not in ('ENGINE_MAX_INSTANCES', 'AGENT_DAILY_TOKEN_LIMIT', 'PROJECT_ID', 'REGION', 'SERVICE',
+                        'ENGINE_CONCURRENCY', *STEP_1B_SETTINGS)}
     env.update(PATH=str(tmp_path) + os.pathsep + os.environ['PATH'], ADK_IMAGE='example/image:tag',
                ADK_SNAPSHOT=str(tmp_path / 'rollback.json'), ADK_VERIFIED_REVISION='dua-ai-engine-00083-abc')
     env.update(settings)
-    result = subprocess.run(['bash', str(SCRIPT), action], capture_output=True, text=True, env=env)
+    result = subprocess.run(['bash', str(SCRIPT), action], check=False, capture_output=True, text=True, env=env)
     calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
     return result, calls
 
@@ -94,7 +97,7 @@ def test_deploy_passes_token_limit_through_only_when_set(tmp_path):
     assert result.returncode == 0, result.stderr
     [deploy] = deploys(calls)
     assert flag_value(deploy, '--max') == '2'
-    assert ',AGENT_DAILY_TOKEN_LIMIT=150000,' in flag_value(deploy, '--update-env-vars')
+    assert ',AGENT_DAILY_TOKEN_LIMIT=150000,' in (flag_value(deploy, '--update-env-vars') or '')
     assert 'WARNING' not in result.stderr
 
 
@@ -141,7 +144,7 @@ def test_deploy_sets_candidate_concurrency_and_engine_threads_from_one_value(tmp
     assert revision_concurrency(deploy) == '8'
     assert flag_value(deploy, '--max') == '3', 'H-1 max-instances cap unchanged'
     assert '--no-traffic' in deploy
-    assert 'ENGINE_CONCURRENCY=8' in flag_value(deploy, '--update-env-vars')
+    assert 'ENGINE_CONCURRENCY=8' in (flag_value(deploy, '--update-env-vars') or '')
     assert 'Total capacity: 3 x 8 = 24' in result.stdout
 
 
@@ -150,7 +153,7 @@ def test_engine_concurrency_override_moves_both_values_together(tmp_path):
     assert result.returncode == 0, result.stderr
     [deploy] = deploys(calls)
     assert revision_concurrency(deploy) == '12'
-    assert 'ENGINE_CONCURRENCY=12' in flag_value(deploy, '--update-env-vars')
+    assert 'ENGINE_CONCURRENCY=12' in (flag_value(deploy, '--update-env-vars') or '')
     assert 'Total capacity: 2 x 12 = 24' in result.stdout
 
 
@@ -226,7 +229,7 @@ def test_rollback_to_pre_m3_revision_warns_but_still_moves_traffic(tmp_path):
 
 def test_rollback_to_matching_revision_does_not_warn(tmp_path):
     write_snapshot(tmp_path, 'dua-ai-engine-old')
-    result, calls = run(tmp_path, 'rollback', revision=revision_json(concurrency=8, threads='8'))
+    result, _calls = run(tmp_path, 'rollback', revision=revision_json(concurrency=8, threads='8'))
     assert result.returncode == 0, result.stderr
     assert 'WARNING' not in result.stderr
 
@@ -245,3 +248,96 @@ def test_rollback_survives_an_unreadable_revision(tmp_path):
     assert result.returncode == 0, result.stderr
     assert calls[0][:3] == ['run', 'services', 'update-traffic']
     assert 'WARNING: could not read revision dua-ai-engine-old' in result.stderr
+
+
+# --- Step 1B: opt-in Cloud Run IAM, ingress, service account, Secret Manager and staged promote ---------
+
+SECURITY_FLAGS = ('--service-account', '--ingress', '--no-allow-unauthenticated', '--allow-unauthenticated',
+                  '--update-secrets')
+STEP_1B_ALL = {'ENGINE_SERVICE_ACCOUNT': 'dua-engine@global-healer-m6shk.iam.gserviceaccount.com',
+               'ENGINE_INGRESS': 'internal', 'ENGINE_REQUIRE_IAM': '1',
+               'ENGINE_UPDATE_SECRETS': 'DUA_APP_TOKEN=dua-app-token:latest,SUPABASE_ANON_KEY=supabase-anon:3'}
+
+
+def test_deploy_without_step_1b_settings_keeps_ingress_iam_account_and_secrets(tmp_path):
+    result, calls = run(tmp_path, 'deploy')
+    assert result.returncode == 0, result.stderr
+    [deploy] = deploys(calls)
+    assert not any(arg in SECURITY_FLAGS for arg in deploy)
+    assert not any(arg.startswith(('--set-', '--clear-')) for c in calls for arg in c)
+
+
+def test_deploy_passes_every_step_1b_setting_with_update_flags_only(tmp_path):
+    result, calls = run(tmp_path, 'deploy', **STEP_1B_ALL)
+    assert result.returncode == 0, result.stderr
+    [deploy] = deploys(calls)
+    assert flag_value(deploy, '--service-account') == STEP_1B_ALL['ENGINE_SERVICE_ACCOUNT']
+    assert flag_value(deploy, '--ingress') == 'internal'
+    assert '--no-allow-unauthenticated' in deploy
+    assert flag_value(deploy, '--update-secrets') == STEP_1B_ALL['ENGINE_UPDATE_SECRETS']
+    assert '--no-traffic' in deploy
+    assert not any(arg.startswith('--set-') for arg in deploy)
+    assert flag_value(deploy, '--update-env-vars') == f'AGENT_ENGINE=adk,ADK_PRODUCTION=1,DUA_BUILD_SHA={SHA},ENGINE_CONCURRENCY=8'
+
+
+def test_require_iam_zero_changes_nothing(tmp_path):
+    result, calls = run(tmp_path, 'deploy', ENGINE_REQUIRE_IAM='0')
+    assert result.returncode == 0, result.stderr
+    [deploy] = deploys(calls)
+    assert not any(arg in SECURITY_FLAGS for arg in deploy)
+
+
+def test_plan_reports_service_account_ingress_and_requested_settings_read_only(tmp_path):
+    result, calls = run(tmp_path, 'plan', ENGINE_INGRESS='internal', ENGINE_REQUIRE_IAM='1', ADK_PROMOTE_PERCENT='5')
+    assert result.returncode == 0, result.stderr
+    assert [c[:3] for c in calls] == [['run', 'services', 'describe']]
+    reports = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+    assert {'serviceAccountOnService': 'unset (Compute Engine default service account)',
+            'ingressOnService': 'unset (all)'} in reports
+    assert 'ENGINE_INGRESS: internal. ENGINE_REQUIRE_IAM: 1.' in result.stdout
+    assert 'ADK_PROMOTE_PERCENT for the next promote: 5.' in result.stdout
+    assert 'block Android' in result.stderr
+
+
+def test_plan_reads_service_account_and_ingress_from_the_service(tmp_path, monkeypatch):
+    service = json.loads(json.dumps(SERVICE_JSON))
+    service['metadata']['annotations']['run.googleapis.com/ingress'] = 'internal'
+    service['spec']['template']['spec']['serviceAccountName'] = 'dua-engine@p-123456.iam.gserviceaccount.com'
+    monkeypatch.setitem(globals(), 'SERVICE_JSON', service)
+    result, _ = run(tmp_path, 'plan')
+    assert result.returncode == 0, result.stderr
+    assert ('{"serviceAccountOnService": "dua-engine@p-123456.iam.gserviceaccount.com", "ingressOnService": "internal"}'
+            in result.stdout)
+    assert 'block Android' not in result.stderr
+
+
+@pytest.mark.parametrize('percent', ['5', '25', '100'])
+def test_promote_moves_the_requested_share_of_traffic(tmp_path, percent):
+    result, calls = run(tmp_path, 'promote', ADK_PROMOTE_PERCENT=percent)
+    assert result.returncode == 0, result.stderr
+    [traffic] = [c for c in calls if c[:3] == ['run', 'services', 'update-traffic']]
+    assert flag_value(traffic, '--to-revisions') == f'dua-ai-engine-00083-abc={percent}'
+
+
+@pytest.mark.parametrize('name,value', [
+    ('ENGINE_INGRESS', 'public'), ('ENGINE_INGRESS', 'internal;rm'), ('ENGINE_REQUIRE_IAM', 'yes'),
+    ('ENGINE_REQUIRE_IAM', '2'), ('ENGINE_SERVICE_ACCOUNT', 'someone@gmail.com'),
+    ('ENGINE_SERVICE_ACCOUNT', 'a b@p-123456.iam.gserviceaccount.com'),
+    ('ENGINE_UPDATE_SECRETS', 'lower=secret:latest'), ('ENGINE_UPDATE_SECRETS', 'TOKEN=secret'),
+    ('ENGINE_UPDATE_SECRETS', 'TOKEN=secret:latest,BAD'), ('ENGINE_UPDATE_SECRETS', '/mnt/x=secret:latest'),
+    ('ADK_PROMOTE_PERCENT', '0'), ('ADK_PROMOTE_PERCENT', '101'), ('ADK_PROMOTE_PERCENT', '5%'),
+    ('ADK_PROMOTE_PERCENT', '-5')])
+def test_invalid_step_1b_values_stop_before_any_gcloud_call(tmp_path, name, value):
+    for action in ('plan', 'deploy', 'promote'):
+        result, calls = run(tmp_path, action, **{name: value})
+        assert result.returncode == 2, (action, result.stderr)
+        assert calls == []
+
+
+@pytest.mark.parametrize('name,value', [('ENGINE_INGRESS', 'public'), ('ADK_PROMOTE_PERCENT', '0'),
+                                        ('ENGINE_UPDATE_SECRETS', 'bad')])
+def test_rollback_runs_even_with_invalid_step_1b_settings(tmp_path, name, value):
+    write_snapshot(tmp_path, 'dua-ai-engine-old')
+    result, calls = run(tmp_path, 'rollback', **{name: value})
+    assert result.returncode == 0, result.stderr
+    assert flag_value(calls[0], '--to-revisions') == 'dua-ai-engine-old=100'

@@ -26,7 +26,9 @@ The strings this file shares with `AGENTS.md` are the four control-plane action 
 | Android | No `Origin`. `Authorization: Bearer <supabase access token>`. `X-Dua-Native: 1` on account calls. |
 | Browser | `Origin` must be listed in the server `WEB_ORIGINS` (exact scheme, host, and port). A `*` value is ignored. Send `Authorization: Bearer <access token>` after sign-in. |
 
-If `DUA_APP_TOKEN` is set, also send `X-Dua-App-Token` on engine calls. The Node API adds that header itself when it calls the engine. The same header also unlocks the full `GET /api/setup` inventory (see below).
+If `DUA_APP_TOKEN` is set, also send `X-Dua-App-Token` on engine calls. The Node API adds that header itself when it calls the engine.
+
+Cloud Run IAM (Step 1B, opt-in, default off): with `DUA_ENGINE_IAM_AUTH=1` on dua-api, every dua-api to engine call also carries `X-Serverless-Authorization: Bearer <Cloud Run OIDC identity token>`; the caller's own `Authorization: Bearer <access token>` is unchanged. If dua-api cannot get that token, the route answers `503` `{ "error": "Chat engine authentication is unavailable. Try again." }` (no-store) before any engine call; a task step records it as a failed step. Only when the engine is deployed with `ENGINE_REQUIRE_IAM=1` or `ENGINE_INGRESS=internal` do direct client calls to the engine stop working, so Android must send all AI traffic through dua-api first. Response shapes are otherwise unchanged. The same header also unlocks the full `GET /api/setup` inventory (see below).
 
 `GET /api/setup` is **owner-only for detail**. A caller with no credentials gets a coarse on/off summary: capability booleans, a configured-provider count, and the account flags. Provider names, model IDs, daily limits, per-minute prices and the "why this is off" reason strings are returned only to the owner — a matching `X-Dua-App-Token`, or a Supabase session whose `/auth/v1/user` email equals `DUA_ALLOWED_EMAIL`. This keeps the endpoint usable as a health check without letting anonymous callers map the deployment.
 

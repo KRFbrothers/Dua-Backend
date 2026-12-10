@@ -1,6 +1,6 @@
 import { readJsonLimited } from './limited-json.mjs';
 import { killSwitches, maintenanceMessage, PAUSED } from './kill-switches.mjs';
-import { engineEndpoint, engineHeaders } from './engine-client.mjs';
+import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 import { readCookies } from './account.mjs';
 
 const ID = /^[A-Za-z0-9_-]{16,64}$/;
@@ -56,8 +56,11 @@ export async function handleWebAgentAction(request, { env = process.env, fetcher
   } catch { return json({ error: 'Account verification is unavailable.' }, 503); }
   // No retries: the stored action may already have executed if its response is lost.
   const unknown = () => json({ code: 'ACTION_OUTCOME_UNKNOWN', error: 'The action result could not be confirmed. Check the destination before asking the agent again.' }, 502);
+  // DUA_ENGINE_IAM_AUTH on: no identity token means the action is never sent, so its outcome is known (not run).
+  let headers;
+  try { headers = await resolveEngineHeaders(env, token, { accept: null, fetcher }); }
+  catch (error) { return json({ error: error instanceof EngineAuthError ? error.message : 'Agent engine authentication is unavailable. Try again.' }, 503); }
   try {
-    const headers = engineHeaders(env, token, { accept: null });
     const response = await fetcher(target, {
       method: 'POST', headers, body: JSON.stringify({ id: data.id, decision: data.decision }), redirect: 'error',
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(120000)])

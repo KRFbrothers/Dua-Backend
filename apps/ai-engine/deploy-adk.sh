@@ -27,6 +27,25 @@ engine_max="${ENGINE_MAX_INSTANCES:-3}"
 # revision-level, so it rides on the 0% candidate and reaches traffic only through promote.
 engine_concurrency="${ENGINE_CONCURRENCY:-8}"
 engine_deploy_opts=(--max "$engine_max" --concurrency "$engine_concurrency")
+# Step 1B (Cloud Run IAM between dua-api and the engine). Every setting below is OPT-IN: unset keeps the
+# service exactly as it is today, so Android's direct calls to the engine keep working.
+#   ENGINE_SERVICE_ACCOUNT  dedicated runtime service account email for the candidate (revision-level).
+#   ENGINE_INGRESS          all | internal | internal-and-cloud-load-balancing. SERVICE-LEVEL: it applies to
+#                           every revision as soon as deploy runs, not at promote.
+#   ENGINE_REQUIRE_IAM=1    --no-allow-unauthenticated: removes public invoke. SERVICE-LEVEL, applies at deploy.
+#                           dua-api's runtime service account then needs roles/run.invoker on this service,
+#                           and dua-api needs DUA_ENGINE_IAM_AUTH=1.
+#   ENGINE_UPDATE_SECRETS   comma-separated ENV_NAME=secret-name:version Secret Manager bindings, added with
+#                           --update-secrets (existing bindings stay; this script never uses --set-*).
+#   ADK_PROMOTE_PERCENT     traffic for ADK_VERIFIED_REVISION on promote, 1..100 (default 100). Staged rollout:
+#                           5, then 25, then 100. The rest stays on the revisions serving now.
+# ENGINE_INGRESS=internal and ENGINE_REQUIRE_IAM=1 cut off Android's direct engine calls: set them only after
+# Android sends every AI request through dua-api.
+engine_service_account="${ENGINE_SERVICE_ACCOUNT:-}"
+engine_ingress="${ENGINE_INGRESS:-}"
+engine_require_iam="${ENGINE_REQUIRE_IAM:-}"
+engine_update_secrets="${ENGINE_UPDATE_SECRETS:-}"
+adk_promote_percent="${ADK_PROMOTE_PERCENT:-100}"
 # Validates the scaling and token settings. Called by plan, deploy and promote only: rollback moves traffic
 # back to the snapshot and must never be blocked by an unrelated bad value left in the shell.
 engine_validate_settings() {
@@ -42,7 +61,38 @@ engine_validate_settings() {
     echo "AGENT_DAILY_TOKEN_LIMIT must be a whole number of tokens (0 = off)." >&2
     exit 2
   fi
+  if [[ -n "$engine_service_account" && ! "$engine_service_account" =~ ^[a-z0-9][a-z0-9-]{0,62}@([a-z][a-z0-9-]{4,28}[a-z0-9]\.iam|developer)\.gserviceaccount\.com$ ]]; then
+    echo "ENGINE_SERVICE_ACCOUNT must be a service account email (name@project.iam.gserviceaccount.com)." >&2
+    exit 2
+  fi
+  case "$engine_ingress" in
+    ''|all|internal|internal-and-cloud-load-balancing) ;;
+    *) echo "ENGINE_INGRESS must be all, internal or internal-and-cloud-load-balancing (unset keeps the current value)." >&2; exit 2 ;;
+  esac
+  case "$engine_require_iam" in
+    ''|0|1) ;;
+    *) echo "ENGINE_REQUIRE_IAM must be 1 (require Cloud Run IAM) or unset/0 (keep the current invoker policy)." >&2; exit 2 ;;
+  esac
+  if [[ -n "$engine_update_secrets" ]]; then
+    local spec
+    for spec in ${engine_update_secrets//,/ }; do
+      if [[ ! "$spec" =~ ^[A-Z_][A-Z0-9_]{0,99}=[A-Za-z0-9_-]{1,255}:(latest|[1-9][0-9]{0,9})$ ]]; then
+        echo "ENGINE_UPDATE_SECRETS entries must look like ENV_NAME=secret-name:latest or ENV_NAME=secret-name:3, comma-separated." >&2
+        exit 2
+      fi
+    done
+  fi
+  if [[ ! "$adk_promote_percent" =~ ^[1-9][0-9]{0,2}$ ]] || (( 10#$adk_promote_percent > 100 )); then
+    echo "ADK_PROMOTE_PERCENT must be a whole number from 1 to 100 (default 100)." >&2
+    exit 2
+  fi
 }
+# Step 1B opt-in flags for gcloud run deploy. Empty settings add nothing, so the service keeps its values.
+engine_security_opts=()
+[[ -n "$engine_service_account" ]] && engine_security_opts+=(--service-account "$engine_service_account")
+[[ -n "$engine_ingress" ]] && engine_security_opts+=(--ingress "$engine_ingress")
+[[ "$engine_require_iam" == 1 ]] && engine_security_opts+=(--no-allow-unauthenticated)
+[[ -n "$engine_update_secrets" ]] && engine_security_opts+=(--update-secrets "$engine_update_secrets")
 case "$adk_action" in
   plan|deploy|promote) engine_validate_settings ;;
 esac
@@ -69,6 +119,18 @@ print(json.dumps({"serviceMaxInstances":service_max or "unset (no cap)",
                   "latestTemplateRevisionConcurrency":concurrency if concurrency else "unset (Cloud Run default 80)",
                   "engineThreadsEnvOnService":threads,
                   "agentDailyTokenLimitOnService":token}))
+'
+}
+# Step 1B: read-only view of the runtime service account and the ingress now on the service.
+engine_security_report() {
+  python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+template=(d.get("spec",{}).get("template") or {})
+service_account=(template.get("spec") or {}).get("serviceAccountName")
+ingress=(d.get("metadata",{}).get("annotations") or {}).get("run.googleapis.com/ingress")
+print(json.dumps({"serviceAccountOnService":service_account or "unset (Compute Engine default service account)",
+                  "ingressOnService":ingress or "unset (all)"}))
 '
 }
 # Audit M3 follow-up: rollback can move traffic back to a revision staged before M3 (Cloud Run default
@@ -112,6 +174,17 @@ case "$adk_action" in
     echo "Requested service max instances for the next deploy/promote: ${engine_max} (ENGINE_MAX_INSTANCES overrides the default 3)."
     echo "Requested candidate revision concurrency for the next deploy: ${engine_concurrency} (ENGINE_CONCURRENCY overrides the default 8). Total capacity: ${engine_max} x ${engine_concurrency} = $(( 10#$engine_max * 10#$engine_concurrency )) requests at once."
     engine_warn_token_limit
+    printf '%s' "$adk_plan_json" | engine_security_report
+    echo "ENGINE_SERVICE_ACCOUNT: ${engine_service_account:-unset (keep current)}. ENGINE_INGRESS: ${engine_ingress:-unset (keep current)}. ENGINE_REQUIRE_IAM: ${engine_require_iam:-unset (keep current invoker policy)}."
+    if [[ -n "$engine_update_secrets" ]]; then
+      echo "ENGINE_UPDATE_SECRETS is set: deploy adds/updates $(tr ',' '\n' <<< "$engine_update_secrets" | wc -l | tr -d ' ') Secret Manager binding(s) with --update-secrets."
+    else
+      echo "ENGINE_UPDATE_SECRETS: unset (secret bindings unchanged)."
+    fi
+    echo "ADK_PROMOTE_PERCENT for the next promote: ${adk_promote_percent}."
+    if [[ "$engine_ingress" == internal* || "$engine_require_iam" == 1 ]]; then
+      echo "WARNING: ENGINE_INGRESS=${engine_ingress:-unset} / ENGINE_REQUIRE_IAM=${engine_require_iam:-unset} apply to the whole service at deploy time and block Android's direct engine calls. Deploy them only after Android routes all AI traffic through dua-api, and after dua-api has DUA_ENGINE_IAM_AUTH=1 and roles/run.invoker on this service." >&2
+    fi
     ;;
   deploy)
     test -n "${ADK_IMAGE:-}" || { echo 'Set ADK_IMAGE to the intended Artifact Registry image URL.' >&2; exit 2; }
@@ -134,10 +207,14 @@ case "$adk_action" in
       --startup-probe="httpGet.path=/healthz,httpGet.port=8080,initialDelaySeconds=5,timeoutSeconds=3,periodSeconds=5,failureThreshold=12" \
       --liveness-probe="httpGet.path=/healthz,httpGet.port=8080,timeoutSeconds=3,periodSeconds=30,failureThreshold=3" \
       "${engine_deploy_opts[@]}" \
+      ${engine_security_opts[@]+"${engine_security_opts[@]}"} \
       --update-env-vars "$engine_deploy_env"
     echo "Service max instances set to ${engine_max} (service-level, applies to every revision with traffic)."
     echo "Candidate revision concurrency set to ${engine_concurrency} (= ENGINE_CONCURRENCY; the engine runs it + 2 threads for health probes). Total capacity: ${engine_max} x ${engine_concurrency} = $(( 10#$engine_max * 10#$engine_concurrency )) requests at once."
     engine_warn_token_limit
+    if (( ${#engine_security_opts[@]} )); then
+      echo "Step 1B settings applied: service account ${engine_service_account:-unchanged}, ingress ${engine_ingress:-unchanged}, require IAM ${engine_require_iam:-unchanged}, secret bindings $([[ -n "$engine_update_secrets" ]] && echo updated || echo unchanged)."
+    fi
     echo "Candidate staged at 0% traffic. Rollback snapshot: $adk_snapshot"
     echo 'Verify candidate owner-only capabilities, migrations and the intended live flow before promote.'
     ;;
@@ -149,7 +226,8 @@ case "$adk_action" in
     gcloud run services update "$adk_service" --project "$adk_project" --region "$adk_region" --max "$engine_max"
     echo "Service max instances set to ${engine_max} (service-level, no new revision)."
     gcloud run services update-traffic "$adk_service" --project "$adk_project" --region "$adk_region" \
-      --to-revisions "$ADK_VERIFIED_REVISION=100"
+      --to-revisions "$ADK_VERIFIED_REVISION=$((10#$adk_promote_percent))"
+    echo "$ADK_VERIFIED_REVISION now serves ${adk_promote_percent}% of traffic (ADK_PROMOTE_PERCENT); the rest stays on the revisions serving before."
     ;;
   rollback)
     adk_traffic="$(python3 - "$adk_snapshot" "$adk_service" "$adk_project" "$adk_region" <<'PY'

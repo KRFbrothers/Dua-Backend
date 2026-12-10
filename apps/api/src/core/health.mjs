@@ -10,6 +10,7 @@
 //
 // A readiness failure returns 503 so a load balancer or Cloud Run revision stops sending
 // traffic, while liveness stays 200 so the platform does not kill a healthy process.
+import { engineIamAuthEnabled, fetchCloudRunIdToken } from './engine-client.mjs';
 
 const noStore = (body, status) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
 
@@ -44,9 +45,16 @@ async function checkEngine({ env, fetcher, signal }) {
     if (url.protocol !== 'https:') return { ok: false, reason: 'invalid_url' };
     origin = url.origin;
   } catch { return { ok: false, reason: 'invalid_url' }; }
+  // DUA_ENGINE_IAM_AUTH on: the engine may refuse unauthenticated calls, so the probe sends the Cloud Run
+  // identity token too. No token means not ready (reason only; the token is never logged or returned).
+  const headers = {};
+  if (engineIamAuthEnabled(env)) {
+    try { headers['X-Serverless-Authorization'] = 'Bearer ' + await fetchCloudRunIdToken(origin, { fetcher }); }
+    catch { return { ok: false, reason: 'identity_token_unavailable' }; }
+  }
   try {
     const response = await fetcher(`${origin}/`, {
-      method: 'GET', redirect: 'error',
+      method: 'GET', redirect: 'error', headers,
       signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(4000)]),
     });
     return response.ok ? { ok: true } : { ok: false, reason: `status_${response.status}` };
