@@ -1,6 +1,9 @@
 """Provider routing through official ADK adapters; configuration is server-only.
 
 ADK_MODELS_JSON: {"controller": ["gemini-..."], "helper": [...], "merger": [...]}.
+3-tier cost routing (env only, each unset = the caller's default model, i.e. no change):
+ADK_LITE_MODEL for fast/classifier/direct, ADK_FLASH_MODEL for helper/tool, ADK_PRO_MODEL for
+controller/merger/reviewer/reviser. Precedence: ADK_MODELS_JSON route > tier env > caller default.
 Non-Gemini routes use ADK's LiteLlm adapter (optional requirements-adapters.txt).
 FallbackModel preserves the SDK's no-fallback-after-first-stream-event rule.
 """
@@ -125,17 +128,48 @@ def gemini_with_retry(name, backoff=False):
     return Gemini(model=name, retry_options=options)
 
 
-def resolve(role, default):
+TIER_LITE = "lite"
+TIER_FLASH = "flash"
+TIER_PRO = "pro"
+TIER_ENV = {TIER_LITE: "ADK_LITE_MODEL", TIER_FLASH: "ADK_FLASH_MODEL", TIER_PRO: "ADK_PRO_MODEL"}
+ROLE_TIERS = {
+    "fast": TIER_LITE, "classifier": TIER_LITE, "direct": TIER_LITE,
+    "helper": TIER_FLASH, "tool": TIER_FLASH,
+    "controller": TIER_PRO, "merger": TIER_PRO, "reviewer": TIER_PRO, "reviser": TIER_PRO,
+}
+_MODEL_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}')
+
+
+def tier_for(role):
+    """'lite' | 'flash' | 'pro' for a known role, else None."""
+    return ROLE_TIERS.get(str(role or "").strip().lower())
+
+
+def tier_model(role, default):
+    """The model name for role's tier from server env, or default when that tier is not configured.
+
+    Tiers take Gemini names only (non-Gemini providers stay behind ADK_MODELS_JSON and its checks); a
+    malformed value (URL, spaces, other provider) is ignored, so a typo never sends traffic anywhere new.
+    """
+    tier = tier_for(role)
+    raw = os.environ.get(TIER_ENV[tier], "").strip() if tier else ""
+    if raw and _MODEL_NAME.fullmatch(raw) and raw.startswith('gemini-'):
+        return raw
+    return default
+
+
+def resolve(role, default, tiered=True):  # pyright: ignore[reportRedeclaration] - wrapped below by the key-mode resolve
     names = routes().get(role)
     if names is None:
+        if tiered:
+            default = tier_model(role, default)
         if gemini_retry_enabled() and isinstance(default, str) and default.startswith('gemini-'):
             try:
                 return gemini_with_retry(default, backoff=True)
             except ImportError:  # no ADK/genai installed: keep the plain name
                 return default
         return default
-    from google.adk.models import Gemini, FallbackModel
-    from google.genai import types
+    from google.adk.models import FallbackModel
     models = []
     for name in names:
         if name.startswith('gemini-'):
@@ -154,12 +188,13 @@ def observed(model, trace):
     Streaming usage snapshots are counted once at the end of each attempt. An
     interrupted/error attempt without usage remains unknown, never zero cost.
     """
-    from typing import Any
     import time
     import uuid
-    from pydantic import Field
+    from typing import Any
+
     from google.adk.models import BaseLlm, FallbackModel
     from google.adk.models.registry import LLMRegistry
+    from pydantic import Field
     if isinstance(model,str):model=LLMRegistry.new_llm(model)
     if isinstance(model,FallbackModel):
         model.models=[observed(item,trace) for item in model.models]
@@ -196,7 +231,7 @@ def observed(model, trace):
 def check_adapters():
     import importlib.util
     configured=routes()
-    if any(not name.startswith('gemini-') for values in configured.values() for name in values):
+    if any(not name.startswith('gemini-') for values in configured.values() for name in values):  # noqa: SIM102
         if importlib.util.find_spec('litellm') is None:
             raise ValueError('Install requirements-adapters-lock.txt for configured non-Gemini routes')
     return True
@@ -234,7 +269,7 @@ def key_client():
         return _key_client
     with _KEY_CLIENT_LOCK:
         if _key_client is None:
-            from google import genai
+            from google import genai  # pyright: ignore[reportAttributeAccessIssue] - optional SDK, imported lazily
             _key_client = genai.Client(**key_client_kwargs())
         return _key_client
 
@@ -260,5 +295,5 @@ def with_key(model):
 _resolve_routes = resolve
 
 
-def resolve(role, default):  # noqa: F811 (same contract; adds the key client in key mode)
-    return with_key(_resolve_routes(role, default))
+def resolve(role, default, tiered=True):
+    return with_key(_resolve_routes(role, default, tiered=tiered))

@@ -1,3 +1,4 @@
+# pyright: reportOptionalMemberAccess=false, reportArgumentType=false, reportAttributeAccessIssue=false
 """The Cloud Shell `smoke` check must send what the real /api/chat handler accepts.
 
 Loads the Python embedded in dua-adk-cloudshell.sh and routes its HTTP calls
@@ -17,17 +18,18 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-import app as engine  # noqa: E402
+import app as engine
 
 TOKEN = "owner-session-token"
 
 
 def load_smoke():
-    script = open(os.path.join(ROOT, "dua-adk-cloudshell.sh"), encoding="utf-8").read()
-    source = re.search(r"<<'DUA_ADK_PYTHON'\n(.*?)\nDUA_ADK_PYTHON\n", script, re.S).group(1)
+    with open(os.path.join(ROOT, "dua-adk-cloudshell.sh"), encoding="utf-8") as handle:
+        script = handle.read()
+    source = re.search(r"<<'DUA_ADK_PYTHON'\n(.*?)\nDUA_ADK_PYTHON\n", script, re.DOTALL).group(1)
     spec = importlib.util.spec_from_loader("cloudshell_setup", loader=None)
     module = importlib.util.module_from_spec(spec)
-    exec(compile(source, "cloudshell_setup.py", "exec"), module.__dict__)
+    exec(compile(source, "cloudshell_setup.py", "exec"), module.__dict__)  # noqa: S102 -- loads the repo's own setup script
     return module
 
 
@@ -141,11 +143,14 @@ def _adk_env(events):
     return env
 
 
+@pytest.mark.parametrize("legacy", ["1", ""])
 @pytest.mark.parametrize("split,expect_run_id", [(True, True), (False, False)])
-def test_durable_run_id_only_for_split_agent_plans(monkeypatch, split, expect_run_id):
-    import dua_engine.agent.agent_adk as agent_adk
+def test_durable_run_id_only_for_split_agent_plans(monkeypatch, split, expect_run_id, legacy):
     from test_agent_adk import PLAN, cfg, fake_adk
+
+    from dua_engine.agent import agent_adk
     monkeypatch.setenv("ADK_SESSION_DB_URL", "postgresql://runtime@db.invalid/postgres")
+    monkeypatch.setenv("DUA_ENABLE_LEGACY_LOOP", legacy)
     original = agent_adk.run_agent
     # The fake runner is in-memory; drop session_options so no database is touched.
     monkeypatch.setattr(agent_adk, "run_agent", lambda *a, session_options=None, **k: original(*a, **k))
@@ -155,14 +160,17 @@ def test_durable_run_id_only_for_split_agent_plans(monkeypatch, split, expect_ru
     sessions = [chunk for kind, chunk in events if kind == "event" and chunk.get("type") == "agent_session"]
     if expect_run_id:
         assert result is not None and sessions == [{"type": "agent_session", "runId": "11111111-2222-4333-8444-555555555555", "resumable": True}]
-    else:
-        # One-part questions (like 17 x 23) use the plain loop: no durable run, no runId, by design.
+    elif legacy:
+        # Rollback mode: one-part questions (like 17 x 23) use the plain loop: no durable run, no runId.
         assert result is None and sessions == []
+    else:
+        # Unified runtime: one-part questions answer in the ADK direct lane, still with no durable run or runId.
+        assert result is not None and result[0] == "DIRECT" and sessions == []
 
 
 @pytest.mark.parametrize("emit_run_id", [False, True])
 def test_smoke_end_to_end_reports_durable_state_honestly(smoke, monkeypatch, capsys, emit_run_id):
-    import dua_engine.agent.agent_store as agent_store
+    from dua_engine.agent import agent_store
     produced = []
 
     def agent_producer(messages, attachments, system, owner, cancelled=None):
@@ -231,7 +239,7 @@ def test_http_json_tolerates_empty_and_non_json_bodies(smoke, monkeypatch, statu
 
 def test_smoke_resumed_unfinished_run_is_not_a_crash(smoke, monkeypatch, capsys):
     """An unfinished saved run makes /api/chat resume and stream SSE (HTTP 200); this used to raise JSONDecodeError."""
-    import dua_engine.agent.agent_store as agent_store
+    from dua_engine.agent import agent_store
 
     def agent_producer(messages, attachments, system, owner, cancelled=None):
         def run(enqueue):

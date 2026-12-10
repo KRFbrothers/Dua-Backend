@@ -1,9 +1,13 @@
-"""Parallel multi-agent mode on Google ADK (AGENT_ENGINE=adk; default is the existing agent_tools loop).
+"""Unified ADK 2.0 runtime (AGENT_ENGINE=adk; without it the engine keeps the agent_tools loop).
 
 Flow per request:
 1. Controller (ADK LlmAgent on AGENT_MODEL, e.g. Argon) plans: does the request have 2-3 independent parts
-   among research / code / notes? If not, return None so the old loop runs.
-2. ADK SequentialAgent [ParallelAgent(specialists on VERTEX_MODEL Flash), merger on AGENT_MODEL].
+   among research / code / notes? If not, the request runs in the ADK direct lane: one LlmAgent with the
+   same tools and guards. Only DUA_ENABLE_LEGACY_LOOP=1 (kill_switches.legacy_loop_enabled) returns None
+   instead, so app.py runs the old agent_tools loop (instant rollback).
+2. One ADK Workflow graph: START -> helper waves (fan-out when ADK_HELPERS_SEQUENTIAL=0, else one after
+   another) -> merger [-> reviewer -> reviser]. Helpers use VERTEX_MODEL Flash, merger AGENT_MODEL, unless
+   the 3-tier env (agent_models.ROLE_TIERS) says otherwise.
    Specialists wrap the EXISTING tool functions through one shared agent_tools.AgentRun, so the same per-tool caps,
    #214 deadlines (run_tool_timed) and globally numbered web sources apply. Tools are async (asyncio.to_thread),
    so the specialists really run at the same time.
@@ -33,7 +37,14 @@ TOTAL_SECONDS = env_int("AGENT_ADK_SECONDS", 300)
 PLAN_TOKENS = 2048
 SUB_TOKENS = 8192
 MERGE_TOKENS = 8192
+DIRECT_TOKENS = 8192
+DIRECT_STEPS = 12  # same step budget as the old loop (agent_tools.MAX_STEPS)
 CHIPS = ("sub_a", "sub_b", "sub_c")
+# Workflow nodes never retry: a retried helper would repeat its tool calls (searches, approval requests).
+# Model-level 429/5xx retries stay in agent_models (ADK_GEMINI_RETRY). ADK 2.16 freezes Workflow.retry_config,
+# so it is passed when the Workflow is built, never assigned later.
+NODE_RETRY_ATTEMPTS = 1
+CONTEXT_CACHE_MIN_TOKENS = 4096
 
 SPECIALISTS = {
     "research": ("Research", ("google_search", "fetch_url", "calculator", "current_time", "run_python", "recall"),
@@ -91,6 +102,16 @@ MERGE_PROMPT = (
     "If a helper says an action is waiting for the user's approval, say so; never claim it is done.\n\n"
     "User request:\n{request}\n\nHelper results:\n{results}"
 )
+DIRECT_PROMPT = (
+    "You are Dua AI. Answer the user's last message directly in simple, Hinglish-friendly English. Use a tool only "
+    "when it helps; cite web sources like [1] with the ids the tools return and keep pull request links. Never "
+    "invent results. Write actions only wait for the user's approval in the app: say so, never claim they are done.\n"
+    "When providing code, HTML, SVG, React, or Mermaid diagrams, format them as clean standalone code blocks with "
+    "explicit language identifiers (```html, ```svg, ```mermaid, etc.) for interactive preview in Artifacts Canvas.\n"
+    "Your tools by area:\n"
+)
+DIRECT_LIMIT_TEXT = ("Agent stopped: model call limit reached. Use only the results already obtained and say which "
+                     "part is not finished; do not claim it is done.")
 # Optional reviewer step (DUA_AGENT_REVIEW=1): coordinator -> specialists -> merger -> reviewer -> (one) reviser.
 # Adapted from google/adk-samples "llm-auditor" (Apache-2.0, commit be63596f7eaeae0858c6a0746f48ed22429d1124,
 # contrib/kotlin/llm-auditor/.../LlmAuditorAgent.kt): a SequentialAgent of a critic then a reviser. Dua changes:
@@ -120,8 +141,55 @@ def helpers_sequential():
     return os.environ.get("ADK_HELPERS_SEQUENTIAL", "1").strip() != "0"
 
 
+def context_cache_enabled():
+    """ADK_CONTEXT_CACHE=1 turns on ADK's Gemini context cache (system prompt + tool schemas prefix) for real
+    ADK runs. Off by default: explicit caches have a storage cost, and ADK only caches once a previous
+    request in the session reached CONTEXT_CACHE_MIN_TOKENS (tool loops, not one-shot answers)."""
+    return os.environ.get("ADK_CONTEXT_CACHE", "0").strip() == "1"
+
+
+def context_cache_config(adk):
+    """ContextCacheConfig for the real SDK when enabled, else None (fakes and offline runs never get one)."""
+    if not context_cache_enabled() or not hasattr(adk, "Runner"):
+        return None
+    try:
+        from google.adk.agents.context_cache_config import ContextCacheConfig
+    except ImportError:
+        return None
+    return ContextCacheConfig(min_tokens=CONTEXT_CACHE_MIN_TOKENS)
+
+
 def review_enabled():
     return os.environ.get("DUA_AGENT_REVIEW", "0").strip() == "1"
+
+
+def workflow_root(adk, waves, tail, parallel, handoff_text, name="dua_root"):
+    """One ADK 2.0 Workflow: START -> helper waves -> tail (merger [, reviewer, reviser]).
+
+    parallel=True fans a wave out ((a, b) then a JoinNode); otherwise its helpers run one after another.
+    In a Workflow each node receives the previous node's output as its user message, so a small handoff
+    FunctionNode between stages passes the user's request text instead: no helper or tail agent sees another
+    agent's raw output as a user instruction (results travel only through session state, as before).
+    """
+    chain: list[Any] = ["START"]
+    handoffs = []
+
+    def handoff():
+        handoffs.append(1)
+        return adk.FunctionNode(func=lambda: handoff_text, name=f"handoff_{len(handoffs)}")
+
+    for w, agents in enumerate(waves):
+        if parallel and len(agents) > 1:
+            chain += [tuple(agents), adk.JoinNode(name=f"helpers_join_{w}"), handoff()]
+        else:
+            for agent in agents:
+                chain += [agent, handoff()]
+    for i, agent in enumerate(tail):
+        chain.append(agent)
+        if i < len(tail) - 1:
+            chain.append(handoff())
+    return adk.Workflow(name=name, edges=[tuple(chain)],
+                        retry_config=adk.RetryConfig(max_attempts=NODE_RETRY_ATTEMPTS))
 
 
 def parse_review(text):
@@ -151,6 +219,7 @@ def load_adk():
         agents = importlib.import_module("google.adk.agents")
         run_config = importlib.import_module("google.adk.agents.run_config")
         runners = importlib.import_module("google.adk.runners")
+        workflow = importlib.import_module("google.adk.workflow")
         models = importlib.import_module("google.adk.models")
         genai = importlib.import_module("google.genai")
     except (ImportError, ModuleNotFoundError) as err:
@@ -158,8 +227,10 @@ def load_adk():
     return SimpleNamespace(
         LlmResponse=models.LlmResponse,
         LlmAgent=agents.LlmAgent,
-        ParallelAgent=agents.ParallelAgent,
-        SequentialAgent=agents.SequentialAgent,
+        Workflow=workflow.Workflow,
+        JoinNode=workflow.JoinNode,
+        FunctionNode=workflow.FunctionNode,
+        RetryConfig=workflow.RetryConfig,
         RunConfig=run_config.RunConfig,
         InMemoryRunner=runners.InMemoryRunner,
         Runner=runners.Runner,
@@ -332,13 +403,17 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
     async def collect():
         database = None
         lease = None
+        cache = context_cache_config(adk)
         if session_options:
             from google.adk.apps import App, ResumabilityConfig
 
             from dua_engine.agent import agent_store
             database = agent_store.service()
-            runner = adk.Runner(app=App(name="dua-agent", root_agent=agent,
+            runner = adk.Runner(app=App(name="dua-agent", root_agent=agent, context_cache_config=cache,
                 resumability_config=ResumabilityConfig(is_resumable=True)), session_service=database)
+        elif cache is not None:
+            from google.adk.apps import App
+            runner = adk.InMemoryRunner(app=App(name="dua-agent", root_agent=agent, context_cache_config=cache))
         else:
             runner = adk.InMemoryRunner(agent=agent, app_name="dua-agent")
         stream = None
@@ -626,7 +701,7 @@ def stop_model_callback(adk, cancelled):
     return callback
 
 
-def helper_model_callback(adk, cancelled, max_calls, on_limit):
+def helper_model_callback(adk, cancelled, max_calls, on_limit, limit_text=None):
     """Enforce this helper's model-call budget before ADK calls the model.
 
     RunConfig caps the whole parallel run, not each helper. A synthetic final
@@ -655,17 +730,22 @@ def helper_model_callback(adk, cancelled, max_calls, on_limit):
             reported = True
             on_limit()
         return adk.LlmResponse(content=adk.types.Content(role="model", parts=[adk.types.Part(
-            text="Helper stopped: model call limit reached. This part is incomplete; "
+            text=limit_text or "Helper stopped: model call limit reached. This part is incomplete; "
                  "use only the results already obtained and do not claim the remaining work is done.")]))
 
     return callback
 
 
+SESSION_TOKENS_STATE = "dua_session_tokens"
+
+
 def token_cap_callbacks(adk, budget):
-    """(gate, meter) wrappers for the per-run token cap shared by the controller, helpers and merger.
-    gate(cb): before_model_callback that answers TOKEN_CAP_NOTE without calling the model once the cap is hit.
-    meter(cb): after_model_callback that adds the response's usage (0 when missing), then runs cb."""
-    from dua_engine.coding import coding_agent
+    """(gate, meter) wrappers for the token caps shared by the controller, helpers, merger and direct lane:
+    the per-request cap (AGENT_RUN_TOKEN_CAP / MAX_RUN_TOTAL_TOKENS) and the per-conversation burn cap
+    (AGENT_SESSION_TOKEN_CAP, carried across turns by coding_agent.SESSION_TOKENS).
+    gate(cb): before_model_callback that answers budget.note without calling the model once a cap is hit.
+    meter(cb): after_model_callback that adds the response's usage (0 when missing), records the conversation
+    total in session state (SESSION_TOKENS_STATE), then runs cb."""
 
     def gate(callback):
         if not budget.enabled:
@@ -674,7 +754,7 @@ def token_cap_callbacks(adk, budget):
         def before(callback_context=None, llm_request=None, **kwargs):
             if budget.exceeded and hasattr(adk, "LlmResponse"):
                 return adk.LlmResponse(content=adk.types.Content(role="model", parts=[adk.types.Part(
-                    text=coding_agent.TOKEN_CAP_NOTE)]))
+                    text=budget.note)]))
             return callback(callback_context=callback_context, llm_request=llm_request, **kwargs) if callback else None
         return before
 
@@ -685,6 +765,9 @@ def token_cap_callbacks(adk, budget):
         def after(callback_context=None, llm_response=None, **kwargs):
             if not getattr(llm_response, "partial", False):
                 budget.add(getattr(llm_response, "usage_metadata", None))
+                state = getattr(callback_context, "state", None)
+                if budget.session_cap > 0 and state is not None:
+                    state[SESSION_TOKENS_STATE] = budget.session_used
             return callback(callback_context=callback_context, llm_response=llm_response, **kwargs) if callback else None
         return after
     return gate, meter
@@ -704,9 +787,13 @@ def with_pending(answer, shared):
 
 
 def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=print):
-    """Returns (text, Result) or None (use the old loop)."""
-    from dua_engine.agent import agent_safety, agent_tools
+    """Returns (text, Result), or None when app.py should decide: ADK is missing or failed before any tool
+    ran, or DUA_ENABLE_LEGACY_LOOP=1 and the request is simple (the old agent_tools loop answers it)."""
+    import kill_switches
+    from dua_engine.agent import agent_models, agent_safety, agent_tools
     from dua_engine.coding import coding_agent
+    legacy = kill_switches.legacy_loop_enabled()
+    direct_only = False  # True: skip the controller and answer in the ADK direct lane
     try:
         adk = adk or load_adk()
     except ImportError:
@@ -717,15 +804,19 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     shared.streamed = False
     shared.trace = env.get("trace")
     if shared.trace is not None:
-        shared.trace.models_by_agent = {"controller": agent_model, "merger": agent_model,
-                                       **{k + "_agent": flash_model for k in SPECIALISTS}}
+        shared.trace.models_by_agent = {"controller": agent_models.tier_model("controller", agent_model),
+                                       "merger": agent_models.tier_model("merger", agent_model),
+                                       "dua_direct": agent_models.tier_model("direct", flash_model),
+                                       **{k + "_agent": agent_models.tier_model("helper", flash_model)
+                                          for k in SPECIALISTS}}
     if env.get("github") is not None:
         shared.coding = coding_agent.CodingSession(env["github"], lambda d: True, time.monotonic)
-    from dua_engine.agent import agent_models
     registry = env.get("custom_tools")
     selected_tools = env.get("allowed_tools")
     if selected_tools is not None and not selected_tools:
-        return None
+        if legacy:
+            return None
+        direct_only = True  # no tools enabled for this agent: a plain direct answer
     has_connectors = bool(registry and any(spec.kind == "connectors" for spec in registry.tools.values()))
     if selected_tools is None:
         allowed = ["research"] + (["code"] if env.get("github") is not None else []) + \
@@ -749,7 +840,9 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         extensions = bool(selected & set(registry.tools if registry else ())) or \
                      (env.get("documents") is not None and "search_documents" in selected)
     if len(allowed) < 2 and not extensions:
-        return None
+        if legacy:
+            return None
+        direct_only = True
     if selected_tools is None:
         allowed.append("actions")  # legacy requests retain the engine's previous action routing.
     started = time.monotonic()
@@ -778,8 +871,13 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                     llm_request.contents = list(llm_request.contents or []) + [visual]
             return result
         return with_vision
-    budget = coding_agent.RunTokenBudget()
+    budget = coding_agent.RunTokenBudget(session=coding_agent.session_key(env))
     shared.token_budget = budget
+    if budget.session_exceeded:
+        # The conversation already burned its AGENT_SESSION_TOKEN_CAP on earlier turns: stop before any model call.
+        shared.status = "token_cap"
+        log("[dua-agent] adk session token cap reached; no model call")
+        return budget.note, Result(shared)
     gate, meter = token_cap_callbacks(adk, budget)
     from dua_engine.agent.agent_policy import Redactor
     redactor = Redactor()
@@ -831,11 +929,52 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
             return agent_safety.fence(name, result, untrusted=True) if custom else agent_safety.fence(name, result)
         return call
 
+    def stream_text(delta):
+        shared.streamed = True
+        return env["stream_text"](delta)
+
+    def model_for(role, default, tiered=True):
+        # Two-argument call by default: the long-standing resolve(role, default) contract.
+        model = agent_models.resolve(role, default) if tiered else agent_models.resolve(role, default, tiered=False)
+        return agent_models.observed(model, shared.trace) if shared.trace is not None and hasattr(adk, "Runner") else model
+
+    def direct():
+        """ADK direct lane: one LlmAgent with the allowed tools and every guard, no controller/merger call."""
+        from dua_engine.agent import agent_verify
+        kinds = list(dict.fromkeys(allowed + (["actions"] if selected_tools is None and "actions" not in allowed else [])))
+        if selected_tools is not None and not selected_tools:
+            kinds = []
+        names = list(dict.fromkeys(n for k in kinds for n in SPECIALISTS[k][1]))
+        call = specialist_call(0, "Dua", "A")
+        tools = make_tools(names, call, documents=env.get("documents") is not None, allowed_tools=selected_tools) \
+            if names or env.get("documents") is not None else []
+        if registry:
+            for kind in kinds:
+                tools += [t for t in registry.wrappers(kind, call) if selected_tools is None or t.__name__ in selected_tools]
+        areas = "".join(f"- {SPECIALISTS[k][0]}: {SPECIALISTS[k][2]}\n" for k in kinds) or "- none: answer from the conversation.\n"
+        text = DIRECT_PROMPT + areas + agent_safety.SAFETY_PROMPT
+
+        def on_limit():
+            progress(CHIPS[0], "Dua: model call limit reached", "done")
+        lane_model = agent_models.tier_model("direct", flash_model)
+        agent = adk.LlmAgent(
+            name="dua_direct", model=model_for("direct", flash_model), include_contents="none",
+            generate_content_config=config_for(lane_model, DIRECT_TOKENS), output_key="dua_answer",
+            instruction=lambda ctx: text,
+            before_model_callback=guard_in(gate(context(helper_model_callback(
+                adk, cancelled, DIRECT_STEPS, on_limit, limit_text=DIRECT_LIMIT_TEXT)))),
+            after_model_callback=after_cb, after_tool_callback=tool_guard, tools=tools)
+        live = stream_text if env.get("stream_text") is not None and not agent_verify.enabled() else None
+        lane_started = time.monotonic()
+        events = run_agent(adk, agent, request_text, DIRECT_STEPS + 1, on_thought=thinking,
+                           cancelled=cancelled, on_text=live, stream_author="dua_direct", observer=shared.trace)
+        log(f"[dua-agent] adk direct {time.monotonic() - lane_started:.1f}s")
+        if shared.steps:
+            progress(CHIPS[0], "Dua: done", "done")
+        return final_text(events, "dua_direct")
+
     def pipeline():
-        from dua_engine.agent import agent_models, agent_store
-        def model_for(role,default):
-            model=agent_models.resolve(role,default)
-            return agent_models.observed(model,shared.trace) if shared.trace is not None and hasattr(adk,"Runner") else model
+        from dua_engine.agent import agent_store
         saved = None
         if env.get("adk_resume"):
             saved = asyncio.run(agent_store.get_task(env["owner_id"], env["adk_run_id"]))
@@ -856,7 +995,9 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                             shared.add_sources(result.get("sources", []))
                         except (ValueError, TypeError, KeyError):
                             pass
-        cfg_plan = config_for(agent_model, PLAN_TOKENS, json_out=True)
+        if direct_only and saved is None:
+            return direct()
+        cfg_plan = config_for(agent_models.tier_model("controller", agent_model), PLAN_TOKENS, json_out=True)
         planner = adk.LlmAgent(name="controller", model=model_for("controller", agent_model), generate_content_config=cfg_plan, **extra,
                                instruction=lambda ctx: PLAN_PROMPT.format(
                                    code_note="" if "code" in allowed else "; NOT available now",
@@ -872,7 +1013,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                 on_thought=lambda t: thinking(f"[Plan] {t}"), cancelled=cancelled, observer=shared.trace), "controller"), allowed)
             log(f"[dua-agent] adk plan {time.monotonic() - plan_started:.1f}s")
         if not subtasks:
-            return None
+            return None if legacy else direct()
         log(f"[dua-agent] adk plan: {', '.join(s['kind'] for s in subtasks)}")
         waves = plan_waves(subtasks)
         helpers, wave_helpers, limited = [], [], set()
@@ -909,7 +1050,8 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                     return wrapped
                 agent_node = adk.LlmAgent(
                     name=f"{sub['kind']}_agent", model=model_for("helper", flash_model), include_contents="none",
-                    generate_content_config=config_for(flash_model, SUB_TOKENS), output_key=f"{sub['kind']}_result",
+                    generate_content_config=config_for(agent_models.tier_model("helper", flash_model), SUB_TOKENS),
+                    output_key=f"{sub['kind']}_result",
                     instruction=(lambda t: (lambda ctx: t))(text),  # noqa: PLC3002 -- binds this loop's text
                     before_model_callback=guard_in(gate(context(attach_task(helper_model_callback(adk, cancelled, SUB_STEPS, on_limit))))),
                     after_model_callback=after_cb, after_tool_callback=tool_guard, tools=tools)
@@ -932,21 +1074,15 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                                   for s in subtasks)
             return MERGE_PROMPT.format(request=request_text[:4000], results=results)
         merger = adk.LlmAgent(name="merger", model=model_for("merger", agent_model), include_contents="none",
-                              generate_content_config=config_for(agent_model, MERGE_TOKENS), output_key="dua_answer",
+                              generate_content_config=config_for(agent_models.tier_model("merger", agent_model), MERGE_TOKENS),
+                              output_key="dua_answer",
                               instruction=merge_instruction, **extra)
-        helper_stage = adk.SequentialAgent if helpers_sequential() else adk.ParallelAgent
-        if len(wave_helpers) == 1:
-            helpers_root = helper_stage(name="helpers", sub_agents=helpers)
-        else:
-            wave_nodes = [
-                (w_agents[0] if len(w_agents) == 1 else helper_stage(name=f"helpers_wave_{w}", sub_agents=w_agents))
-                for w, w_agents in enumerate(wave_helpers)
-            ]
-            helpers_root = adk.SequentialAgent(name="helpers", sub_agents=wave_nodes)
-        stages = [helpers_root, merger]
+        stages = [merger]
         review = review_enabled()
         if review:
-            review_model = os.environ.get("DUA_AGENT_REVIEW_MODEL", "").strip() or flash_model
+            # An explicit DUA_AGENT_REVIEW_MODEL wins over the Pro tier; otherwise ADK_PRO_MODEL, else Flash.
+            explicit_review = os.environ.get("DUA_AGENT_REVIEW_MODEL", "").strip()
+            review_model = explicit_review or agent_models.tier_model("reviewer", flash_model)
             if shared.trace is not None:
                 shared.trace.models_by_agent.update({"reviewer": review_model, "reviser": review_model})
 
@@ -980,17 +1116,16 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                 progress("review", "Improving answer\u2026")
                 return None
 
-            stages.append(adk.LlmAgent(name="reviewer", model=model_for("reviewer", review_model), include_contents="none",
+            stages.append(adk.LlmAgent(name="reviewer", model=model_for("reviewer", review_model, tiered=False),
+                                       include_contents="none",
                                        generate_content_config=config_for(review_model, REVIEW_TOKENS, json_out=True),
                                        output_key="dua_review", instruction=review_instruction, **extra))
-            stages.append(adk.LlmAgent(name="reviser", model=model_for("reviser", review_model), include_contents="none",
+            stages.append(adk.LlmAgent(name="reviser", model=model_for("reviser", review_model, tiered=False),
+                                       include_contents="none",
                                        generate_content_config=config_for(review_model, REVISE_TOKENS),
                                        output_key="dua_revised", instruction=revise_instruction,
                                        before_model_callback=gate(revise_gate), after_model_callback=after_cb))
-        root = adk.SequentialAgent(name="dua_root", sub_agents=stages)
-        def stream_text(delta):
-            shared.streamed = True
-            return env["stream_text"](delta)
+        root = workflow_root(adk, wave_helpers, stages, not helpers_sequential(), request_text)
         # A critic must see the full draft before any answer is published.
         from dua_engine.agent import agent_verify
         live = stream_text if env.get("stream_text") is not None and not agent_verify.enabled() and not review else None
@@ -1063,8 +1198,8 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     if budget.exceeded:
         # Graceful stop: keep any real answer, else list the steps done, and add the note once.
         shared.status = "token_cap"
-        log(f"[dua-agent] adk run token cap {budget.cap} reached ({budget.used} used)")
-        note = coding_agent.TOKEN_CAP_NOTE
+        log(f"[dua-agent] adk token cap reached ({budget.used} used this run)")
+        note = budget.note
         body = (answer or "").replace(note, "").strip()
         if not body and shared.steps:
             body = "Steps completed so far:\n" + "".join(shared.steps).strip()

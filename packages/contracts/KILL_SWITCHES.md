@@ -74,8 +74,12 @@ Engine-only switches:
 - `DUA_DISABLE_A2A` pauses agent-to-agent calls. The helper exists so the engine
   has one switch name for them; there is no A2A call site in the engine yet.
 - `DUA_ENABLE_LEGACY_LOOP` is an opt-in, not a kill switch: on means the legacy
-  agent loop may be used. It defaults off like every other switch. The helper
-  exists; no call site reads it yet.
+  agent loop may be used. It defaults off like every other switch. Off, the ADK
+  engine (`AGENT_ENGINE=adk`) answers simple requests in its direct lane
+  (`agent_adk.run`), and `tool_loop` in `app.py` never falls back to the old
+  `agent_tools.run` loop; if ADK cannot start it answers with an error instead.
+  On, simple requests and ADK start failures use the old loop again (rollback).
+  Coding mode and engines without `AGENT_ENGINE=adk` keep the old loop either way.
 
 Environment values are strings. Switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other

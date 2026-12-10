@@ -16,9 +16,10 @@ import re
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from env_config import env_int
+
 API = "https://api.github.com"
 BASE_BRANCH = "main"
 BRANCH_PREFIX = "dua-agent/"
@@ -91,9 +92,9 @@ def valid_path(path, write=False):
 
 
 def scoped_search(query, repo):
-    if not isinstance(query, str) or re.search(r'["\\()\x00-\x1f\x7f]|\b(?:OR|NOT)\b', query, re.I):
+    if not isinstance(query, str) or re.search(r'["\\()\x00-\x1f\x7f]|\b(?:OR|NOT)\b', query, re.IGNORECASE):
         return False
-    scopes = list(re.finditer(r"\b(?:repo|org|user):\S*", query, re.I))
+    scopes = list(re.finditer(r"\b(?:repo|org|user):\S*", query, re.IGNORECASE))
     return (len(scopes) == 1 and scopes[0].group().lower() == f"repo:{repo}".lower() and
             (scopes[0].start() == 0 or query[scopes[0].start() - 1].isspace()))
 
@@ -109,16 +110,32 @@ MAX_ISSUE_COMMENTS = 20
 
 
 # Optional cumulative per-run token cap (input + output, all model steps of one Agent run).
-# MAX_RUN_TOTAL_TOKENS=0 or unset = off (no behaviour change). Missing usage metadata counts as 0.
+# AGENT_RUN_TOKEN_CAP wins when set; MAX_RUN_TOTAL_TOKENS is the older name and still works.
+# 0 or unset = off (no behaviour change). Missing usage metadata counts as 0.
 TOKEN_CAP_NOTE = ("Note: this run reached its token limit (MAX_RUN_TOTAL_TOKENS), so I stopped early. "
                   "The answer above covers only what was done so far.")
+# Optional cumulative cap per conversation (AGENT_SESSION_TOKEN_CAP, all Agent runs of one conversation).
+SESSION_TOKEN_CAP_NOTE = ("Note: this conversation reached its token limit (AGENT_SESSION_TOKEN_CAP), so I stopped "
+                          "before calling the model again. Start a new conversation to continue.")
+SESSION_TTL_SECONDS = 24 * 3600
+SESSION_MAX_KEYS = 512
+
+
+def _cap(name):
+    try:
+        return max(0, env_int(name, 0))
+    except ValueError:
+        return 0
 
 
 def run_token_cap():
-    try:
-        return max(0, env_int("MAX_RUN_TOTAL_TOKENS", 0))
-    except ValueError:
-        return 0
+    if os.environ.get("AGENT_RUN_TOKEN_CAP", "").strip():
+        return _cap("AGENT_RUN_TOKEN_CAP")
+    return _cap("MAX_RUN_TOTAL_TOKENS")
+
+
+def session_token_cap():
+    return _cap("AGENT_SESSION_TOKEN_CAP")
 
 
 def usage_tokens(metadata):
@@ -133,28 +150,95 @@ def usage_tokens(metadata):
     return total or value("prompt_token_count") + value("candidates_token_count")
 
 
-class RunTokenBudget:
-    """Thread-safe running total for one run (ADK helpers run in parallel)."""
+class SessionTokenLedger:
+    """Tokens burned per conversation, across turns, in this engine instance.
 
-    def __init__(self, cap=None):
+    Keys are (owner id, conversation id); entries expire after SESSION_TTL_SECONDS and at most
+    SESSION_MAX_KEYS are kept (oldest first out). In memory only: a restart or another Cloud Run
+    instance starts from 0, so the cap is a cost brake, not an exact quota.
+    """
+
+    def __init__(self, ttl=SESSION_TTL_SECONDS, max_keys=SESSION_MAX_KEYS, clock=time.monotonic):
+        import threading
+        self.ttl, self.max_keys, self.clock = ttl, max_keys, clock
+        self._used = {}
+        self._lock = threading.Lock()
+
+    def _live(self, key):
+        entry = self._used.get(key)
+        if entry is not None and self.clock() - entry[1] > self.ttl:
+            self._used.pop(key, None)
+            return None
+        return entry
+
+    def used(self, key):
+        with self._lock:
+            entry = self._live(key)
+            return entry[0] if entry else 0
+
+    def add(self, key, tokens):
+        with self._lock:
+            entry = self._live(key)
+            self._used.pop(key, None)  # re-insert: most recent last
+            self._used[key] = ((entry[0] if entry else 0) + tokens, self.clock())
+            while len(self._used) > self.max_keys:
+                self._used.pop(next(iter(self._used)))
+            return self._used[key][0]
+
+    def clear(self):
+        with self._lock:
+            self._used.clear()
+
+
+SESSION_TOKENS = SessionTokenLedger()
+
+
+def session_key(env):
+    """(owner, conversation) for the per-conversation cap, or None when either id is missing."""
+    owner, conversation = (env or {}).get("owner_id"), (env or {}).get("conversation_id")
+    return (str(owner), str(conversation)) if owner and conversation else None
+
+
+class RunTokenBudget:
+    """Thread-safe running total for one run (ADK helpers run in parallel), plus the conversation total."""
+
+    def __init__(self, cap=None, session=None, session_cap=None, ledger=None):
         import threading
         self.cap = run_token_cap() if cap is None else max(0, int(cap))
+        self.session = session
+        self.session_cap = (session_token_cap() if session_cap is None else max(0, int(session_cap))) if session else 0
+        self.ledger = ledger or SESSION_TOKENS
         self.used = 0
         self._lock = threading.Lock()
 
     @property
     def enabled(self):
-        return self.cap > 0
+        return self.cap > 0 or self.session_cap > 0
+
+    @property
+    def session_used(self):
+        return self.ledger.used(self.session) if self.session_cap > 0 else 0
+
+    @property
+    def session_exceeded(self):
+        return self.session_cap > 0 and self.session_used >= self.session_cap
 
     @property
     def exceeded(self):
-        return self.enabled and self.used >= self.cap
+        return (self.cap > 0 and self.used >= self.cap) or self.session_exceeded
+
+    @property
+    def note(self):
+        return SESSION_TOKEN_CAP_NOTE if self.session_exceeded and not (self.cap > 0 and self.used >= self.cap) \
+            else TOKEN_CAP_NOTE
 
     def add(self, metadata):
         tokens = usage_tokens(metadata)
         if tokens:
             with self._lock:
                 self.used += tokens
+            if self.session_cap > 0:
+                self.ledger.add(self.session, tokens)
         return tokens
 
 
@@ -241,17 +325,17 @@ def allowed(method, path, body, repo):
         ref = body.get("ref")
         if not isinstance(ref, str) or not ref.startswith("refs/heads/") or not valid_agent_branch(ref[len("refs/heads/"):]):
             return "only valid new dua-agent/ branches may be created"
-    if method == "PATCH":
+    if method == "PATCH":  # noqa: SIM102 -- one rule per method, kept readable
         if (not valid_agent_branch(path.split("/git/refs/heads/", 1)[1]) or not isinstance(body, dict) or
                 set(body) != {"sha", "force"} or body.get("force") is not False):
             return "branch updates must be fast-forward commits on a dua-agent/ branch"
-    if method == "POST" and re.fullmatch(rf"{base}/issues", path):
+    if method == "POST" and re.fullmatch(rf"{base}/issues", path):  # noqa: SIM102
         if not isinstance(body, dict) or set(body) - {"title", "body", "labels"} or not isinstance(body.get("title"), str):
             return "new issues may only set title, body and labels"
-    if method == "POST" and path.endswith("/comments"):
+    if method == "POST" and path.endswith("/comments"):  # noqa: SIM102
         if not isinstance(body, dict) or set(body) != {"body"}:
             return "comments may only set a body"
-    if method == "POST" and path.endswith("/pulls"):
+    if method == "POST" and path.endswith("/pulls"):  # noqa: SIM102
         if not isinstance(body, dict) or body.get("base") != BASE_BRANCH or not valid_agent_branch(body.get("head")):
             return "pull requests must go from a valid dua-agent/ branch into main"
     return None
@@ -268,7 +352,7 @@ class GitHubClient:
         reason = allowed(method, path, body, self.repo)
         if reason:
             raise BlockedRequest(f"Blocked GitHub request: {reason}.")
-        if method == "GET" and path == "/search/issues":
+        if method == "GET" and path == "/search/issues":  # noqa: SIM102
             if not scoped_search((query or {}).get("q", ""), self.repo):
                 raise BlockedRequest("Blocked GitHub request: issue search must stay inside the repository.")
         if method == "GET" and path == "/search/code":
@@ -343,7 +427,7 @@ class GitHubClient:
         return base64.b64decode(data.get("content", "")).decode("utf-8", errors="replace")
 
     def search(self, text):
-        text = re.sub(r"\b(?:repo|org|user):\S*", " ", text, flags=re.I) if isinstance(text, str) else ""
+        text = re.sub(r"\b(?:repo|org|user):\S*", " ", text, flags=re.IGNORECASE) if isinstance(text, str) else ""
         text = " ".join(text.split())[:200]
         if not text or not scoped_search(f"{text} repo:{self.repo}", self.repo):
             raise CodingError("Use plain search terms without quotes, parentheses, backslashes or OR/NOT operators.")
@@ -391,7 +475,7 @@ class GitHubClient:
         return result
 
     def search_issues(self, text):
-        text = re.sub(r"\b(?:repo|org|user|is|type):\S*", " ", text, flags=re.I) if isinstance(text, str) else ""
+        text = re.sub(r"\b(?:repo|org|user|is|type):\S*", " ", text, flags=re.IGNORECASE) if isinstance(text, str) else ""
         text = " ".join(text.split())[:200]
         q = f"{text} repo:{self.repo} is:issue"
         if not text or not scoped_search(q, self.repo):
@@ -415,7 +499,7 @@ class GitHubClient:
             unknown = [l for l in wanted if l not in existing]
             if unknown:
                 raise CodingError(f"Unknown label(s): {', '.join(unknown)[:200]}. Only existing labels can be used.")
-            payload["labels"] = wanted
+            payload["labels"] = wanted  # pyright: ignore[reportArgumentType] - GitHub labels are a list
         item = self.request("POST", f"/repos/{self.repo}/issues", payload)
         return {"number": item.get("number"), "url": item.get("html_url")}
 
@@ -602,16 +686,16 @@ class CodingSession:
         self.plan = Plan()
 
     def save_checkpoint(self, result, explicit=False):
-        import dua_engine.coding.coding_checkpoints as coding_checkpoints
+        from dua_engine.coding import coding_checkpoints
         if not explicit and not coding_checkpoints.enabled():
             return dict(result, checkpoint={"saved": False, "configured": False})
         try:
             workspace = self.workspace
-            with workspace.lock:
-                workspace.start()
+            with workspace.lock:  # pyright: ignore[reportOptionalMemberAccess] - workspace is set on this path
+                workspace.start()  # pyright: ignore[reportOptionalMemberAccess] - workspace is set on this path
                 saved = coding_checkpoints.save(workspace, self.owner_id)
             return dict(result, checkpoint=saved)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 -- any storage failure becomes a safe message
             message = str(error) if isinstance(error, CodingError) else "Workspace checkpoint storage is unavailable."
             if explicit:
                 raise CodingError(message) from None
@@ -627,7 +711,7 @@ class CodingSession:
             return clean
 
     def prepare_pr_fix(self, args):
-        import dua_engine.coding.coding_pr as coding_pr
+        from dua_engine.coding import coding_pr
         title = args.get("title")
         if not isinstance(title, str) or not title.strip():
             raise CodingError("Provide a commit title for the staged fix.")
@@ -657,8 +741,7 @@ class CodingSession:
         # Draft/restore transitions are serialized. Long-running commands release
         # the session lock; their fingerprint prevents stale-result imports.
         if name == "search_workspace":
-            import dua_engine.coding.coding_search as coding_search
-            import dua_engine.coding.coding_workspace as coding_workspace
+            from dua_engine.coding import coding_search, coding_workspace
             expires = self.clock() + 75
             try:
                 coding_search.validate(args)  # No GitHub reads for malformed input.
@@ -677,8 +760,7 @@ class CodingSession:
             except CodingError as error:
                 return {"error": str(error)[:300]}
         if name == "run_command":
-            import dua_engine.coding.coding_workspace as coding_workspace
-            import dua_engine.coding.coding_terminal as coding_terminal
+            from dua_engine.coding import coding_terminal, coding_workspace
             with self.lock:
                 if self.workspace is None:
                     self.workspace = coding_workspace.Workspace(self.github)
@@ -700,11 +782,11 @@ class CodingSession:
 
     def _run_tool(self, name, args, deadline=None):
         try:
-            import dua_engine.coding.coding_workspace as coding_workspace
+            from dua_engine.coding import coding_workspace
             if name == "update_plan":
                 return self.plan.update(args)
             if name == "open_pr_workspace":
-                import dua_engine.coding.coding_pr as coding_pr
+                from dua_engine.coding import coding_pr
                 expires = deadline if deadline is not None else self.clock() + 75
                 def check_open():
                     if (self.cancelled and self.cancelled()) or self.clock() >= expires:
@@ -718,16 +800,16 @@ class CodingSession:
                 opened = coding_workspace.Workspace(self.github)
                 opened.start(target["head_sha"])
                 check_open()
-                opened.pr_target = target
+                opened.pr_target = target  # pyright: ignore[reportAttributeAccessIssue] - runtime attribute on the workspace
                 result = opened.run("workspace_status", {})
                 check_open()
                 self.workspace = opened
                 return result
             if name == "list_workspaces":
-                import dua_engine.coding.coding_checkpoints as coding_checkpoints
+                from dua_engine.coding import coding_checkpoints
                 return coding_checkpoints.list_owned(self.owner_id, self.github.repo)
             if name == "restore_workspace":
-                import dua_engine.coding.coding_checkpoints as coding_checkpoints
+                from dua_engine.coding import coding_checkpoints
                 if self.workspace is not None and (self.workspace.staged or self.workspace.command_results or self.workspace.active_commands or self.workspace.active_searches):
                     raise CodingError("Restore into a fresh task; the current draft/command exports must not be discarded.")
                 record = coding_checkpoints.load(self.owner_id, args.get("checkpoint_id"), self.github.repo)
@@ -740,7 +822,7 @@ class CodingSession:
             if name == "checkpoint_workspace":
                 return self.save_checkpoint({}, explicit=True)
             if name == "import_command_changes":
-                return self.save_checkpoint(self.workspace.import_command(args.get("command_id")))
+                return self.save_checkpoint(self.workspace.import_command(args.get("command_id")))  # pyright: ignore[reportOptionalMemberAccess] - workspace is set on this path
             if self.workspace is not None and name != "search_code":
                 result = self.workspace.run(name, args)
                 return self.save_checkpoint(result) if name == "edit_file" else result

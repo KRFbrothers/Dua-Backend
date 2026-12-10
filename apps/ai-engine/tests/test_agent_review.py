@@ -1,3 +1,4 @@
+# pyright: reportOptionalSubscript=false
 """Optional ADK reviewer step (DUA_AGENT_REVIEW). Mocked, no network: a fake ADK always runs; the real-SDK
 test runs where google-adk is installed (CI engine job) with a scripted offline model."""
 import json
@@ -8,8 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_adk as agent_adk  # noqa: E402
-from test_agent_adk import PLAN, FakeAgent, cfg, make_env  # noqa: E402
+import adk_fakes
+from test_agent_adk import PLAN, FakeAgent, cfg, make_env
+
+from dua_engine.agent import agent_adk
 
 SCRIPTS = {"research": [("google_search", {"query": "gemini news"}), "Gemini 4 launched [1]"],
            "notes": [("search_notes", {"query": "preference"}), "User likes short Hinglish answers"]}
@@ -64,7 +67,7 @@ def fake_adk(review_text, revised_text="REVISED [1]"):
                         break
 
     adk = SimpleNamespace(LlmResponse=lambda **kwargs: SimpleNamespace(**kwargs),
-                          LlmAgent=FakeAgent, ParallelAgent=FakeAgent, SequentialAgent=FakeAgent,
+                          LlmAgent=FakeAgent, **adk_fakes.WORKFLOW,
                           RunConfig=lambda **k: k, InMemoryRunner=Runner,
                           types=SimpleNamespace(Content=lambda **k: k, Part=lambda **k: k))
     return adk, seen
