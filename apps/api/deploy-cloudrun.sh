@@ -33,9 +33,21 @@ runtime_account="dua-api@${PROJECT_ID}.iam.gserviceaccount.com"
 build_account="dua-api-build@${PROJECT_ID}.iam.gserviceaccount.com"
 image="${region}-docker.pkg.dev/${PROJECT_ID}/${service}/api:$(date -u +%Y%m%d%H%M%S)"
 
-echo "Enabling Cloud Run, Cloud Build, Artifact Registry, IAM and Secret Manager APIs..."
-gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
-  iam.googleapis.com secretmanager.googleapis.com --project "$PROJECT_ID" --quiet
+# DUA_DEPLOY_SKIP_SETUP=1 (the GitHub Deploy workflow, .github/workflows/deploy.yml): skip the one-time
+# setup below (API enabling, service accounts, IAM and Artifact Registry grants), so the deployer needs no
+# IAM-admin role. A newly added secret still needs one plain run from Cloud Shell to grant runtime access.
+skip_setup="${DUA_DEPLOY_SKIP_SETUP:-0}"
+if [[ "$skip_setup" != 0 && "$skip_setup" != 1 ]]; then
+  echo "DUA_DEPLOY_SKIP_SETUP must be 0 or 1." >&2
+  exit 1
+fi
+if [[ "$skip_setup" == 1 ]]; then
+  echo "DUA_DEPLOY_SKIP_SETUP=1: one-time setup skipped (APIs, service accounts, IAM grants)."
+else
+  echo "Enabling Cloud Run, Cloud Build, Artifact Registry, IAM and Secret Manager APIs..."
+  gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
+    iam.googleapis.com secretmanager.googleapis.com --project "$PROJECT_ID" --quiet
+fi
 
 # Only names from the checked-in template can become runtime settings. Commented tuning
 # entries are supported too. PORT is supplied by Cloud Run; login/deadline are set below.
@@ -131,25 +143,27 @@ else
   echo "apps/web/ not found; deploying the API without the website."
 fi
 
-echo "Preparing separate build and runtime service accounts..."
-for account in dua-api dua-api-build; do
-  if ! gcloud iam service-accounts describe "${account}@${PROJECT_ID}.iam.gserviceaccount.com" --project "$PROJECT_ID" >/dev/null 2>&1; then
-    gcloud iam service-accounts create "$account" --project "$PROJECT_ID" --quiet
+if [[ "$skip_setup" != 1 ]]; then
+  echo "Preparing separate build and runtime service accounts..."
+  for account in dua-api dua-api-build; do
+    if ! gcloud iam service-accounts describe "${account}@${PROJECT_ID}.iam.gserviceaccount.com" --project "$PROJECT_ID" >/dev/null 2>&1; then
+      gcloud iam service-accounts create "$account" --project "$PROJECT_ID" --quiet
+    fi
+  done
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:${build_account}" \
+    --role=roles/cloudbuild.builds.builder --quiet --format=none
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:${build_account}" \
+    --role=roles/logging.logWriter --quiet --format=none
+  for name in "${for_settings[@]}"; do
+    gcloud secrets add-iam-policy-binding "$name" --project "$PROJECT_ID" \
+      --member="serviceAccount:${runtime_account}" --role=roles/secretmanager.secretAccessor --quiet --format=none
+  done
+  if ! gcloud artifacts repositories describe "$service" --location "$region" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    gcloud artifacts repositories create "$service" --repository-format=docker --location "$region" --project "$PROJECT_ID" --quiet
   fi
-done
-gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:${build_account}" \
-  --role=roles/cloudbuild.builds.builder --quiet --format=none
-gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:${build_account}" \
-  --role=roles/logging.logWriter --quiet --format=none
-for name in "${for_settings[@]}"; do
-  gcloud secrets add-iam-policy-binding "$name" --project "$PROJECT_ID" \
-    --member="serviceAccount:${runtime_account}" --role=roles/secretmanager.secretAccessor --quiet --format=none
-done
-if ! gcloud artifacts repositories describe "$service" --location "$region" --project "$PROJECT_ID" >/dev/null 2>&1; then
-  gcloud artifacts repositories create "$service" --repository-format=docker --location "$region" --project "$PROJECT_ID" --quiet
+  gcloud artifacts repositories add-iam-policy-binding "$service" --location "$region" --project "$PROJECT_ID" \
+    --member="serviceAccount:${build_account}" --role=roles/artifactregistry.writer --quiet --format=none
 fi
-gcloud artifacts repositories add-iam-policy-binding "$service" --location "$region" --project "$PROJECT_ID" \
-  --member="serviceAccount:${build_account}" --role=roles/artifactregistry.writer --quiet --format=none
 
 echo "Building the Node-only container (no runtime secrets supplied to the build)..."
 gcloud builds submit "$web_dir" --project "$PROJECT_ID" --region "$region" \

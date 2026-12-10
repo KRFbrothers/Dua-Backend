@@ -1,0 +1,209 @@
+name: Deploy
+
+# Manual Cloud Run deploys, run only from main and only by a person pressing "Run workflow" (or an agent the
+# owner told, in chat, to dispatch this exact run: AGENTS.md rule 4.13). Every run is one owner yes.
+# It calls the same scripts as a Cloud Shell deploy: apps/ai-engine/deploy-adk.sh and apps/api/deploy-cloudrun.sh.
+#
+# Google sign-in is keyless: GitHub's OIDC token is exchanged through Workload Identity Federation for a
+# short-lived token of the deployer service account. No key file and no secret is stored in GitHub.
+# One-time setup: scripts/setup-github-deploy.sh (Cloud Shell), then the repository variables it prints.
+#
+# engine: plan (read-only) | deploy (new revision at 0% traffic) | promote (revision, percent) | rollback
+# api:    plan (read-only) | deploy (straight to 100%, then a /readyz smoke check) | rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Which service
+        type: choice
+        options: [engine, api]
+        default: engine
+      action:
+        description: plan is read-only; deploy, promote and rollback change Cloud Run
+        type: choice
+        options: [plan, deploy, promote, rollback]
+        default: plan
+      revision:
+        description: "promote only: the checked candidate revision, e.g. dua-ai-engine-00088-abc"
+        type: string
+        required: false
+      percent:
+        description: "promote only: traffic for that revision, 1 to 100 (5, then 25, then 100)"
+        type: string
+        required: false
+        default: '100'
+      rollback_traffic:
+        description: "rollback only: revision=percent pairs adding to 100, e.g. dua-ai-engine-00087-woh=100"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.service }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: ${{ inputs.service }} ${{ inputs.action }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # The Workload Identity binding trusts only this environment's token (subject
+    # repo:KRFbrothers/Dua-Backend:environment:production). Required reviewers can be added to it in Settings.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SERVICE_INPUT: ${{ inputs.service }}
+      ACTION_INPUT: ${{ inputs.action }}
+      REVISION_INPUT: ${{ inputs.revision }}
+      PERCENT_INPUT: ${{ inputs.percent }}
+      ROLLBACK_INPUT: ${{ inputs.rollback_traffic }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+      GCP_DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}
+      ENGINE_IMAGE: ${{ vars.ENGINE_IMAGE }}
+      CLOUDSDK_CORE_DISABLE_PROMPTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Check inputs and settings
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$GCP_PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || fail "Set repository variable GCP_PROJECT_ID (see scripts/setup-github-deploy.sh)."
+          [[ "$GCP_WIF_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+$ ]] || fail "Set repository variable GCP_WIF_PROVIDER."
+          [[ "$GCP_DEPLOY_SA" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$ ]] || fail "Set repository variable GCP_DEPLOY_SA."
+          [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || fail "Checkout is not origin/main."
+          case "$SERVICE_INPUT:$ACTION_INPUT" in
+            engine:plan|engine:deploy|engine:promote|engine:rollback|api:plan|api:deploy|api:rollback) ;;
+            *) fail "$SERVICE_INPUT does not support $ACTION_INPUT." ;;
+          esac
+          if [[ "$SERVICE_INPUT:$ACTION_INPUT" == engine:deploy ]]; then
+            [[ "$ENGINE_IMAGE" =~ ^[a-z0-9-]+-docker\.pkg\.dev/[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9._-]+/[a-z0-9._/-]+$ ]] || fail "Set repository variable ENGINE_IMAGE (Artifact Registry image path, no tag)."
+          fi
+          if [[ "$ACTION_INPUT" == promote ]]; then
+            [[ "$REVISION_INPUT" =~ ^dua-ai-engine-[a-z0-9-]{1,48}$ ]] || fail "promote needs revision, e.g. dua-ai-engine-00088-abc."
+            [[ "$PERCENT_INPUT" =~ ^[1-9][0-9]{0,2}$ ]] && (( 10#$PERCENT_INPUT <= 100 )) || fail "percent must be 1 to 100."
+          fi
+          if [[ "$ACTION_INPUT" == rollback ]]; then
+            prefix=$([[ "$SERVICE_INPUT" == engine ]] && echo dua-ai-engine || echo dua-api)
+            total=0
+            IFS=, read -r -a pairs <<< "$ROLLBACK_INPUT"
+            (( ${#pairs[@]} )) || fail "rollback needs rollback_traffic, e.g. ${prefix}-00087-woh=100."
+            for pair in "${pairs[@]}"; do
+              [[ "$pair" =~ ^${prefix}-[a-z0-9-]{1,48}=([1-9][0-9]{0,2})$ ]] || fail "Bad rollback pair '$pair' (want ${prefix}-<revision>=<percent>)."
+              total=$(( total + 10#${BASH_REMATCH[1]} ))
+            done
+            (( total == 100 )) || fail "rollback percentages must add to 100 (got $total)."
+          fi
+          echo "Deploying commit $(git rev-parse --short=12 HEAD) of main: $SERVICE_INPUT $ACTION_INPUT."
+
+      # Keyless sign-in, no third-party action: the same external_account file google-github-actions/auth
+      # writes. gcloud fetches a fresh GitHub OIDC token from the URL whenever it needs one.
+      - name: Sign in to Google Cloud (Workload Identity Federation)
+        run: |
+          set -euo pipefail
+          umask 077
+          creds="$RUNNER_TEMP/gcp-wif.json"
+          python3 - "$creds" <<'PY'
+          import json, os, sys
+          provider = os.environ['GCP_WIF_PROVIDER']
+          audience = 'https://iam.googleapis.com/' + provider
+          config = {
+              'type': 'external_account',
+              'audience': '//iam.googleapis.com/' + provider,
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+              'token_url': 'https://sts.googleapis.com/v1/token',
+              'service_account_impersonation_url': 'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/'
+                                                   + os.environ['GCP_DEPLOY_SA'] + ':generateAccessToken',
+              'credential_source': {
+                  'url': os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + audience,
+                  'headers': {'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']},
+                  'format': {'type': 'json', 'subject_token_field_name': 'value'},
+              },
+          }
+          with open(sys.argv[1], 'w') as f:
+              json.dump(config, f)
+          PY
+          gcloud auth login --cred-file="$creds" --quiet
+          gcloud config set project "$GCP_PROJECT_ID" --quiet
+
+      - name: Engine
+        if: inputs.service == 'engine'
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          ADK_SNAPSHOT: ${{ runner.temp }}/dua-adk-rollout.json
+          ENGINE_MAX_INSTANCES: ${{ vars.ENGINE_MAX_INSTANCES || '3' }}
+          ENGINE_CONCURRENCY: ${{ vars.ENGINE_CONCURRENCY || '8' }}
+        run: |
+          set -euo pipefail
+          case "$ACTION_INPUT" in
+            plan) bash apps/ai-engine/deploy-adk.sh plan ;;
+            deploy)
+              export ADK_IMAGE="${ENGINE_IMAGE}:$(git rev-parse --short=12 HEAD)"
+              bash apps/ai-engine/deploy-adk.sh deploy
+              before=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(",".join(t["revisionName"]+"="+str(t["percent"]) for t in d["traffic"] if t.get("percent",0)>0 and t.get("revisionName")))' "$ADK_SNAPSHOT")
+              candidate=$(gcloud run services describe dua-ai-engine --project "$PROJECT_ID" --region us-central1 --format='value(status.latestCreatedRevisionName)')
+              {
+                echo "### Engine candidate staged at 0% traffic"
+                echo "- Candidate revision: \`$candidate\` (tag \`adk-candidate\`)"
+                echo "- Serving before this run (rollback_traffic): \`$before\`"
+                echo "- Next: verify the candidate, then run Deploy with action **promote** and revision \`$candidate\`."
+              } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            promote)
+              ADK_VERIFIED_REVISION="$REVISION_INPUT" ADK_PROMOTE_PERCENT="$PERCENT_INPUT" bash apps/ai-engine/deploy-adk.sh promote
+              echo "### \`$REVISION_INPUT\` now serves $PERCENT_INPUT% of engine traffic" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            rollback)
+              python3 - "$ADK_SNAPSHOT" "$PROJECT_ID" "$ROLLBACK_INPUT" <<'PY'
+          import json, sys
+          path, project, pairs = sys.argv[1:]
+          traffic = [{'revisionName': p.split('=')[0], 'percent': int(p.split('=')[1])} for p in pairs.split(',')]
+          with open(path, 'w') as f:
+              json.dump({'service': 'dua-ai-engine', 'project': project, 'region': 'us-central1', 'traffic': traffic}, f)
+          PY
+              bash apps/ai-engine/deploy-adk.sh rollback
+              echo "### Engine traffic rolled back to \`$ROLLBACK_INPUT\`" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
+
+      - name: API
+        if: inputs.service == 'api'
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          API_MAX_INSTANCES: ${{ vars.API_MAX_INSTANCES || '3' }}
+          DUA_DEPLOY_SKIP_SETUP: '1'
+        run: |
+          set -euo pipefail
+          describe() {
+            gcloud run services describe dua-api --project "$PROJECT_ID" --region us-central1 --format=json |
+              python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"readyRevision":d["status"].get("latestReadyRevisionName"),"traffic":[{"revision":t.get("revisionName"),"percent":t.get("percent",0)} for t in d["status"].get("traffic",[])]}))'
+          }
+          case "$ACTION_INPUT" in
+            plan) describe ;;
+            deploy)
+              before=$(describe)
+              bash apps/api/deploy-cloudrun.sh
+              {
+                echo "### dua-api deployed (100% traffic, /readyz smoke check passed)"
+                echo "- Serving before this run: \`$before\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            rollback)
+              gcloud run services update-traffic dua-api --project "$PROJECT_ID" --region us-central1 --to-revisions "$ROLLBACK_INPUT"
+              echo "### dua-api traffic rolled back to \`$ROLLBACK_INPUT\`" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
+
+      - name: Sign out
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gcp-wif.json"

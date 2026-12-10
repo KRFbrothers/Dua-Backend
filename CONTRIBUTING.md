@@ -123,7 +123,18 @@ Three actions need an explicit owner yes, every time, in the pull request thread
 2. Applying a migration in the Supabase SQL Editor.
 3. A Cloud Run deploy of `dua-api` or `dua-ai-engine`.
 
-Deploys are manual. There is no deploy workflow. Apply the migration before the deploy that reads it.
+Deploys are manual: each one is started by a person, never by a merge or a push. Apply the migration before
+the deploy that reads it. Two equal ways run the same scripts:
+
+- Cloud Shell: `apps/ai-engine/deploy-adk.sh plan|deploy|promote|rollback` and `apps/api/deploy-cloudrun.sh`.
+- GitHub: Actions > **Deploy** (`.github/workflows/deploy.yml`) > Run workflow, from `main` only, with
+  `service` (`engine` or `api`) and `action`. Pressing Run workflow is the owner's yes for that one run; an
+  agent may dispatch it only after the owner says yes in chat to that exact run. Sign-in is keyless (Workload
+  Identity Federation, no key file in GitHub). One-time setup: `bash scripts/setup-github-deploy.sh` in Cloud
+  Shell, then add the four repository variables it prints. The workflow runs `deploy-cloudrun.sh` with
+  `DUA_DEPLOY_SKIP_SETUP=1`, so the deployer needs no IAM-admin role; a newly added `dua-api` secret still needs
+  one plain Cloud Shell run to grant runtime access. Engine `deploy` stages at 0% and writes the candidate and
+  the pre-deploy traffic (the `rollback_traffic` value) to the run summary.
 
 ### Spending and concurrency limits (audits H-1, M3)
 

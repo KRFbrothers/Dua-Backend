@@ -104,7 +104,8 @@ applied in the SQL Editor, so the CLI history table may not list them (`SUPABASE
 **4.13 Never push to `main`.** Push a branch, open a PR, wait for `Project checks` green. Merge,
 applying a migration and Cloud Run deploy each need an explicit owner yes, every time. Merging does not
 deploy. Order: the migration first, then the Node deploy; code that reads a new table or column fails
-until the migration is in.
+until the migration is in. The GitHub `Deploy` workflow (`deploy.yml`, manual, `main` only) is a deploy: dispatch
+it only after the owner's yes in chat for that exact service and action (CONTRIBUTING.md, section 7).
 **4.14 Every PR carries a short Hinglish summary:** 3 to 6 lines on what changed, why, what you ran,
 what you could not run and the risk, so the owner can decide without the diff.
 **4.15 Every claim carries a file path** plus a function or heading. No bare assertion, no invented
