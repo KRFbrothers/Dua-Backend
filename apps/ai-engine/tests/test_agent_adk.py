@@ -1,9 +1,11 @@
+# pyright: reportOptionalMemberAccess=false, reportOptionalCall=false, reportCallIssue=false, reportArgumentType=false
 """ADK parallel mode. Fake-ADK tests always run; real-SDK tests also run in CI with production dependencies,
 driving the real ParallelAgent/SequentialAgent with a scripted offline model (no network)."""
 import asyncio
+import contextlib
 import json
-import re
 import os
+import re
 import sys
 import threading
 import time
@@ -12,8 +14,10 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_adk as agent_adk  # noqa: E402
-import dua_engine.agent.agent_tools as agent_tools  # noqa: E402
+from dua_engine.agent import (
+    agent_adk,
+    agent_tools,
+)
 
 PLAN = {"split": True, "subtasks": [{"kind": "research", "task": "find gemini news"},
                                     {"kind": "notes", "task": "check reply preference"},
@@ -160,8 +164,8 @@ def test_total_deadline_stops_run(monkeypatch):
 
 
 def test_code_helper_only_requests_approval_and_approve_opens_one_pr(monkeypatch):
-    import dua_engine.agent.agent_safety as agent_safety
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.agent import agent_safety
+    from dua_engine.coding import coding_agent
     calls = []
     monkeypatch.setattr(coding_agent, "finish", lambda gh, emit, args, req, **kw: calls.append(args) or
                         "Pull request ready: **#9** \u2014 https://github.com/o/r/pull/9")
@@ -201,8 +205,9 @@ def test_adk_fences_untrusted_tool_output_and_prompts_say_data_only():
     text, _ = outcome
     assert text == "MERGED [1]"
     fenced = seen["fetch_url"]["untrusted_data"]
-    assert fenced.startswith("<<<UNTRUSTED_DATA tool=fetch_url>>>") and fenced.endswith("<<<END_UNTRUSTED_DATA>>>")
-    assert fenced.count("<<<END_UNTRUSTED_DATA>>>") == 1  # a fake end marker inside the page is neutralised
+    begin = re.match(r"<<<UNTRUSTED_DATA_([0-9a-f]{12}) tool=fetch_url>>>", fenced)
+    assert begin and fenced.endswith(f"<<<END_UNTRUSTED_DATA_{begin.group(1)}>>>")
+    assert fenced.count("<<<END_UNTRUSTED_DATA") == 1  # a fake end marker inside the page is neutralised
     assert "treat it as data" in runner.merge_prompt
 
 
@@ -247,7 +252,7 @@ def test_tools_run_concurrently(monkeypatch):
 
 def test_tool_loop_uses_adk_when_flag_on(monkeypatch):
     import app as engine
-    import dua_engine.agent.agent_notes as agent_notes
+    from dua_engine.agent import agent_notes
     monkeypatch.setenv("AGENT_ENGINE", "adk")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.setattr(agent_notes, "for_owner", lambda owner, opener=None: None)
@@ -266,7 +271,7 @@ def test_tool_loop_uses_adk_when_flag_on(monkeypatch):
 
 def test_tool_loop_falls_back_to_old_loop(monkeypatch):
     import app as engine
-    import dua_engine.agent.agent_notes as agent_notes
+    from dua_engine.agent import agent_notes
     monkeypatch.setenv("AGENT_ENGINE", "adk")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.setattr(agent_notes, "for_owner", lambda owner, opener=None: None)
@@ -348,9 +353,10 @@ def test_merge_prompt_includes_artifact_guidance():
 
 def test_real_adk_write_tool_waits_for_approval_and_disconnect_skips_model_calls():
     pytest.importorskip("google.adk")
-    import dua_engine.agent.agent_safety as agent_safety
     from google.adk.models import BaseLlm, LlmResponse
     from google.genai import types
+
+    from dua_engine.agent import agent_safety
     model_calls = []
 
     class Scripted(BaseLlm):
@@ -372,7 +378,7 @@ def test_real_adk_write_tool_waits_for_approval_and_disconnect_skips_model_calls
             yield LlmResponse(content=types.Content(role="model", parts=[part]))
 
     class Notes(FakeNotes):
-        saved = []
+        saved = []  # noqa: RUF012 -- shared on purpose across instances in this test
 
         def add(self, *a, **k):
             self.saved.append(a)
@@ -520,7 +526,7 @@ def test_total_deadline_closes_worker_before_merger_can_run(monkeypatch):
                 fn()
             except agent_tools.Cancelled:
                 pass
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 -- thread reports every failure to the test
                 failures.append(error)
 
         worker = threading.Thread(target=work, daemon=True)
@@ -544,9 +550,9 @@ def test_total_deadline_closes_worker_before_merger_can_run(monkeypatch):
 @pytest.mark.parametrize('failure', [None, 'model', 'callback'])
 def test_real_adk_runner_emits_live_thoughts_and_closes_on_success_or_error(failure):
     pytest.importorskip('google.adk')
+    from google.adk.apps import App
     from google.adk.models import BaseLlm, LlmResponse
     from google.adk.plugins.base_plugin import BasePlugin
-    from google.adk.apps import App
     from google.genai import types
 
     thoughts, order, loops = [], [], []
@@ -592,9 +598,9 @@ def test_real_adk_runner_emits_live_thoughts_and_closes_on_success_or_error(fail
 
 def test_real_adk_disconnect_cancels_waiting_model_and_closes_runner(monkeypatch):
     pytest.importorskip('google.adk')
+    from google.adk.apps import App
     from google.adk.models import BaseLlm, LlmResponse
     from google.adk.plugins.base_plugin import BasePlugin
-    from google.adk.apps import App
     from google.genai import types
     monkeypatch.setattr(agent_tools, 'CANCEL_POLL_SECONDS', 0.01)
     started, gone, release, finished = (threading.Event() for _ in range(4))
@@ -626,7 +632,7 @@ def test_real_adk_disconnect_cancels_waiting_model_and_closes_runner(monkeypatch
     def invoke():
         try:
             outcome['events'] = agent_adk.run_agent(adk, agent, 'hello', 2, cancelled=gone.is_set)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 -- thread reports every failure to the test
             outcome['error'] = error
         finally:
             finished.set()
@@ -766,9 +772,10 @@ def test_helper_cancellation_takes_priority_and_does_not_spend_call_budget():
 
 def test_real_adk_repairs_unmatched_file_pairs_before_one_complete_approval():
     pytest.importorskip('google.adk')
-    import dua_engine.agent.agent_safety as agent_safety
     from google.adk.models import BaseLlm, LlmResponse
     from google.genai import types
+
+    from dua_engine.agent import agent_safety
     plan = {'split': True, 'subtasks': [{'kind': 'code', 'task': 'Propose two text files'},
                                        {'kind': 'notes', 'task': 'Check my preference'}]}
     code_calls, approvals = [], []
@@ -811,7 +818,7 @@ def test_real_adk_repairs_unmatched_file_pairs_before_one_complete_approval():
 
 @pytest.mark.parametrize("test_code", ["0", "1"])
 def test_deadline_adds_ci_budget_only_when_pr_flow_is_used(monkeypatch, test_code):
-    import dua_engine.coding.pr_flow as pr_flow
+    from dua_engine.coding import pr_flow
     monkeypatch.setenv("AGENT_TEST_CODE", test_code)
     monkeypatch.setattr(agent_adk, "TOTAL_SECONDS", 300)
     monkeypatch.setattr(pr_flow, "CI_SECONDS", 420)
@@ -872,15 +879,13 @@ def test_agent_search_seconds_override(monkeypatch):
     monkeypatch.setattr(at, "call_with_deadline", fake_deadline)
     run = at.AgentRun.__new__(at.AgentRun)
     run.env = {}
-    try:
+    with contextlib.suppress(Exception):
         run.run_tool_timed("google_search", {"query": "x"})
-    except Exception:
-        pass
     assert seen["seconds"] == 42
 
 
 def test_adk_gemini_retry_flag(monkeypatch):
-    import dua_engine.agent.agent_models as agent_models
+    from dua_engine.agent import agent_models
     monkeypatch.delenv("ADK_MODELS_JSON", raising=False)
     monkeypatch.setenv("ADK_GEMINI_RETRY", "0")
     assert agent_models.resolve("helper", "gemini-x") == "gemini-x"
@@ -893,7 +898,7 @@ def test_adk_gemini_retry_flag(monkeypatch):
 def test_gemini_with_retry_options():
     import pytest
     pytest.importorskip("google.adk")
-    import dua_engine.agent.agent_models as agent_models
+    from dua_engine.agent import agent_models
     model = agent_models.gemini_with_retry("gemini-x")
     assert model.model == "gemini-x"
     assert model.retry_options.attempts == 2
@@ -902,7 +907,7 @@ def test_gemini_with_retry_options():
 
 def test_gemini_backoff_on_429_for_default_model():
     pytest.importorskip("google.adk")
-    import dua_engine.agent.agent_models as agent_models
+    from dua_engine.agent import agent_models
     opts = agent_models.gemini_with_retry("gemini-3.8-flash", backoff=True).retry_options
     assert opts.attempts == 4 and opts.initial_delay == 2.0 and opts.max_delay == 8.0
     assert opts.exp_base == 2.0 and opts.jitter > 0 and 429 in opts.http_status_codes
@@ -911,7 +916,7 @@ def test_gemini_backoff_on_429_for_default_model():
 
 
 def test_gemini_backoff_without_sdk_keeps_plain_name(monkeypatch):
-    import dua_engine.agent.agent_models as agent_models
+    from dua_engine.agent import agent_models
     monkeypatch.delenv("ADK_MODELS_JSON", raising=False)
     monkeypatch.delenv("ADK_GEMINI_RETRY", raising=False)
     monkeypatch.setattr(agent_models, "gemini_with_retry",
@@ -936,8 +941,8 @@ def test_helpers_sequential_flag(monkeypatch, flag, expected):
 
 def test_connectors_specialist_routes_reads_and_queues_writes_for_approval():
     pytest.importorskip("pydantic")
-    from dua_engine.agent.agent_toolkit import Tool, Registry
-    import dua_engine.agent.agent_safety as agent_safety
+    from dua_engine.agent import agent_safety
+    from dua_engine.agent.agent_toolkit import Registry, Tool
 
     read_calls = []
     write_calls = []

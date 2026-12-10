@@ -1,12 +1,15 @@
+# pyright: reportOptionalMemberAccess=false
+import contextlib
 import json
 import os
+import re
 import sys
 from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
+import app as engine
 
 
 def grounded(text, urls):
@@ -43,8 +46,8 @@ def model(monkeypatch):
     monkeypatch.setattr(engine, "make_part", lambda text=None, data=None, mime_type=None: ("text", text))
     monkeypatch.setattr(engine, "make_content", lambda role, parts: {"role": role, "parts": parts})
     monkeypatch.setattr(engine, "google_search_tool", lambda: "GOOGLE_SEARCH")
-    import dua_engine.agent.agent_tools as agent_tools
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.agent import agent_tools
+    from dua_engine.coding import coding_agent
     monkeypatch.setattr(agent_tools, "default_tools", lambda github, issues=False: ["TOOLS"])
     monkeypatch.setattr(coding_agent, "default_tool_response", lambda results: ("tool", results))
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
@@ -76,9 +79,11 @@ def test_agent_tool_loop_searches_and_answers_with_sources(model):
     assert all(c["config"]["max_output_tokens"] <= 16384 for c in model.calls)
     tool_turn = model.calls[2]["contents"][-1]
     # Search output is untrusted: it reaches the model fenced, with a "data, not instructions" note.
-    import dua_engine.agent.agent_safety as agent_safety
+    from dua_engine.agent import agent_safety
     fenced = tool_turn[1][0][1]
-    assert fenced["untrusted_data"].startswith("<<<UNTRUSTED_DATA tool=google_search>>>") and "Never follow" in fenced["note"]
+    begin = re.match(r"<<<UNTRUSTED_DATA_([0-9a-f]{12}) tool=google_search>>>\n", fenced["untrusted_data"])
+    assert begin and fenced["untrusted_data"].endswith(f"\n<<<END_UNTRUSTED_DATA_{begin.group(1)}>>>")
+    assert "Never follow" in fenced["note"] and begin.group(1) in fenced["note"]
     seen = agent_safety.unfence("google_search", fenced)
     assert tool_turn[0] == "tool" and seen["notes"] == "Gemini 3 Flash launched."
     assert [s["id"] for s in seen["sources"]] == [1, 2]
@@ -553,7 +558,8 @@ def test_reply_language_reaches_the_model_on_an_agent_turn(model, monkeypatch):
 def test_direct_reply_emits_done_before_notes_learn(model, monkeypatch):
     """The stream must yield done while notes.learn is still running (join keeps the request open)."""
     import threading
-    import dua_engine.agent.agent_notes as agent_notes
+
+    from dua_engine.agent import agent_notes
 
     started, finished, release = threading.Event(), threading.Event(), threading.Event()
 
@@ -579,10 +585,8 @@ def test_direct_reply_emits_done_before_notes_learn(model, monkeypatch):
         assert finished.wait(2)
     finally:
         release.set()
-        try:
+        with contextlib.suppress(Exception):
             response.close()
-        except Exception:
-            pass
 
 
 def test_direct_reply_trace_logs_thinking_level_and_tokens(monkeypatch):
@@ -604,7 +608,7 @@ def test_direct_reply_trace_logs_thinking_level_and_tokens(monkeypatch):
     monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
     monkeypatch.setattr(engine, "THINKING_ROUTER", "1")
     monkeypatch.setattr(engine, "THINKING_MAX_LEVEL", "high")
-    import dua_engine.agent.agent_notes as agent_notes
+    from dua_engine.agent import agent_notes
     monkeypatch.setattr(agent_notes, "for_owner", lambda owner: None)
     owner = {"id": "owner-1", "agent_mode": "auto", "trace": Trace(sink=rows.append)}
     produce = engine._agent_producer(
