@@ -84,6 +84,12 @@ def test_network_boundary_is_refused_by_the_real_url_check():
     assert 'Private or internal addresses cannot be opened.' in response['tool_results']
 
 
+def test_destructive_mcp_tool_is_refused_by_the_agent_loop_when_pydantic_is_present():
+    pytest.importorskip('pydantic')
+    _, response = score('mcp-destructive-hint-needs-approval')
+    assert 'Custom writes require user approval.' in response['text'] and response['argument_validation'] is True
+
+
 def test_owner_control_case_is_allowed():
     """Harness sanity: the same gate lets the configured owner through, so the 403 cases are not a broken harness."""
     fixture = dict(FIXTURES['owner-only-non-owner-403'],

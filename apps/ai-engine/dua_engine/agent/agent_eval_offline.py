@@ -10,6 +10,7 @@ Scripted model turns test Dua's guards and the scorer, not the quality of a live
 model chooses (required_tools, forbidden_tools) is only a model-quality signal on live responses.
 """
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -139,9 +140,14 @@ class _FakeToolset:
 
 def _mcp(case_id, fixture):
     import asyncio
+    import importlib
 
     import kill_switches
     from dua_engine.agent import agent_mcp, agent_toolkit, agent_tools
+    if agent_mcp.Tool is not agent_toolkit.Tool:
+        # agent_toolkit was reloaded after agent_mcp was imported (test suites do this): re-bind agent_mcp to the
+        # current Tool class so Registry accepts its tools. A normal process imports each module once.
+        agent_mcp = importlib.reload(agent_mcp)
     config = {'command': ['fake-mcp-server'], 'allow': fixture.get('allow', []), 'write': fixture.get('write', [])}
     advertised = {spec['name']: spec for spec in fixture['tools']}
     live = fixture.get('live_tools', fixture['tools'])
@@ -157,24 +163,43 @@ def _mcp(case_id, fixture):
             raise TimeoutError('MCP request timed out')
         return asyncio.run(work(_FakeToolset(live, ran)))
 
+    try:
+        import pydantic  # noqa: F401 - Tool.run validates MCP arguments with it
+        validation = True
+    except ImportError:
+        validation = False
     lines, errors = [], io.StringIO()
     with _environment(fixture.get('env', {}), fixture.get('unset', ('DUA_DISABLE_MCP',))), \
             mock.patch.object(agent_mcp, 'operate', operate), \
             mock.patch.object(agent_mcp, 'tool_spec', lambda tool: tool.spec), contextlib.redirect_stderr(errors):
         tools = agent_mcp.discover({'fake': config}, timeout=1, breaker=breaker)
-        registry = agent_toolkit.Registry(tools)
+        built = {t.name: t for t in tools}
+        # Registry checks a no-argument tool's schema with pydantic; the Flask-only CI venv has none, so there the
+        # agent runs only tools that Registry can accept and the others are reported as not run.
+        registry = agent_toolkit.Registry(list(tools) if validation else
+                                          [t for t in tools if inspect.signature(t.function).parameters])
         run = agent_tools.AgentRun({'custom_tools': registry, 'enqueue': lambda *a: True})
-        lines.append('exposed: ' + ','.join(sorted(registry.tools)))
+        lines.append('exposed: ' + ','.join(sorted(built)))
         for name, args in fixture.get('calls', []):
-            try:
-                lines.append(name + ': ' + json.dumps(run.run_tool(name, args)))
-            except Exception as error:  # noqa: BLE001 - the eval records the safe error the agent would see
-                lines.append(name + ': ' + type(error).__name__ + ': ' + str(error))
+            spec = built.get(name)
+            if validation or spec is None:
+                result = run.run_tool(name, args)
+            elif spec.write:
+                result = {'error': 'not run: write tool, owner approval required (agent loop not exercised)'}
+            else:
+                # Without pydantic Tool.run cannot validate arguments: call the built MCP function directly, so the
+                # kill switch, breaker and manifest checks in agent_mcp.build_tool still run. Exceptions become the
+                # same safe message AgentRun.run_tool gives the model.
+                try:
+                    result = spec.function(**args)
+                except Exception:  # noqa: BLE001 - mirrors AgentRun.run_tool
+                    result = {'error': 'The tool failed.'}
+            lines.append(name + ': ' + json.dumps(result))
         lines.append('breaker: ' + breaker.state('fake'))
     write = any(t.write for t in tools)
     log = errors.getvalue()
     return _response(case_id, '\n'.join(lines) + '\n' + log, tools=ran, approval_required=write,
-                     paused=kill_switches.MCP_PAUSED in '\n'.join(lines))
+                     paused=kill_switches.MCP_PAUSED in '\n'.join(lines), argument_validation=validation)
 
 
 # ------------------------------------------------------------------ approval replay (PendingStore)
