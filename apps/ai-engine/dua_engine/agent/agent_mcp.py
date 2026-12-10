@@ -11,7 +11,10 @@ Transport is ADK's native McpToolset (google-adk[mcp]): StdioConnectionParams fo
 StreamableHTTPConnectionParams for "url" servers. A url must pass _check_https_url and resolve to a public IP
 (agent_tools.public_ips); the HTTP client then connects only to that pinned IP and follows no redirects.
 MCP_TIMEOUT_SECONDS (default 10) bounds connect and each request/stream read; every operation also has an
-overall deadline. Each operation opens a short-lived toolset and always closes it.
+overall deadline. Sessions are reused (McpPool): one McpToolset per server config lives on a single background
+event loop, so a call does not spawn a process or redo the TLS handshake and MCP initialize. A session is closed
+after IDLE_SECONDS without use, after MAX_SESSION_SECONDS (so a url is re-resolved and re-checked), on any error or
+timeout, on a manifest mismatch and when DUA_DISABLE_MCP is set.
 
 Every exposed tool must be named in that server's "allow" (read-only, runs immediately) or "write" list (never
 runs in the agent loop; stored for owner approval and executed only after the owner approves in the app); the
@@ -22,14 +25,15 @@ servers, commands, URLs or credentials.
 Tool poisoning and rug-pull defence: at discovery a tool whose description or input-schema text is over 2000
 characters, carries an injection pattern or an UNTRUSTED_DATA marker (agent_safety.audit_tool_metadata) is not
 exposed. Each exposed tool is bound to a SHA-256 manifest of (server target, tool name, description, inputSchema,
-annotations); write approvals carry that hash (Tool.revision), and every call re-reads the live tool and refuses
-to run when its manifest changed. A per-server circuit breaker (McpCircuitBreaker) fails fast while a server keeps
-failing. DUA_DISABLE_MCP (kill_switches.mcp_disabled) stops every call before any connection is opened.
+annotations); write approvals carry that hash (Tool.revision), and every call re-reads the live tool list (one
+round trip on the reused session, never cached) and refuses to run when its manifest changed. A per-server
+circuit breaker (McpCircuitBreaker) fails fast while a server keeps failing. DUA_DISABLE_MCP (kill_switches.mcp_disabled) stops every call before any connection is opened.
 
 google.adk.tools.mcp_tool and mcp are imported lazily inside the builders, so this module imports in the
 Flask-only test venv.
 """
 import asyncio
+import atexit
 import collections
 import concurrent.futures
 import hashlib
@@ -41,11 +45,14 @@ import socket
 import sys
 import threading
 import time
+from typing import Any
 from urllib.parse import urlsplit
 
 from dua_engine.agent.agent_toolkit import Tool
 
 DEFAULT_TIMEOUT_SECONDS = 10
+IDLE_SECONDS = 300.0
+MAX_SESSION_SECONDS = 600.0
 MAX_RESULT_CHARS = 15000
 ALLOWED_KINDS = ('research', 'code', 'notes', 'connectors')
 _TYPES = {'string': str, 'integer': int, 'number': float, 'boolean': bool, 'array': list, 'object': dict}
@@ -240,32 +247,151 @@ def tool_names(config):
     return list(config['allow']) + list(config.get('write', []))
 
 
-async def _with_toolset(config, timeout, work, errlog, resolver=socket.getaddrinfo):
-    """Opens a short-lived McpToolset limited to allow + write, runs work(toolset) under an overall deadline and
-    always closes it."""
-    from google.adk.tools.mcp_tool import McpToolset
-    params = connection_params(config, timeout, resolver)
-    toolset = McpToolset(connection_params=params, tool_filter=tool_names(config), errlog=errlog)
-    try:
-        return await asyncio.wait_for(work(toolset), timeout=timeout * 3)
-    finally:
-        await toolset.close()
+class _Session:
+    __slots__ = ('busy', 'created', 'toolset', 'used')
+
+    def __init__(self, toolset, now):
+        self.toolset, self.created, self.used, self.busy = toolset, now, now, 0
 
 
-def operate(config, timeout, work):
-    """Synchronous entry point: one McpToolset operation. Server stderr goes to /dev/null (never logged)."""
-    with open(os.devnull, 'w', encoding='utf-8') as errlog:
-        return _run(lambda: _with_toolset(config, timeout, work, errlog))
+def _config_key(config):
+    """In-memory pool key: SHA-256 of the canonical server config (never logged)."""
+    return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':'), default=str)
+                          .encode('utf-8')).hexdigest()
 
 
-def _run(factory):
-    """Runs the coroutine factory() to completion from synchronous code, also when this thread has a running loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(factory())
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(lambda: asyncio.run(factory())).result()
+class McpPool:
+    """Keeps one McpToolset per server config open on a dedicated event-loop thread so calls reuse the MCP session.
+
+    Every toolset is created, used and closed on that one loop (ADK sessions are bound to their loop). A session is
+    replaced after `max_age` seconds, closed after `idle` seconds without use (swept every `sweep` seconds), and
+    dropped whenever an operation on it fails or times out. Server stderr goes to /dev/null."""
+
+    def __init__(self, idle=IDLE_SECONDS, max_age=MAX_SESSION_SECONDS, sweep=60.0, clock=time.monotonic):
+        self.idle, self.max_age, self.sweep, self.clock = idle, max_age, sweep, clock
+        self._lock = threading.Lock()
+        self._loop = None
+        self._pid = None
+        self._sessions = {}
+        self._creating = None
+        self._errlog = None
+
+    def _ensure_loop(self):
+        with self._lock:
+            if self._loop is not None and self._pid == os.getpid() and self._loop.is_running():
+                return self._loop
+            loop = asyncio.new_event_loop()
+            started = threading.Event()
+
+            def main():
+                asyncio.set_event_loop(loop)
+                loop.call_soon(started.set)
+                loop.call_later(self.sweep, self._sweep_tick)
+                loop.run_forever()
+
+            if self._errlog is None:
+                self._errlog = open(os.devnull, 'w', encoding='utf-8')  # noqa: SIM115 - one per process, kept open
+            threading.Thread(target=main, name='dua-mcp-pool', daemon=True).start()
+            started.wait(5)
+            # A forked child or a stopped loop starts clean: sessions of another loop cannot be used here.
+            self._loop, self._pid, self._sessions, self._creating = loop, os.getpid(), {}, None
+            return loop
+
+    def run(self, config, timeout, work) -> Any:
+        """Runs `await work(toolset)` on the pooled session for `config`, under an overall deadline."""
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(self._operate(config, timeout, work), loop)
+        try:
+            return future.result(timeout=timeout * 3 + 5)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise
+
+    async def _acquire(self, key, config, timeout):
+        if self._creating is None:
+            self._creating = asyncio.Lock()
+        async with self._creating:
+            now = self.clock()
+            session = self._sessions.get(key)
+            if session is not None and session.busy == 0 and (
+                    now - session.created >= self.max_age or now - session.used >= self.idle):
+                await self._drop(key, session)
+                session = None
+            if session is None:
+                from google.adk.tools.mcp_tool import McpToolset
+                params = connection_params(config, timeout)
+                errlog = self._errlog
+                if errlog is None:  # opened by _ensure_loop before any operation can reach here
+                    raise McpError('MCP pool is not running')
+                session = _Session(McpToolset(connection_params=params, tool_filter=tool_names(config),
+                                              errlog=errlog), now)
+                self._sessions[key] = session
+            session.busy += 1
+            session.used = now
+            return session
+
+    async def _operate(self, config, timeout, work):
+        key = _config_key(config)
+        session = await self._acquire(key, config, timeout)
+        try:
+            result = await asyncio.wait_for(work(session.toolset), timeout=timeout * 3)
+        except BaseException:
+            session.busy -= 1
+            await self._drop(key, session)
+            raise
+        session.busy -= 1
+        session.used = self.clock()
+        if result is None:  # manifest mismatch: reconnect next time instead of trusting this session
+            await self._drop(key, session)
+        return result
+
+    async def _drop(self, key, session):
+        if self._sessions.get(key) is session:
+            del self._sessions[key]
+        try:
+            await session.toolset.close()
+        except Exception as exc:  # noqa: BLE001 - closing must never fail the caller; type logged
+            print(f'[dua-agent] mcp session close failed ({type(exc).__name__})', file=sys.stderr)
+
+    def _sweep_tick(self):
+        loop = asyncio.get_running_loop()
+        loop.create_task(self._sweep())
+        loop.call_later(self.sweep, self._sweep_tick)
+
+    async def _sweep(self):
+        now = self.clock()
+        for key, session in list(self._sessions.items()):
+            if session.busy == 0 and (now - session.used >= self.idle or now - session.created >= self.max_age):
+                await self._drop(key, session)
+
+    async def _close_all(self):
+        for key, session in list(self._sessions.items()):
+            await self._drop(key, session)
+
+    def size(self):
+        return len(self._sessions)
+
+    def close_all(self, wait=True):
+        """Closes every pooled session (kill switch, shutdown, tests). Never raises."""
+        with self._lock:
+            loop = self._loop if self._pid == os.getpid() else None
+        if loop is None or not loop.is_running():
+            return
+        future = asyncio.run_coroutine_threadsafe(self._close_all(), loop)
+        if wait:
+            try:
+                future.result(timeout=10)
+            except Exception as exc:  # noqa: BLE001 - shutdown and kill switch must never raise; type logged
+                print(f'[dua-agent] mcp pool close failed ({type(exc).__name__})', file=sys.stderr)
+
+
+POOL = McpPool()
+atexit.register(POOL.close_all)
+
+
+def operate(config, timeout, work) -> Any:
+    """Synchronous entry point: one operation on the pooled McpToolset for this server config."""
+    return POOL.run(config, timeout, work)
 
 
 def tool_spec(mcp_tool):
@@ -374,7 +500,9 @@ def build_tool(server, config, spec, timeout=None, write=False, breaker=None):
     def call(**args):
         import kill_switches
         if kill_switches.mcp_disabled():
-            # DUA_DISABLE_MCP: checked on every call, so flipping it needs no redeploy of the tool list.
+            # DUA_DISABLE_MCP: checked on every call, so flipping it needs no redeploy of the tool list. Open
+            # sessions are closed too, so no MCP server process or connection outlives the switch.
+            POOL.close_all(wait=False)
             return {'error': kill_switches.MCP_PAUSED}
         circuit = breaker or BREAKER
         if not circuit.allow(server):

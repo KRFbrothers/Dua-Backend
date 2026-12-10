@@ -16,10 +16,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dua_engine.agent import agent_mcp
 
 # Spec-valid line-delimited JSON-RPC MCP server. Its tool list is re-read from argv[1] on every tools/list, so a
-# test can change a tool's metadata between discovery and a call (rug pull).
+# test can change a tool's metadata between discovery and a call (rug pull). Every start appends a line to
+# argv[1] + '.starts', so a test can count how many server processes were spawned (session reuse). The 'die' tool
+# exits the process mid-call.
 FAKE_SERVER = r'''
 import json, sys
 tools_file = sys.argv[1]
+with open(tools_file + '.starts', 'a') as f:
+    f.write('start\n')
 for line in sys.stdin:
     m = json.loads(line)
     if 'id' not in m:
@@ -31,6 +35,8 @@ for line in sys.stdin:
         with open(tools_file) as f:
             r = {'tools': json.load(f)}
     elif m['method'] == 'tools/call':
+        if m['params']['name'] == 'die':
+            sys.exit(1)
         a = m['params'].get('arguments') or {}
         r = {'content': [{'type': 'text', 'text': str(a.get('text', 'done')) * int(a.get('times', 1))}]}
         if m['params']['name'] == 'boom':
@@ -59,6 +65,8 @@ def fresh_modules():
     # Other tests purge dua_engine modules; reload so Tool and Registry come from the same module.
     importlib.reload(agent_mcp)
     agent_mcp.BREAKER.reset()
+    yield
+    agent_mcp.POOL.close_all()  # no fake server process outlives its test
 
 
 @pytest.fixture
@@ -187,6 +195,82 @@ def test_tool_error_result_raises(servers, tools_file):
     with pytest.raises(agent_mcp.McpError, match='MCP tool failed'):
         tool.run({})
     assert agent_mcp.BREAKER.state('fake') == 'closed'  # a tool-level error is not a server outage
+
+
+# ------------------------------------------------------------------ session reuse (McpPool)
+def starts(tools_file):
+    path = tools_file.parent / (tools_file.name + '.starts')
+    return len(path.read_text().splitlines()) if path.exists() else 0
+
+
+def test_calls_reuse_one_server_process(servers, tools_file):
+    needs_mcp()
+    tool = agent_mcp.discover(servers, timeout=10)[0]
+    for _ in range(5):
+        assert tool.run({'text': 'x'}) == {'result': 'x'}
+    assert starts(tools_file) == 1  # discovery and five calls share one session
+    assert agent_mcp.POOL.size() == 1
+
+
+def test_reused_session_still_rereads_the_manifest_on_every_call(servers, tools_file):
+    needs_mcp()
+    tool = agent_mcp.discover(servers, timeout=10)[0]
+    assert tool.run({'text': 'x'}) == {'result': 'x'}
+    set_tools(tools_file, echo={'annotations': {'destructiveHint': True}})
+    assert tool.run({'text': 'x'}) == {'error': agent_mcp.MANIFEST_CHANGED}  # no tool-list cache to hide it
+    assert agent_mcp.POOL.size() == 0  # the session that served the changed manifest is dropped
+
+
+def test_failed_session_is_dropped_and_the_next_call_reconnects(servers, tools_file):
+    needs_mcp()
+    tools = json.loads(tools_file.read_text()) + [{'name': 'die', 'inputSchema': {'type': 'object', 'properties': {}}}]
+    tools_file.write_text(json.dumps(tools))
+    servers['fake']['allow'] = ['echo', 'die']
+    found = {t.name: t for t in agent_mcp.discover(servers, timeout=3)}
+    with pytest.raises(agent_mcp.McpError, match='call failed'):
+        found['mcp_fake_die'].run({})
+    assert agent_mcp.POOL.size() == 0
+    assert found['mcp_fake_echo'].run({'text': 'back'}) == {'result': 'back'}
+    assert starts(tools_file) == 2
+
+
+def test_idle_and_old_sessions_are_replaced(servers, tools_file, monkeypatch):
+    needs_mcp()
+    now = [0.0]
+    pool = agent_mcp.McpPool(idle=300, max_age=600, clock=lambda: now[0])
+    monkeypatch.setattr(agent_mcp, 'POOL', pool)
+    try:
+        tool = agent_mcp.discover(servers, timeout=10)[0]
+        now[0] = 299
+        tool.run({'text': 'x'})
+        assert starts(tools_file) == 1
+        now[0] = 299 + 300  # idle for IDLE_SECONDS
+        tool.run({'text': 'x'})
+        assert starts(tools_file) == 2
+        for step in (250, 250):  # busy: never idle for 300 seconds
+            now[0] += step
+            tool.run({'text': 'x'})
+        assert starts(tools_file) == 2
+        now[0] += 250  # session created at 599 is now 750 seconds old (> max_age), though used 250 seconds ago
+        tool.run({'text': 'x'})
+        assert starts(tools_file) == 3
+        now[0] += 10_000
+        assert pool._loop is not None
+        asyncio.run_coroutine_threadsafe(pool._sweep(), pool._loop).result(10)  # the background sweep closes it
+        assert pool.size() == 0
+    finally:
+        pool.close_all()
+
+
+def test_kill_switch_closes_open_sessions(servers, monkeypatch):
+    needs_mcp()
+    import kill_switches
+    tool = agent_mcp.discover(servers, timeout=10)[0]
+    assert agent_mcp.POOL.size() == 1
+    monkeypatch.setenv('DUA_DISABLE_MCP', '1')
+    assert tool.run({'text': 'x'}) == {'error': kill_switches.MCP_PAUSED}
+    agent_mcp.POOL.close_all()  # waits for the close the switch already scheduled
+    assert agent_mcp.POOL.size() == 0
 
 
 # ------------------------------------------------------------------ connection params and SSRF
