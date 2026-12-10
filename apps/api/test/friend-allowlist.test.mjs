@@ -1,5 +1,5 @@
-// Phase 1 friend circle: DUA_FRIEND_EMAILS lets up to MAX_FRIENDS named accounts sign in and use
-// AI chat with their own data, while owner-only features stay owner-only. Nothing touches the network.
+// Phase 1 friend circle: DUA_FRIEND_EMAILS lets up to MAX_FRIENDS named accounts sign in and use their
+// own chats, DMs and groups. Dua AI is 100% owner-only: friends get 403 on every AI route. Nothing touches the network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { friendEmails, handleAccount, MAX_FRIENDS } from '../src/core/account.mjs';
@@ -13,7 +13,7 @@ import { mockFetch } from './helpers.mjs';
 const OWNER = 'owner@example.com';
 const FRIEND = 'friend@example.com';
 const friendsEnv = { ...filesEnv, DUA_FRIEND_EMAILS: ` ${FRIEND.toUpperCase()}, second@example.com;bad-email ` };
-// A friend's chat request is counted against the friend daily cap, so friend chat fixtures answer the quota RPC.
+// The quota RPC answers, so a 403 proves the owner gate (not a missing RPC) refused the friend.
 const withQuota = email => router([[url => url.endsWith('/rest/v1/rpc/dua_consume_daily_request'), () => Response.json({ allowed: true, used: 1, resetAt: Math.floor(Date.now() / 1000) + 3600 })]], { email });
 const bearer = path => new Request('https://dua.test' + path, { headers: { authorization: 'Bearer user-token' } });
 
@@ -54,25 +54,28 @@ test('email login lets a listed friend through and still refuses a stranger befo
   assert.equal(none.calls.length, 0);
 });
 
-test('chat access admits a friend with role friend, and ownerOnly refuses the friend', async () => {
+test('Dua AI is owner-only: a friend and a stranger get 403 from the AI gate; the owner passes', async () => {
   const env = { ...friendsEnv, DUA_REQUIRE_LOGIN: '1' };
   const request = () => bearer('/api/chat');
-  const friend = await guardChatAccess(request(), { env, fetcher: withQuota(FRIEND), rateLimiter: new RequestRateLimiter() });
-  assert.equal(friend.allowed, true);
-  assert.equal(friend.role, 'friend');
+  for (const ownerOnly of [undefined, false, true]) {
+    const friend = await guardChatAccess(request(), { env, fetcher: withQuota(FRIEND), rateLimiter: new RequestRateLimiter(), ownerOnly });
+    assert.equal(friend.allowed, false, String(ownerOnly));
+    assert.equal(friend.response.status, 403);
+    assert.equal(friend.response.headers.get('Cache-Control'), 'no-store');
+    assert.match((await friend.response.json()).error, /only for the owner account/);
+  }
   const owner = await guardChatAccess(request(), { env, fetcher: router([]), rateLimiter: new RequestRateLimiter() });
+  assert.equal(owner.allowed, true);
   assert.equal(owner.role, 'owner');
-  const ownerOnly = await guardChatAccess(request(), { env, fetcher: router([], { email: FRIEND }), rateLimiter: new RequestRateLimiter(), ownerOnly: true });
-  assert.equal(ownerOnly.allowed, false);
-  assert.equal(ownerOnly.response.status, 403);
   const stranger = await guardChatAccess(request(), { env, fetcher: router([], { email: 'stranger@example.com' }), rateLimiter: new RequestRateLimiter() });
   assert.equal(stranger.response.status, 403);
 });
 
-test('a friend cannot use Build mode, projects, cloud reply saving or the GitHub connector', async () => {
+test('a friend cannot use chat, Build mode, projects, cloud reply saving or the GitHub connector', async () => {
   const env = { ...friendsEnv, ENABLE_GITHUB_CONNECTOR: '1', GITHUB_CONNECTOR_TOKEN: 'ghp_connector_secret_test' };
   const message = { model: 'Dua', messages: [{ role: 'user', text: 'Hi' }] };
   for (const body of [
+    message,
     { ...message, mode: 'build', repository: 'KRFbrothers/Dua-ai' },
     { ...message, projectId: '11111111-2222-4333-8444-555555555555', context: { id: '11111111-2222-4333-8444-555555555555' } },
   ]) {
@@ -80,8 +83,8 @@ test('a friend cannot use Build mode, projects, cloud reply saving or the GitHub
     const response = await handleService(authedChat(body), { env, fetcher });
     assert.equal(response.status, 403, JSON.stringify(body));
     assert.match((await response.json()).error, /only for the owner account/);
-    // Only sign-in and the friend daily-cap RPC run; no data table, project or GitHub call.
-    assert.deepEqual(fetcher.calls.filter(call => !call.url.startsWith(SUPA + '/auth/')).map(call => call.url), [SUPA + '/rest/v1/rpc/dua_consume_daily_request']);
+    // Only sign-in runs: no quota RPC, data table, project or GitHub call.
+    assert.deepEqual(fetcher.calls.filter(call => !call.url.startsWith(SUPA + '/auth/')).map(call => call.url), []);
   }
   const fetcher = router([], { email: FRIEND });
   const connector = await handleService(new Request('https://dua.test/api/connectors/github', { method: 'POST',
@@ -92,7 +95,7 @@ test('a friend cannot use Build mode, projects, cloud reply saving or the GitHub
   assert.equal(fetcher.calls.some(call => new URL(call.url).hostname === 'api.github.com'), false);
 });
 
-test('a friend always has a daily cap (default 50); the owner has none unless DUA_DAILY_REQUEST_LIMIT is set', async () => {
+test('friends have no AI quota at all; the owner is counted only when DUA_DAILY_REQUEST_LIMIT is set', async () => {
   const quota = [];
   const counting = email => router([[url => url.endsWith('/rest/v1/rpc/dua_consume_daily_request'), (url, init) => {
     const body = JSON.parse(init.body);
@@ -105,22 +108,19 @@ test('a friend always has a daily cap (default 50); the owner has none unless DU
   assert.equal(owner.allowed, true);
   assert.equal(quota.length, 0, 'the owner is not counted without DUA_DAILY_REQUEST_LIMIT');
 
-  const friend = await guardChatAccess(bearer('/api/chat'), { env, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
-  assert.equal(friend.allowed, true);
+  const capped = await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_DAILY_REQUEST_LIMIT: '50' }, fetcher: counting(OWNER), rateLimiter: new RequestRateLimiter() });
+  assert.equal(capped.allowed, true);
   assert.equal(quota.at(-1).daily_limit, 50);
-  assert.equal(friend.headers.get('X-Dua-Requests-Remaining'), '48');
+  assert.equal(capped.headers.get('X-Dua-Requests-Remaining'), '48');
 
-  await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_FRIEND_DAILY_REQUEST_LIMIT: ' 5 ' }, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
-  assert.equal(quota.at(-1).daily_limit, 5);
-
-  const full = await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_FRIEND_DAILY_REQUEST_LIMIT: '1' }, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
+  const full = await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_DAILY_REQUEST_LIMIT: '1' }, fetcher: counting(OWNER), rateLimiter: new RequestRateLimiter() });
   assert.equal(full.response.status, 429);
-  assert.match((await full.response.json()).error, /Daily request limit reached/);
 
-  for (const bad of ['0', '-3', 'many', '100001']) {
+  // The old friend cap setting no longer admits anyone and is never read.
+  for (const value of ['', '5', '0', 'many']) {
     const before = quota.length;
-    const refused = await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_FRIEND_DAILY_REQUEST_LIMIT: bad }, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
-    assert.equal(refused.response.status, 503, bad);
-    assert.equal(quota.length, before, 'an invalid setting never reaches the quota RPC');
+    const friend = await guardChatAccess(bearer('/api/chat'), { env: { ...env, DUA_FRIEND_DAILY_REQUEST_LIMIT: value }, fetcher: counting(FRIEND), rateLimiter: new RequestRateLimiter() });
+    assert.equal(friend.response.status, 403, value);
+    assert.equal(quota.length, before, 'a friend never reaches the quota RPC');
   }
 });

@@ -29,7 +29,7 @@ import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
 import { handleHealth } from '../core/health.mjs';
 import { switchResponse, killSwitches, PAUSED } from '../core/kill-switches.mjs';
 import { applyCors, corsPreflight, requestOriginAllowed } from '../core/cors.mjs';
-import { DEFAULT_ENGINE_URL, engineEndpoint, engineHeaders, gatewayHeaders } from '../core/engine-client.mjs';
+import { DEFAULT_ENGINE_URL, engineEndpoint, engineHeaders } from '../core/engine-client.mjs';
 
 /** DUA_CHAT_DEADLINE_SECONDS: whole-request chat deadline (default 280 s, allowed 10\u2013790 s). */
 export const chatDeadlineMs = env => envInteger(env, 'DUA_CHAT_DEADLINE_SECONDS', 280, 10, 790) * 1000;
@@ -97,7 +97,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Account and cloud routes: owner-locked by DUA_ALLOWED_EMAIL inside handleAccount (session, features and logout stay open).
  if(path==='/api/auth/reset-password'||path==='/api/cloud'||path==='/api/cloud/chat'||/^\/api\/account\/(session|refresh|logout|features|google-token|email-login|email-signup|password|reset-password|phone|profile|delete)$/.test(path)) {
   const handler=path==='/api/cloud'&&request.method==='GET'?handleCloudRead:handleAccount;
-  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,friendEmails:env.DUA_FRIEND_EMAILS,webOrigins:env.WEB_ORIGINS,fetcher});
+  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,aiOwnerUserId:env.DUA_AI_OWNER_USER_ID,friendEmails:env.DUA_FRIEND_EMAILS,webOrigins:env.WEB_ORIGINS,fetcher});
  }
  // Stored files: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), checked inside handleFiles.
  if(path.startsWith('/api/files/'))return handleFiles(request,{env,fetcher});
@@ -128,8 +128,8 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
   if(request.method!=='POST')return Response.json({error:'Method not allowed.'},{status:405,headers:{'Cache-Control':'no-store'}});
   const advanced=path==='/api/connectors/github';
   if(advanced&&!env.DUA_ALLOWED_EMAIL)return Response.json({error:'Set the allowed personal account email before enabling shared integrations.'},{status:503,headers:{'Cache-Control':'no-store'}});
-  // The GitHub connector uses the owner's token: owner only. Chat and search also admit DUA_FRIEND_EMAILS friends.
-  const access=await guardChatAccess(request,{env:advanced?{...env,DUA_REQUIRE_LOGIN:'1'}:env,fetcher,ownerOnly:advanced});
+  // Chat, search and the GitHub connector: owner only (Dua AI is owner-only; friends get 403).
+  const access=await guardChatAccess(request,{env:advanced?{...env,DUA_REQUIRE_LOGIN:'1'}:env,fetcher});
   if(!access.allowed)return access.response;
   const response=path==='/api/chat'?await handleChat(request,{env,fetcher,deadlineAt,role:access.role}):path==='/api/search'?await handleSearch(request,{env,fetcher}):await handleAdvanced(request,{env,fetcher,authorized:true});
   // Keep renewed HttpOnly sessions returned by the access guard.
@@ -202,12 +202,11 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  try{const json=await upstream.json();if(typeof json?.error==='string')message=json.error.slice(0,300);}catch{}
  return withAccess(noStore(message,upstream.ok?502:upstream.status),access);
 }
-// Native agent gateway (Option A, one gate for every AI request). The Android app sends its Dua AI
-// request here instead of straight to the engine. dua-api checks the Supabase session, friend-circle
-// membership, the per-minute limit and the daily request quota (guardChatAccess, the same policy as
-// /api/chat), then forwards the body unchanged to the engine with the caller's own bearer token and the
-// server-only X-Dua-Gateway-Token. Dua AI is owner-only (owner decision 2026-12-09): a friend-circle account
-// gets 403 here before the quota, and the engine refuses friends too, whatever header they send.
+// Native agent gateway (one gate for every AI request). The Android app sends its Dua AI request here
+// instead of straight to the engine. dua-api checks the Supabase session, the owner account, the per-minute
+// limit and the owner daily cap (guardChatAccess, the same policy as /api/chat), then forwards the body
+// unchanged to the engine with the caller's own bearer token. Dua AI is 100% owner-only: a friend or invited
+// member gets 403 here before the quota, and the engine refuses them too.
 const NATIVE_AGENT_MAX_BYTES=5*1024*1024; // the engine's MAX_CONTENT_LENGTH
 // Names of the MCP servers the engine operator configured, for the composer's MCP sheet. Owner only (Dua AI is
 // locked to the owner, owner decision 2026-12-09); no quota use; the engine returns names only (never URLs, headers or env).
@@ -219,7 +218,7 @@ export async function handleAgentConnectors(request,{env=process.env,fetcher=fet
  if(!target)return noStore('Chat engine is not configured.',503);
  const token=/^Bearer ([A-Za-z0-9._=-]{1,10000})$/i.exec(request.headers.get('authorization')||'')?.[1]||'';
  let upstream;
- try{upstream=await fetcher(target,{method:'GET',headers:{...engineHeaders(env,token,{native:true}),...gatewayHeaders(env)},redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)])});}
+ try{upstream=await fetcher(target,{method:'GET',headers:engineHeaders(env,token,{native:true}),redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)])});}
  catch{return noStore('Chat engine is not reachable. Try again.',502);}
  let json;try{json=await upstream.json();}catch{return noStore('Connectors could not be loaded.',502);}
  if(!upstream.ok||!Array.isArray(json?.connectors))return noStore('Connectors could not be loaded.',upstream.ok?502:upstream.status);
@@ -242,7 +241,7 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  if(data.messages.length>WEB_CHAT_MAX_MESSAGES)return noStore('Conversation too long. Start a new chat.',413);
  // Agent kill switch: refuse before the quota so no daily request is used.
  if(data.mode==='agent'&&killSwitches(env).agent)return Response.json({error:PAUSED.agent,paused:'agent'},{status:503,headers:{'Cache-Control':'no-store'}});
- const access=await guardChatAccess(request,{env,fetcher,ownerOnly:true});
+ const access=await guardChatAccess(request,{env,fetcher});
  if(!access.allowed)return access.response;
  // Agents Dua AI may suggest: read here from the caller's own rows plus team agents, never from the client.
  delete data.agents;
@@ -252,7 +251,7 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  }
  let outgoing=JSON.stringify(data);
  if(Buffer.byteLength(outgoing,'utf8')>NATIVE_AGENT_MAX_BYTES){delete data.agents;outgoing=JSON.stringify(data);}
- const headers={...engineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true}),...gatewayHeaders(env)};
+ const headers=engineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true});
  let upstream;
  try{upstream=await fetcher(target,{method:'POST',headers,body:outgoing,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(agentDeadlineMs(env))])});}
  catch{return withAccess(noStore('Chat engine is not reachable. Try again.',502),access);}

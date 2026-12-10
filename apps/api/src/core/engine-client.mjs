@@ -31,13 +31,3 @@ export function engineHeaders(env, token, { accept = 'application/json', content
   if (env?.DUA_APP_TOKEN) headers['X-Dua-App-Token'] = env.DUA_APP_TOKEN;
   return headers;
 }
-
-/**
- * The server-only gateway header (Option A, one gate for every AI request): sent only by dua-api routes that
- * already ran guardChatAccess, so the engine admits friend-circle accounts on its chat route. Empty when
- * DUA_GATEWAY_TOKEN is not set; the engine then stays owner-only. Never sent to or by the Android app.
- */
-export function gatewayHeaders(env) {
-  const token = String(env?.DUA_GATEWAY_TOKEN || '').trim();
-  return token ? { 'X-Dua-Gateway-Token': token } : {};
-}

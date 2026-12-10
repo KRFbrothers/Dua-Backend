@@ -14,7 +14,7 @@ def register_chat_routes(app):
     @app.route("/api/chat", methods=["POST"])
     def api_chat():
         import app as engine
-        # Owner only: Dua AI is locked to the owner, so dua-api's gateway header admits no friend here.
+        # Owner only: Dua AI is locked to the owner; friends and invited members get 403.
         denied = engine.owner_access_error()
         if denied is not None:
             return denied
@@ -92,11 +92,6 @@ def register_chat_routes(app):
                     len(set(selected)) != len(selected)):
                 return engine.no_store(jsonify({"error": "allowedTools must be a list of unique tool IDs."}), 400)
             allowed_tools = set(selected)
-            blocked = sorted(allowed_tools - engine.FRIEND_AGENT_TOOLS) if engine.is_friend_request() else []
-            if blocked:
-                # Friends get the safe tool set only (engine.FRIEND_AGENT_TOOLS); asking for more is refused.
-                return engine.no_store(jsonify({"code": "tool_unavailable", "error": "One or more selected tools are owner-only.",
-                                                "tools": blocked}), 422)
             try:
                 import dua_engine.agent.agent_adk as agent_adk
                 import dua_engine.agent.agent_documents as agent_documents
@@ -123,10 +118,6 @@ def register_chat_routes(app):
             except Exception:
                 app.logger.exception("agent tool capability validation failed")
                 return engine.no_store(jsonify({"error": "Agent tool capabilities are unavailable."}), 503)
-        friend = engine.is_friend_request()
-        if friend and agent and allowed_tools is None:
-            # A friend's Agent run is always limited to the safe tool set, even when the app names no tools.
-            allowed_tools = set(engine.FRIEND_AGENT_TOOLS)
         import kill_switches
         paused = kill_switches.maintenance_message()
         if paused:
@@ -220,7 +211,6 @@ def register_chat_routes(app):
                  "memory": "\n\n".join(part for part in (
                      data.get("memory") if isinstance(data.get("memory"), str) else "", scoped_memory) if part),
                  "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,
-                 "friend": friend,
                  "agent_mode": agent_mode,
                  "context_actions": list(context_actions),
                  "reply_language": reply_language if agent else None,
