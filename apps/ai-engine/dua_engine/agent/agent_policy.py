@@ -18,6 +18,12 @@ PATTERNS = (
     re.compile(r'\b(?:sk-|ghp_|github_pat_|AIza)[A-Za-z0-9_-]{12,}'),
     re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----',re.DOTALL),
 )
+# OpenTelemetry span attributes only (chat answers keep PATTERNS above): a header-shaped attribute whose last
+# name segment is one of these is dropped whole, and "Bearer <token>" text is masked wherever it appears.
+SPAN_SECRET_NAMES = ('authorization','proxy_authorization','cookie','set_cookie','x_dua_app_token','x_api_key',
+                     'api_key','apikey','password','secret')
+SPAN_PATTERNS = (re.compile(r'\b(Bearer)\s+[A-Za-z0-9._~+/=-]{12,}',re.IGNORECASE),)
+REDACTED = '[redacted secret]'
 
 
 def _secret_key(name):
@@ -69,6 +75,30 @@ class Redactor:
         for pattern in PATTERNS:
             text=pattern.sub('[redacted secret]',text)
         return text
+
+    def clean_value(self,value):
+        """One OTel attribute value. Strings and string sequences are scrubbed, numbers and booleans pass, and
+        anything else (a dict of request parameters, say) becomes scrubbed JSON text, since OTel attributes
+        hold only primitives and sequences of them."""
+        if isinstance(value,str):
+            text=self.clean(value)
+            for pattern in SPAN_PATTERNS:
+                text=pattern.sub(lambda m:m.group(1)+' '+REDACTED,text)
+            return text
+        if value is None or isinstance(value,(bool,int,float)):
+            return value
+        if isinstance(value,(list,tuple)):
+            return [self.clean_value(item if item is None or isinstance(item,(str,bool,int,float)) else
+                                     json.dumps(item,default=str,sort_keys=True)) for item in value]
+        return self.clean_value(json.dumps(value,default=str,sort_keys=True))
+
+    def clean_attributes(self,attributes):
+        """A redacted copy of span or event attributes; the input mapping is never changed."""
+        out={}
+        for key,value in dict(attributes or {}).items():
+            name=str(key).lower().replace('-','_').rsplit('.',1)[-1]
+            out[key]=REDACTED if name in SPAN_SECRET_NAMES else self.clean_value(value)
+        return out
 
     def feed(self,delta='',final=False):
         self.buffer += delta

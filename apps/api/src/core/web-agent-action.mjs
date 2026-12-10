@@ -58,7 +58,7 @@ export async function handleWebAgentAction(request, { env = process.env, fetcher
   const unknown = () => json({ code: 'ACTION_OUTCOME_UNKNOWN', error: 'The action result could not be confirmed. Check the destination before asking the agent again.' }, 502);
   // DUA_ENGINE_IAM_AUTH on: no identity token means the action is never sent, so its outcome is known (not run).
   let headers;
-  try { headers = await resolveEngineHeaders(env, token, { accept: null, fetcher }); }
+  try { headers = await resolveEngineHeaders(env, token, { accept: null, fetcher, incoming: request.headers }); }
   catch (error) { return json({ error: error instanceof EngineAuthError ? error.message : 'Agent engine authentication is unavailable. Try again.' }, 503); }
   try {
     const response = await fetcher(target, {

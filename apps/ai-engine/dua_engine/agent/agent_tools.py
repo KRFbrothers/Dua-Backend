@@ -660,7 +660,9 @@ class AgentRun:
             if spec:
                 if spec.write:
                     return {"error": "Custom writes require user approval."}
-                return spec.run(args)
+                from dua_engine.agent.agent_observability import active_trace
+                with active_trace(env.get("trace")):  # MCP tools forward its traceparent (SEP-414 _meta)
+                    return spec.run(args)
             if name == "google_search":
                 query = str(args.get("query", "")).strip()[:300]
                 if not query:

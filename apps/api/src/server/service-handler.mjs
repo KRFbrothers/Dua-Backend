@@ -192,7 +192,7 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  if(skills)payload.skills=skills;
  // DUA_ENGINE_IAM_AUTH on: a missing Cloud Run identity token fails closed (503), never a request without it.
  let headers;
- try{headers=await resolveEngineHeaders(env,bearer,{accept:'text/event-stream, application/json',native:true,fetcher});}
+ try{headers=await resolveEngineHeaders(env,bearer,{accept:'text/event-stream, application/json',native:true,fetcher,incoming:request.headers});}
  catch(error){return withAccess(noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503),access);}
  let upstream;
  try{upstream=await fetcher(target,{method:'POST',headers,body:JSON.stringify(payload),signal:AbortSignal.any([request.signal,AbortSignal.timeout(chatDeadlineMs(env))])});}
@@ -221,7 +221,7 @@ export async function handleAgentConnectors(request,{env=process.env,fetcher=fet
  if(!target)return noStore('Chat engine is not configured.',503);
  const token=/^Bearer ([A-Za-z0-9._=-]{1,10000})$/i.exec(request.headers.get('authorization')||'')?.[1]||'';
  let headers;
- try{headers=await resolveEngineHeaders(env,token,{native:true,fetcher});}
+ try{headers=await resolveEngineHeaders(env,token,{native:true,fetcher,incoming:request.headers});}
  catch(error){return noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503);}
  let upstream;
  try{upstream=await fetcher(target,{method:'GET',headers,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)])});}
@@ -258,7 +258,7 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  let outgoing=JSON.stringify(data);
  if(Buffer.byteLength(outgoing,'utf8')>NATIVE_AGENT_MAX_BYTES){delete data.agents;outgoing=JSON.stringify(data);}
  let headers;
- try{headers=await resolveEngineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true,fetcher});}
+ try{headers=await resolveEngineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true,fetcher,incoming:request.headers});}
  catch(error){return withAccess(noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503),access);}
  let upstream;
  try{upstream=await fetcher(target,{method:'POST',headers,body:outgoing,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(agentDeadlineMs(env))])});}

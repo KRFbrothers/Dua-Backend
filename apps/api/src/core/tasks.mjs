@@ -142,7 +142,7 @@ async function createTask(request, db, owner, env, fetcher, log) {
   const target = engineUrl(env, '/api/tasks/plan');
   if (!target) return noStore('Dua AI\'s AI engine is not configured.', 503);
   let headers;
-  try { headers = await resolveEngineHeaders(env, owner.token, { fetcher }); }
+  try { headers = await resolveEngineHeaders(env, owner.token, { fetcher, incoming: request.headers }); }
   catch (error) { return noStore(error instanceof EngineAuthError ? error.message : 'Dua AI\'s AI engine authentication is unavailable. Try again.', 503); }
   let plan;
   try {
