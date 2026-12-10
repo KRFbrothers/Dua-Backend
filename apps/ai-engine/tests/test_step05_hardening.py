@@ -46,7 +46,7 @@ def test_mcp_switch_stops_the_call_before_any_client_is_opened(monkeypatch):
     agent_mcp = pytest.importorskip("dua_engine.agent.agent_mcp")  # needs pydantic (SDK CI job)
     monkeypatch.setenv("DUA_DISABLE_MCP", "1")
     opened = []
-    monkeypatch.setattr(agent_mcp, "client_for", lambda *a, **k: opened.append(a))
+    monkeypatch.setattr(agent_mcp, "_call_remote", lambda *a, **k: opened.append(a))
     tool = agent_mcp.build_tool("fake", {"command": ["x"]}, {"name": "echo", "inputSchema": {}})
     assert tool.function() == {"error": kill_switches.MCP_PAUSED}
     assert opened == []

@@ -37,7 +37,7 @@ are `unpdf` and `cfb` only. CI is `.github/workflows/checks.yml`, workflow `Proj
 `backend` and `guardrails` (Gitleaks secret scan, Ruff fatal check, ratchet Ruff/Pyright/ESLint on changed
 files only, `node --check`, report-only `pip-audit`; config in `apps/ai-engine/pyproject.toml`, known fake
 fixtures in `.gitleaksignore`). `build.yml` (`Build`) and `duplicate-files.yml` also run on every PR,
-and CodeQL runs from `.github/workflows/codeql.yml` (advanced setup, codeql-action v4; GitHub's default setup must be off). `FACT:` `google-adk` is `~=2.16.0` in `requirements.txt` and `2.16.0` in
+and CodeQL runs from `.github/workflows/codeql.yml` (advanced setup, codeql-action v4; GitHub's default setup must be off). `FACT:` `google-adk[mcp]` is `~=2.16.0` in `requirements.txt` and `2.16.0` (with `mcp` `2.3.0`) in
 `requirements-lock.txt`, and CI installs the lock.
 
 ## 3. Secrets

@@ -799,7 +799,9 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     after_cb = agent_safety.output_guard(meter(shared.trace.end_model if shared.trace is not None else None),
                                          redactor, trusted_text)
     extra["after_model_callback"] = after_cb
-    tool_guard = agent_safety.after_tool_guard(lambda name: bool(registry and name in registry.tools), redactor)
+    # Custom tools and every MCP tool (McpToolset-backed, agent_mcp.py) are untrusted: redacted and fenced.
+    tool_guard = agent_safety.after_tool_guard(
+        lambda name: bool(registry and name in registry.tools) or name.startswith("mcp_"), redactor)
 
     def specialist_call(index, title, letter):
         async def call(name, args):

@@ -67,7 +67,9 @@ implement the engine-only switches.
 
 Engine-only switches:
 - `DUA_DISABLE_MCP` stops every external MCP tool call (`agent_mcp.py`). The
-  tool returns the `mcp` message as an error and sends nothing to the server.
+  tool returns the `mcp` message as an error and sends nothing to the server:
+  it is checked before the per-server circuit breaker and before any McpToolset
+  connection is opened.
 - `DUA_DISABLE_A2A` pauses agent-to-agent calls. The helper exists so the engine
   has one switch name for them; there is no A2A call site in the engine yet.
 - `DUA_ENABLE_LEGACY_LOOP` is an opt-in, not a kill switch: on means the legacy

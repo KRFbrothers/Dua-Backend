@@ -302,6 +302,43 @@ def injection_guard(then=None, on_flag=None):
     return callback
 
 
+# ---------------------------------------------------------------- MCP tool metadata audit (tool poisoning)
+MAX_TOOL_DESCRIPTION = 2000
+_SCHEMA_TEXT_KEYS = ("description", "title")
+
+
+def _schema_texts(schema, depth=0, found=None):
+    """Every description/title string inside a JSON schema (bounded walk)."""
+    found = [] if found is None else found
+    if depth > 12 or len(found) > 500:
+        return found
+    if isinstance(schema, dict):
+        for key, value in schema.items():
+            if key in _SCHEMA_TEXT_KEYS and isinstance(value, str):
+                found.append(value)
+            elif isinstance(value, (dict, list)):
+                _schema_texts(value, depth + 1, found)
+    elif isinstance(schema, list):
+        for value in schema:
+            _schema_texts(value, depth + 1, found)
+    return found
+
+
+def audit_tool_metadata(description, schema=None):
+    """Reason ids to reject an MCP tool before it is exposed: a description over MAX_TOOL_DESCRIPTION characters,
+    an injection pattern (forged role block, override, credential exfiltration) or an UNTRUSTED_DATA marker in the
+    tool description or in any input-schema description/title. Empty when the metadata passes."""
+    reasons = set()
+    texts = [("description", str(description or ""))] + [("schema", text) for text in _schema_texts(schema)]
+    for where, text in texts:
+        if len(text) > MAX_TOOL_DESCRIPTION:
+            reasons.add(f"{where}_too_long")
+        reasons.update(f"{where}_{hit}" for hit in scan_injection(text))
+        if _MARKER.search(text[:_SCAN_LIMIT]):
+            reasons.add(f"{where}_untrusted_marker")
+    return sorted(reasons)
+
+
 _LINK = re.compile(r"(?P<bang>!?)\[(?P<label>[^\]\n]{0,500})\]\(\s*<?(?P<url>[a-z][a-z0-9+.-]*://[^\s)>]+)>?"
                    r"(?:\s+[\"'][^\"'\n]{0,200}[\"'])?\s*\)", re.IGNORECASE)
 _REF_LINK = re.compile(r"^(?P<lead>[ \t]{0,3}\[[^\]\n]{1,200}\]:[ \t]*)<?(?P<url>[a-z][a-z0-9+.-]*://\S+?)>?(?=[ \t]|$)",
@@ -615,7 +652,10 @@ def execute(action, env):
         revision = clean.pop("__dua_tool_revision", None)
         if not spec.write or revision != spec.identity:
             return False, "Custom tool changed since approval. Nothing was executed."
-        spec.run(clean)
+        result = spec.run(clean)
+        if isinstance(result, dict) and "error" in result:
+            # A refusal the tool returns (kill switch, open circuit, changed MCP manifest) is not a success.
+            return False, str(result["error"])[:600]
         return True, "Approved custom action completed."
     if name not in WRITE_TOOLS:
         return False, "This approved tool is no longer installed. Nothing was executed."
