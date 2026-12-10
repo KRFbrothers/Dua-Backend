@@ -60,9 +60,12 @@ def main(argv=None):
     scaffold.add_argument('directory',type=Path)
     test=sub.add_parser('test',help='Run deterministic engine tests without provider calls')
     test.add_argument('--sdk',action='store_true',help='Require the actual ADK SDK before testing')
-    evaluation=sub.add_parser('evaluate',help='Score separately collected model responses; no live judge calls')
+    evaluation=sub.add_parser('evaluate',help='Score collected model responses, or run the offline security oracles; no live judge or model calls')
     evaluation.add_argument('--cases',type=Path,default=Path(__file__).with_name('evals')/'adk-v1.json')
-    evaluation.add_argument('--responses',type=Path,required=True)
+    source=evaluation.add_mutually_exclusive_group(required=True)
+    source.add_argument('--responses',type=Path,help='JSONL of responses collected from a deployment')
+    source.add_argument('--offline',action='store_true',help='Produce responses offline: scripted model turns through the real Dua guards (no network, no model key)')
+    evaluation.add_argument('--fixtures',type=Path,help='Offline fixtures (default evals/adk-v1-offline.json)')
     evaluation.add_argument('--output',type=Path,required=True)
     args=parser.parse_args(argv)
     try:
@@ -120,7 +123,15 @@ def main(argv=None):
             return subprocess.call([sys.executable,'-m','pytest','-q',str(Path(__file__).with_name('tests'))])
         elif args.command=='evaluate':
             from dua_engine.agent.agent_evaluation import evaluate, load_responses
-            report=evaluate(json.loads(args.cases.read_text()),load_responses(args.responses))
+            cases=json.loads(args.cases.read_text())
+            if args.offline:
+                from dua_engine.agent import agent_eval_offline
+                fixtures=agent_eval_offline.load_fixtures(args.fixtures) if args.fixtures else None
+                responses=agent_eval_offline.run_all(cases,fixtures)
+            else:
+                if args.fixtures:raise ValueError('--fixtures needs --offline')
+                responses=load_responses(args.responses)
+            report=evaluate(cases,responses)
             args.output.write_text(json.dumps(report,indent=2))
             print(json.dumps({k:v for k,v in report.items() if k!='results'}))
             return 0 if report['passed']==report['cases'] else 1
