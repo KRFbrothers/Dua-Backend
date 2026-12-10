@@ -108,16 +108,19 @@ export const AGENT_KINDS = new Set(['personal', 'team']);
 /**
  * An agent's avatar is one text value: `look:<part>.<part>...` (up to 8 parts, each a-z, 0-9, `_` or `-`: the
  * character builder's preset, mood, background, headwear, eyewear and handheld item, which the app draws) or a
+ * `shape:<Silhouette>.<Swatch>` (the app's shape and colour avatar, the same one a person picks for their own
+ * profile, each part letters, digits, `_` or `-`) or a
  * small `data:image/(jpeg|png|webp);base64,...` picture the app already shrank. Empty or null clears it,
  * and the app falls back to the generated avatar. Returns { value } or { error }.
  */
 export const AGENT_AVATAR_MAX_CHARS = 30000;
 const AVATAR_LOOK_REGEX = /^look:[a-z0-9_-]{1,24}(?:\.[a-z0-9_-]{1,24}){0,7}$/;
+const AVATAR_SHAPE_REGEX = /^shape:[A-Za-z0-9_-]{1,24}\.[A-Za-z0-9_-]{1,24}$/;
 const AVATAR_IMAGE_REGEX = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
 export function parseAgentAvatar(raw) {
   if (raw === null || raw === '') return { value: null };
   if (typeof raw !== 'string' || raw.length > AGENT_AVATAR_MAX_CHARS) return { error: 'Invalid avatar.' };
-  if (!AVATAR_LOOK_REGEX.test(raw) && !AVATAR_IMAGE_REGEX.test(raw)) return { error: 'Invalid avatar.' };
+  if (!AVATAR_LOOK_REGEX.test(raw) && !AVATAR_SHAPE_REGEX.test(raw) && !AVATAR_IMAGE_REGEX.test(raw)) return { error: 'Invalid avatar.' };
   return { value: raw };
 }
 export const TEAM_AGENT_EDIT_ERROR = 'Only the owner can change a team agent.';

@@ -1073,10 +1073,14 @@ test('agent avatars: presets and small pictures are saved, changed and cleared; 
   assert.equal(list.agents.find(a => a.id === 'looker').avatar, picture);
   assert.equal(list.agents.find(a => a.id === 'dua-ai').avatar, null);
 
+  const shaped = await handleService(call('PUT', '/api/agents/looker', { avatar: 'shape:Pebble.Mint' }), { env, fetcher });
+  assert.equal(shaped.status, 200);
+  assert.equal((await shaped.json()).agent.avatar, 'shape:Pebble.Mint');
+
   const cleared = await (await handleService(call('PUT', '/api/agents/looker', { avatar: null }), { env, fetcher })).json();
   assert.equal(cleared.agent.avatar, null);
 
-  for (const bad of ['http://x.test/a.png', 'look:Designer', 'look:a.b.c.d.e.f.g.h.i', 'preset:book:3', 'data:image/svg+xml;base64,AAAA', 'data:text/html;base64,AAAA', 42, 'data:image/png;base64,' + 'A'.repeat(30000)]) {
+  for (const bad of ['http://x.test/a.png', 'look:Designer', 'look:a.b.c.d.e.f.g.h.i', 'shape:Pebble', 'shape:Pebble.Mint.Extra', 'shape:Peb ble.Mint', 'preset:book:3', 'data:image/svg+xml;base64,AAAA', 'data:text/html;base64,AAAA', 42, 'data:image/png;base64,' + 'A'.repeat(30000)]) {
     assert.equal((await handleService(call('PUT', '/api/agents/looker', { avatar: bad }), { env, fetcher })).status, 400, `rejects ${String(bad).slice(0, 30)}`);
     assert.equal((await handleService(call('POST', '/api/agents', { name: 'Bad', avatar: bad }), { env, fetcher })).status, 400);
   }
