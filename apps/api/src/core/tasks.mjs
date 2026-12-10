@@ -2,7 +2,7 @@
 // The engine plans and runs one step. This API saves the task so a closed app can resume it.
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
-import { engineEndpoint, engineHeaders } from './engine-client.mjs';
+import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 import { createTaskEventWriter, readTaskEvents } from './task-events.mjs';
 
 const MAX_STEPS = 12;
@@ -141,11 +141,14 @@ async function createTask(request, db, owner, env, fetcher, log) {
   }
   const target = engineUrl(env, '/api/tasks/plan');
   if (!target) return noStore('Dua AI\'s AI engine is not configured.', 503);
+  let headers;
+  try { headers = await resolveEngineHeaders(env, owner.token, { fetcher }); }
+  catch (error) { return noStore(error instanceof EngineAuthError ? error.message : 'Dua AI\'s AI engine authentication is unavailable. Try again.', 503); }
   let plan;
   try {
     const response = await fetcher(target, {
       method: 'POST', redirect: 'error',
-      headers: engineHeaders(env, owner.token),
+      headers,
       body: JSON.stringify({ prompt, ...(team ? { team } : {}) }),
       signal: AbortSignal.timeout(20000),
     });
@@ -272,16 +275,18 @@ async function continueTask(db, taskId, env, fetcher, token, log) {
   await log(taskId, 'step_started', { stepId: step.id, stepIndex: step.id, runCount: Number(current.run_count) });
   let result;
   try {
+    // Inside the try: a missing identity token (DUA_ENGINE_IAM_AUTH on) fails this step closed, like an unreachable engine.
+    const headers = await resolveEngineHeaders(env, token, { fetcher });
     const response = await fetcher(target, {
       method: 'POST', redirect: 'error',
-      headers: engineHeaders(env, token),
+      headers,
       body: JSON.stringify({ agent: step.agent, prompt: current.prompt, inputs: inputsFor(step, steps) }),
       signal: AbortSignal.timeout(40000),
     });
     result = await response.json().catch(() => ({}));
     if (!response.ok) result = { status: 'failed', error: clean(result.error, 300) || 'Dua AI could not finish this step.' };
-  } catch {
-    result = { status: 'failed', error: 'Dua AI\'s AI engine is not reachable. Try again.' };
+  } catch (error) {
+    result = { status: 'failed', error: error instanceof EngineAuthError ? error.message : 'Dua AI\'s AI engine is not reachable. Try again.' };
   }
   const fresh = await load(db, taskId);
   if (fresh instanceof Response) return fresh;

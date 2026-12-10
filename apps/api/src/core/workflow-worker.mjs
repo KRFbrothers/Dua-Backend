@@ -6,7 +6,7 @@ import { tickAgentTriggers } from './workflow-automation.mjs';
 import { maybeNightlyReorganize } from './memory-reorganize.mjs';
 import { dispatchPushNotification } from './notifications.mjs';
 import { createWorkflowIdentity } from './workflow-identity.mjs';
-import { engineEndpoint, engineHeaders } from './engine-client.mjs';
+import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 import { OFFICIAL_AGENTS, isDuaAiOwner } from './agents-skills.mjs';
 
 function target(env, path) {
@@ -44,7 +44,9 @@ async function agentPersona(step, owner, opts) {
 async function executeStep(step, previous, owner, { env, fetcher, signal, triggerRun = false }) {
   // Revalidate capabilities at dispatch, even if the client was an older version.
   if (!Array.isArray(step.allowedTools) || step.allowedTools.some(t => !WORKFLOW_TOOLS.has(t))) throw new WorkflowError('Unsupported workflow tool selection.', 422);
-  const headers = engineHeaders(env, owner.token, { accept: 'text/event-stream', native: true });
+  let headers;
+  try { headers = await resolveEngineHeaders(env, owner.token, { accept: 'text/event-stream', native: true, fetcher }); }
+  catch (error) { throw new WorkflowError(error instanceof EngineAuthError ? error.message : 'Chat engine authentication is unavailable. Try again.', 503); }
   const capability = await fetcher(target(env, '/api/agent/capabilities'), { headers, redirect: 'error', signal });
   if (!capability.ok) throw new WorkflowError('Agent capability discovery failed. Check the engine deployment and worker owner session.');
   const catalog = await capability.json();

@@ -3,7 +3,7 @@ import { guardChatAccess } from './access-policy.mjs';
 import { envInteger } from './adapters.mjs';
 import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
 import { prepareConversationChat } from './conversations.mjs';
-import { engineEndpoint, engineHeaders } from './engine-client.mjs';
+import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { RequestRateLimiter } from './request-rate-limit.mjs';
 import { executionConfig, TRIGGER_TOOLS, WorkflowError } from './workflow-execution.mjs';
@@ -207,7 +207,9 @@ export async function handleTelegramWebhook(request, { env = process.env, fetche
     }
 
     const messages = [...history, { role: 'user', text }];
-    const headers = engineHeaders(env, session.token, { accept: 'text/event-stream', native: true });
+    let headers;
+    try { headers = await resolveEngineHeaders(env, session.token, { accept: 'text/event-stream', native: true, fetcher }); }
+    catch (error) { throw new WorkflowError(error instanceof EngineAuthError ? error.message : 'Chat engine authentication is unavailable. Retry.', 503); }
     const allowedTools = await resolveSafeTools(headers, { env, fetcher, signal: request.signal });
     const engineSignal = AbortSignal.any([request.signal || new AbortController().signal, AbortSignal.timeout(45000)]);
     let engineRes;

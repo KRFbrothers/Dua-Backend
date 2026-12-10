@@ -29,7 +29,7 @@ import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
 import { handleHealth } from '../core/health.mjs';
 import { switchResponse, killSwitches, PAUSED } from '../core/kill-switches.mjs';
 import { applyCors, corsPreflight, requestOriginAllowed } from '../core/cors.mjs';
-import { DEFAULT_ENGINE_URL, engineEndpoint, engineHeaders } from '../core/engine-client.mjs';
+import { DEFAULT_ENGINE_URL, EngineAuthError, engineEndpoint, resolveEngineHeaders } from '../core/engine-client.mjs';
 
 /** DUA_CHAT_DEADLINE_SECONDS: whole-request chat deadline (default 280 s, allowed 10\u2013790 s). */
 export const chatDeadlineMs = env => envInteger(env, 'DUA_CHAT_DEADLINE_SECONDS', 280, 10, 790) * 1000;
@@ -190,7 +190,10 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  if(skills===null)return noStore('Invalid skills.',400);
  const payload={model:typeof data.model==='string'?data.model:'Dua',messages:data.messages.map(normalizeTurn),attachments:[],memory:typeof data.memory==='string'?data.memory:'',stream:true,mode};
  if(skills)payload.skills=skills;
- const headers=engineHeaders(env,bearer,{accept:'text/event-stream, application/json',native:true});
+ // DUA_ENGINE_IAM_AUTH on: a missing Cloud Run identity token fails closed (503), never a request without it.
+ let headers;
+ try{headers=await resolveEngineHeaders(env,bearer,{accept:'text/event-stream, application/json',native:true,fetcher});}
+ catch(error){return withAccess(noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503),access);}
  let upstream;
  try{upstream=await fetcher(target,{method:'POST',headers,body:JSON.stringify(payload),signal:AbortSignal.any([request.signal,AbortSignal.timeout(chatDeadlineMs(env))])});}
  catch{return withAccess(noStore('Chat engine is not reachable. Try again.',502),access);}
@@ -217,8 +220,11 @@ export async function handleAgentConnectors(request,{env=process.env,fetcher=fet
  const target=engineEndpoint(env,'/api/agent/connectors');
  if(!target)return noStore('Chat engine is not configured.',503);
  const token=/^Bearer ([A-Za-z0-9._=-]{1,10000})$/i.exec(request.headers.get('authorization')||'')?.[1]||'';
+ let headers;
+ try{headers=await resolveEngineHeaders(env,token,{native:true,fetcher});}
+ catch(error){return noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503);}
  let upstream;
- try{upstream=await fetcher(target,{method:'GET',headers:engineHeaders(env,token,{native:true}),redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)])});}
+ try{upstream=await fetcher(target,{method:'GET',headers,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)])});}
  catch{return noStore('Chat engine is not reachable. Try again.',502);}
  let json;try{json=await upstream.json();}catch{return noStore('Connectors could not be loaded.',502);}
  if(!upstream.ok||!Array.isArray(json?.connectors))return noStore('Connectors could not be loaded.',upstream.ok?502:upstream.status);
@@ -251,7 +257,9 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  }
  let outgoing=JSON.stringify(data);
  if(Buffer.byteLength(outgoing,'utf8')>NATIVE_AGENT_MAX_BYTES){delete data.agents;outgoing=JSON.stringify(data);}
- const headers=engineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true});
+ let headers;
+ try{headers=await resolveEngineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true,fetcher});}
+ catch(error){return withAccess(noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503),access);}
  let upstream;
  try{upstream=await fetcher(target,{method:'POST',headers,body:outgoing,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(agentDeadlineMs(env))])});}
  catch{return withAccess(noStore('Chat engine is not reachable. Try again.',502),access);}
