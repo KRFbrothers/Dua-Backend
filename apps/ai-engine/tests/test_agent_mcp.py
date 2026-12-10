@@ -1,10 +1,11 @@
+# pyright: reportOptionalMemberAccess=false
 import importlib
 import json
 import sys
 
 import pytest
 
-pytest.importorskip('pydantic')
+pydantic = pytest.importorskip('pydantic')
 
 from dua_engine.agent import agent_mcp
 
@@ -55,9 +56,9 @@ def test_discovers_only_allowed_tools_and_runs_them(servers):
 
 def test_arguments_are_validated_strictly(servers):
     tool = agent_mcp.discover(servers, timeout=10)[0]
-    with pytest.raises(Exception):
+    with pytest.raises(pydantic.ValidationError):
         tool.run({'text': 5})
-    with pytest.raises(Exception):
+    with pytest.raises(pydantic.ValidationError):
         tool.run({'text': 'a', 'extra': 1})
 
 
@@ -78,9 +79,8 @@ def test_config_requires_explicit_allow_list_and_command():
 
 
 def test_dead_server_reports_error():
-    with pytest.raises(agent_mcp.McpError):
-        with agent_mcp.StdioClient([sys.executable, '-c', 'pass'], timeout=5):
-            pass
+    with pytest.raises(agent_mcp.McpError), agent_mcp.StdioClient([sys.executable, '-c', 'pass'], timeout=5):
+        pass
 
 
 def test_write_tools_are_flagged_and_fingerprinted(servers):
