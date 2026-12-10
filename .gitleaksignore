@@ -1,0 +1,5 @@
+# Gitleaks fingerprints (commit:file:rule:line) for known fake test fixtures, not real secrets.
+# Redaction test: a fake PEM header that the output filter must strip.
+42dafed73e824c5349824fe769655726470239f8:apps/ai-engine/tests/test_coding_live_output.py:private-key:33
+# Memory test: a fake "token: ..." topic that auto-capture must drop.
+684999598d4497acd88a133a78c113e6af976a30:apps/api/test/memory-pages.test.mjs:generic-api-key:263

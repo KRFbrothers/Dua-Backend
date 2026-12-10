@@ -21,7 +21,8 @@ added on 2026-12-06 and removed on 2026-12-07 by owner decision (`docs/MASTER_PL
 clients live elsewhere: Android (`KRFbrothers/Dua-Android-UI`) and the web UI (`KRFbrothers/Dua-Web-UI`),
 which reaches the API only through an origin listed in `WEB_ORIGINS` (`allowedWebOrigins` in
 `apps/api/src/core/cors.mjs`). Neither process serves a website. There is no build
-step, no linter, no formatter, no type checker: never claim one passed. `archive/` and `apps/android/`
+step and no formatter. Lint and type checks (Ruff, Pyright, ESLint) run only in CI, in the `guardrails`
+job of `checks.yml`: never claim one passed without reading that job's result. `archive/` and `apps/android/`
 are named in older files but do not exist.
 
 ## 2. Commands
@@ -32,9 +33,11 @@ listed for reference, not to run on the owner's machine.
 In `apps/api`: `npm ci --ignore-scripts --no-audit --no-fund`, `npm test`, `npm run test:ci`,
 `npm start`. From the root: `python -m pytest -q apps/ai-engine/tests`. `npm run verify:rls` needs live
 Supabase and never runs in CI. Node floor `24` (`.nvmrc`, `engines` in `apps/api/package.json`); deps
-are `unpdf` and `cfb` only. CI is `.github/workflows/checks.yml`, workflow `Project checks`, two jobs,
-no secret scan, no audit, no lint. `build.yml` (`Build`) and `duplicate-files.yml` also run on every PR,
-and CodeQL runs from GitHub's default setup (no workflow file). `FACT:` `google-adk` is `2.14.1` in `requirements.txt` and
+are `unpdf` and `cfb` only. CI is `.github/workflows/checks.yml`, workflow `Project checks`, three jobs: `google-cloud`,
+`backend` and `guardrails` (Gitleaks secret scan, Ruff fatal check, ratchet Ruff/Pyright/ESLint on changed
+files only, `node --check`, report-only `pip-audit`; config in `apps/ai-engine/pyproject.toml`, known fake
+fixtures in `.gitleaksignore`). `build.yml` (`Build`) and `duplicate-files.yml` also run on every PR,
+and CodeQL runs from `.github/workflows/codeql.yml` (advanced setup, codeql-action v4; GitHub's default setup must be off). `FACT:` `google-adk` is `2.14.1` in `requirements.txt` and
 `requirements-lock.txt`, and CI installs the lock.
 
 ## 3. Secrets
@@ -85,7 +88,7 @@ let a friend skip that cap.
 `## Task Requirements` list all change in one PR.
 **4.10 Never weaken a test to make it pass,** and never claim a check passed whose result you did not read. Fix
 the code or report the failure. No deleted assertion, loosened matcher, skipped case or edited fixture
-to turn a number green. No linter exists here, so never write "lint passed".
+to turn a number green. Lint runs only in the CI `guardrails` job, so never write "lint passed" without reading it.
 **4.11 Never edit an applied migration, and every schema change ships a rollback file.** Migrations in
 `supabase/migrations/` are immutable once merged: fix forward with a new numbered file. The named
 rollback lives in `supabase/rollbacks/` so `supabase db push` never applies it. No rollback, not done.
@@ -184,4 +187,4 @@ A 5 skill starter set is still in the code against 4.7. Rollback scripts live in
 `supabase/rollbacks/` and are tracked by `supabase/rollbacks/ROLLBACK_STATUS.md`. `FACT:` the fallback
 model string `gemini-3.8-flash` has one home per service (`geminiModel` / `DEFAULT_GEMINI_MODEL` in
 `apps/api/src/core/gemini.mjs`, `DEFAULT_FAST_MODEL` in `apps/ai-engine/dua_engine/agent/agent_models.py`).
-No linter, formatter or type checker exists.
+No formatter exists; lint and type checks run only in CI (`guardrails` job).

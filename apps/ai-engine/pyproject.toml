@@ -1,0 +1,16 @@
+# Lint and type-check settings for the CI `guardrails` job (.github/workflows/checks.yml).
+# Not a packaging file: the engine is still installed from requirements*.txt.
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.pyright]
+typeCheckingMode = "basic"
+pythonVersion = "3.12"
+include = ["."]
+exclude = ["**/__pycache__"]
+# CI type-checks in a lint-only venv without the heavy runtime deps (google-adk, genai, ...),
+# so an unresolved third-party import is a warning, not a PR blocker.
+reportMissingImports = "warning"
+reportMissingModuleSource = "warning"
