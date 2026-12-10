@@ -53,6 +53,19 @@ if not os.environ.get("DUA_APP_TOKEN", ""):
     else:
         app.logger.warning("DUA_APP_TOKEN is unset; the app-token gate is off outside production. Owner authentication remains required.")
 
+
+def _configure_tracing():
+    # Opt-in OTel export (DUA_OTEL_ENABLED / OTEL_EXPORTER_OTLP_ENDPOINT); unset is a no-op with no import.
+    try:
+        from dua_engine.agent.agent_observability import configure_tracing
+        return configure_tracing(log=app.logger.warning)
+    except Exception as error:  # noqa: BLE001  # tracing must never stop the engine from starting
+        app.logger.warning("tracing setup skipped (%s)", type(error).__name__)
+        return None
+
+
+TRACER_PROVIDER = _configure_tracing()
+
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "")
 LOCATION = os.environ.get("VERTEX_LOCATION", "global")
 MODEL_NAME = os.environ.get("VERTEX_MODEL", agent_models.DEFAULT_FAST_MODEL)
@@ -854,7 +867,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         from dua_engine.agent import agent_toolkit
         from dua_engine.agent.agent_observability import ObservedModel, Trace
         env["custom_tools"] = agent_toolkit.configured()
-        env["trace"] = owner.get("trace") or Trace()
+        env["trace"] = owner.get("trace") or Trace(**(owner.get("trace_context") or {}))
         if agent_store.database_url():
             import uuid
             env["adk_run_id"] = env.get("adk_run_id") or str(uuid.uuid4())
@@ -1052,20 +1065,31 @@ def _with_agent_suggestion(produce, messages, owner):
                                          log=app.logger.warning)
 
 
+def incoming_trace_context():
+    """W3C traceparent/tracestate of the current request as Trace(**kwargs); {} outside a request or when the
+    header is missing or invalid. Read on the request thread: the producer runs later on its own thread."""
+    from flask import has_request_context
+    if not has_request_context():
+        return {}
+    from dua_engine.agent.agent_observability import trace_context_from_headers
+    return trace_context_from_headers(request.headers)
+
+
 def _agent_producer(messages, attachments, system, owner=None, cancelled=None, observe=False):
     def produce(enqueue):
         from dua_engine.agent import agent_adk, agent_models
         current_owner = dict(owner or {})
         trace = current_owner.get("trace")
+        trace_context = current_owner.get("trace_context") or {}
         if observe and trace is None:
             from dua_engine.agent.agent_observability import Trace
-            trace = current_owner["trace"] = Trace()
+            trace = current_owner["trace"] = Trace(**trace_context)
         if observe:
             current_owner["token_cap"] = True
         produce.trace = trace
         if agent_adk.enabled():
             from dua_engine.agent.agent_observability import ObservedModel, Trace
-            trace = trace or Trace()
+            trace = trace or Trace(**trace_context)
             current_owner["trace"] = trace
             produce.trace = trace
         get_model(system)

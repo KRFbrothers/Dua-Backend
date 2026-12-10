@@ -214,6 +214,7 @@ def register_chat_routes(app):
                  # #3: the caller's own agents Dua AI may suggest, added by dua-api's gateway (agent_suggest.py).
                  "suggest_agents": agent_suggest.clean_agents(data.get("agents")) if agent else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
+                 "trace_context": engine.incoming_trace_context(),
                  "adk_request": _trim_adk_request(data)}
 
         # Save this turn in the owner's conversation (dua_messages) when the app sent a conversation_id:

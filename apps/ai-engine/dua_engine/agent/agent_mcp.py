@@ -36,6 +36,7 @@ import asyncio
 import atexit
 import collections
 import concurrent.futures
+import contextlib
 import hashlib
 import inspect
 import json
@@ -424,13 +425,34 @@ async def _list(toolset):
     return {spec['name']: spec for spec in (tool_spec(t) for t in await toolset.get_tools())}
 
 
-def _call_remote(config, remote, manifest, args, timeout):
+@contextlib.contextmanager
+def _trace_context(carrier):
+    """Attach the request's W3C trace context on the pool's loop thread, where contextvars from the calling
+    thread do not reach: ADK's McpTool then injects it into the call's `_meta` (MCP SEP-414). No carrier
+    (tracing off) or no opentelemetry-api installed: nothing happens."""
+    if not carrier:
+        yield
+        return
+    try:
+        from opentelemetry import context, propagate
+    except ImportError:
+        yield
+        return
+    token = context.attach(propagate.extract(carrier))
+    try:
+        yield
+    finally:
+        context.detach(token)
+
+
+def _call_remote(config, remote, manifest, args, timeout, carrier=None):
     async def work(toolset):
         live = {t.name: t for t in await toolset.get_tools()}
         tool = live.get(remote)
         if tool is None or manifest_hash(target_of(config), tool_spec(tool)) != manifest:
             return None
-        return await tool._run_async_impl(args=args, tool_context=None, credential=None)  # pyright: ignore[reportArgumentType]
+        with _trace_context(carrier):
+            return await tool._run_async_impl(args=args, tool_context=None, credential=None)  # pyright: ignore[reportArgumentType]
     return operate(config, timeout, work)
 
 
@@ -507,9 +529,10 @@ def build_tool(server, config, spec, timeout=None, write=False, breaker=None):
         circuit = breaker or BREAKER
         if not circuit.allow(server):
             return {'error': CIRCUIT_OPEN}
+        from dua_engine.agent.agent_observability import mcp_trace_carrier
         try:
             result = _call_remote(config, remote, manifest, {k: v for k, v in args.items() if v is not None},
-                                  timeout_seconds() if timeout is None else timeout)
+                                  timeout_seconds() if timeout is None else timeout, carrier=mcp_trace_carrier())
         except Exception as exc:
             circuit.failure(server)
             raise McpError(f'MCP server {server} call failed ({type(exc).__name__})') from exc

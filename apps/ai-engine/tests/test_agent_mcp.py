@@ -18,7 +18,7 @@ from dua_engine.agent import agent_mcp
 # Spec-valid line-delimited JSON-RPC MCP server. Its tool list is re-read from argv[1] on every tools/list, so a
 # test can change a tool's metadata between discovery and a call (rug pull). Every start appends a line to
 # argv[1] + '.starts', so a test can count how many server processes were spawned (session reuse). The 'die' tool
-# exits the process mid-call.
+# exits the process mid-call; the 'meta' tool answers with the request's _meta.
 FAKE_SERVER = r'''
 import json, sys
 tools_file = sys.argv[1]
@@ -39,6 +39,8 @@ for line in sys.stdin:
             sys.exit(1)
         a = m['params'].get('arguments') or {}
         r = {'content': [{'type': 'text', 'text': str(a.get('text', 'done')) * int(a.get('times', 1))}]}
+        if m['params']['name'] == 'meta':  # echoes the call's _meta (MCP SEP-414 trace context)
+            r = {'content': [{'type': 'text', 'text': json.dumps(m['params'].get('_meta') or {}, sort_keys=True)}]}
         if m['params']['name'] == 'boom':
             r['isError'] = True
     else:
@@ -387,3 +389,38 @@ def test_http_config_validation():
     for cfg in bad_configs:
         with pytest.raises(ValueError):
             agent_mcp.parse_servers(json.dumps(cfg))
+
+
+# ------------------------------------------------------------------ W3C trace context in _meta (MCP SEP-414)
+META_TOOL = {'name': 'meta', 'description': 'Echo the request _meta', 'inputSchema': {'type': 'object', 'properties': {}}}
+
+
+def run_meta(servers, tools_file, trace):
+    tools_file.write_text(json.dumps(json.loads(tools_file.read_text()) + [META_TOOL]))
+    servers['fake']['allow'] = ['meta']
+    from dua_engine.agent import agent_toolkit, agent_tools
+    run = agent_tools.AgentRun({'custom_tools': agent_toolkit.Registry(agent_mcp.discover(servers, timeout=10)),
+                                'trace': trace})
+    return json.loads(run.run_tool('mcp_fake_meta', {})['result'])
+
+
+def test_mcp_call_carries_the_request_traceparent_in_meta(servers, tools_file, monkeypatch):
+    needs_mcp()
+    pytest.importorskip('opentelemetry')
+    monkeypatch.setenv('DUA_OTEL_ENABLED', '1')
+    from dua_engine.agent.agent_observability import Trace
+    trace = Trace(sink=lambda row: None, trace_id='4bf92f3577b34da6a3ce929d0e0e4736',
+                  parent_span_id='00f067aa0ba902b7', tracestate='dua=1')
+    meta = run_meta(servers, tools_file, trace)
+    assert meta['traceparent'] == trace.traceparent()
+    assert meta['tracestate'] == 'dua=1'
+
+
+def test_mcp_call_sends_no_trace_context_when_tracing_is_off(servers, tools_file, monkeypatch):
+    needs_mcp()
+    monkeypatch.delenv('DUA_OTEL_ENABLED', raising=False)
+    monkeypatch.delenv('OTEL_EXPORTER_OTLP_ENDPOINT', raising=False)
+    from dua_engine.agent.agent_observability import Trace
+    meta = run_meta(servers, tools_file, Trace(sink=lambda row: None, trace_id='4bf92f3577b34da6a3ce929d0e0e4736',
+                                               parent_span_id='00f067aa0ba902b7'))
+    assert 'traceparent' not in meta and 'tracestate' not in meta

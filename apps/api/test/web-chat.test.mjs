@@ -203,9 +203,12 @@ test('engine client: one default origin, strict URL validation and shared header
   assert.equal(engineEndpoint({DUA_ENGINE_URL:bad},'/api/chat'),null,bad);
  assert.equal(engineEndpoint({},'/api/chat',{allowDefault:false}),null);
  assert.equal(engineEndpoint({DUA_ENGINE_URL:'https://engine.test'},'/api/chat',{allowDefault:false}).href,'https://engine.test/api/chat');
- assert.deepEqual(engineHeaders({},'tok'),{'Content-Type':'application/json',Accept:'application/json',Authorization:'Bearer tok'});
- assert.deepEqual(engineHeaders({DUA_APP_TOKEN:'app'},'tok',{accept:'text/event-stream',native:true}),{'Content-Type':'application/json',Accept:'text/event-stream',Authorization:'Bearer tok','x-dua-native':'1','X-Dua-App-Token':'app'});
- assert.deepEqual(engineHeaders({},'tok',{accept:null}),{'Content-Type':'application/json',Authorization:'Bearer tok'});
+ const{traceparent,...plain}=engineHeaders({},'tok');
+ assert.deepEqual(plain,{'Content-Type':'application/json',Accept:'application/json',Authorization:'Bearer tok'});
+ assert.match(traceparent,/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+ const VALID='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+ assert.deepEqual(engineHeaders({DUA_APP_TOKEN:'app'},'tok',{accept:'text/event-stream',native:true,incoming:{traceparent:VALID}}),{'Content-Type':'application/json',Accept:'text/event-stream',Authorization:'Bearer tok','x-dua-native':'1','X-Dua-App-Token':'app',traceparent:VALID});
+ assert.deepEqual(engineHeaders({},'tok',{accept:null,incoming:{traceparent:VALID}}),{'Content-Type':'application/json',Authorization:'Bearer tok',traceparent:VALID});
 });
 
 test('website chat proxy sends the Android-native engine headers via the shared client', async () => {

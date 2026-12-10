@@ -40,8 +40,9 @@ test('engineIamAuthEnabled: only 1 or true turn it on; unset and anything else a
 test('DUA_ENGINE_IAM_AUTH off: no metadata call and no X-Serverless-Authorization header', async () => {
   for (const env of [{}, { DUA_ENGINE_IAM_AUTH: '0' }, { DUA_ENGINE_IAM_AUTH: 'false' }]) {
     const fetcher = () => assert.fail('the metadata server must not be called');
-    const headers = await resolveEngineHeaders({ ...env, DUA_ENGINE_URL: ENGINE }, 'user-token', { fetcher, native: true });
+    const { traceparent, ...headers } = await resolveEngineHeaders({ ...env, DUA_ENGINE_URL: ENGINE }, 'user-token', { fetcher, native: true });
     assert.deepEqual(headers, { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: 'Bearer user-token', 'x-dua-native': '1' });
+    assert.match(traceparent, /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
   }
 });
 

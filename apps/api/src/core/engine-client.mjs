@@ -4,6 +4,10 @@
 // DUA_ENGINE_IAM_AUTH=1 (opt-in, default off) also sends a Cloud Run OIDC identity token in
 // X-Serverless-Authorization, so the engine can run with --no-allow-unauthenticated. The caller's own
 // `Authorization: Bearer <user token>` is never replaced. The identity token is never logged.
+// Every engine request carries a W3C `traceparent` (forwarded when the caller's is valid, else freshly
+// minted with node:crypto) and the caller's `tracestate` only alongside a forwarded, valid traceparent.
+import { randomBytes } from 'node:crypto';
+
 export const DEFAULT_ENGINE_URL = 'https://dua-ai-engine-228305912525.us-central1.run.app';
 
 /**
@@ -21,17 +25,73 @@ export function engineEndpoint(env, path, { allowDefault = true } = {}) {
   } catch { return null; }
 }
 
+// W3C Trace Context level 1: version 00 only, lowercase hex, trace id and parent id not all zeros.
+const TRACEPARENT = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+const ZERO_TRACE = '0'.repeat(32);
+const ZERO_SPAN = '0'.repeat(16);
+// tracestate: at most 32 comma-separated key=value members, 512 characters in all (W3C limits).
+const TRACESTATE_MEMBER = /^(?:[a-z][a-z0-9_\-*/]{0,255}|[a-z0-9][a-z0-9_\-*/]{0,240}@[a-z][a-z0-9_\-*/]{0,13})=[\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255}[\x21-\x2b\x2d-\x3c\x3e-\x7e]$/;
+
+/** The traceparent when it is a valid W3C version-00 value with non-zero ids, else null. */
+export function validTraceparent(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  const match = TRACEPARENT.exec(text);
+  if (!match || match[1] === ZERO_TRACE || match[2] === ZERO_SPAN) return null;
+  return text;
+}
+
+/** A fresh W3C traceparent: random 16-byte trace id, 8-byte parent id, sampled flag 01. */
+export function mintTraceparent({ random = randomBytes } = {}) {
+  for (;;) {
+    const trace = random(16).toString('hex');
+    const span = random(8).toString('hex');
+    if (trace !== ZERO_TRACE && span !== ZERO_SPAN) return `00-${trace}-${span}-01`;
+  }
+}
+
+/** The tracestate when every list member is well formed and within W3C limits, else null. */
+export function validTracestate(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text || text.length > 512) return null;
+  const members = text.split(',').map(member => member.trim()).filter(Boolean);
+  if (!members.length || members.length > 32 || !members.every(member => TRACESTATE_MEMBER.test(member))) return null;
+  const keys = members.map(member => member.slice(0, member.indexOf('=')));
+  return new Set(keys).size === keys.length ? members.join(',') : null;
+}
+
+function headerValue(incoming, name) {
+  if (!incoming) return undefined;
+  if (typeof incoming.get === 'function') return incoming.get(name) ?? undefined;
+  const value = incoming[name] ?? incoming[name.toLowerCase()];
+  return Array.isArray(value) ? undefined : value; // a repeated header is not one valid value
+}
+
+/**
+ * `{ traceparent, tracestate? }` for an engine request. `incoming` is the caller's request headers
+ * (a Headers object or a plain object). A valid incoming traceparent is forwarded with its valid
+ * tracestate; anything else gets a freshly minted traceparent and no tracestate (W3C: a tracestate
+ * must not be used without its traceparent).
+ */
+export function traceHeaders(incoming, { random } = {}) {
+  const parent = validTraceparent(headerValue(incoming, 'traceparent'));
+  if (!parent) return { traceparent: mintTraceparent(random ? { random } : undefined) };
+  const state = validTracestate(headerValue(incoming, 'tracestate'));
+  return state ? { traceparent: parent, tracestate: state } : { traceparent: parent };
+}
+
 /**
  * Engine request headers: `Authorization: Bearer <user token>`, optional `X-Dua-App-Token`,
- * and `X-Dua-Native: 1` only when `native` is set (same contract as the Android app).
+ * `X-Dua-Native: 1` only when `native` is set (same contract as the Android app), and the W3C
+ * `traceparent` / `tracestate` from traceHeaders(incoming).
  */
-export function engineHeaders(env, token, { accept = 'application/json', contentType = 'application/json', native = false } = {}) {
+export function engineHeaders(env, token, { accept = 'application/json', contentType = 'application/json', native = false, incoming = null } = {}) {
   const headers = {};
   if (contentType) headers['Content-Type'] = contentType;
   if (accept) headers.Accept = accept;
   headers.Authorization = 'Bearer ' + token;
   if (native) headers['x-dua-native'] = '1';
   if (env?.DUA_APP_TOKEN) headers['X-Dua-App-Token'] = env.DUA_APP_TOKEN;
+  Object.assign(headers, traceHeaders(incoming));
   return headers;
 }
 
