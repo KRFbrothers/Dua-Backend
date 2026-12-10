@@ -26,6 +26,27 @@ export function accountCapabilities(env={}){
 }
 /** DUA_ALLOWED_EMAIL owner lock: '' (no lock), the normalized owner email, or null when the setting is malformed. */
 export function ownerEmail(value){const owner=String(value||'').trim().toLowerCase();if(!owner)return '';return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(owner)?owner:null;}
+/** A Supabase auth.users.id (UUID). */
+const USER_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Dua AI owner identity: DUA_ALLOWED_EMAIL ('' unset, null malformed) and DUA_AI_OWNER_USER_ID ('' unset, null malformed). */
+function aiOwnerSettings(env={}){
+ const rawId=String(env.aiOwnerUserId||env.DUA_AI_OWNER_USER_ID||'').trim().toLowerCase();
+ return {email:ownerEmail(env.allowedEmail||env.DUA_ALLOWED_EMAIL),id:!rawId?'':USER_ID.test(rawId)?rawId:null};
+}
+/** A message (never the value) when DUA_AI_OWNER_USER_ID is set but is not one UUID, else null. */
+export function aiOwnerProblem(env={}){return aiOwnerSettings(env).id===null?'DUA_AI_OWNER_USER_ID must be one Supabase user id (UUID).':null;}
+/**
+ * True only when `user` is the configured Dua AI owner: every configured identifier must match
+ * (DUA_ALLOWED_EMAIL case-insensitively, DUA_AI_OWNER_USER_ID exactly). False when neither is set or
+ * either is malformed (fail closed). Dua AI is owner-only; friends and invited members are never owners.
+ */
+export function isAiOwner(user,env={}){
+ const {email,id}=aiOwnerSettings(env);
+ if(email===null||id===null||(!email&&!id))return false;
+ if(!user||typeof user.id!=='string'||typeof user.email!=='string')return false;
+ if(email&&user.email.trim().toLowerCase()!==email)return false;
+ return !id||user.id.trim().toLowerCase()===id;
+}
 /** Most friends DUA_FRIEND_EMAILS may name (a friend circle, not a public service). */
 export const MAX_FRIENDS=20;
 /**
@@ -59,7 +80,7 @@ function cookies(req){return readCookies(req.headers.get('cookie'));}
 export function metadataName(metadata){for(const key of ['full_name','name','display_name']){const value=metadata?.[key];if(typeof value==='string'&&value.trim())return value.trim().slice(0,80);}return '';}
 // Google profile photo (Supabase stores it as avatar_url / picture); https only.
 export function metadataAvatar(metadata){for(const key of ['avatar_url','picture']){const value=metadata?.[key];if(typeof value==='string'&&/^https:\/\/\S+$/.test(value.trim())&&value.length<=2048)return value.trim();}return '';}
-function publicUser(user){if(!user||typeof user.id!=='string'||! /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.id))throw Error('Invalid account response');return {id:user.id,email:typeof user.email==='string'?user.email:'',displayName:metadataName(user.user_metadata),avatarUrl:metadataAvatar(user.user_metadata),phoneNumber:typeof user.user_metadata?.dua_phone_number==='string'&&/^\+[1-9][0-9]{6,14}$/.test(user.user_metadata.dua_phone_number)?user.user_metadata.dua_phone_number:''};}
+function publicUser(user){if(!user||typeof user.id!=='string'||!USER_ID.test(user.id))throw Error('Invalid account response');return {id:user.id,email:typeof user.email==='string'?user.email:'',displayName:metadataName(user.user_metadata),avatarUrl:metadataAvatar(user.user_metadata),phoneNumber:typeof user.user_metadata?.dua_phone_number==='string'&&/^\+[1-9][0-9]{6,14}$/.test(user.user_metadata.dua_phone_number)?user.user_metadata.dua_phone_number:''};}
 function sessionCookies(session,clear=false){return [cookieNames.access,cookieNames.refresh].map((name,index)=>`${name}=${clear?'':index===0?session.access_token:session.refresh_token}; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=${clear?0:index===0?Math.min(86400,Math.max(60,session.expires_in||3600)):2592000}`);}
 // A listed web origin never receives the refresh token in a response body. It gets it in this
 // HttpOnly cookie instead, so page scripts (and an XSS on that origin) cannot read it. SameSite=None
@@ -75,7 +96,7 @@ export async function handleAccount(req,env={}){
  const web=firstParty;
  const native=req.headers.get('x-dua-native')==='1'&&!origin;let extraCookies=[];
  const json=(value,status=200,extra)=>{const headers=new Headers({'Cache-Control':'no-store','Content-Type':'application/json',...(extra||{})});extraCookies.forEach(value=>headers.append('Set-Cookie',value));return new Response(JSON.stringify(value),{status,headers});};
- const limitAuth=(parsed)=>{
+ const limitAuth=(_parsed)=>{
   const configured=env.DUA_AUTH_MINUTE_LIMIT!==undefined&&env.DUA_AUTH_MINUTE_LIMIT!==null&&String(env.DUA_AUTH_MINUTE_LIMIT)!=='';
   const enabled=configured||String(env.NODE_ENV||'').trim().toLowerCase()==='production'||Boolean(env.K_SERVICE);
   if(!enabled)return null;
@@ -91,7 +112,7 @@ export async function handleAccount(req,env={}){
   return null;
  };
  if(!requestOriginAllowed(req,url,env))return json({error:'Request origin is not allowed.'},403);
- if(!config)return url.pathname==='/api/account/session'?json({configured:false,user:null}):json({error:'Supabase account setup is not configured.'},503);
+ if(!config)return url.pathname==='/api/account/session'?json({configured:false,user:null,ai_access:false}):json({error:'Supabase account setup is not configured.'},503);
  const headers=token=>({'apikey':config.key,'Authorization':'Bearer '+(token||config.key),'Content-Type':'application/json'});
  async function request(path,method,body,token){const response=await fetcher(config.url+path,{method,headers:headers(token),...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.any([req.signal,AbortSignal.timeout(15000)]),redirect:'error'});let data=null;if(response.status!==204){const text=await response.text();if(Buffer.byteLength(text)>5*1024*1024)throw Error('Response too large');try{data=JSON.parse(text);}catch{}}return {response,data};}
  function deliver(session){validSession(session);const user=publicUser(session.user);const expiresAt=Math.floor(Date.now()/1000)+(session.expires_in||3600);
@@ -117,7 +138,8 @@ export async function handleAccount(req,env={}){
   return null;
  }
  try{
-  if(url.pathname==='/api/account/session'&&req.method==='GET')return json({configured:true,user:await authenticated()});
+  // ai_access: true only for the Dua AI owner (isAiOwner); friends, invited members and signed-out callers get false.
+  if(url.pathname==='/api/account/session'&&req.method==='GET'){const user=await authenticated();return json({configured:true,user,ai_access:!!user&&isAiOwner(user,env)});}
   if(url.pathname==='/api/account/features'&&req.method==='GET')return json({passwordReset:true,emailAuth:!!owner,accountDeletion:!!privilegedKey(env.serviceRoleKey)});
   if(!['POST','PUT','DELETE'].includes(req.method))return json({error:'Method not allowed.'},405);
   if(owner===null&&url.pathname!=='/api/account/logout')return json({error:'Allowed account email setup is invalid.'},503);

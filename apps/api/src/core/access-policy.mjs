@@ -1,5 +1,4 @@
-import { friendEmails, handleAccount } from './account.mjs';
-import { isInvitedMember, memberStore } from './members.mjs';
+import { aiOwnerProblem, handleAccount, isAiOwner } from './account.mjs';
 import { chatRateLimiter } from './request-rate-limit.mjs';
 
 const json = (body, status, headers = new Headers()) => {
@@ -30,11 +29,14 @@ export function ownerLockProblem(env = process.env) {
   return null;
 }
 
-/** Optional owner policy and durable request count; this is not a token or billing cap. */
-/** Daily AI requests a friend gets when DUA_FRIEND_DAILY_REQUEST_LIMIT is not set. */
-export const FRIEND_DAILY_DEFAULT = 50;
-
-export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher || fetch, rateLimiter = chatRateLimiter, ownerOnly = false } = {}) {
+/**
+ * Gate for every AI request: Dua AI is 100% owner-only. Friends and invited members get 403 (no chat,
+ * tools, MCP or A2A); their sign-in, DMs, groups and invites are not routed here. The owner is
+ * DUA_ALLOWED_EMAIL and, when set, DUA_AI_OWNER_USER_ID too (isAiOwner in account.mjs). Owner per-minute
+ * limit and the optional owner daily cap (DUA_DAILY_REQUEST_LIMIT) apply. Always owner-only: the old
+ * `ownerOnly` option is ignored (true is the only behaviour), so no caller can admit a friend.
+ */
+export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher || fetch, rateLimiter = chatRateLimiter } = {}) {
   const owner = String(env.allowedEmail || env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase();
   const loginValue = String(env.requireLogin ?? env.DUA_REQUIRE_LOGIN ?? '').trim().toLowerCase();
   const requireLogin = loginValue === 'true' || loginValue === '1';
@@ -49,9 +51,11 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
   if ((typeof rawMinuteLimit !== 'number' && (typeof rawMinuteLimit !== 'string' || !/^[1-9][0-9]*$/.test(rawMinuteLimit.trim()))) || !Number.isSafeInteger(minuteLimit) || minuteLimit < 1 || minuteLimit > 100000) return denied('Minute request limit setup is invalid.', 503);
   if (hasLimit && (typeof rawLimit !== 'number' && (typeof rawLimit !== 'string' || !/^[1-9][0-9]*$/.test(rawLimit.trim())) || !Number.isInteger(limit) || limit < 1 || limit > 100000)) return denied('Daily request limit setup is invalid.', 503);
   if (owner && !OWNER_EMAIL.test(owner)) return denied('Allowed account email setup is invalid.', 503);
+  if (aiOwnerProblem(env)) return denied('Dua AI owner setup is invalid.', 503);
   // Production never runs open: without an owner email every AI request is refused (fail-closed).
   if (!owner && isProduction(env)) return denied('Allowed account email setup is required.', 503);
-  if (!requireLogin && !owner && !hasLimit && env.DUA_MINUTE_REQUEST_LIMIT === undefined) return { allowed: true, user: null, headers };
+  const ownerIdSet = String(env.DUA_AI_OWNER_USER_ID || '').trim() !== '';
+  if (!requireLogin && !owner && !ownerIdSet && !hasLimit && env.DUA_MINUTE_REQUEST_LIMIT === undefined) return { allowed: true, user: null, headers };
 
   const settings = { ...env, url: env.url || env.SUPABASE_URL, key: env.key || env.SUPABASE_ANON_KEY, fetcher };
   const session = await handleAccount(new Request(new URL('/api/account/session', request.url), { headers: request.headers, signal: request.signal }), settings);
@@ -64,29 +68,20 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
     console.warn('[dua-access] Unauthenticated AI request rejected (401).');
     return denied('Authentication required. Sign in from Profile before using online AI.', 401);
   }
-  // The owner, or a friend named in DUA_FRIEND_EMAILS; the per-account minute and daily limits below apply to both.
-  const email = details.user.email.toLowerCase();
-  const member = !owner || email === owner || friendEmails(env.friendEmails ?? env.DUA_FRIEND_EMAILS, owner).has(email)
-    || await isInvitedMember(memberStore({ url: settings.url, serviceRoleKey: env.serviceRoleKey ?? env.SUPABASE_SERVICE_ROLE_KEY, fetcher }), details.user.id, { signal: request.signal });
-  if (!member) console.warn('[dua-access] AI request from non-allowed account rejected (403).');
-  if (!member) return denied('Only the configured personal account can use online AI.', 403);
-  // 'friend' only when an owner lock is set and the account is a DUA_FRIEND_EMAILS friend.
-  const role = owner && email !== owner ? 'friend' : 'owner';
-  if (ownerOnly && role === 'friend') return denied('This feature is only for the owner account.', 403);
+  // Owner only. With no owner configured at all (local development only) any signed-in account passes.
+  const isOwner = (!owner && !ownerIdSet) || isAiOwner(details.user, env);
+  if (!isOwner) {
+    console.warn('[dua-access] AI request from non-owner account rejected (403).');
+    return denied('Dua AI is only for the owner account.', 403);
+  }
+  const role = 'owner';
   const burst = rateLimiter.consume(JSON.stringify([settings.url, details.user.id]), minuteLimit);
   if (!burst.allowed) {
     headers.set('Retry-After', String(burst.retryAfterSeconds));
     return denied('Too many requests. Wait before trying again.', 429, { retryAfterSeconds: burst.retryAfterSeconds });
   }
-  // Friends always have a daily cap (DUA_FRIEND_DAILY_REQUEST_LIMIT, default FRIEND_DAILY_DEFAULT), because
-  // every friend request is paid from the owner's provider keys. The owner keeps DUA_DAILY_REQUEST_LIMIT (optional).
-  let dailyLimit = hasLimit ? limit : null;
-  if (role === 'friend') {
-    const rawFriend = env.friendDailyRequests ?? env.DUA_FRIEND_DAILY_REQUEST_LIMIT;
-    const friendText = rawFriend === undefined || rawFriend === null || String(rawFriend).trim() === '' ? String(FRIEND_DAILY_DEFAULT) : String(rawFriend).trim();
-    if (!/^[1-9][0-9]*$/.test(friendText) || Number(friendText) > 100000) return denied('Friend daily request limit setup is invalid.', 503);
-    dailyLimit = Number(friendText);
-  }
+  // The owner's optional daily cap (DUA_DAILY_REQUEST_LIMIT).
+  const dailyLimit = hasLimit ? limit : null;
   if (dailyLimit === null) return { allowed: true, user: details.user, role, headers };
 
   const serviceKey = adminKey(env.serviceRoleKey || env.SUPABASE_SERVICE_ROLE_KEY);

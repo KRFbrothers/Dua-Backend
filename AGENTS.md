@@ -78,12 +78,14 @@ exists under `apps/api/src/core/`. Do not copy that list into new code.
 **4.8 Owner lock fails closed.** Production refuses to start without a valid `DUA_ALLOWED_EMAIL` and
 returns 503. Never make that check optional to pass a test. `DUA_FRIEND_EMAILS` (at most `MAX_FRIENDS`
 in `account.mjs`) admits friends only where `resolveOwner` is called with `allowFriends: true` and in
-`guardChatAccess` without `ownerOnly`; every other route stays owner-only. Never add `allowFriends` to a
+`allowFriends` covers sign-in, DMs, groups and their own data only; every other route stays owner-only. Never add `allowFriends` to a
 route that reads the owner's files, projects, GitHub, cloud snapshot or workflows. Invited friends
-(`dua_members`, `members.mjs`) pass the same two gates; `dua_invites` and `dua_members` stay service_role
-only, and only the owner reaches `/api/invites` and `/api/members` (`invites.mjs`). Every friend AI request
-is counted against `DUA_FRIEND_DAILY_REQUEST_LIMIT` (`FRIEND_DAILY_DEFAULT` 50 in `access-policy.mjs`); never
-let a friend skip that cap.
+(`dua_members`, `members.mjs`) pass the same gate; `dua_invites` and `dua_members` stay service_role
+only, and only the owner reaches `/api/invites` and `/api/members` (`invites.mjs`). **Dua AI is 100%
+owner-only:** `guardChatAccess` (`access-policy.mjs`) and the engine's `owner_access_error` (`app.py`) admit
+only the owner (`isAiOwner` in `account.mjs`, `verify_owner` in `owner_auth.py`: `DUA_ALLOWED_EMAIL` and, when
+set, `DUA_AI_OWNER_USER_ID`). Friends and invited members get `403` on every AI route (chat, tools, MCP, A2A);
+never add a friend, member or gateway path back. `ai_access` in `GET /api/account/session` mirrors that gate.
 **4.9 Status values stay in sync:** the mapping, the migration comment, this rule and the
 `## Task Requirements` list all change in one PR.
 **4.10 Never weaken a test to make it pass,** and never claim a check passed whose result you did not read. Fix

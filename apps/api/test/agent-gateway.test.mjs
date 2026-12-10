@@ -1,15 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
-import { gatewayHeaders } from '../src/core/engine-client.mjs';
+import * as engineClient from '../src/core/engine-client.mjs';
 import { PAUSED } from '../src/core/kill-switches.mjs';
 import { mockFetch, sseResponse, sse } from './helpers.mjs';
 
 // Option A: the native Dua AI request goes through dua-api (one gate), then to the engine.
 const origin = 'https://dua.test';
 const SUPA = 'https://project.supabase.co';
-const GATEWAY = 'g'.repeat(40);
-const env = { DUA_ENGINE_URL: 'https://engine.test', DUA_GATEWAY_TOKEN: GATEWAY };
+// A leftover DUA_GATEWAY_TOKEN on the service must never be sent or admit anyone (Dua AI is owner-only).
+const STRAY_GATEWAY = 'g'.repeat(40);
+const env = { DUA_ENGINE_URL: 'https://engine.test', DUA_GATEWAY_TOKEN: STRAY_GATEWAY };
 const quotaEnv = { ...env, DUA_ALLOWED_EMAIL: 'owner@example.com', SUPABASE_URL: SUPA, SUPABASE_ANON_KEY: 'public-key', SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_fake' };
 const body = { model: 'Dua', mode: 'agent', stream: true, skills: ['code-reviewer'], conversation_id: '22222222-2222-4222-8222-222222222222', messages: [{ role: 'user', text: 'hi' }] };
 const req = (payload = body, headers = {}, method = 'POST') => new Request(origin + '/api/agent/chat', {
@@ -29,7 +30,7 @@ test('agent gateway needs a bearer token and POST before anything else', async (
   assert.equal(fetcher.calls.length, 0);
 });
 
-test('agent gateway forwards the body unchanged with the caller token and the gateway secret', async () => {
+test('agent gateway forwards the body unchanged with the caller token and no gateway header', async () => {
   const fetcher = mockFetch(done());
   const response = await run(req(), fetcher, { ...env, DUA_APP_TOKEN: 'app-token' });
   assert.equal(response.status, 200);
@@ -38,19 +39,20 @@ test('agent gateway forwards the body unchanged with the caller token and the ga
   const call = fetcher.calls[0];
   assert.equal(call.url, 'https://engine.test/api/chat');
   assert.equal(call.init.headers.Authorization, 'Bearer user.token');
-  assert.equal(call.init.headers['X-Dua-Gateway-Token'], GATEWAY);
+  assert.equal(Object.hasOwn(call.init.headers, 'X-Dua-Gateway-Token'), false);
   assert.equal(call.init.headers['X-Dua-App-Token'], 'app-token');
   assert.equal(call.init.headers['x-dua-native'], '1');
   assert.equal(call.init.redirect, 'error');
   assert.deepEqual(call.body, body);
 });
 
-test('agent gateway sends no gateway header when the secret is not configured', async () => {
+test('the gateway header helper is gone; no engine call ever carries X-Dua-Gateway-Token', async () => {
+  assert.equal(Object.hasOwn(engineClient, 'gatewayHeaders'), false);
   const fetcher = mockFetch(done());
   const response = await run(req(), fetcher, { DUA_ENGINE_URL: 'https://engine.test' });
   await response.text();
   assert.equal(Object.hasOwn(fetcher.calls[0].init.headers, 'X-Dua-Gateway-Token'), false);
-  assert.deepEqual(gatewayHeaders({ DUA_GATEWAY_TOKEN: '  ' }), {});
+  assert.equal(Object.hasOwn(engineClient.engineHeaders({ DUA_GATEWAY_TOKEN: STRAY_GATEWAY }, 't'), 'X-Dua-Gateway-Token'), false);
 });
 
 test('agent gateway refuses a friend before the quota and the engine (Dua AI is owner-only)', async () => {
@@ -120,13 +122,15 @@ test('agent gateway passes engine JSON errors with their status and only the err
 });
 
 test('agent gateway adds the caller agents for Dua AI suggestions and drops a client list', async () => {
-  const AI_OWNER = '33333333-3333-4333-8333-333333333333';
+  // Dua AI is owner-only, so the caller is the owner: DUA_AI_OWNER_USER_ID is the caller's own id (owner email too).
+  const AI_OWNER = '11111111-1111-4111-8111-111111111111';
+  // The owner's own rows already hold the team agents (loadSuggestionAgents skips the team read for them).
   const rows = [
     { id: 'writer', name: 'Writer', description: '  Writes   blog posts\nand captions ' },
     { id: 'dua-ai', name: 'Dua AI', description: 'never suggested' },
+    { id: 'coach', name: 'Coach', description: 'Fitness plans', kind: 'team', owner_id: AI_OWNER, system_prompt: 'SECRET PROMPT' },
   ];
-  const team = [{ id: 'coach', name: 'Coach', description: 'Fitness plans', kind: 'team', owner_id: AI_OWNER, system_prompt: 'SECRET PROMPT' }];
-  const fetcher = mockFetch(user('owner@example.com'), Response.json(rows), Response.json(team), done());
+  const fetcher = mockFetch(user('owner@example.com'), Response.json(rows), done());
   const forged = { ...body, agents: [{ id: 'forged', name: 'Forged', about: 'x' }] };
   const response = await run(req(forged), fetcher, { ...quotaEnv, DUA_AI_OWNER_USER_ID: AI_OWNER });
   assert.equal(response.status, 200);
@@ -135,6 +139,7 @@ test('agent gateway adds the caller agents for Dua AI suggestions and drops a cl
   assert.ok(agentsCall, 'personal agents read');
   assert.equal(agentsCall.init.headers.Authorization, 'Bearer user.token');
   assert.match(agentsCall.url, /owner_id=eq\.11111111-1111-4111-8111-111111111111/);
+  assert.equal(fetcher.calls.filter(c => c.url.includes('/rest/v1/dua_agents')).length, 1, 'no separate team read for the owner');
   const engine = fetcher.calls.at(-1);
   assert.equal(engine.url, 'https://engine.test/api/chat');
   assert.deepEqual(engine.body.agents, [
@@ -166,7 +171,7 @@ test('connectors list is GET-only, needs sign-in, and forwards only names from t
   const call = fetcher.calls.at(-1);
   assert.equal(call.url, 'https://engine.test/api/agent/connectors');
   assert.equal(call.init.headers.Authorization, 'Bearer user.token');
-  assert.equal(call.init.headers['X-Dua-Gateway-Token'], GATEWAY);
+  assert.equal(Object.hasOwn(call.init.headers, 'X-Dua-Gateway-Token'), false);
 });
 
 test('connectors list refuses a friend before the engine (Dua AI is owner-only)', async () => {

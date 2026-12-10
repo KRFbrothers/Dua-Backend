@@ -1,8 +1,11 @@
+# pyright: reportArgumentType=false
+# Fake HTTP headers and file objects (plain dicts, None) for urllib error/redirect paths.
 import io
 import json
 import os
 import sys
 from types import SimpleNamespace
+from typing import ClassVar
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -19,7 +22,7 @@ ROUTES = ["/api/chat", "/chat"]
 
 class AuthResponse(io.BytesIO):
     status = 200
-    headers = {"Content-Type": "application/json; charset=utf-8"}
+    headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json; charset=utf-8"}
 
     def __init__(self, user=OWNER, raw=None):
         super().__init__(raw if raw is not None else json.dumps(user).encode())
@@ -32,6 +35,8 @@ def auth(monkeypatch):
     monkeypatch.setenv("DUA_ALLOWED_EMAIL", " OWNER@example.com ")
     monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)
     monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
+    monkeypatch.delenv("DUA_AI_OWNER_USER_ID", raising=False)
+    monkeypatch.delenv("ADK_PRODUCTION", raising=False)
     calls = []
 
     def verify(request, timeout):
@@ -182,16 +187,30 @@ def test_health_does_not_require_owner_setup(auth, monkeypatch):
     assert auth == ([], [])
 
 
-# --- Dua AI is owner-only (owner decision 2026-12-09): the gateway header admits no friend anywhere -------
+# --- Dua AI is 100% owner-only: friends, invited members and gateway headers get 403 on every route -------
 
 FRIEND = {**OWNER, "id": "7c1f2a33-5b6e-4c8d-9e0f-1a2b3c4d5e6f", "email": "friend@example.com"}
-GATEWAY = "g" * 40
+STRAY_GATEWAY = "g" * 40  # the removed X-Dua-Gateway-Token header; it must change nothing
+FRIEND_ROUTES = [
+    ("POST", "/api/chat", {"messages": [{"role": "user", "text": "Hi"}]}),
+    ("POST", "/api/chat", {"messages": [{"role": "user", "text": "Hi"}], "mode": "agent", "stream": True,
+                           "allowedTools": ["google_search"]}),
+    ("POST", "/chat", {"message": "Hi"}),
+    ("POST", "/api/title", {"messages": [{"role": "user", "text": "Hi"}]}),
+    ("GET", "/api/agent/capabilities", None),
+    ("GET", "/api/agent/connectors", None),
+    ("GET", "/api/agent/workspaces", None),
+    ("GET", "/api/agent/documents", None),
+    ("GET", "/api/agent/notes/status", None),
+    ("POST", "/api/agent/notes/reindex", {}),
+    ("POST", "/api/agent/action", {"id": "x", "decision": "approve"}),
+    ("POST", "/api/tasks/plan", {"goal": "x"}),
+    ("POST", "/api/tasks/step", {"goal": "x"}),
+]
 
 
 @pytest.fixture
 def friend(auth, monkeypatch):
-    monkeypatch.setenv("DUA_GATEWAY_TOKEN", GATEWAY)
-
     def verify(request, timeout):
         if request.full_url.startswith("https://project.supabase.co/rest/v1/dua_memories?"):
             return AuthResponse(raw=b"[]")
@@ -203,81 +222,44 @@ def friend(auth, monkeypatch):
     return auth
 
 
-def post_gateway(token=GATEWAY, route="/api/chat", **fields):
-    body = {"messages": [{"role": "user", "text": "Hi"}], **fields}
+def call(method, route, body, gateway=None):
     headers = {"Authorization": "Bearer owner.token"}
-    if token is not None:
-        headers["X-Dua-Gateway-Token"] = token
-    return engine.app.test_client().post(route, json=body, headers=headers)
+    if gateway is not None:
+        headers["X-Dua-Gateway-Token"] = gateway
+    client = engine.app.test_client()
+    return client.get(route, headers=headers) if method == "GET" else client.post(route, json=body, headers=headers)
 
 
-def test_gateway_token_needs_a_long_configured_secret(monkeypatch):
-    monkeypatch.delenv("DUA_GATEWAY_TOKEN", raising=False)
-    assert owner_auth.gateway_token_matches(GATEWAY) is False
-    monkeypatch.setenv("DUA_GATEWAY_TOKEN", "short")
-    assert owner_auth.gateway_token_matches("short") is False
-    monkeypatch.setenv("DUA_GATEWAY_TOKEN", GATEWAY)
-    assert owner_auth.gateway_token_matches(GATEWAY) is True
-    assert owner_auth.gateway_token_matches("") is False
-    assert owner_auth.gateway_token_matches("x" * 40) is False
+def test_gateway_helpers_are_gone():
+    assert not hasattr(owner_auth, "gateway_token_matches")
+    assert not hasattr(owner_auth, "verify_account")
+    assert not hasattr(engine, "FRIEND_AGENT_TOOLS")
+    assert not hasattr(engine, "is_friend_request")
 
 
-def test_friend_is_denied_without_or_with_a_wrong_gateway_token(friend):
-    for token in (None, "", "x" * 40):
-        response = post_gateway(token)
-        assert response.status_code == 403
-    assert friend[1] == []
-
-
-def test_friend_is_refused_even_with_the_gateway_token(friend):
-    response = post_gateway()
-    assert response.status_code == 403
-    assert friend[1] == []
-
-
-def test_gateway_never_admits_a_friend_when_the_engine_has_no_gateway_secret(friend, monkeypatch):
-    monkeypatch.delenv("DUA_GATEWAY_TOKEN", raising=False)
-    assert post_gateway().status_code == 403 and friend[1] == []
-
-
-def test_gateway_still_requires_a_verified_account(friend, monkeypatch):
-    monkeypatch.setattr(owner_auth.auth_opener, "open", lambda *a, **k: AuthResponse({**FRIEND, "email_confirmed_at": None}))
-    assert post_gateway().status_code == 403 and friend[1] == []
-
-
-def test_gateway_does_not_open_owner_only_routes_to_friends(friend):
-    response = engine.app.test_client().get("/api/agent/capabilities", headers={
-        "Authorization": "Bearer owner.token", "X-Dua-Gateway-Token": GATEWAY})
-    assert response.status_code == 403
-
-
-def test_friend_agent_mode_is_refused_before_any_tool_check(friend):
-    response = post_gateway(mode="agent", stream=True, allowedTools=["google_search", "propose_changes"])
-    assert response.status_code == 403
-    assert friend[1] == []
-
-
-def test_owner_with_gateway_token_is_still_the_owner(auth, monkeypatch):
-    monkeypatch.setenv("DUA_GATEWAY_TOKEN", GATEWAY)
-    response = post_gateway()
-    assert response.status_code == 200
-
-
-def test_friend_tool_set_has_no_owner_resources():
-    assert engine.FRIEND_AGENT_TOOLS == {"google_search", "fetch_url", "run_python", "calculator",
-                                         "current_time", "remember", "recall"}
-
-
-def test_friend_agent_run_never_starts(friend, monkeypatch):
+@pytest.mark.parametrize("method,route,body", FRIEND_ROUTES)
+@pytest.mark.parametrize("gateway", [None, STRAY_GATEWAY])
+def test_friend_gets_403_on_every_ai_route(method, route, body, gateway, friend, monkeypatch):
+    monkeypatch.setenv("DUA_GATEWAY_TOKEN", STRAY_GATEWAY)  # a leftover secret on the service admits nobody
     seen = []
     monkeypatch.setattr(engine, "agent_producer", lambda *a, **k: seen.append(a) or (lambda enqueue: enqueue("done")))
-    response = post_gateway(mode="agent", stream=True)
+    response = call(method, route, body, gateway)
     response.get_data()
     assert response.status_code == 403
-    assert seen == [] and friend[1] == []
+    assert response.headers["Cache-Control"] == "no-store"
+    assert friend[1] == [] and seen == []
 
 
-def test_owner_agent_run_is_not_marked_as_friend(auth, monkeypatch):
+def test_unconfirmed_friend_is_still_403(friend, monkeypatch):
+    monkeypatch.setattr(owner_auth.auth_opener, "open", lambda *a, **k: AuthResponse({**FRIEND, "email_confirmed_at": None}))
+    assert call(*FRIEND_ROUTES[0], gateway=STRAY_GATEWAY).status_code == 403 and friend[1] == []
+
+
+def test_owner_with_a_stray_gateway_header_is_still_the_owner(auth):
+    assert call(*FRIEND_ROUTES[0], gateway=STRAY_GATEWAY).status_code == 200
+
+
+def test_owner_agent_run_has_no_friend_flag_or_tool_limit(auth, monkeypatch):
     seen = {}
 
     def producer(messages, attachments, system, owner, cancelled=None):
@@ -288,28 +270,11 @@ def test_owner_agent_run_is_not_marked_as_friend(auth, monkeypatch):
     response = post("/api/chat", mode="agent", stream=True)
     response.get_data()
     assert response.status_code == 200
-    assert seen["friend"] is False and seen["allowed_tools"] is None
-
-
-def test_is_friend_request_fails_closed_when_role_is_unset():
-    from flask import g
-
-    with engine.app.app_context():
-        assert engine.is_friend_request() is True
-        g.dua_role = "friend"
-        assert engine.is_friend_request() is True
-        g.dua_role = "owner"
-        assert engine.is_friend_request() is False
-
-
-def test_friend_cannot_list_connectors_even_with_the_gateway_token(friend):
-    response = engine.app.test_client().get("/api/agent/connectors", headers={
-        "Authorization": "Bearer owner.token", "X-Dua-Gateway-Token": GATEWAY})
-    assert response.status_code == 403
+    assert "friend" not in seen and seen["allowed_tools"] is None
 
 
 def test_owner_lists_connector_names_without_secrets(auth, monkeypatch):
-    import dua_engine.agent.agent_mcp  # imported first: its module-level discovery must not see the fake server
+    import dua_engine.agent.agent_mcp  # noqa: F401  # imported first: its module-level discovery must not see the fake server
     monkeypatch.setenv("ADK_MCP_SERVERS", '{"docs":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer secret"},"allow":["search"],"kind":"research"}}')
     response = engine.app.test_client().get("/api/agent/connectors", headers={"Authorization": "Bearer owner.token"})
     assert response.status_code == 200
@@ -317,6 +282,81 @@ def test_owner_lists_connector_names_without_secrets(auth, monkeypatch):
     assert "secret" not in response.get_data(as_text=True) and "example.com" not in response.get_data(as_text=True)
 
 
-def test_connector_list_needs_the_gateway_token_for_a_friend(friend):
-    response = engine.app.test_client().get("/api/agent/connectors", headers={"Authorization": "Bearer owner.token"})
-    assert response.status_code == 403
+# --- Owner identity: DUA_AI_OWNER_USER_ID (exact UUID) and/or DUA_ALLOWED_EMAIL (case-insensitive) -------
+
+def test_owner_user_id_alone_admits_the_owner(auth, monkeypatch):
+    monkeypatch.delenv("DUA_ALLOWED_EMAIL")
+    monkeypatch.setenv("DUA_AI_OWNER_USER_ID", "  " + OWNER["id"].upper() + "  ")
+    assert post("/chat").status_code == 200
+
+
+def test_owner_user_id_alone_refuses_a_friend(friend, monkeypatch):
+    monkeypatch.delenv("DUA_ALLOWED_EMAIL")
+    monkeypatch.setenv("DUA_AI_OWNER_USER_ID", OWNER["id"])
+    assert post("/chat").status_code == 403 and friend[1] == []
+
+
+@pytest.mark.parametrize("user", [
+    {**OWNER, "id": FRIEND["id"]},  # owner's email, wrong id
+    {**OWNER, "email": "friend@example.com"},  # owner's id, wrong email
+])
+def test_with_both_set_every_identifier_must_match(user, auth, monkeypatch):
+    monkeypatch.setenv("DUA_AI_OWNER_USER_ID", OWNER["id"])
+    monkeypatch.setattr(owner_auth.auth_opener, "open", lambda *a, **k: AuthResponse(user))
+    assert post("/chat").status_code == 403 and auth[1] == []
+
+
+def test_with_both_set_the_owner_is_admitted(auth, monkeypatch):
+    monkeypatch.setenv("DUA_AI_OWNER_USER_ID", OWNER["id"])
+    assert post("/chat").status_code == 200
+
+
+@pytest.mark.parametrize("value", ["not-a-uuid", OWNER["id"] + "x", OWNER["id"].replace("-", "")])
+def test_malformed_owner_user_id_fails_closed(value, auth, monkeypatch):
+    monkeypatch.setenv("DUA_AI_OWNER_USER_ID", value)
+    assert post("/chat").status_code == 503 and auth == ([], [])
+
+
+def test_no_owner_configured_fails_closed(auth, monkeypatch):
+    monkeypatch.delenv("DUA_ALLOWED_EMAIL")
+    monkeypatch.delenv("DUA_AI_OWNER_USER_ID", raising=False)
+    assert post("/chat").status_code == 503 and auth == ([], [])
+
+
+# --- DUA_APP_TOKEN: optional outside production, required (fail closed) with ADK_PRODUCTION on ----------
+
+@pytest.mark.parametrize("flag", ["1", "true", " YES ", "on"])
+def test_app_token_fails_closed_in_production_when_unset(flag, monkeypatch):
+    monkeypatch.setenv("ADK_PRODUCTION", flag)
+    monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
+    with engine.app.test_request_context("/chat", headers={"X-Dua-App-Token": "anything"}):
+        assert engine.app_token_matches() is False
+    with engine.app.test_request_context("/chat"):
+        assert engine.app_token_matches() is False
+
+
+def test_production_without_app_token_refuses_even_the_owner(auth, monkeypatch):
+    monkeypatch.setenv("ADK_PRODUCTION", "1")
+    response = post("/chat")
+    assert response.status_code == 401 and auth == ([], [])
+
+
+@pytest.mark.parametrize("flag", [None, "", "0", "false", "off"])
+def test_app_token_is_optional_outside_production(flag, monkeypatch):
+    if flag is None:
+        monkeypatch.delenv("ADK_PRODUCTION", raising=False)
+    else:
+        monkeypatch.setenv("ADK_PRODUCTION", flag)
+    monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
+    with engine.app.test_request_context("/chat"):
+        assert engine.app_token_matches() is True
+
+
+def test_app_token_in_production_needs_the_exact_value(monkeypatch):
+    monkeypatch.setenv("ADK_PRODUCTION", "1")
+    monkeypatch.setenv("DUA_APP_TOKEN", "app-token-value")
+    with engine.app.test_request_context("/chat", headers={"X-Dua-App-Token": "app-token-value"}):
+        assert engine.app_token_matches() is True
+    for sent in ("", "app-token-valu", "APP-TOKEN-VALUE"):
+        with engine.app.test_request_context("/chat", headers={"X-Dua-App-Token": sent}):
+            assert engine.app_token_matches() is False

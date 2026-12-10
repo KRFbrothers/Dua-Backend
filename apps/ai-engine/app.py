@@ -22,31 +22,36 @@ Configuration comes only from environment variables; no secrets in code.
   THINKING_ROUTER (default 1; 0 restores env levels), THINKING_MAX_LEVEL (low|medium|high, default high),
   CHAT_MODEL_ROUTER (default 0; 1 sends complex plain chats to AGENT_MODEL with VERTEX_MODEL fallback, see get_chat_model),
   SUPABASE_URL, SUPABASE_ANON_KEY (or SUPABASE_PUBLISHABLE_KEY), DUA_ALLOWED_EMAIL (required owner authentication).
-  DUA_APP_TOKEN is an optional additional gate, never a replacement for owner login.
+  DUA_AI_OWNER_USER_ID (optional owner Supabase user id; when set it must match too). Dua AI is owner-only.
+  DUA_APP_TOKEN is an additional gate, never a replacement for owner login; with ADK_PRODUCTION on it is
+  required, and every request is refused while it is unset (fail closed).
 """
-from contextvars import ContextVar
-
 import base64
 import binascii
 import hmac
 import json
 import os
-import queue  # kept: dua_engine/chat/routes.py uses engine.queue and tests patch engine.queue.Queue
+import queue  # noqa: F401  # kept: dua_engine/chat/routes.py uses engine.queue and tests patch engine.queue.Queue
 import random
 import re
 import threading
 import time
+from contextvars import ContextVar
 
 from flask import Flask, g, jsonify, request
-import dua_engine.agent.agent_models as agent_models
+
+from dua_engine.agent import agent_models
+from env_config import env_int, production
 from owner_auth import OwnerAuthError, verify_owner
-from env_config import env_int
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 
 if not os.environ.get("DUA_APP_TOKEN", ""):
-    app.logger.warning("DUA_APP_TOKEN is unset; the optional app-token gate is disabled. Owner authentication remains required.")
+    if production():
+        app.logger.error("DUA_APP_TOKEN is unset with ADK_PRODUCTION on; every request is refused until it is set.")
+    else:
+        app.logger.warning("DUA_APP_TOKEN is unset; the app-token gate is off outside production. Owner authentication remains required.")
 
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "")
 LOCATION = os.environ.get("VERTEX_LOCATION", "global")
@@ -152,7 +157,7 @@ def get_adc_client():
         if _adc_client is None:
             if not PROJECT_ID:
                 raise RuntimeError("GOOGLE_CLOUD_PROJECT is not set")
-            from google import genai
+            from google import genai  # pyright: ignore[reportAttributeAccessIssue]
             _adc_client = genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION)
     return _adc_client
 
@@ -173,7 +178,7 @@ def get_client():
             else:
                 if not PROJECT_ID:
                     raise RuntimeError("GOOGLE_CLOUD_PROJECT is not set")
-                from google import genai
+                from google import genai  # pyright: ignore[reportAttributeAccessIssue]
                 _client = genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION)
     return _client
 
@@ -268,7 +273,7 @@ class GenaiModel:
 
 
 # Keep the legacy factory API while isolating the override to this request/thread.
-_agent_request_level = ContextVar("agent_thinking_level", default=None)
+_agent_request_level: ContextVar[str | None] = ContextVar("agent_thinking_level", default=None)
 
 
 def get_agent_model(system_text):
@@ -334,9 +339,10 @@ def make_content(role, parts):
 
 
 def app_token_matches():
+    """X-Dua-App-Token check. Unset DUA_APP_TOKEN passes only outside production (fail closed)."""
     expected = os.environ.get("DUA_APP_TOKEN", "")
     if not expected:
-        return True
+        return not production()
     sent = request.headers.get("X-Dua-App-Token", "")
     return hmac.compare_digest(sent.encode("utf-8"), expected.encode("utf-8"))
 
@@ -345,25 +351,14 @@ def unauthorized():
     return jsonify({"error": "This Dua AI engine is private."}), 401
 
 
-# Tools a friend-circle account gets in Agent mode through the dua-api gateway: web research, sandboxed
-# Python and request-scoped Memory only. Owner resources (GitHub, coding runner, device automation, MCP
-# connectors, private notes, documents) and paid Imagine stay owner-only.
-FRIEND_AGENT_TOOLS = frozenset({"google_search", "fetch_url", "run_python", "calculator", "current_time", "remember", "recall"})
-
-
-def is_friend_request():
-    # Fail closed: treat any request without an explicit "owner" role as restricted.
-    return getattr(g, "dua_role", None) != "owner"
-
-
 def owner_access_error():
-    """Owner only, on every route. Dua AI is locked to the owner (owner decision 2026-12-09): dua-api's
-    X-Dua-Gateway-Token no longer admits a friend-circle account, so a friend gets 403 even on /api/chat."""
+    """Owner only, on every route (owner decision 2026-12-09). Friends and invited members get 403:
+    Dua AI has no friend, member or gateway path (no chat, tools, MCP or A2A)."""
     if not app_token_matches():
         return unauthorized()
     try:
         authorization = request.headers.get("Authorization", "")
-        g.owner_id, g.dua_role = verify_owner(authorization), "owner"
+        g.owner_id = verify_owner(authorization)
     except OwnerAuthError as error:
         response = jsonify({"error": error.message})
         response.headers["Cache-Control"] = "no-store"
@@ -738,7 +733,7 @@ def route_agent(messages, attachments, system, observer=None):
                                                    "required": ["route"]}})
         route = json.loads(chunk_text(response) or "{}").get("route")
         return route if route in ("chat", "agent", "code") else fallback
-    except Exception:
+    except Exception:  # noqa: BLE001  # any router failure falls back to the default route
         app.logger.warning("agent router failed; using fallback route")
         return fallback
 
@@ -774,8 +769,9 @@ NOTES_SYSTEM = "You extract short, durable, non-sensitive lessons for an AI agen
 
 def adk_config(model_name, max_tokens, json_out=False, thinking_level=None):
     """GenerateContentConfig for ADK agents: same thinking levels and #214 per-call HTTP timeout as the old loop."""
-    import dua_engine.agent.agent_tools as agent_tools
     from google.genai import types
+
+    from dua_engine.agent import agent_tools
     level = AGENT_THINKING_LEVEL if model_name == AGENT_MODEL and AGENT_MODEL != MODEL_NAME else THINKING_LEVEL
     if THINKING_ROUTER != "0" and thinking_level is not None and model_name == AGENT_MODEL:
         level = thinking_level
@@ -789,14 +785,9 @@ def adk_config(model_name, max_tokens, json_out=False, thinking_level=None):
 
 
 def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cancelled=None):
-    import dua_engine.agent.agent_notes as agent_notes
-    import dua_engine.agent.agent_safety as agent_safety
-    import dua_engine.agent.agent_tools as agent_tools
-    import dua_engine.coding.coding_agent as coding_agent
-    friend = bool(owner.get("friend"))
-    # A friend-circle account never gets the owner's GitHub token, the coding route or private notes.
-    token = "" if friend else os.environ.get("GITHUB_TOKEN", "").strip()
-    coding = coding and not friend
+    from dua_engine.agent import agent_notes, agent_safety, agent_tools
+    from dua_engine.coding import coding_agent
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
     if coding and not token:
         enqueue("chunk", _Text(CODING_NOT_SET_UP))
         enqueue("done")
@@ -814,13 +805,13 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
     if coding and github:
         prompt += "\n\n" + coding_agent.CODING_PROMPT.format(repo=repo, max_files=coding_agent.MAX_FILES_CHANGED)
     last = last_user_text(messages)
-    notes = None if friend else agent_notes.for_owner(owner)
+    notes = agent_notes.for_owner(owner)
     notes_context = agent_notes.load_prompt(notes, last) if notes is not None else ""
     if notes is not None:
         prompt += agent_tools.NOTES_HINT + notes_context
     prompt += agent_safety.SAFETY_PROMPT
-    import dua_engine.automation.agent_automation as agent_automation
-    automation_hint = agent_automation.HINT if agent_automation.status()["configured"] and not friend else ""
+    from dua_engine.automation import agent_automation
+    automation_hint = agent_automation.HINT if agent_automation.status()["configured"] else ""
     prompt += automation_hint
     level = pick_thinking_level({"messages": messages, "thinkingLevel": owner.get("thinking_level")},
                                 route="code" if coding else "agent")
@@ -831,12 +822,12 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         _agent_request_level.reset(level_token)
     if not enqueue("event", progress_event("plan", "Planning\u2026")):
         return
-    import dua_engine.agent.agent_store as agent_store
+    from dua_engine.agent import agent_store
     env = {
         "model": model, "enqueue": enqueue, "chunk_text": chunk_text, "grounding_sources": grounding_sources,
         "search_tool": google_search_tool, "code_tool": agent_tools.code_tool, "fetch": agent_tools.fetch_page,
         "contents_for": lambda text: [make_content("user", [make_part(text=text)])],
-        "imagine": None if friend else imagine_for_agent(owner), "memory": owner.get("memory", ""), "github": github, "request_text": last, "notes": notes,
+        "imagine": imagine_for_agent(owner), "memory": owner.get("memory", ""), "github": github, "request_text": last, "notes": notes,
         "progress": lambda step, label, state="active": enqueue("event", progress_event(step, label, state)),
         "thinking": lambda delta: enqueue("event", {"type": "thinking", "delta": delta}),
         # Write tools wait for the owner's approval (agent_safety); a disconnect stops the loop.
@@ -850,26 +841,26 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
                       automation_hint,
     }
     adk_result = None
-    import dua_engine.agent.agent_adk as agent_adk
+    from dua_engine.agent import agent_adk
     if owner.get("token_cap") and owner.get("trace") is not None and not (agent_adk.enabled() and not coding):
         # Only when the daily token cap supplied a trace: count tool-loop model calls too.
         from dua_engine.agent.agent_observability import ObservedModel
         env["model"] = ObservedModel(model, owner["trace"])
     if agent_adk.enabled() and not coding:
-        from dua_engine.agent.agent_observability import Trace, ObservedModel
-        import dua_engine.agent.agent_toolkit as agent_toolkit
+        from dua_engine.agent import agent_toolkit
+        from dua_engine.agent.agent_observability import ObservedModel, Trace
         env["custom_tools"] = agent_toolkit.configured()
         env["trace"] = owner.get("trace") or Trace()
         if agent_store.database_url():
             import uuid
             env["adk_run_id"] = env.get("adk_run_id") or str(uuid.uuid4())
         env["model"] = ObservedModel(model, env["trace"])
-        import dua_engine.agent.agent_documents as agent_documents
+        from dua_engine.agent import agent_documents
         if agent_documents.enabled():
             env["documents"] = agent_documents.Documents(owner.get("id"),
                 agent_documents.VertexEmbeddings(get_adc_client(), env["trace"]))
             if notes is not None:
-                notes.semantic = env["documents"]
+                notes.semantic = env["documents"]  # pyright: ignore[reportAttributeAccessIssue]
         env["adk_contents"] = build_contents(messages, attachments)
         env["stream_text"] = (lambda delta: enqueue("event", {"type": "text", "delta": delta}))
         os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
@@ -881,7 +872,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
     if adk_result is not None:
         text, run = adk_result
     else:
-        import dua_engine.agent.agent_documents as agent_documents
+        from dua_engine.agent import agent_documents
         if env.get("documents") is None and agent_documents.enabled() and owner.get("id"):
             env["documents"] = agent_documents.Documents(owner.get("id"), agent_documents.VertexEmbeddings(get_adc_client()))
         docs = env.get("documents") is not None
@@ -910,7 +901,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         app.logger.info("agent stopped: client disconnected")
         return
     sources = run.sources if run else []
-    import dua_engine.agent.agent_verify as agent_verify
+    from dua_engine.agent import agent_verify
     if agent_verify.enabled() and not coding and run is not None and not getattr(run, "pending", None):
         text = agent_verify.check(last, text, getattr(run, "evidence", None) or getattr(run, "steps", []), sources,
                                   (ObservedModel(get_model(VERIFY_SYSTEM), env["trace"]) if env.get("trace") else get_model(VERIFY_SYSTEM)),
@@ -961,7 +952,7 @@ def tokens_used_today(owner_id):
         return 0
     day = _usage_day()
     try:
-        import dua_engine.agent.agent_store as agent_store
+        from dua_engine.agent import agent_store
         if agent_store.database_url():
             from sqlalchemy import text
             db = agent_store.engine()
@@ -970,7 +961,7 @@ def tokens_used_today(owner_id):
                                   {"owner": str(owner_id), "day": day}).scalar()
                 if val is not None:
                     return int(val)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110  # durable counter unavailable: use the in-memory count below
         pass
     with _TOKEN_LOCK:
         return _TOKEN_USAGE.get((owner_id, day), 0)
@@ -981,7 +972,7 @@ def add_tokens(owner_id, tokens):
         return
     day = _usage_day()
     try:
-        import dua_engine.agent.agent_store as agent_store
+        from dua_engine.agent import agent_store
         if agent_store.database_url():
             from sqlalchemy import text
             db = agent_store.engine()
@@ -993,7 +984,7 @@ def add_tokens(owner_id, tokens):
                     SET tokens = dua_adk.owner_usage.tokens + EXCLUDED.tokens
                 """), {"owner": str(owner_id), "day": day, "tokens": int(tokens)})
                 return
-    except Exception:
+    except Exception:  # noqa: BLE001, S110  # durable counter unavailable: keep the in-memory count below
         pass
     with _TOKEN_LOCK:
         for key in [k for k in _TOKEN_USAGE if k[1] != day]:
@@ -1034,7 +1025,7 @@ def agent_producer(messages, attachments, system, owner=None, cancelled=None):
 
 
 def _suggest_generate(prompt, schema):
-    import dua_engine.agent.agent_suggest as agent_suggest
+    from dua_engine.agent import agent_suggest
     response = get_model(agent_suggest.SUGGEST_PROMPT).generate_content(
         build_contents([{"role": "user", "text": prompt}], []),
         generation_config={"max_output_tokens": agent_suggest.SUGGEST_TOKENS, "temperature": 0.0, "thinking_level": "low",
@@ -1047,14 +1038,14 @@ def _with_agent_suggestion(produce, messages, owner):
     owner = owner or {}
     if owner.get("adk_resume") or not owner.get("suggest_agents"):
         return produce
-    import dua_engine.agent.agent_suggest as agent_suggest
+    from dua_engine.agent import agent_suggest
     return agent_suggest.with_suggestion(produce, last_user_text(messages), owner["suggest_agents"], _suggest_generate,
                                          log=app.logger.warning)
 
 
 def _agent_producer(messages, attachments, system, owner=None, cancelled=None, observe=False):
     def produce(enqueue):
-        import dua_engine.agent.agent_adk as agent_adk, dua_engine.agent.agent_models as agent_models
+        from dua_engine.agent import agent_adk, agent_models
         current_owner = dict(owner or {})
         trace = current_owner.get("trace")
         if observe and trace is None:
@@ -1064,11 +1055,11 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             current_owner["token_cap"] = True
         produce.trace = trace
         if agent_adk.enabled():
-            from dua_engine.agent.agent_observability import Trace, ObservedModel
+            from dua_engine.agent.agent_observability import ObservedModel, Trace
             trace = trace or Trace()
             current_owner["trace"] = trace
             produce.trace = trace
-        model = get_model(system)
+        get_model(system)
         if current_owner.get("adk_resume"):
             route = "agent"
         elif agent_adk.enabled() and agent_models.routes():
@@ -1089,8 +1080,8 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
         if route == "chat":
             # Casual message: one streamed reply with full history, no Search/tools. The owner's notes (cheap, capped)
             # are still loaded, and lessons are learned after the reply.
-            import dua_engine.agent.agent_notes as agent_notes
-            notes = None if current_owner.get("friend") else agent_notes.for_owner(current_owner)
+            from dua_engine.agent import agent_notes
+            notes = agent_notes.for_owner(current_owner)
             last = last_user_text(turn)
             block = agent_notes.load_prompt(notes, last)
             # Casual replies keep identity, memory and notes, but not the full skill bodies.
@@ -1211,8 +1202,8 @@ def chunk_text(chunk):
 @app.route("/", methods=["GET"])
 def home():
     # Capabilities: the app shows Agent mode only when this says "agent": true.
-    import openrouter
     import kill_switches
+    import openrouter
     # DUA_DISABLE_AGENT / DUA_MAINTENANCE: report Agent as unavailable so every app version hides it.
     info = {"status": "Dua AI Engine is running!", "engine": "google-cloud",
             "agent": not kill_switches.agent_disabled() and kill_switches.maintenance_message() is None, "titles": True, "model": MODEL_NAME,
@@ -1232,8 +1223,8 @@ def no_store(response, status=200):
 
 def approval_env(owner_id, owner_token):
     """GitHub client and notes store for running one approved action (same setup as tool_loop)."""
-    import dua_engine.agent.agent_notes as agent_notes
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.agent import agent_notes
+    from dua_engine.coding import coding_agent
     github = None
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if token:
@@ -1241,10 +1232,10 @@ def approval_env(owner_id, owner_token):
             github = coding_agent.GitHubClient(token, coding_agent.repo_name())
         except coding_agent.CodingError:
             github = None
-    import dua_engine.agent.agent_toolkit as agent_toolkit, dua_engine.agent.agent_documents as agent_documents
+    from dua_engine.agent import agent_documents, agent_toolkit
     notes=agent_notes.for_owner({"id":owner_id,"token":owner_token})
     if notes is not None and agent_documents.enabled():
-        notes.semantic=agent_documents.Documents(owner_id,agent_documents.VertexEmbeddings(get_adc_client()))
+        notes.semantic=agent_documents.Documents(owner_id,agent_documents.VertexEmbeddings(get_adc_client()))  # pyright: ignore[reportAttributeAccessIssue]
     return {"custom_tools": agent_toolkit.configured(), "github": github, "notes": notes,
             "memory": "", "imagine": None, "request_text": ""}
 
@@ -1319,11 +1310,12 @@ def too_large(_error):
 from dua_engine.agent.routes import register_agent_routes
 from dua_engine.chat.routes import register_chat_routes
 from dua_engine.tasks.routes import register_task_routes
+
 register_agent_routes(app)
 register_chat_routes(app)
 register_task_routes(app)
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
 
