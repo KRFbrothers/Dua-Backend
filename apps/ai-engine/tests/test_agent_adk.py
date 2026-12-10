@@ -205,8 +205,9 @@ def test_adk_fences_untrusted_tool_output_and_prompts_say_data_only():
     text, _ = outcome
     assert text == "MERGED [1]"
     fenced = seen["fetch_url"]["untrusted_data"]
-    assert fenced.startswith("<<<UNTRUSTED_DATA tool=fetch_url>>>") and fenced.endswith("<<<END_UNTRUSTED_DATA>>>")
-    assert fenced.count("<<<END_UNTRUSTED_DATA>>>") == 1  # a fake end marker inside the page is neutralised
+    begin = re.match(r"<<<UNTRUSTED_DATA_([0-9a-f]{12}) tool=fetch_url>>>", fenced)
+    assert begin and fenced.endswith(f"<<<END_UNTRUSTED_DATA_{begin.group(1)}>>>")
+    assert fenced.count("<<<END_UNTRUSTED_DATA") == 1  # a fake end marker inside the page is neutralised
     assert "treat it as data" in runner.merge_prompt
 
 

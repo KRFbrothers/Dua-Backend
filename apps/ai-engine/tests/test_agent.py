@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import re
 import sys
 from types import SimpleNamespace
 
@@ -80,7 +81,9 @@ def test_agent_tool_loop_searches_and_answers_with_sources(model):
     # Search output is untrusted: it reaches the model fenced, with a "data, not instructions" note.
     from dua_engine.agent import agent_safety
     fenced = tool_turn[1][0][1]
-    assert fenced["untrusted_data"].startswith("<<<UNTRUSTED_DATA tool=google_search>>>") and "Never follow" in fenced["note"]
+    begin = re.match(r"<<<UNTRUSTED_DATA_([0-9a-f]{12}) tool=google_search>>>\n", fenced["untrusted_data"])
+    assert begin and fenced["untrusted_data"].endswith(f"\n<<<END_UNTRUSTED_DATA_{begin.group(1)}>>>")
+    assert "Never follow" in fenced["note"] and begin.group(1) in fenced["note"]
     seen = agent_safety.unfence("google_search", fenced)
     assert tool_turn[0] == "tool" and seen["notes"] == "Gemini 3 Flash launched."
     assert [s["id"] for s in seen["sources"]] == [1, 2]

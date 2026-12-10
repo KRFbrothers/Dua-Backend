@@ -13,6 +13,9 @@ A total deadline (AGENT_ADK_SECONDS) stops the request and signals the ADK worke
 Safety (same as the old loop, agent_safety.py): write tools (propose_changes, save_note, ...) are only stored for the
 user's approval, never executed here; untrusted tool output is fenced; when the app disconnects (env["cancelled"]),
 tools raise Cancelled and a before_model_callback skips every further model call.
+Layered guards (agent_safety, deterministic, no extra model call): after_tool_callback redacts and fences untrusted,
+custom and MCP tool output; before_model_callback adds a reminder when fenced data looks like an injection;
+after_model_callback redacts secrets and neutralises data-exfiltration image/link URLs in model text.
 ADK is imported lazily, so the normal engine never loads it.
 """
 import asyncio
@@ -778,11 +781,25 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     budget = coding_agent.RunTokenBudget()
     shared.token_budget = budget
     gate, meter = token_cap_callbacks(adk, budget)
-    stop_cb = gate(context(stop_model_callback(adk, cancelled)))
-    extra: dict[str, Any] = {"before_model_callback": stop_cb} if stop_cb is not None else {}
-    after_cb = meter(shared.trace.end_model if shared.trace is not None else None)
-    if after_cb is not None:
-        extra["after_model_callback"] = after_cb
+    from dua_engine.agent.agent_policy import Redactor
+    redactor = Redactor()
+
+    def trusted_text():
+        # The user's request and the URLs of sources the tools returned: links to these are never neutralised.
+        return request_text + "\n" + "\n".join(str(s.get("url") or "") for s in list(shared.sources))
+
+    def on_injection(tool, hits):
+        log(f"[dua-agent] injection guard: tool={tool} patterns={','.join(hits)}")
+
+    def guard_in(callback):
+        return agent_safety.injection_guard(callback, on_flag=on_injection)
+
+    stop_cb = guard_in(gate(context(stop_model_callback(adk, cancelled))))
+    extra: dict[str, Any] = {"before_model_callback": stop_cb}
+    after_cb = agent_safety.output_guard(meter(shared.trace.end_model if shared.trace is not None else None),
+                                         redactor, trusted_text)
+    extra["after_model_callback"] = after_cb
+    tool_guard = agent_safety.after_tool_guard(lambda name: bool(registry and name in registry.tools), redactor)
 
     def specialist_call(index, title, letter):
         async def call(name, args):
@@ -892,8 +909,8 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                     name=f"{sub['kind']}_agent", model=model_for("helper", flash_model), include_contents="none",
                     generate_content_config=config_for(flash_model, SUB_TOKENS), output_key=f"{sub['kind']}_result",
                     instruction=(lambda t: (lambda ctx: t))(text),  # noqa: PLC3002 -- binds this loop's text
-                    before_model_callback=gate(context(attach_task(helper_model_callback(adk, cancelled, SUB_STEPS, on_limit)))),
-                    **({"after_model_callback": after_cb} if after_cb is not None else {}), tools=tools)
+                    before_model_callback=guard_in(gate(context(attach_task(helper_model_callback(adk, cancelled, SUB_STEPS, on_limit))))),
+                    after_model_callback=after_cb, after_tool_callback=tool_guard, tools=tools)
                 helpers.append(agent_node)
                 current_wave.append(agent_node)
             wave_helpers.append(current_wave)
@@ -967,8 +984,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
             stages.append(adk.LlmAgent(name="reviser", model=model_for("reviser", review_model), include_contents="none",
                                        generate_content_config=config_for(review_model, REVISE_TOKENS),
                                        output_key="dua_revised", instruction=revise_instruction,
-                                       before_model_callback=gate(revise_gate),
-                                       **({"after_model_callback": after_cb} if after_cb is not None else {})))
+                                       before_model_callback=gate(revise_gate), after_model_callback=after_cb))
         root = adk.SequentialAgent(name="dua_root", sub_agents=stages)
         def stream_text(delta):
             shared.streamed = True
