@@ -48,7 +48,7 @@ def run(tmp_path, action, revision=None, **settings):
     env.update(PATH=str(tmp_path) + os.pathsep + os.environ['PATH'], ADK_IMAGE='example/image:tag',
                ADK_SNAPSHOT=str(tmp_path / 'rollback.json'), ADK_VERIFIED_REVISION='dua-ai-engine-00083-abc')
     env.update(settings)
-    result = subprocess.run(['bash', str(SCRIPT), action], capture_output=True, text=True, env=env)
+    result = subprocess.run(['bash', str(SCRIPT), action], check=False, capture_output=True, text=True, env=env)
     calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
     return result, calls
 
@@ -94,7 +94,7 @@ def test_deploy_passes_token_limit_through_only_when_set(tmp_path):
     assert result.returncode == 0, result.stderr
     [deploy] = deploys(calls)
     assert flag_value(deploy, '--max') == '2'
-    assert ',AGENT_DAILY_TOKEN_LIMIT=150000,' in flag_value(deploy, '--update-env-vars')
+    assert ',AGENT_DAILY_TOKEN_LIMIT=150000,' in (flag_value(deploy, '--update-env-vars') or '')
     assert 'WARNING' not in result.stderr
 
 
@@ -141,7 +141,7 @@ def test_deploy_sets_candidate_concurrency_and_engine_threads_from_one_value(tmp
     assert revision_concurrency(deploy) == '8'
     assert flag_value(deploy, '--max') == '3', 'H-1 max-instances cap unchanged'
     assert '--no-traffic' in deploy
-    assert 'ENGINE_CONCURRENCY=8' in flag_value(deploy, '--update-env-vars')
+    assert 'ENGINE_CONCURRENCY=8' in (flag_value(deploy, '--update-env-vars') or '')
     assert 'Total capacity: 3 x 8 = 24' in result.stdout
 
 
@@ -150,7 +150,7 @@ def test_engine_concurrency_override_moves_both_values_together(tmp_path):
     assert result.returncode == 0, result.stderr
     [deploy] = deploys(calls)
     assert revision_concurrency(deploy) == '12'
-    assert 'ENGINE_CONCURRENCY=12' in flag_value(deploy, '--update-env-vars')
+    assert 'ENGINE_CONCURRENCY=12' in (flag_value(deploy, '--update-env-vars') or '')
     assert 'Total capacity: 2 x 12 = 24' in result.stdout
 
 
@@ -226,7 +226,7 @@ def test_rollback_to_pre_m3_revision_warns_but_still_moves_traffic(tmp_path):
 
 def test_rollback_to_matching_revision_does_not_warn(tmp_path):
     write_snapshot(tmp_path, 'dua-ai-engine-old')
-    result, calls = run(tmp_path, 'rollback', revision=revision_json(concurrency=8, threads='8'))
+    result, _calls = run(tmp_path, 'rollback', revision=revision_json(concurrency=8, threads='8'))
     assert result.returncode == 0, result.stderr
     assert 'WARNING' not in result.stderr
 
