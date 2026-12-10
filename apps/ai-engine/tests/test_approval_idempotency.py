@@ -1,0 +1,156 @@
+"""Approval idempotency, the expired-entry reaper, the 5-minute default and production fail-closed."""
+import importlib
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import dua_engine.agent.agent_safety as agent_safety  # noqa: E402
+import dua_engine.agent.agent_store as agent_store  # noqa: E402
+
+
+def make_store(now):
+    return agent_safety.PendingStore(clock=lambda: now[0], seconds=300)
+
+
+def test_default_approval_window_is_five_minutes(monkeypatch):
+    monkeypatch.delenv("AGENT_APPROVAL_SECONDS", raising=False)
+    try:
+        assert importlib.reload(agent_safety).APPROVAL_SECONDS == 300
+        assert "5 minutes" in agent_safety.pending_text([{"title": "Save a note"}])
+    finally:
+        importlib.reload(agent_safety)
+
+
+def test_idempotency_key_is_canonical_and_owner_bound():
+    key = agent_safety.idempotency_key
+    assert key("o", "save_note", {"a": 1, "b": 2}) == key("o", "save_note", {"b": 2, "a": 1})
+    assert key("o", "save_note", {"a": 1}) != key("other", "save_note", {"a": 1})
+    assert key("o", "save_note", {"a": 1}) != key("o", "delete_note", {"a": 1})
+    assert key("o", "save_note", {"a": 1}, "run:1") == key("o", "save_note", {"a": 2}, "run:1")
+    assert key("o", "save_note", {"a": 1}, "run:1") != key("o", "save_note", {"a": 1})
+    assert len(key("o", "save_note", {"note": "secret text"})) == 64 and "secret" not in key("o", "x", {})
+
+
+def test_repeated_create_returns_the_same_pending_action():
+    store = make_store([1000.0])
+    first = store.create("owner-1", "save_note", {"note": "x", "kind": "fact"})
+    again = store.create("owner-1", "save_note", {"kind": "fact", "note": "x"})
+    assert again["id"] == first["id"] and len(store) == 1
+    other_owner = store.create("owner-2", "save_note", {"note": "x", "kind": "fact"})
+    assert other_owner["id"] != first["id"] and len(store) == 2
+
+
+def test_create_after_approval_cannot_queue_a_second_run():
+    now = [1000.0]
+    store = make_store(now)
+    action = store.create("owner-1", "create_issue", {"title": "Bug", "body": "Steps"})
+    assert store.take(action["id"], "owner-1")["args"] == {"title": "Bug", "body": "Steps"}
+    with pytest.raises(agent_safety.ApprovalError) as replay:
+        store.create("owner-1", "create_issue", {"title": "Bug", "body": "Steps"})
+    assert replay.value.status == 409
+    with pytest.raises(agent_safety.ApprovalError) as again:
+        store.take(action["id"], "owner-1")
+    assert again.value.status == 404  # approve twice: the second one finds nothing
+    now[0] += 301  # after the window the same request is a new decision for the owner
+    assert store.create("owner-1", "create_issue", {"title": "Bug", "body": "Steps"})["id"] != action["id"]
+
+
+def test_caller_supplied_key_dedupes_even_with_changed_args():
+    store = make_store([1000.0])
+    first = store.create("owner-1", "save_note", {"note": "x"}, request_key="run-1:save_note:abc")
+    assert store.create("owner-1", "save_note", {"note": "y"}, request_key="run-1:save_note:abc")["id"] == first["id"]
+
+
+def test_reaper_drops_expired_actions_and_used_keys():
+    now = [1000.0]
+    store = make_store(now)
+    stale = store.create("owner-1", "save_note", {"note": "old"})
+    used = store.create("owner-1", "save_note", {"note": "used"})
+    store.take(used["id"], "owner-1")
+    assert len(store) == 1 and len(store._used) == 1
+    now[0] += 301
+    store.create("owner-1", "save_note", {"note": "new"})
+    assert stale["id"] not in store._items and len(store) == 1 and store._used == {}
+
+
+def test_expired_message_uses_the_configured_window():
+    now = [1000.0]
+    store = make_store(now)
+    action = store.create("owner-1", "save_note", {"note": "x"})
+    now[0] += 301
+    with pytest.raises(agent_safety.ApprovalError) as expired:
+        store.take(action["id"], "owner-1")
+    assert expired.value.status == 410 and "15 minutes" not in expired.value.message
+
+
+# ---------------------------------------------------------------- production fail-closed
+@pytest.mark.parametrize("value", ["1", "true", "YES", " on "])
+def test_production_without_session_db_fails_closed(monkeypatch, value):
+    monkeypatch.setenv("ADK_PRODUCTION", value)
+    monkeypatch.delenv("ADK_SESSION_DB_URL", raising=False)
+    store = agent_store.approvals()
+    assert isinstance(store, agent_safety.ClosedStore)
+    for call in (lambda: store.create("owner-1", "save_note", {"note": "x"}), lambda: store.take("a" * 24, "owner-1")):
+        with pytest.raises(agent_safety.ApprovalError) as error:
+            call()
+        assert error.value.status == 503 and error.value.message == "Approval store unavailable in production."
+
+
+def test_outside_production_the_in_memory_store_is_kept(monkeypatch):
+    monkeypatch.delenv("ADK_PRODUCTION", raising=False)
+    monkeypatch.delenv("ADK_SESSION_DB_URL", raising=False)
+    assert agent_store.approvals() is agent_safety.STORE
+
+
+def test_agent_loop_turns_a_closed_store_into_a_model_message():
+    import dua_engine.agent.agent_tools as agent_tools
+
+    run = agent_tools.AgentRun({"approvals": agent_safety.ClosedStore(), "owner_id": "owner-1",
+                                "notes": object(), "enqueue": lambda *a: True})
+    result = run.request_approval("save_note", {"note": "x"})
+    assert result == {"error": "Approval store unavailable in production."} and run.pending == []
+
+
+# ---------------------------------------------------------------- SQL store (SQLite; runs where sqlalchemy is installed)
+@pytest.fixture
+def sql(tmp_path, monkeypatch):
+    pytest.importorskip("sqlalchemy")
+    monkeypatch.setenv("ADK_SESSION_DB_URL", "sqlite:///" + str(tmp_path / "approvals.sqlite"))
+    agent_store.initialize()
+    return agent_store.SqlPendingStore()
+
+
+def test_sql_store_dedupes_by_args_and_refuses_a_replay_after_claim(sql):
+    first = sql.create("owner-a", "create_issue", {"title": "Bug", "body": "Steps"})
+    assert sql.create("owner-a", "create_issue", {"body": "Steps", "title": "Bug"})["id"] == first["id"]
+    assert sql.take(first["id"], "owner-a")["args"] == {"title": "Bug", "body": "Steps"}
+    with pytest.raises(agent_safety.ApprovalError) as replay:
+        sql.create("owner-a", "create_issue", {"title": "Bug", "body": "Steps"})
+    assert replay.value.status == 409
+    with pytest.raises(agent_safety.ApprovalError) as again:
+        sql.take(first["id"], "owner-a")
+    assert again.value.status == 404
+
+
+def test_sql_store_reaps_expired_rows_on_create(sql, monkeypatch):
+    from sqlalchemy import func, select
+
+    old = sql.create("owner-a", "save_note", {"note": "old"})
+    real = agent_store.time.time
+    monkeypatch.setattr(agent_store.time, "time", lambda: real() + agent_safety.APPROVAL_SECONDS + 5)
+    fresh = sql.create("owner-a", "save_note", {"note": "old"})
+    assert fresh["id"] != old["id"]  # the expired row was reaped, so the same call is a new decision
+    _, table = agent_store.tables()
+    db = agent_store.engine()
+    try:
+        with db.connect() as con:
+            assert con.execute(select(func.count()).select_from(table)).scalar_one() == 1
+    finally:
+        db.dispose()
+
+
+def test_production_with_session_db_uses_the_sql_store(sql, monkeypatch):
+    monkeypatch.setenv("ADK_PRODUCTION", "1")
+    assert isinstance(agent_store.approvals(), agent_store.SqlPendingStore)

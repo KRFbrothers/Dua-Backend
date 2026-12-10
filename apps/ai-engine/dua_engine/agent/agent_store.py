@@ -127,7 +127,7 @@ def initialize():
 class SqlPendingStore:
     def create(self, owner, name, args, request_text='', request_key=None):
         import dua_engine.agent.agent_safety as agent_safety
-        from sqlalchemy import select, insert, func
+        from sqlalchemy import select, insert, func, delete
         from sqlalchemy.exc import IntegrityError
         if not owner:
             raise agent_safety.ApprovalError('Owner authentication required.', 401)
@@ -136,12 +136,17 @@ class SqlPendingStore:
         action = {'id': secrets.token_urlsafe(18), 'owner': owner, 'tool': name, 'args': args,
                   'title': title, 'details': details, 'request_text': str(request_text)[:2000],
                   'created': now, 'expires': now + agent_safety.APPROVAL_SECONDS}
-        key = hashlib.sha256((str(owner) + ':' + (request_key or action['id'])).encode()).hexdigest()
+        # Same owner + tool + args (or the caller's key) -> same row, so a repeated create returns the
+        # pending action and a create after approval/rejection hits the unique key (409): never a second write.
+        key = agent_safety.idempotency_key(owner, name, args, request_key)
+        action['idempotency_key'] = key
         _, table = tables()
         db = engine()
         try:
             with db.begin() as con:
                 lock_owner(con,owner,'approvals')
+                # Reaper: expired rows (pending or used) are dead weight; their keys may be reused after expiry.
+                con.execute(delete(table).where(table.c.expires < now))
                 existing = con.execute(select(table).where(table.c.request_key == key)).mappings().first()
                 if existing:
                     if existing['owner'] != owner or existing['state'] != 'pending' or existing['expires'] <= now:
@@ -187,9 +192,13 @@ class SqlPendingStore:
 
 
 def approvals():
+    import dua_engine.agent.agent_safety as agent_safety
     if database_url():
         return SqlPendingStore()
-    import dua_engine.agent.agent_safety as agent_safety
+    import env_config
+    if env_config.production():
+        # Fail closed: an in-memory store in production loses approvals across instances and restarts.
+        return agent_safety.ClosedStore()
     return agent_safety.STORE
 
 

@@ -19,12 +19,12 @@ class KillSwitchContractTests(unittest.TestCase):
     def test_documented_and_implemented_flag_ownership(self):
         source = Path(kill_switches.__file__).read_text()
         tree = ast.parse(source)
-        documented = set(re.findall(r"\bDUA_[A-Z_]+\b", ast.get_docstring(tree)))
+        documented = set(re.findall(r"\bDUA_[A-Z0-9_]+\b", ast.get_docstring(tree)))
         self.assertEqual(documented, set(CONTRACT["flags"]))
         self.assertIn("packages/contracts/KILL_SWITCHES.md", ast.get_docstring(tree))
         implemented = {node.value for node in ast.walk(tree)
                        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-                       and re.fullmatch(r"DUA_[A-Z_]+", node.value)}
+                       and re.fullmatch(r"DUA_[A-Z0-9_]+", node.value)}
         expected = {name for name, flag in CONTRACT["flags"].items() if "engine" in flag["implementedBy"]}
         self.assertEqual(implemented, expected)
 
@@ -33,6 +33,9 @@ class KillSwitchContractTests(unittest.TestCase):
             "DUA_DISABLE_AGENT": kill_switches.agent_disabled,
             "DUA_DISABLE_IMAGINE": kill_switches.imagine_disabled,
             "DUA_MAINTENANCE": kill_switches.maintenance_message,
+            "DUA_DISABLE_MCP": kill_switches.mcp_disabled,
+            "DUA_DISABLE_A2A": kill_switches.a2a_disabled,
+            "DUA_ENABLE_LEGACY_LOOP": kill_switches.legacy_loop_enabled,
         }
         expected = {name for name, flag in CONTRACT["flags"].items()
                     if flag["kind"] == "switch" and "engine" in flag["implementedBy"]}
@@ -51,6 +54,7 @@ class KillSwitchContractTests(unittest.TestCase):
         self.assertEqual(kill_switches.DEFAULT_MAINTENANCE_MESSAGE, CONTRACT["messages"]["maintenance"])
         self.assertEqual(kill_switches.AGENT_PAUSED, CONTRACT["messages"]["agent"])
         self.assertEqual(kill_switches.IMAGINE_PAUSED, CONTRACT["messages"]["imagine"])
+        self.assertEqual(kill_switches.MCP_PAUSED, CONTRACT["messages"]["mcp"])
         with patch.dict(os.environ, {"DUA_MAINTENANCE": "1"}, clear=True):
             self.assertEqual(kill_switches.maintenance_message(), CONTRACT["messages"]["maintenance"])
             os.environ["DUA_MAINTENANCE_MESSAGE"] = " \x01Back\nsoon\x7f "

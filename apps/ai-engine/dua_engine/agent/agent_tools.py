@@ -488,8 +488,13 @@ class AgentRun:
         return None
 
     def request_approval(self, name, args):
+        import dua_engine.agent.agent_safety as agent_safety
         with self.lock:
-            return self._request_approval(name, args)
+            try:
+                return self._request_approval(name, args)
+            except agent_safety.ApprovalError as error:
+                # Store refused (fail-closed 503, replay 409, too many 429): tell the model, store and run nothing.
+                return {"error": error.message}
 
     def _request_approval(self, name, args):
         """A write tool call: checked and stored for the user's approval, never executed here."""

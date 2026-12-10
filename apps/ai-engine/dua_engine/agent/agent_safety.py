@@ -10,8 +10,14 @@
 
 agent_store.approvals() selects SQL-backed single-use approvals when ADK_SESSION_DB_URL is configured.
 Without it, PendingStore is a bounded process-local fallback: a restart or another instance cannot find the id,
-so nothing is written. Multi-instance deployments need the shared PostgreSQL store.
+so nothing is written. Multi-instance deployments need the shared PostgreSQL store. In production
+(ADK_PRODUCTION truthy) without ADK_SESSION_DB_URL, ClosedStore fails closed with 503 instead.
+
+Idempotency: every stored call carries idempotency_key(owner, tool, args or the caller's key). A repeated create
+returns the same pending action, and a create after that action was approved or rejected is refused (409), so one
+write can never run twice. Expired entries are reaped on store operations.
 """
+import hashlib
 import json
 import os
 import re
@@ -20,9 +26,10 @@ import threading
 import time
 import dua_engine.automation.agent_automation as agent_automation
 
-APPROVAL_SECONDS = int(os.environ.get("AGENT_APPROVAL_SECONDS", "900"))  # 15 minutes
+APPROVAL_SECONDS = int(os.environ.get("AGENT_APPROVAL_SECONDS", "300"))  # 5 minutes
 MAX_PENDING_PER_REQUEST = 3
 MAX_STORED = 50
+MAX_USED_KEYS = 500
 
 # Tools with side effects outside the reply. generate_image (owner's own storage, 1 per request, daily cap) and
 # remember (only a suggestion; the app's Memory review list asks the user first) are not in this list on purpose.
@@ -62,6 +69,20 @@ class ApprovalError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.message, self.status = message, status
+
+
+def approval_minutes():
+    return max(APPROVAL_SECONDS // 60, 1)
+
+
+def idempotency_key(owner, name, args=None, supplied=None):
+    """sha256 of owner + tool + (caller-supplied key, or the canonical JSON of the args). Never the raw args."""
+    if supplied:
+        material = ["key", str(owner), str(supplied)]
+    else:
+        material = ["args", str(owner), str(name), args if args is not None else {}]
+    canonical = json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def strip_markers(text):
@@ -199,28 +220,41 @@ class PendingStore:
     def __init__(self, clock=time.time, seconds=None):
         self.clock, self.seconds = clock, seconds
         self._items, self._lock = {}, threading.Lock()
+        self._used = {}  # idempotency key -> expiry; approved or rejected calls that must not be stored again
 
     def ttl(self):
         return APPROVAL_SECONDS if self.seconds is None else self.seconds
 
     def _evict(self, now):
+        """Reaper: drops expired pending actions and expired used keys, then bounds both."""
         for key in [k for k, v in self._items.items() if v["expires"] <= now]:
             del self._items[key]
+        for key in [k for k, expires in self._used.items() if expires <= now]:
+            del self._used[key]
+        while len(self._used) > MAX_USED_KEYS:
+            del self._used[min(self._used, key=self._used.get)]
         while len(self._items) >= MAX_STORED:
             del self._items[min(self._items, key=lambda k: self._items[k]["created"])]
 
     def create(self, owner, name, args, request_text="", request_key=None, allowed_tools=None):
         now = self.clock()
+        key = idempotency_key(owner, name, args, request_key)
+        with self._lock:
+            self._evict(now)
+            if key in self._used:
+                raise ApprovalError("This action was already approved or rejected. It will not be repeated.", 409)
+            for old in self._items.values():
+                if old.get("idempotency_key") == key and old["owner"] == owner and old["expires"] > now:
+                    return old
         title, details = describe(name, args)
         action = {"id": secrets.token_urlsafe(18), "owner": owner, "tool": name, "args": args, "title": title,
                   "details": details, "request_text": str(request_text or "")[:2000], "created": now,
-                  "expires": now + self.ttl(), "request_key": request_key, "allowed_tools": allowed_tools}
+                  "expires": now + self.ttl(), "request_key": request_key, "allowed_tools": allowed_tools,
+                  "idempotency_key": key}
         with self._lock:
-            self._evict(now)
-            if request_key:
-                for old in self._items.values():
-                    if old.get("request_key") == request_key and old["owner"] == owner and old["expires"] > now:
-                        return old
+            for old in self._items.values():  # a concurrent create of the same call won while describe() ran
+                if old.get("idempotency_key") == key and old["owner"] == owner and old["expires"] > now:
+                    return old
             self._items[action["id"]] = action
         return action
 
@@ -232,8 +266,10 @@ class PendingStore:
                 raise ApprovalError("This approval was not found. It may have been used already or the server "
                                     "restarted. Ask the agent again.", 404)
             del self._items[action_id]
+            if action.get("idempotency_key"):
+                self._used[action["idempotency_key"]] = action["expires"]
         if action["expires"] <= self.clock():
-            raise ApprovalError("This approval expired (15 minutes). Ask the agent again.", 410)
+            raise ApprovalError(f"This approval expired ({approval_minutes()} minutes). Ask the agent again.", 410)
         return action
 
     def __len__(self):
@@ -241,6 +277,20 @@ class PendingStore:
 
 
 STORE = PendingStore()
+
+
+class ClosedStore:
+    """Production without ADK_SESSION_DB_URL: a process-local store would lose or duplicate approvals across
+    instances, so every write approval fails closed (503) and nothing is stored or executed."""
+
+    def create(self, *_args, **_kwargs):
+        raise ApprovalError("Approval store unavailable in production.", 503)
+
+    def take(self, *_args, **_kwargs):
+        raise ApprovalError("Approval store unavailable in production.", 503)
+
+    def __len__(self):
+        return 0
 
 
 def event(action):
@@ -256,7 +306,7 @@ def event(action):
 def pending_text(actions):
     lines = [f"- {a['title']}" for a in actions]
     return ("\n\n**Approval needed.** I have not done this yet:\n" + "\n".join(lines) +
-            "\n\nTap **Approve** on the card to run it, or **Reject** to cancel. The request expires in 15 minutes.")
+            f"\n\nTap **Approve** on the card to run it, or **Reject** to cancel. The request expires in {approval_minutes()} minutes.")
 
 
 # ---------------------------------------------------------------- run an approved action

@@ -332,6 +332,10 @@ def owner(monkeypatch):
     monkeypatch.setattr(engine, "make_part", lambda text=None, data=None, mime_type=None: ("text", text))
     monkeypatch.setattr(engine, "make_content", lambda role, parts: {"role": role, "parts": parts})
     monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
+    # Each test gets its own approval store: approvals are idempotent, so a call approved by one
+    # test would otherwise be refused as a replay in the next test that sends the same request.
+    import dua_engine.agent.agent_safety as agent_safety
+    monkeypatch.setattr(agent_safety, "STORE", agent_safety.PendingStore())
 
 
 def events(response):

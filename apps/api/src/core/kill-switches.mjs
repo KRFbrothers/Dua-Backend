@@ -2,6 +2,7 @@
  * API implementation of packages/contracts/KILL_SWITCHES.md (authoritative).
  * DUA_DISABLE_AGENT and DUA_DISABLE_IMAGINE are shared with the engine.
  * DUA_DISABLE_VOICE is API-only; device voice keeps working.
+ * DUA_DISABLE_MCP, DUA_DISABLE_A2A and DUA_ENABLE_LEGACY_LOOP are engine-only; the API does not read them.
  * DUA_MAINTENANCE pauses selected AI routes; DUA_MAINTENANCE_MESSAGE is optional.
  * All switches default off. Each service reads its own Cloud Run environment;
  * matching names do not synchronize configuration. Published in /api/config as `switches`.

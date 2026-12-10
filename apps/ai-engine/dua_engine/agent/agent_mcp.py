@@ -283,6 +283,10 @@ def build_tool(server, config, spec, timeout=TIMEOUT_SECONDS, write=False):
                                             annotation=kind if key in required else kind | None))
 
     def call(**args):
+        import kill_switches
+        if kill_switches.mcp_disabled():
+            # DUA_DISABLE_MCP: checked on every call, so flipping it needs no redeploy of the tool list.
+            return {'error': kill_switches.MCP_PAUSED}
         with client_for(config, timeout) as client:
             result = client.request('tools/call', {'name': remote, 'arguments':
                                                    {k: v for k, v in args.items() if v is not None}})

@@ -6,7 +6,7 @@ import { killSwitches, maintenanceMessage, DEFAULT_MAINTENANCE_MESSAGE, PAUSED }
 const document = readFileSync(new URL('../../../packages/contracts/KILL_SWITCHES.md', import.meta.url), 'utf8');
 const contract = JSON.parse(document.match(/```json\n([\s\S]*?)\n```/)[1]);
 const flags = contract.flags;
-const names = text => [...new Set(text.match(/\bDUA_[A-Z_]+\b/g) || [])].sort();
+const names = text => [...new Set(text.match(/\bDUA_[A-Z0-9_]+\b/g) || [])].sort();
 const field = (state, path) => path.split('.').reduce((value, key) => value[key], state);
 
 test('API documents the complete contract and implements its declared flag ownership', () => {
@@ -14,7 +14,7 @@ test('API documents the complete contract and implements its declared flag owner
   const header = source.match(/^\/\*\*([\s\S]*?)\*\//)[1];
   assert.deepEqual(names(header), Object.keys(flags).sort());
   assert.ok(header.includes('packages/contracts/KILL_SWITCHES.md'));
-  const implemented = [...new Set([...source.matchAll(/\benv\.(DUA_[A-Z_]+)\b/g)].map(match => match[1]))].sort();
+  const implemented = [...new Set([...source.matchAll(/\benv\.(DUA_[A-Z0-9_]+)\b/g)].map(match => match[1]))].sort();
   const expected = Object.entries(flags).filter(([, flag]) => flag.implementedBy.includes('api')).map(([name]) => name).sort();
   assert.deepEqual(implemented, expected);
 });

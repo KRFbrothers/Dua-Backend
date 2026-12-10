@@ -36,21 +36,43 @@ does not update or configure the other. There is no cross-service flag polling.
     "DUA_MAINTENANCE_MESSAGE": {
       "kind": "message", "default": "",
       "implementedBy": ["api", "engine"]
+    },
+    "DUA_DISABLE_MCP": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
+    },
+    "DUA_DISABLE_A2A": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
+    },
+    "DUA_ENABLE_LEGACY_LOOP": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
     }
   },
   "messages": {
     "maintenance": "Dua is taking a short break for maintenance. Please check back soon.",
     "agent": "Agent mode is paused right now. Normal chat still works; try Agent again later.",
     "imagine": "Imagine is paused right now. Please try again later.",
+    "mcp": "External MCP tools are paused right now. Nothing was sent to the external server.",
     "voice": "AI voices and live voice are paused right now. Device voice still works."
   }
 }
 ```
 
 Shared: Agent, Imagine, maintenance and the optional maintenance message.
-API-only: Voice. Engine-only: none. Both implementation headers document the
-complete set and explicitly identify Voice as API-only; this does not add a Voice
-switch to the engine.
+API-only: Voice. Engine-only: MCP, A2A and the legacy loop. The engine header
+documents its complete set and identifies Voice as API-only; the API does not
+implement the engine-only switches.
+
+Engine-only switches:
+- `DUA_DISABLE_MCP` stops every external MCP tool call (`agent_mcp.py`). The
+  tool returns the `mcp` message as an error and sends nothing to the server.
+- `DUA_DISABLE_A2A` pauses agent-to-agent calls. The helper exists so the engine
+  has one switch name for them; there is no A2A call site in the engine yet.
+- `DUA_ENABLE_LEGACY_LOOP` is an opt-in, not a kill switch: on means the legacy
+  agent loop may be used. It defaults off like every other switch. The helper
+  exists; no call site reads it yet.
 
 Environment values are strings. Switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other
