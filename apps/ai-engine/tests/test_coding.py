@@ -1,3 +1,5 @@
+# pyright: reportAttributeAccessIssue=false, reportOptionalSubscript=false
+# Duck-typed fakes (an opener with .calls, a loaded runner module) that pyright cannot see through.
 import base64
 import json
 import os
@@ -7,9 +9,9 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
-from dua_engine.coding import coding_agent as ca  # noqa: E402
-import dua_engine.agent.agent_tools as agent_tools  # noqa: E402
+import app as engine
+from dua_engine.agent import agent_tools
+from dua_engine.coding import coding_agent as ca
 
 REPO = "KRFbrothers/Dua-ai"
 
@@ -266,7 +268,7 @@ def test_search_sanitizes_scopes_and_checks_actual_result_repository():
             gh.search(query)
     for item in [None, {"path": "x"}, {"path": "x", "repository": {"full_name": "other/repo"}},
                  {"path": "../x", "repository": {"full_name": REPO}}]:
-        gh.request = lambda *args, **kwargs: {"items": [item]}
+        gh.request = lambda *args, item=item, **kwargs: {"items": [item]}
         with pytest.raises(ca.CodingError):
             gh.search("term")
     gh.request = lambda *args, **kwargs: {"items": [{"path": f"f{i}.kt", "repository": {"full_name": REPO.lower()}} for i in range(25)]}
@@ -332,6 +334,10 @@ def owner(monkeypatch):
     monkeypatch.setattr(engine, "make_part", lambda text=None, data=None, mime_type=None: ("text", text))
     monkeypatch.setattr(engine, "make_content", lambda role, parts: {"role": role, "parts": parts})
     monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
+    # Each test gets its own approval store: approvals are idempotent, so a call approved by one
+    # test would otherwise be refused as a replay in the next test that sends the same request.
+    from dua_engine.agent import agent_safety
+    monkeypatch.setattr(agent_safety, "STORE", agent_safety.PendingStore())
 
 
 def events(response):
@@ -434,6 +440,7 @@ def test_coding_modules_import_from_package_and_reload(name):
 
 def test_runner_root_entrypoint_uses_packaged_server():
     from pathlib import Path
+
     import coding_runner_server
     from dua_engine.coding import coding_runner_server as packaged
 
@@ -447,10 +454,10 @@ def test_runner_root_entrypoint_uses_packaged_server():
 @pytest.mark.parametrize("name", ("coding_agent", "coding_runner_server", "coding_workspace", "pr_flow"))
 def test_fresh_runtime_imports_and_entrypoints(tmp_path, name):
     """Exercise shipped Python files without the checkout/tests on the import path."""
-    from pathlib import Path
     import shutil
     import subprocess
     import textwrap
+    from pathlib import Path
 
     source = Path(__file__).resolve().parents[1]
     runtime = tmp_path / "runtime"
@@ -495,6 +502,6 @@ def test_fresh_runtime_imports_and_entrypoints(tmp_path, name):
     result = subprocess.run(
         [sys.executable, "-I", "-c", probe, str(runtime), name],
         cwd=runtime, env={"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"},
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

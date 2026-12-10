@@ -3,21 +3,64 @@
 Authorization/tool allowlists remain enforced in server code. This is not a claim
 that a text filter can prove arbitrary model advice correct or safe.
 """
+import json
 import os
 import re
 
 KEY_NAMES = ('OPENAI_API_KEY','ANTHROPIC_API_KEY','OPENROUTER_API_KEY','GITHUB_TOKEN',
-             'SUPABASE_SERVICE_ROLE_KEY','DUA_APP_TOKEN','ADK_SESSION_DB_URL','DUA_CODING_RUNNER_TOKEN','DUA_AUTOMATION_TOKEN')
+             'SUPABASE_SERVICE_ROLE_KEY','DUA_APP_TOKEN','ADK_SESSION_DB_URL','DUA_CODING_RUNNER_TOKEN','DUA_AUTOMATION_TOKEN',
+             'GOOGLE_API_KEY','GEMINI_API_KEY','DUA_GATEWAY_TOKEN')
+# Keys inside an ADK_MCP_SERVERS entry whose string values are credentials. Every "headers" and "env"
+# value counts too, because operators put bearer tokens and API keys there.
+MCP_SECRET_KEYS = ('authorization','token','api_key','apikey','secret','password','key')
+MCP_SECRET_MAPS = ('headers','env')
 PATTERNS = (
     re.compile(r'\b(?:sk-|ghp_|github_pat_|AIza)[A-Za-z0-9_-]{12,}'),
-    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----',re.S),
+    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----',re.DOTALL),
 )
+
+
+def _secret_key(name):
+    name=str(name).lower().replace('-','_')
+    return any(part in name for part in MCP_SECRET_KEYS)
+
+
+def mcp_secrets(raw=None):
+    """Credential strings from the ADK_MCP_SERVERS JSON. Bad or missing JSON gives []: never raises."""
+    raw=os.environ.get('ADK_MCP_SERVERS','') if raw is None else raw
+    if not raw or not str(raw).strip():
+        return []
+    try:
+        config=json.loads(raw)
+    except (TypeError,ValueError):
+        return []
+    found=[]
+
+    def walk(value,secret=False,depth=0):
+        if depth>6:
+            return
+        if isinstance(value,str):
+            if secret:
+                found.append(value)
+                # "Bearer abc..." leaks the token alone just as well as the whole header.
+                scheme,_,token=value.partition(' ')
+                if token and scheme.lower() in ('bearer','token','basic'):
+                    found.append(token.strip())
+        elif isinstance(value,dict):
+            for key,item in value.items():
+                walk(item,secret or _secret_key(key) or str(key).lower() in MCP_SECRET_MAPS,depth+1)
+        elif isinstance(value,list):
+            for item in value:
+                walk(item,secret,depth+1)
+
+    walk(config)
+    return found
 
 
 class Redactor:
     def __init__(self, secrets=None):
-        self.secrets = sorted({v for v in (secrets if secrets is not None else
-            [os.environ.get(k,'') for k in KEY_NAMES]) if isinstance(v,str) and len(v)>=8}, key=len, reverse=True)
+        values=list(secrets) if secrets is not None else [os.environ.get(k,'') for k in KEY_NAMES]+mcp_secrets()
+        self.secrets = sorted({v for v in values if isinstance(v,str) and len(v)>=8}, key=len, reverse=True)
         self.buffer = ''
 
     def clean(self,text):

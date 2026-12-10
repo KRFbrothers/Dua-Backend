@@ -61,23 +61,32 @@ class StdioClient:
         self.send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
         return self
 
+    def _pipes(self):
+        """The running process and its pipes (always set by __enter__, which opens both with PIPE)."""
+        proc = self.proc
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            raise McpError('MCP server is not running')
+        return proc, proc.stdin, proc.stdout
+
     def __exit__(self, *exc):
         self.timer.cancel()
+        proc, stdin, stdout = self._pipes()
         try:
-            self.proc.stdin.close()
+            stdin.close()
         except OSError:
             pass
         try:
-            self.proc.wait(timeout=2)
+            proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-        self.proc.stdout.close()
+            proc.kill()
+            proc.wait()
+        stdout.close()
 
     def send(self, message):
+        _, stdin, _ = self._pipes()
         try:
-            self.proc.stdin.write(json.dumps(message) + '\n')
-            self.proc.stdin.flush()
+            stdin.write(json.dumps(message) + '\n')
+            stdin.flush()
         except (OSError, ValueError) as exc:
             raise McpError('MCP server closed the connection') from exc
 
@@ -86,7 +95,7 @@ class StdioClient:
         ident = self.next_id
         self.send({'jsonrpc': '2.0', 'id': ident, 'method': method, 'params': params or {}})
         while True:
-            line = self.proc.stdout.readline(MAX_LINE)
+            line = self._pipes()[2].readline(MAX_LINE)
             if not line:
                 raise McpError('MCP server closed the connection or timed out')
             try:
@@ -226,12 +235,12 @@ def parse_servers(raw):
         return {}
     config = json.loads(raw)
     if not isinstance(config, dict):
-        raise ValueError('ADK_MCP_SERVERS must be a JSON object')
+        raise ValueError('ADK_MCP_SERVERS must be a JSON object')  # noqa: TRY004 - callers handle ValueError
     for name, server in config.items():
         if not re.fullmatch(r'[a-z][a-z0-9]{0,15}', name or ''):
             raise ValueError('MCP server names must be lowercase letters and digits, max 16 characters')
         if not isinstance(server, dict):
-            raise ValueError('MCP server entry must be an object')
+            raise ValueError('MCP server entry must be an object')  # noqa: TRY004 - callers handle ValueError
         command = server.get('command')
         url = server.get('url')
         if bool(command is not None) == bool(url is not None):
@@ -277,12 +286,16 @@ def build_tool(server, config, spec, timeout=TIMEOUT_SECONDS, write=False):
     for key, prop in (schema.get('properties') or {}).items():
         if not re.fullmatch(r'[a-z][A-Za-z0-9_]*', key):
             raise ValueError('Unsupported MCP parameter name: ' + key)
-        kind = _TYPES.get((prop or {}).get('type'), str)
+        kind = _TYPES.get(str((prop or {}).get('type')), str)
         default = inspect.Parameter.empty if key in required else None
         parameters.append(inspect.Parameter(key, inspect.Parameter.KEYWORD_ONLY, default=default,
                                             annotation=kind if key in required else kind | None))
 
     def call(**args):
+        import kill_switches
+        if kill_switches.mcp_disabled():
+            # DUA_DISABLE_MCP: checked on every call, so flipping it needs no redeploy of the tool list.
+            return {'error': kill_switches.MCP_PAUSED}
         with client_for(config, timeout) as client:
             result = client.request('tools/call', {'name': remote, 'arguments':
                                                    {k: v for k, v in args.items() if v is not None}})
@@ -309,7 +322,7 @@ def discover(servers, timeout=TIMEOUT_SECONDS):
         names = list(config['allow']) + list(config.get('write', []))
         missing = set(names) - set(found)
         if missing:
-            raise ValueError('MCP server %s does not provide allowed tools: %s' % (server, ', '.join(sorted(missing))))
+            raise ValueError(f"MCP server {server} does not provide allowed tools: {', '.join(sorted(missing))}")
         tools.extend(build_tool(server, config, found[name], timeout, write=name in config.get('write', []))
                      for name in names)
     return tools

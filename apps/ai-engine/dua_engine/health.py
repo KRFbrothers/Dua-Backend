@@ -38,7 +38,7 @@ _TIMEOUT = 4.0
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A probe must not follow a redirect: the answer is about this exact URL."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
@@ -87,6 +87,37 @@ def _check_vertex() -> dict:
         return {"ok": False, "reason": "credentials_unavailable"}
 
 
+def _production() -> bool:
+    return (os.environ.get("ADK_PRODUCTION") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _check_session_db() -> dict:
+    """Checks the ADK session database with one `SELECT 1`, only in production.
+
+    The driver is imported lazily: the Flask+pytest CI job has no psycopg, and a module-level
+    import would break test collection. The answer never carries the URL or an error string.
+    """
+    if not _production():
+        return {"ok": True, "reason": "skipped_non_prod"}
+    url = (os.environ.get("ADK_SESSION_DB_URL") or "").strip()
+    if not url:
+        return {"ok": False, "reason": "not_configured"}
+    try:
+        import psycopg
+
+        # psycopg wants a plain libpq URL; strip a SQLAlchemy driver suffix such as "+asyncpg".
+        if url.startswith(("postgresql+", "postgres+")):
+            url = "postgresql" + url[url.index(":"):]
+        timeout = max(int(_TIMEOUT), 1)
+        options = f"-c statement_timeout={timeout * 1000}"
+        with psycopg.connect(url, connect_timeout=timeout, options=options) as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            row = cursor.fetchone()
+        return {"ok": True} if row and row[0] == 1 else {"ok": False, "reason": "unreachable"}
+    except Exception:  # noqa: BLE001 - driver missing, auth, DNS or timeout: the same answer to a probe
+        return {"ok": False, "reason": "unreachable"}
+
+
 @health.route("/healthz", methods=["GET"])
 def healthz():
     """Liveness. Deliberately does no I/O."""
@@ -104,7 +135,7 @@ def healthz():
 @health.route("/readyz", methods=["GET"])
 def readyz():
     """Readiness. Checks the dependencies this service actually needs."""
-    checks = {"supabase": _check_supabase(), "vertex": _check_vertex()}
+    checks = {"supabase": _check_supabase(), "vertex": _check_vertex(), "session_db": _check_session_db()}
     failed = [name for name, value in checks.items() if not value.get("ok")]
     ready = not failed
     payload = {

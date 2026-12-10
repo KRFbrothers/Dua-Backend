@@ -27,9 +27,11 @@ import re
 import socket
 import ssl
 import time
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from env_config import env_int
+
 MAX_STEPS = env_int("AGENT_MAX_STEPS", 12)
 # Argon thinks longer (output cap includes thinking), so it gets 32768 per step unless AGENT_STEP_TOKENS is set.
 STEP_TOKENS = env_int("AGENT_STEP_TOKENS",
@@ -196,27 +198,25 @@ SEARCH_DOCUMENTS_TOOL = {"name": "search_documents",
 
 def hidden_tools():
     """Runner/checkpoint tools are only offered when their backend is configured."""
-    import dua_engine.coding.coding_checkpoints as coding_checkpoints
-    import dua_engine.coding.coding_terminal as coding_terminal
+    from dua_engine.coding import coding_checkpoints, coding_terminal
     hidden = set()
     try:
         if not coding_terminal.status().get("configured"):
             hidden.update(RUNNER_TOOLS)
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional runner probe: any failure hides runner tools
         hidden.update(RUNNER_TOOLS)
     try:
         if not coding_checkpoints.enabled():
             hidden.update(CHECKPOINT_TOOLS)
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional checkpoint probe: any failure hides its tools
         hidden.update(CHECKPOINT_TOOLS)
     return hidden
 
 
 def declarations(github, issues=False, notes=False, documents=False):
-    import dua_engine.automation.agent_automation as agent_automation
-    import dua_engine.agent.agent_notes as agent_notes
-    import dua_engine.coding.coding_agent as coding_agent
-    import dua_engine.coding.pr_flow as pr_flow
+    from dua_engine.agent import agent_notes
+    from dua_engine.automation import agent_automation
+    from dua_engine.coding import coding_agent, pr_flow
     ci = [coding_agent.CHECK_CI_TOOL] if github and pr_flow.enabled() else []
     hidden = hidden_tools() if github else set()
     coding = [t for t in coding_agent.TOOLS if t["name"] not in hidden] if github else []
@@ -276,7 +276,7 @@ def calculate(expression):
 
 
 def now_ist(clock=None):
-    current = (clock or (lambda: datetime.datetime.now(datetime.timezone.utc)))().astimezone(IST)
+    current = (clock or (lambda: datetime.datetime.now(datetime.UTC)))().astimezone(IST)
     return {"iso": current.isoformat(timespec="seconds"), "readable": current.strftime("%A, %d %B %Y, %I:%M %p IST"),
             "timezone": "Asia/Kolkata (UTC+05:30)"}
 
@@ -334,11 +334,12 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
 
     def connect(self):
         sock = socket.create_connection((self._ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        # _context is set by HTTPSConnection.__init__ but missing from the type stubs.
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class _TextExtractor(html.parser.HTMLParser):
-    SKIP = {"script", "style", "noscript", "svg", "template", "iframe", "head"}
+    SKIP = frozenset({"script", "style", "noscript", "svg", "template", "iframe", "head"})
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -452,7 +453,9 @@ class AgentRun:
         self.sources = []
         self.media = []
         self.facts = []
-        self.coding = None
+        self.coding: Any = None
+        self.token_budget: Any = None  # set by run(); never read back
+        self.status = "ok"  # same default callers use with getattr(agent, "status", "ok")
         self.steps = []
         self.prflow = None
         self.evidence = []  # short tool results, for the optional self-check (agent_verify)
@@ -461,7 +464,7 @@ class AgentRun:
         self.device_images = {}
 
     def visual_context(self):
-        import dua_engine.automation.agent_automation as agent_automation
+        from dua_engine.automation import agent_automation
         with self.lock:
             return agent_automation.vision_content(list(self.device_images.items())) if self.device_images else None
 
@@ -488,17 +491,22 @@ class AgentRun:
         return None
 
     def request_approval(self, name, args):
+        from dua_engine.agent import agent_safety
         with self.lock:
-            return self._request_approval(name, args)
+            try:
+                return self._request_approval(name, args)
+            except agent_safety.ApprovalError as error:
+                # Store refused (fail-closed 503, replay 409, too many 429): tell the model, store and run nothing.
+                return {"error": error.message}
 
     def _request_approval(self, name, args):
         """A write tool call: checked and stored for the user's approval, never executed here."""
         if not self._tool_allowed(name):
             return {"error": f"Tool '{name}' is disabled for this agent. No action was queued."}
-        import dua_engine.agent.agent_safety as agent_safety
-        import dua_engine.coding.coding_agent as coding_agent
+        from dua_engine.agent import agent_safety
+        from dua_engine.coding import coding_agent
         env = self.env
-        import dua_engine.automation.agent_automation as agent_automation
+        from dua_engine.automation import agent_automation
         if name in agent_automation.WRITE_TOOLS:
             try:
                 agent_automation.owner(env.get("owner_id"))
@@ -533,7 +541,7 @@ class AgentRun:
                 stored = {**spec.validate(stored), "__dua_tool_revision": revision}
         except (ValueError, coding_agent.CodingError) as error:
             return {"error": str(error)[:600]}
-        except Exception:
+        except Exception:  # noqa: BLE001 - validation must never crash the loop; the model gets a safe message
             return {"error": "The tool failed."}
         over = self.use_budget(name)
         if over is not None:
@@ -571,7 +579,7 @@ class AgentRun:
         return ids
 
     def pr_flow_for(self, env):
-        import dua_engine.coding.pr_flow as pr_flow
+        from dua_engine.coding import pr_flow
         if self.prflow is None:
             self.prflow = pr_flow.PrFlow(env["github"], env["thinking"], env["progress"], env["request_text"])
         return self.prflow
@@ -582,7 +590,7 @@ class AgentRun:
             return {"error": f"Tool '{name}' is disabled for this agent. It did not run."}
         seconds = search_seconds() if name == "google_search" else SLOW_TOOL_SECONDS.get(name, TOOL_SECONDS)
         started = time.monotonic()
-        import dua_engine.coding.coding_ui as coding_ui
+        from dua_engine.coding import coding_ui
         activity = coding_ui.started(self, name, args)
         command_progress = coding_ui.CommandProgress(self, activity) if activity else None
         def invoke():
@@ -622,7 +630,7 @@ class AgentRun:
         return allowed is None or name in allowed
 
     def run_tool(self, name, args, command_progress=None):
-        import dua_engine.automation.agent_automation as agent_automation
+        from dua_engine.automation import agent_automation
         if name in agent_automation.WRITE_TOOLS:
             return {"error": "Device writes require a stored owner approval; no action ran."}
         if name in agent_automation.READ_TOOLS:
@@ -706,10 +714,10 @@ class AgentRun:
                 self.emit({"type": "memory", "fact": fact})
                 return {"suggested": True, "note": "Suggested to the user's Memory; they confirm it in the app before it is saved."}
             if name == "list_runner_profiles":
-                import dua_engine.coding.coding_terminal as coding_terminal
+                from dua_engine.coding import coding_terminal
                 return coding_terminal.list_profiles()
             if name == "inspect_pr_ci":
-                import dua_engine.coding.coding_ci as coding_ci
+                from dua_engine.coding import coding_ci
                 github = env.get("github")
                 if github is None:
                     return {"error": "GitHub tools are not set up."}
@@ -721,12 +729,12 @@ class AgentRun:
                     return {"error": "No pull request was opened in this request yet."}
                 return self.prflow.ci_status()
             if name in NOTE_TOOLS:
-                import dua_engine.agent.agent_notes as agent_notes
+                from dua_engine.agent import agent_notes
                 return agent_notes.run_tool(env.get("notes"), name, args)
             if name == "recall":
                 query_text = str(args.get("query") or "").strip()[:300]
                 if query_text and env.get("owner_id") and env.get("owner_token"):
-                    import dua_engine.agent.agent_context as agent_context
+                    from dua_engine.agent import agent_context
                     matched = agent_context.load_scoped_memories(
                         env["owner_id"], env["owner_token"], env.get("conversation_id"),
                         limit=12, max_chars=4000, query=query_text,
@@ -757,7 +765,7 @@ class AgentRun:
                     return self.coding.run_tool(name, args, command_progress=command_progress)
                 return self.coding.run_tool(name, args)
             return {"error": "Unknown tool."}
-        except Exception as error:  # every tool failure goes back to the model as a safe message
+        except Exception as error:  # noqa: BLE001 - every tool failure goes back to the model as a safe message
             message = str(error) if type(error).__name__ in ("FetchError", "ValueError", "ImagineError", "CodingError",
                                                              "BlockedRequest", "ZeroDivisionError") else "The tool failed."
             if type(error).__name__ == "ImagineError":
@@ -794,7 +802,7 @@ def call_with_deadline(fn, seconds, tick=None, every=TICK_SECONDS, cancel=None):
     def work():
         try:
             box["value"] = fn()
-        except BaseException as error:  # handed back to the caller
+        except BaseException as error:  # noqa: BLE001 - handed back to the caller
             box["error"] = error
         finally:
             done.set()
@@ -806,7 +814,7 @@ def call_with_deadline(fn, seconds, tick=None, every=TICK_SECONDS, cancel=None):
     limit = seconds if callable(seconds) else (lambda: seconds)
     while True:
         elapsed = time.monotonic() - started
-        seconds_now = limit()
+        seconds_now = float(limit())  # pyright: ignore[reportArgumentType]
         left = seconds_now - elapsed
         if left <= 0:
             raise DeadlineExceeded()
@@ -835,8 +843,8 @@ STOPPED_TEXT = "Agent stopped: the app disconnected."
 
 def run(env, history, tools, tool_response, clock=time.monotonic):
     """Tool loop. Returns (final_text, run). The caller streams the text and the sources footer."""
-    import dua_engine.agent.agent_safety as agent_safety
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.agent import agent_safety
+    from dua_engine.coding import coding_agent
     agent = AgentRun(env)
     budget = coding_agent.RunTokenBudget()
     agent.token_budget = budget
@@ -862,9 +870,11 @@ def run(env, history, tools, tool_response, clock=time.monotonic):
         step_started = time.monotonic()
         try:
             response = call_with_deadline(
-                lambda: env["model"].generate_content(snapshot, generation_config={
+                # Bound per step: a timed-out model thread must keep its own snapshot, not the next step's.
+                lambda snapshot=snapshot: env["model"].generate_content(snapshot, generation_config={
                     "max_output_tokens": STEP_TOKENS, "temperature": 0.3, "timeout_seconds": STEP_SECONDS}, tools=tools),
-                STEP_SECONDS, tick=lambda s: progress(think_id, f"Still thinking (step {step}, {s}s)\u2026"),
+                STEP_SECONDS, tick=lambda s, think_id=think_id, step=step: progress(
+                    think_id, f"Still thinking (step {step}, {s}s)\u2026"),
                 cancel=env.get("cancelled"))
         except Cancelled:
             agent.cancelled = True
@@ -889,14 +899,14 @@ def run(env, history, tools, tool_response, clock=time.monotonic):
             partial = (env["chunk_text"](response) or "").strip()
             text = "\n\n".join(x for x in (partial, ("Steps completed so far:\n" + done) if done else "") if x)
             return (text + "\n\n" if text else "") + coding_agent.TOKEN_CAP_NOTE, agent
-        history.append(response.candidates[0].content)
+        history.append(response.candidates[0].content)  # pyright: ignore[reportOptionalMemberAccess] - calls came from it
         results = []
         for name, args in calls:
             if agent.stop_requested():
                 return STOPPED_TEXT, agent
             if name in PROGRESS and name not in agent_safety.WRITE_TOOLS:
                 progress(*PROGRESS[name])
-            import dua_engine.automation.agent_automation as agent_automation
+            from dua_engine.automation import agent_automation
             shown = ({"arguments": "private device operation"} if name in agent_automation.NAMES else
                      {k: (v if not isinstance(v, str) else v[:100]) for k, v in args.items() if k not in ("content", "files")})
             line = f"- Step {step}: {name} {json.dumps(shown, ensure_ascii=False)[:160]}\n"

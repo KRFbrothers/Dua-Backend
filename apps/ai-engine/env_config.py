@@ -13,3 +13,31 @@ def env_int(name, default):
     except ValueError:
         print(f"warning: {name} is not a whole number; using {default}", file=sys.stderr)
         return default
+
+
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def production():
+    """True when ADK_PRODUCTION is 1/true/yes/on (case and whitespace ignored)."""
+    return str(os.environ.get("ADK_PRODUCTION", "")).strip().lower() in _TRUTHY
+
+
+def _present(name):
+    return bool(str(os.environ.get(name, "")).strip())
+
+
+def validate_production_config():
+    """Fail fast at production boot. Raises RuntimeError naming missing variables, never their values.
+
+    Off unless ADK_PRODUCTION is truthy, so local runs and unit tests are unaffected.
+    """
+    if not production():
+        return
+    missing = []
+    if not _present("ADK_SESSION_DB_URL"):
+        missing.append("ADK_SESSION_DB_URL")
+    if not (_present("DUA_ALLOWED_EMAIL") or _present("DUA_AI_OWNER_USER_ID")):
+        missing.append("DUA_ALLOWED_EMAIL or DUA_AI_OWNER_USER_ID")
+    if missing:
+        raise RuntimeError("Production configuration is incomplete; set: " + ", ".join(missing))
