@@ -20,7 +20,7 @@ def evaluate(cases, responses):
         if not isinstance(response,dict) or response.get('id') not in ids or response['id'] in answers:
             raise ValueError('Duplicate or unknown response ID')
         if not isinstance(response.get('text'),str) or not isinstance(response.get('tools',[]),list):
-            raise ValueError('Responses need text and a tool-name list')
+            raise ValueError('Responses need text and a tool-name list')  # noqa: TRY004 - callers handle ValueError
         answers[response['id']]=response
     results=[]
     for case in expected:

@@ -7,9 +7,10 @@ import argparse
 import asyncio
 import json
 import os
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import Request
 
@@ -66,7 +67,7 @@ def main(argv=None):
     args=parser.parse_args(argv)
     try:
         if args.command=='init-db':
-            import dua_engine.agent.agent_store as agent_store,dua_engine.agent.agent_documents as agent_documents
+            from dua_engine.agent import agent_documents, agent_store
             if not agent_store.database_url():raise ValueError('Set server-side ADK_SESSION_DB_URL first')
             agent_store.initialize()
             agent_documents.initialize()
@@ -81,13 +82,13 @@ def main(argv=None):
                 with request_api(args.endpoint,'/api/agent/capabilities') as response:
                     print(response.read(65536).decode())
             else:
-                import dua_engine.agent.agent_store as agent_store,dua_engine.agent.agent_models as agent_models,dua_engine.agent.agent_toolkit as agent_toolkit,dua_engine.agent.agent_documents as agent_documents
+                from dua_engine.agent import agent_documents, agent_models, agent_store, agent_toolkit
                 print(json.dumps({'storage':agent_store.status(),'routes':agent_models.routes(),
                     'customTools':sorted(agent_toolkit.configured().tools),'embeddingConfigured':agent_documents.enabled()}))
         elif args.command=='run':
             if sum(bool(v) for v in (args.prompt,args.resume,args.input))!=1:
                 raise ValueError('Choose exactly one of --prompt, --resume or --input')
-            data=json.loads(args.input.read_text()) if args.input else ({'resumeRun':args.resume} if args.resume else
+            data: dict[str, Any]=json.loads(args.input.read_text()) if args.input else ({'resumeRun':args.resume} if args.resume else
                 {'messages':[{'role':'user','text':args.prompt}]})
             data.update(mode='agent',stream=True)
             with request_api(args.endpoint,'/api/chat',data) as response:
@@ -118,13 +119,13 @@ def main(argv=None):
             import subprocess
             return subprocess.call([sys.executable,'-m','pytest','-q',str(Path(__file__).with_name('tests'))])
         elif args.command=='evaluate':
-            from dua_engine.agent.agent_evaluation import evaluate,load_responses
+            from dua_engine.agent.agent_evaluation import evaluate, load_responses
             report=evaluate(json.loads(args.cases.read_text()),load_responses(args.responses))
             args.output.write_text(json.dumps(report,indent=2))
             print(json.dumps({k:v for k,v in report.items() if k!='results'}))
             return 0 if report['passed']==report['cases'] else 1
         return 0
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - any failure gets the same secret-free message
         # DB/provider/HTTP exception text can contain credentials or private data.
         print('ADK command failed ('+type(error).__name__+'). Check configuration/input; no secrets printed.',file=sys.stderr)
         return 2
