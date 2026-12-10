@@ -70,7 +70,7 @@ def register_agent_routes(app):
     def agent_connectors():
         """Names of the external MCP servers the operator configured (ADK_MCP_SERVERS), never URLs, headers or env."""
         import app as engine
-        denied = engine.owner_access_error(allow_gateway=True)
+        denied = engine.owner_access_error()
         if denied is not None:
             return denied
         import dua_engine.agent.agent_mcp as agent_mcp
