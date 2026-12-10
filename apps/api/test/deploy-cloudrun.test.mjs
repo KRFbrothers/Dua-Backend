@@ -263,3 +263,28 @@ testPosix('audit H-1: an invalid API_MAX_INSTANCES stops the deploy before any g
     assert.equal(refused.calls.length, 0, bad);
   }
 });
+
+testPosix('DUA_DEPLOY_SKIP_SETUP=1 (GitHub Deploy workflow) skips one-time setup but still builds, deploys and smoke checks', () => {
+  const result = deployment({ settings: { DUA_DEPLOY_SKIP_SETUP: '1' } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /one-time setup skipped/);
+  const setup = result.calls.filter(args => (args[0] === 'services' && args[1] === 'enable') ||
+    args.includes('add-iam-policy-binding') || (args[0] === 'iam' && args.includes('create')) ||
+    (args[0] === 'artifacts' && args.includes('create')));
+  assert.deepEqual(setup, [], 'no IAM, API or repository changes in skip mode');
+  assert.equal(result.calls.filter(args => args[0] === 'builds' && args[1] === 'submit').length, 1);
+  const deploy = result.calls.find(args => args[0] === 'run' && args[1] === 'deploy');
+  assert.ok(deploy && deploy.includes('--allow-unauthenticated'));
+  assert.ok(result.calls.some(args => args[0] === 'curl'), 'smoke check still runs');
+});
+
+testPosix('DUA_DEPLOY_SKIP_SETUP accepts only 0 or 1, and 0 keeps the full setup', () => {
+  const bad = deployment({ settings: { DUA_DEPLOY_SKIP_SETUP: 'yes' } });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /DUA_DEPLOY_SKIP_SETUP must be 0 or 1/);
+  assert.equal(bad.calls.filter(args => args[0] === 'run' || args[0] === 'builds').length, 0);
+  const full = deployment({ settings: { DUA_DEPLOY_SKIP_SETUP: '0' } });
+  assert.equal(full.status, 0, full.stderr);
+  assert.ok(full.calls.some(args => args[0] === 'services' && args[1] === 'enable'));
+  assert.ok(full.calls.some(args => args.includes('add-iam-policy-binding')));
+});
