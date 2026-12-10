@@ -47,13 +47,13 @@ class Trace:
         self.emit('model.start',agent=agent,model=str(model))
 
     def end_model(self, callback_context=None, llm_response=None, **_):
-        if getattr(llm_response,'partial',False):return None
+        if getattr(llm_response,'partial',False):return
         agent=getattr(callback_context,'agent_name','unknown')
         with self.lock:
             pending=self.pending_models.pop(agent,None)
         if pending:
             self.emit('model.end',agent=agent,model=pending[2],status='ok',duration_ms=round((self.clock()-pending[1])*1000))
-        return None
+        return
 
     def fail_pending(self):
         with self.lock:
