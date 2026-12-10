@@ -125,7 +125,7 @@ def gemini_with_retry(name, backoff=False):
     return Gemini(model=name, retry_options=options)
 
 
-def resolve(role, default):
+def resolve(role, default):  # pyright: ignore[reportRedeclaration] - wrapped below by the key-mode resolve
     names = routes().get(role)
     if names is None:
         if gemini_retry_enabled() and isinstance(default, str) and default.startswith('gemini-'):
@@ -134,8 +134,7 @@ def resolve(role, default):
             except ImportError:  # no ADK/genai installed: keep the plain name
                 return default
         return default
-    from google.adk.models import Gemini, FallbackModel
-    from google.genai import types
+    from google.adk.models import FallbackModel
     models = []
     for name in names:
         if name.startswith('gemini-'):
@@ -154,12 +153,13 @@ def observed(model, trace):
     Streaming usage snapshots are counted once at the end of each attempt. An
     interrupted/error attempt without usage remains unknown, never zero cost.
     """
-    from typing import Any
     import time
     import uuid
-    from pydantic import Field
+    from typing import Any
+
     from google.adk.models import BaseLlm, FallbackModel
     from google.adk.models.registry import LLMRegistry
+    from pydantic import Field
     if isinstance(model,str):model=LLMRegistry.new_llm(model)
     if isinstance(model,FallbackModel):
         model.models=[observed(item,trace) for item in model.models]
@@ -196,7 +196,7 @@ def observed(model, trace):
 def check_adapters():
     import importlib.util
     configured=routes()
-    if any(not name.startswith('gemini-') for values in configured.values() for name in values):
+    if any(not name.startswith('gemini-') for values in configured.values() for name in values):  # noqa: SIM102
         if importlib.util.find_spec('litellm') is None:
             raise ValueError('Install requirements-adapters-lock.txt for configured non-Gemini routes')
     return True
@@ -234,7 +234,7 @@ def key_client():
         return _key_client
     with _KEY_CLIENT_LOCK:
         if _key_client is None:
-            from google import genai
+            from google import genai  # pyright: ignore[reportAttributeAccessIssue] - optional SDK, imported lazily
             _key_client = genai.Client(**key_client_kwargs())
         return _key_client
 
@@ -260,5 +260,5 @@ def with_key(model):
 _resolve_routes = resolve
 
 
-def resolve(role, default):  # noqa: F811 (same contract; adds the key client in key mode)
+def resolve(role, default):
     return with_key(_resolve_routes(role, default))

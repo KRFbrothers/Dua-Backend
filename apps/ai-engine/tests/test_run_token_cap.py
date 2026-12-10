@@ -5,9 +5,11 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_adk as agent_adk  # noqa: E402
-import dua_engine.agent.agent_tools as agent_tools  # noqa: E402
-import dua_engine.coding.coding_agent as coding_agent  # noqa: E402
+from dua_engine.agent import (
+    agent_adk,
+    agent_tools,
+)
+from dua_engine.coding import coding_agent
 
 
 def usage(total=None, prompt=None, out=None):
@@ -174,7 +176,7 @@ def run_adk(monkeypatch, cap, tokens):
 
 
 def test_adk_unchanged_when_cap_off(monkeypatch):
-    text, result, called = run_adk(monkeypatch, None, 10**6)
+    text, _result, called = run_adk(monkeypatch, None, 10**6)
     assert text == "MERGED" and called == ["controller", "research_agent", "notes_agent", "merger"]
 
 
