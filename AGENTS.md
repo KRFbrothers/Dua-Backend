@@ -77,8 +77,8 @@ truth; `deploy-cloudrun.sh` materializes it into the container at build time, so
 exists under `apps/api/src/core/`. Do not copy that list into new code.
 **4.8 Owner lock fails closed.** Production refuses to start without a valid `DUA_ALLOWED_EMAIL` and
 returns 503. Never make that check optional to pass a test. `DUA_FRIEND_EMAILS` (at most `MAX_FRIENDS`
-in `account.mjs`) admits friends only where `resolveOwner` is called with `allowFriends: true` and in
-`allowFriends` covers sign-in, DMs, groups and their own data only; every other route stays owner-only. Never add `allowFriends` to a
+in `account.mjs`) admits friends only where `resolveOwner` is called with `allowFriends: true`, which covers sign-in, DMs,
+groups and their own data only; every other route stays owner-only. Never add `allowFriends` to a
 route that reads the owner's files, projects, GitHub, cloud snapshot or workflows. Invited friends
 (`dua_members`, `members.mjs`) pass the same gate; `dua_invites` and `dua_members` stay service_role
 only, and only the owner reaches `/api/invites` and `/api/members` (`invites.mjs`). **Dua AI is 100%
