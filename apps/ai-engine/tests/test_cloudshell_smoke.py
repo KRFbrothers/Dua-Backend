@@ -143,12 +143,14 @@ def _adk_env(events):
     return env
 
 
+@pytest.mark.parametrize("legacy", ["1", ""])
 @pytest.mark.parametrize("split,expect_run_id", [(True, True), (False, False)])
-def test_durable_run_id_only_for_split_agent_plans(monkeypatch, split, expect_run_id):
+def test_durable_run_id_only_for_split_agent_plans(monkeypatch, split, expect_run_id, legacy):
     from test_agent_adk import PLAN, cfg, fake_adk
 
     from dua_engine.agent import agent_adk
     monkeypatch.setenv("ADK_SESSION_DB_URL", "postgresql://runtime@db.invalid/postgres")
+    monkeypatch.setenv("DUA_ENABLE_LEGACY_LOOP", legacy)
     original = agent_adk.run_agent
     # The fake runner is in-memory; drop session_options so no database is touched.
     monkeypatch.setattr(agent_adk, "run_agent", lambda *a, session_options=None, **k: original(*a, **k))
@@ -158,9 +160,12 @@ def test_durable_run_id_only_for_split_agent_plans(monkeypatch, split, expect_ru
     sessions = [chunk for kind, chunk in events if kind == "event" and chunk.get("type") == "agent_session"]
     if expect_run_id:
         assert result is not None and sessions == [{"type": "agent_session", "runId": "11111111-2222-4333-8444-555555555555", "resumable": True}]
-    else:
-        # One-part questions (like 17 x 23) use the plain loop: no durable run, no runId, by design.
+    elif legacy:
+        # Rollback mode: one-part questions (like 17 x 23) use the plain loop: no durable run, no runId.
         assert result is None and sessions == []
+    else:
+        # Unified runtime: one-part questions answer in the ADK direct lane, still with no durable run or runId.
+        assert result is not None and result[0] == "DIRECT" and sessions == []
 
 
 @pytest.mark.parametrize("emit_run_id", [False, True])

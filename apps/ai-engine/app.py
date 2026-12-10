@@ -784,6 +784,10 @@ def adk_config(model_name, max_tokens, json_out=False, thinking_level=None):
     return types.GenerateContentConfig(**options)
 
 
+ADK_UNAVAILABLE = ("Agent could not start right now. Please try again in a moment. "
+                   "(The legacy agent loop is off: DUA_ENABLE_LEGACY_LOOP.)")
+
+
 def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cancelled=None):
     from dua_engine.agent import agent_notes, agent_safety, agent_tools
     from dua_engine.coding import coding_agent
@@ -869,6 +873,11 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
             os.environ.setdefault("GOOGLE_CLOUD_LOCATION", LOCATION)
         adk_result = agent_adk.run(env, last, MODEL_NAME, AGENT_MODEL,
             lambda name, tokens, json_out=False: adk_config(name, tokens, json_out, thinking_level=level))
+        import kill_switches
+        if adk_result is None and not kill_switches.legacy_loop_enabled():
+            # Unified ADK runtime: the old loop runs only with DUA_ENABLE_LEGACY_LOOP=1 (rollback).
+            app.logger.info("agent: adk could not start; legacy loop is off")
+            adk_result = (ADK_UNAVAILABLE, None)
     if adk_result is not None:
         text, run = adk_result
     else:

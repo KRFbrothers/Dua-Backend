@@ -110,16 +110,32 @@ MAX_ISSUE_COMMENTS = 20
 
 
 # Optional cumulative per-run token cap (input + output, all model steps of one Agent run).
-# MAX_RUN_TOTAL_TOKENS=0 or unset = off (no behaviour change). Missing usage metadata counts as 0.
+# AGENT_RUN_TOKEN_CAP wins when set; MAX_RUN_TOTAL_TOKENS is the older name and still works.
+# 0 or unset = off (no behaviour change). Missing usage metadata counts as 0.
 TOKEN_CAP_NOTE = ("Note: this run reached its token limit (MAX_RUN_TOTAL_TOKENS), so I stopped early. "
                   "The answer above covers only what was done so far.")
+# Optional cumulative cap per conversation (AGENT_SESSION_TOKEN_CAP, all Agent runs of one conversation).
+SESSION_TOKEN_CAP_NOTE = ("Note: this conversation reached its token limit (AGENT_SESSION_TOKEN_CAP), so I stopped "
+                          "before calling the model again. Start a new conversation to continue.")
+SESSION_TTL_SECONDS = 24 * 3600
+SESSION_MAX_KEYS = 512
+
+
+def _cap(name):
+    try:
+        return max(0, env_int(name, 0))
+    except ValueError:
+        return 0
 
 
 def run_token_cap():
-    try:
-        return max(0, env_int("MAX_RUN_TOTAL_TOKENS", 0))
-    except ValueError:
-        return 0
+    if os.environ.get("AGENT_RUN_TOKEN_CAP", "").strip():
+        return _cap("AGENT_RUN_TOKEN_CAP")
+    return _cap("MAX_RUN_TOTAL_TOKENS")
+
+
+def session_token_cap():
+    return _cap("AGENT_SESSION_TOKEN_CAP")
 
 
 def usage_tokens(metadata):
@@ -134,28 +150,95 @@ def usage_tokens(metadata):
     return total or value("prompt_token_count") + value("candidates_token_count")
 
 
-class RunTokenBudget:
-    """Thread-safe running total for one run (ADK helpers run in parallel)."""
+class SessionTokenLedger:
+    """Tokens burned per conversation, across turns, in this engine instance.
 
-    def __init__(self, cap=None):
+    Keys are (owner id, conversation id); entries expire after SESSION_TTL_SECONDS and at most
+    SESSION_MAX_KEYS are kept (oldest first out). In memory only: a restart or another Cloud Run
+    instance starts from 0, so the cap is a cost brake, not an exact quota.
+    """
+
+    def __init__(self, ttl=SESSION_TTL_SECONDS, max_keys=SESSION_MAX_KEYS, clock=time.monotonic):
+        import threading
+        self.ttl, self.max_keys, self.clock = ttl, max_keys, clock
+        self._used = {}
+        self._lock = threading.Lock()
+
+    def _live(self, key):
+        entry = self._used.get(key)
+        if entry is not None and self.clock() - entry[1] > self.ttl:
+            self._used.pop(key, None)
+            return None
+        return entry
+
+    def used(self, key):
+        with self._lock:
+            entry = self._live(key)
+            return entry[0] if entry else 0
+
+    def add(self, key, tokens):
+        with self._lock:
+            entry = self._live(key)
+            self._used.pop(key, None)  # re-insert: most recent last
+            self._used[key] = ((entry[0] if entry else 0) + tokens, self.clock())
+            while len(self._used) > self.max_keys:
+                self._used.pop(next(iter(self._used)))
+            return self._used[key][0]
+
+    def clear(self):
+        with self._lock:
+            self._used.clear()
+
+
+SESSION_TOKENS = SessionTokenLedger()
+
+
+def session_key(env):
+    """(owner, conversation) for the per-conversation cap, or None when either id is missing."""
+    owner, conversation = (env or {}).get("owner_id"), (env or {}).get("conversation_id")
+    return (str(owner), str(conversation)) if owner and conversation else None
+
+
+class RunTokenBudget:
+    """Thread-safe running total for one run (ADK helpers run in parallel), plus the conversation total."""
+
+    def __init__(self, cap=None, session=None, session_cap=None, ledger=None):
         import threading
         self.cap = run_token_cap() if cap is None else max(0, int(cap))
+        self.session = session
+        self.session_cap = (session_token_cap() if session_cap is None else max(0, int(session_cap))) if session else 0
+        self.ledger = ledger or SESSION_TOKENS
         self.used = 0
         self._lock = threading.Lock()
 
     @property
     def enabled(self):
-        return self.cap > 0
+        return self.cap > 0 or self.session_cap > 0
+
+    @property
+    def session_used(self):
+        return self.ledger.used(self.session) if self.session_cap > 0 else 0
+
+    @property
+    def session_exceeded(self):
+        return self.session_cap > 0 and self.session_used >= self.session_cap
 
     @property
     def exceeded(self):
-        return self.enabled and self.used >= self.cap
+        return (self.cap > 0 and self.used >= self.cap) or self.session_exceeded
+
+    @property
+    def note(self):
+        return SESSION_TOKEN_CAP_NOTE if self.session_exceeded and not (self.cap > 0 and self.used >= self.cap) \
+            else TOKEN_CAP_NOTE
 
     def add(self, metadata):
         tokens = usage_tokens(metadata)
         if tokens:
             with self._lock:
                 self.used += tokens
+            if self.session_cap > 0:
+                self.ledger.add(self.session, tokens)
         return tokens
 
 

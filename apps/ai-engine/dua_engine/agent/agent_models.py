@@ -1,6 +1,9 @@
 """Provider routing through official ADK adapters; configuration is server-only.
 
 ADK_MODELS_JSON: {"controller": ["gemini-..."], "helper": [...], "merger": [...]}.
+3-tier cost routing (env only, each unset = the caller's default model, i.e. no change):
+ADK_LITE_MODEL for fast/classifier/direct, ADK_FLASH_MODEL for helper/tool, ADK_PRO_MODEL for
+controller/merger/reviewer/reviser. Precedence: ADK_MODELS_JSON route > tier env > caller default.
 Non-Gemini routes use ADK's LiteLlm adapter (optional requirements-adapters.txt).
 FallbackModel preserves the SDK's no-fallback-after-first-stream-event rule.
 """
@@ -125,9 +128,41 @@ def gemini_with_retry(name, backoff=False):
     return Gemini(model=name, retry_options=options)
 
 
-def resolve(role, default):  # pyright: ignore[reportRedeclaration] - wrapped below by the key-mode resolve
+TIER_LITE = "lite"
+TIER_FLASH = "flash"
+TIER_PRO = "pro"
+TIER_ENV = {TIER_LITE: "ADK_LITE_MODEL", TIER_FLASH: "ADK_FLASH_MODEL", TIER_PRO: "ADK_PRO_MODEL"}
+ROLE_TIERS = {
+    "fast": TIER_LITE, "classifier": TIER_LITE, "direct": TIER_LITE,
+    "helper": TIER_FLASH, "tool": TIER_FLASH,
+    "controller": TIER_PRO, "merger": TIER_PRO, "reviewer": TIER_PRO, "reviser": TIER_PRO,
+}
+_MODEL_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}')
+
+
+def tier_for(role):
+    """'lite' | 'flash' | 'pro' for a known role, else None."""
+    return ROLE_TIERS.get(str(role or "").strip().lower())
+
+
+def tier_model(role, default):
+    """The model name for role's tier from server env, or default when that tier is not configured.
+
+    Tiers take Gemini names only (non-Gemini providers stay behind ADK_MODELS_JSON and its checks); a
+    malformed value (URL, spaces, other provider) is ignored, so a typo never sends traffic anywhere new.
+    """
+    tier = tier_for(role)
+    raw = os.environ.get(TIER_ENV[tier], "").strip() if tier else ""
+    if raw and _MODEL_NAME.fullmatch(raw) and raw.startswith('gemini-'):
+        return raw
+    return default
+
+
+def resolve(role, default, tiered=True):  # pyright: ignore[reportRedeclaration] - wrapped below by the key-mode resolve
     names = routes().get(role)
     if names is None:
+        if tiered:
+            default = tier_model(role, default)
         if gemini_retry_enabled() and isinstance(default, str) and default.startswith('gemini-'):
             try:
                 return gemini_with_retry(default, backoff=True)
@@ -260,5 +295,5 @@ def with_key(model):
 _resolve_routes = resolve
 
 
-def resolve(role, default):
-    return with_key(_resolve_routes(role, default))
+def resolve(role, default, tiered=True):
+    return with_key(_resolve_routes(role, default, tiered=tiered))

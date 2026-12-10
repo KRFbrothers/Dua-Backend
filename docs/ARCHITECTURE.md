@@ -112,10 +112,13 @@ router library and no route table object. A new route is a new branch in `servic
 | `automation/` | 5 Python files: device automation tools and drivers |
 | `tasks/` | 3 Python files: task plan and step execution (`/api/tasks/plan`, `/api/tasks/step`) |
 
-`agent/agent_adk.py` is the orchestration core. It builds an `adk.SequentialAgent` named `dua_root`
-whose stages are a planner, a helpers stage, a merger, and optionally a reviewer and a reviser. The
-helpers stage is a `SequentialAgent` by default and a `ParallelAgent` only when
-`ADK_HELPERS_SEQUENTIAL=0`. The reviewer and reviser are added only when `DUA_AGENT_REVIEW=1`.
+`agent/agent_adk.py` is the orchestration core. A controller (planner) call decides whether the request
+splits. A split request runs one ADK 2.0 `Workflow` named `dua_root` (`workflow_root`): the helper waves,
+then the merger, and optionally a reviewer and a reviser. Helpers run one after another by default and fan
+out in parallel only when `ADK_HELPERS_SEQUENTIAL=0`; the Workflow's `retry_config` (no node retries) is
+set at construction. A simple request runs in the direct lane: one `LlmAgent` (`dua_direct`) with the same
+tools and guards. Only `DUA_ENABLE_LEGACY_LOOP=1` sends simple requests back to the old `agent_tools` loop.
+The reviewer and reviser are added only when `DUA_AGENT_REVIEW=1`.
 
 `agent/agent_documents.py` holds the vector store: a `Vector()` column and `cosine_distance` search.
 `agent/agent_notes.py` holds the notes store, which uses that vector store for semantic recall when

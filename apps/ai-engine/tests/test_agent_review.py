@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import adk_fakes
 from test_agent_adk import PLAN, FakeAgent, cfg, make_env
 
 from dua_engine.agent import agent_adk
@@ -66,7 +67,7 @@ def fake_adk(review_text, revised_text="REVISED [1]"):
                         break
 
     adk = SimpleNamespace(LlmResponse=lambda **kwargs: SimpleNamespace(**kwargs),
-                          LlmAgent=FakeAgent, ParallelAgent=FakeAgent, SequentialAgent=FakeAgent,
+                          LlmAgent=FakeAgent, **adk_fakes.WORKFLOW,
                           RunConfig=lambda **k: k, InMemoryRunner=Runner,
                           types=SimpleNamespace(Content=lambda **k: k, Part=lambda **k: k))
     return adk, seen

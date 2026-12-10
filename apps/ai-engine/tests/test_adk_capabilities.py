@@ -78,6 +78,9 @@ def test_real_adk_preserves_multimodal_context_and_streams_merger_deltas(monkeyp
             else:
                 assert stream is True
                 yield LlmResponse(content=types.Content(role='model',parts=[types.Part(text=first)]),partial=True)
+                # A real stream waits on the network between chunks. ADK 2.0 Workflow nodes hand events over a
+                # queue, so this gap is what lets the delta reach the app before the next chunk is produced.
+                await asyncio.sleep(0.01)
                 assert emitted and first.startswith(''.join(emitted)), 'a safe answer delta must arrive before the next model event'
                 yield LlmResponse(content=types.Content(role='model',parts=[types.Part(text='second')]),partial=True)
                 text=first+'second'
@@ -210,6 +213,42 @@ def test_official_sql_session_resume_does_not_repeat_completed_tool(sql_store):
     assert asyncio.run(sql_store.get_task('owner-a',options['id'])) is not None
     events=agent_adk.run_agent(adk,agent(),'ignored',5,session_options={**options,'resume':True})
     assert agent_adk.final_text(events,'resume_probe')=='Recovered answer' and len(calls)==1
+
+
+def test_official_sql_session_resume_of_the_workflow_root_does_not_repeat_helper_tools(sql_store):
+    """Step 4: the durable resume contract also holds for the ADK 2.0 Workflow root (helpers -> merger)."""
+    from google.adk.models import BaseLlm, LlmResponse
+    from google.genai import types
+    calls=[]
+    fail={'once':True}
+    class Offline(BaseLlm):
+        async def generate_content_async(self,llm_request,stream=False):
+            if self.model=='merger':
+                if fail['once']:
+                    fail['once']=False
+                    raise RuntimeError('synthetic disconnect before the merger answered')
+                yield LlmResponse(content=types.Content(role='model',parts=[types.Part(text='Recovered merge')]))
+                return
+            completed=any(p.function_response for c in llm_request.contents for p in c.parts or [])
+            part=(types.Part(text='helper done') if completed else
+                  types.Part(function_call=types.FunctionCall(name='inspect_file',args={})))
+            yield LlmResponse(content=types.Content(role='model',parts=[part]))
+    def inspect_file()->dict:
+        """Read one synthetic file."""
+        calls.append(1)
+        return {'value':'checked'}
+    adk=agent_adk.load_adk()
+    options={'owner':'owner-a','id':'c98516ca-8f69-4a78-aed0-72af293bdf71','state':{'dua_schema':1},'resume':False}
+    def root():
+        helper=adk.LlmAgent(name='research_agent',model=Offline(model='helper'),tools=[inspect_file],
+                            include_contents='none',output_key='research_result')
+        merger=adk.LlmAgent(name='merger',model=Offline(model='merger'),include_contents='none',output_key='dua_answer')
+        return agent_adk.workflow_root(adk,[[helper]],[merger],False,'Inspect the file')
+    with pytest.raises(RuntimeError,match='synthetic disconnect'):
+        agent_adk.run_agent(adk,root(),'Inspect the file',8,session_options=options)
+    assert len(calls)==1
+    events=agent_adk.run_agent(adk,root(),'ignored',8,session_options={**options,'resume':True})
+    assert agent_adk.final_text(events,'merger')=='Recovered merge' and len(calls)==1
 
 
 def test_secret_filter_handles_keys_split_across_stream_deltas():

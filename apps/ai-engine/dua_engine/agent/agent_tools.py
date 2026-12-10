@@ -846,7 +846,7 @@ def run(env, history, tools, tool_response, clock=time.monotonic):
     from dua_engine.agent import agent_safety
     from dua_engine.coding import coding_agent
     agent = AgentRun(env)
-    budget = coding_agent.RunTokenBudget()
+    budget = coding_agent.RunTokenBudget(session=coding_agent.session_key(env))
     agent.token_budget = budget
     if env.get("github") is not None:
         agent.coding = coding_agent.CodingSession(env["github"], lambda d: True, clock)
@@ -861,6 +861,12 @@ def run(env, history, tools, tool_response, clock=time.monotonic):
         if agent.stop_requested():
             log(f"step {step}: app disconnected; stopping")
             return STOPPED_TEXT, agent
+        if budget.exceeded:
+            # A cap reached on an earlier turn (AGENT_SESSION_TOKEN_CAP): stop before calling the model at all.
+            log(f"step {step}: token cap reached before the model call; stopping")
+            agent.status = "token_cap"
+            done = "".join(agent.steps).strip()
+            return (("Steps completed so far:\n" + done + "\n\n") if done else "") + budget.note, agent
         if clock() - started > MAX_SECONDS:
             return "Agent stopped: time limit reached. Here is what I could not finish; try a smaller request.", agent
         # Slow steps only: a spinning "Still thinking" chip (own id per step, since the app never un-finishes a chip);
@@ -893,12 +899,12 @@ def run(env, history, tools, tool_response, clock=time.monotonic):
             return env["chunk_text"](response).strip() or "I could not finish this request.", agent
         if budget.exceeded:
             # Stop before running more tools or model steps; answer with the work done so far.
-            log(f"step {step}: run token cap {budget.cap} reached ({budget.used} used); stopping")
+            log(f"step {step}: token cap reached ({budget.used} used this run); stopping")
             agent.status = "token_cap"
             done = "".join(agent.steps).strip()
             partial = (env["chunk_text"](response) or "").strip()
             text = "\n\n".join(x for x in (partial, ("Steps completed so far:\n" + done) if done else "") if x)
-            return (text + "\n\n" if text else "") + coding_agent.TOKEN_CAP_NOTE, agent
+            return (text + "\n\n" if text else "") + budget.note, agent
         history.append(response.candidates[0].content)  # pyright: ignore[reportOptionalMemberAccess] - calls came from it
         results = []
         for name, args in calls:
