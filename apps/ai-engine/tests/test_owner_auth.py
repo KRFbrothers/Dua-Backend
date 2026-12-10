@@ -1,8 +1,11 @@
+# pyright: reportArgumentType=false
+# Fake HTTP headers and file objects (plain dicts, None) for urllib error/redirect paths.
 import io
 import json
 import os
 import sys
 from types import SimpleNamespace
+from typing import ClassVar
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -19,7 +22,7 @@ ROUTES = ["/api/chat", "/chat"]
 
 class AuthResponse(io.BytesIO):
     status = 200
-    headers = {"Content-Type": "application/json; charset=utf-8"}
+    headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json; charset=utf-8"}
 
     def __init__(self, user=OWNER, raw=None):
         super().__init__(raw if raw is not None else json.dumps(user).encode())
@@ -271,7 +274,7 @@ def test_owner_agent_run_has_no_friend_flag_or_tool_limit(auth, monkeypatch):
 
 
 def test_owner_lists_connector_names_without_secrets(auth, monkeypatch):
-    import dua_engine.agent.agent_mcp  # imported first: its module-level discovery must not see the fake server
+    import dua_engine.agent.agent_mcp  # noqa: F401  # imported first: its module-level discovery must not see the fake server
     monkeypatch.setenv("ADK_MCP_SERVERS", '{"docs":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer secret"},"allow":["search"],"kind":"research"}}')
     response = engine.app.test_client().get("/api/agent/connectors", headers={"Authorization": "Bearer owner.token"})
     assert response.status_code == 200

@@ -96,7 +96,7 @@ export async function handleAccount(req,env={}){
  const web=firstParty;
  const native=req.headers.get('x-dua-native')==='1'&&!origin;let extraCookies=[];
  const json=(value,status=200,extra)=>{const headers=new Headers({'Cache-Control':'no-store','Content-Type':'application/json',...(extra||{})});extraCookies.forEach(value=>headers.append('Set-Cookie',value));return new Response(JSON.stringify(value),{status,headers});};
- const limitAuth=(parsed)=>{
+ const limitAuth=(_parsed)=>{
   const configured=env.DUA_AUTH_MINUTE_LIMIT!==undefined&&env.DUA_AUTH_MINUTE_LIMIT!==null&&String(env.DUA_AUTH_MINUTE_LIMIT)!=='';
   const enabled=configured||String(env.NODE_ENV||'').trim().toLowerCase()==='production'||Boolean(env.K_SERVICE);
   if(!enabled)return null;

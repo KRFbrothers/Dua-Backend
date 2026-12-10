@@ -101,17 +101,17 @@ def verify_owner(authorization):
         raise unavailable from None
     except OwnerAuthError:
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001  # never return/log the token, Auth response or provider details
         # Never return/log the token, Auth response or provider exception details.
         raise unavailable from None
 
     try:
         if not isinstance(user, dict) or not isinstance(user.get("id"), str):
-            raise ValueError("Invalid account response")
+            raise TypeError("Invalid account response")
         uuid.UUID(user["id"])
         email = user.get("email")
         if not isinstance(email, str):
-            raise ValueError("Invalid account response")
+            raise TypeError("Invalid account response")
     except (ValueError, TypeError, AttributeError):
         raise unavailable from None
     if (user.get("is_anonymous") is True or not isinstance(user.get("email_confirmed_at"), str) or

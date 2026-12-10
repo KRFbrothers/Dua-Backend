@@ -23,14 +23,14 @@ def register_chat_routes(app):
             return jsonify({"error": "Invalid request."}), 400
         resume_id = data.get("resumeRun")
         if resume_id is not None:
-            import dua_engine.agent.agent_store as agent_store
-            import dua_engine.agent.agent_adk as agent_adk
             import asyncio
+
+            from dua_engine.agent import agent_adk, agent_store
             if not agent_store.database_url() or not agent_adk.enabled():
                 return engine.no_store(jsonify({"error": "Durable ADK sessions are not configured."}), 503)
             try:
                 if not isinstance(resume_id, str):
-                    raise ValueError()
+                    raise TypeError()
                 saved = asyncio.run(agent_store.get_task(g.owner_id, resume_id))
                 if saved is None or saved.state.get("dua_schema") != 1 or not saved.state.get("dua_request"):
                     return engine.no_store(jsonify({"error": "Owned task not found."}), 404)
@@ -39,13 +39,13 @@ def register_chat_routes(app):
                 data = {**saved.state["dua_request"], "mode": "agent", "stream": True}
             except (ValueError, TypeError):
                 return engine.no_store(jsonify({"error": "Invalid task ID."}), 400)
-            except Exception:
+            except Exception:  # noqa: BLE001  # any storage failure is a 503, never details
                 return engine.no_store(jsonify({"error": "Task storage is unavailable."}), 503)
         conversation_id = data.get("conversation_id")
         if conversation_id is None:
             conversation_id = data.get("conversationId")
         if conversation_id is not None and conversation_id != "":
-            import dua_engine.agent.agent_context as agent_context
+            from dua_engine.agent import agent_context
             if not agent_context.valid_conversation_id(conversation_id):
                 return engine.no_store(jsonify({"error": "Invalid conversation_id."}), 400)
         else:
@@ -93,13 +93,9 @@ def register_chat_routes(app):
                 return engine.no_store(jsonify({"error": "allowedTools must be a list of unique tool IDs."}), 400)
             allowed_tools = set(selected)
             try:
-                import dua_engine.agent.agent_adk as agent_adk
-                import dua_engine.agent.agent_documents as agent_documents
-                import dua_engine.agent.agent_notes as agent_notes
-                import dua_engine.agent.agent_toolkit as agent_toolkit
-                import dua_engine.agent.agent_tools as agent_tools
-                import dua_engine.coding.coding_agent as coding_agent
                 import kill_switches
+                from dua_engine.agent import agent_adk, agent_documents, agent_notes, agent_toolkit, agent_tools
+                from dua_engine.coding import coding_agent
                 token = os.environ.get("GITHUB_TOKEN", "").strip()
                 github = coding_agent.GitHubClient(token, coding_agent.repo_name()) if token else None
                 notes = agent_notes.for_owner({"id": g.owner_id, "token": getattr(g, "owner_token", "")})
@@ -145,7 +141,7 @@ def register_chat_routes(app):
                 chat_config.setdefault("generation_config", {})["max_output_tokens"] = engine.CHAT_MAX_OUTPUT_TOKENS
             try:
                 tools = engine.plain_chat_tools(data)
-            except Exception:
+            except Exception:  # noqa: BLE001  # any tool setup failure is a generic 502
                 app.logger.warning("plain chat tool configuration unavailable")
                 return jsonify({"error": engine.GENERIC_ERROR}), 502
             if tools:
@@ -154,7 +150,7 @@ def register_chat_routes(app):
         # A separate system block, so the client "memory" 8192 cap is untouched; fails open to "" within the timeout.
         scoped_memory = ""
         if getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
-            import dua_engine.agent.agent_context as agent_context
+            from dua_engine.agent import agent_context
             query_text = agent_context.last_user_text(data.get("messages"))
             scoped_memory = agent_context.load_scoped_memories(g.owner_id, g.owner_token, conversation_id, query=query_text)
             system += agent_context.scoped_memory_block(scoped_memory)
@@ -164,11 +160,11 @@ def register_chat_routes(app):
         if data.get("stream") is not True:
             try:
                 try:
-                    response = chat_model.generate_content(contents, **chat_config)
+                    response = chat_model.generate_content(contents, **chat_config)  # pyright: ignore[reportOptionalMemberAccess]
                 except Exception as error:
                     if not engine.wait_for_chat_retry(error):
                         raise
-                    response = chat_model.generate_content(contents, **chat_config)
+                    response = chat_model.generate_content(contents, **chat_config)  # pyright: ignore[reportOptionalMemberAccess]
                 text = engine.chat_chunk_text(response, include_code)
                 sources = engine.grounding_sources(response)
             except Exception:
@@ -205,7 +201,7 @@ def register_chat_routes(app):
                     clean[k] = raw[k]
             return clean
 
-        import dua_engine.agent.agent_suggest as agent_suggest
+        from dua_engine.agent import agent_suggest
         owner = {"id": getattr(g, "owner_id", None), "token": getattr(g, "owner_token", ""),
                  "conversation_id": conversation_id,
                  "memory": "\n\n".join(part for part in (
@@ -223,9 +219,9 @@ def register_chat_routes(app):
         # Save this turn in the owner's conversation (dua_messages) when the app sent a conversation_id:
         # the user turn now, the reply after "done", like Node's /api/chat. Fails open (a storage problem
         # never breaks chat), needs the owner's token (RLS), and a resumed run is not saved twice.
-        save_reply = None
+        save_reply = None  # pyright: ignore[reportAssignmentType]
         if conversation_id and resume_id is None and getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
-            import dua_engine.agent.agent_context as agent_context
+            from dua_engine.agent import agent_context
             save_owner = (g.owner_id, g.owner_token)
             if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id, "user",
                                                        agent_context.last_user_text(data.get("messages"))):
@@ -265,7 +261,7 @@ def register_chat_routes(app):
                     while True:
                         received = False
                         try:
-                            iterator = iter(chat_model.generate_content(contents, stream=True, **chat_config))
+                            iterator = iter(chat_model.generate_content(contents, stream=True, **chat_config))  # pyright: ignore[reportOptionalMemberAccess]
                             for chunk in iterator:
                                 received = True
                                 if not enqueue("chunk", chunk):
@@ -279,7 +275,7 @@ def register_chat_routes(app):
                             if iterator is not None and hasattr(iterator, "close"):
                                 try:
                                     iterator.close()
-                                except Exception:
+                                except Exception:  # noqa: BLE001, S110  # best-effort close of an abandoned stream
                                     pass
                             iterator = None
                     enqueue("done")
@@ -406,7 +402,7 @@ def register_chat_routes(app):
                                    "response_mime_type": "application/json",
                                    "response_schema": {"type": "OBJECT", "properties": {"title": {"type": "STRING"}}, "required": ["title"]}})
             title = engine.clean_title(json.loads(engine.chunk_text(response) or "{}").get("title"))
-        except Exception:
+        except Exception:  # noqa: BLE001  # any provider failure is a generic 502
             app.logger.warning("title generation failed")
             return jsonify({"error": engine.GENERIC_ERROR}), 502
         if not title:
