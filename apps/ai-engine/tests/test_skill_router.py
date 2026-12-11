@@ -191,3 +191,26 @@ def test_producer_skips_the_shadow_when_off(monkeypatch):
     monkeypatch.delenv('DUA_ENABLE_SKILL_ROUTER_SHADOW', raising=False)
     _, trace = rows()
     assert _run_producer(monkeypatch, {"id": "u1", "token": "t", "trace": trace}) == []
+
+
+# ------------------------------------------------------------------ paid eval report (fake embedder)
+def test_routing_report_sweeps_thresholds_from_one_ranking_pass():
+    dataset = {'version': 1, 'cases': [
+        {'id': 'a', 'lang': 'english', 'query': 'build the ui screen', 'expected': ['frontend']},
+        {'id': 'b', 'lang': 'hinglish', 'query': 'kal ka schedule', 'expected': []},
+    ]}
+    embed = FakeEmbed()
+    report = skill_router.routing_report(embed, dataset, thresholds=(0.5,), skills=SKILLS_SMALL)
+    assert embed.calls == [(3, False), (1, True), (1, True)]  # cards once, one call per case
+    no_threshold, at_half = report['sweep']
+    assert no_threshold['min_score'] is None and no_threshold['abstain'] == 0.0
+    assert at_half['min_score'] == 0.5 and (at_half['top1'], at_half['abstain']) == (1.0, 1.0)
+    assert report['cases'] == 2 and report['scores']['a'][0] == ['frontend', 1.0]
+    assert report['model'] is None  # the fake has no model; Vertex reports its configured model
+
+
+def test_eval_command_refuses_without_a_project(monkeypatch, tmp_path):
+    monkeypatch.delenv('GOOGLE_CLOUD_PROJECT', raising=False)
+    with pytest.raises(SystemExit):
+        skill_router.main(['--output', str(tmp_path / 'out.json')])
+    assert not (tmp_path / 'out.json').exists()
