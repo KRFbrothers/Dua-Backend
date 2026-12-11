@@ -1,20 +1,22 @@
 import base64
 import json
 import os
-import sys
 import queue
+import re
+import sys
 import threading
 from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
+import app as engine
 
 
 class FakeModel:
     def __init__(self, chunks=("Hello", " there"), fail=False):
         self.chunks, self.fail, self.calls = chunks, fail, []
+        self.systems = []
 
     def generate_content(self, contents, stream=False, generation_config=None, tools=None):
         self.calls.append((contents, stream))
@@ -283,10 +285,11 @@ def test_invalid_system_instruction_is_rejected(client, fake, value):
 # --- Scoped Living Memory on /api/chat (conversation_id + dua_memories, mocked Supabase) ---------------
 
 import io as _io
+from email.message import Message as _Message
 from urllib.error import HTTPError as _HTTPError
 from urllib.parse import unquote as _unquote
 
-import dua_engine.agent.agent_context as agent_context
+from dua_engine.agent import agent_context
 
 CONV_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 OWNER_HEADERS = {"Authorization": "Bearer owner-token-xyz"}
@@ -369,7 +372,7 @@ def test_no_owner_token_skips_the_memory_read(client, fake, memories):
 
 
 @pytest.mark.parametrize("error", [TimeoutError("timed out"),
-                                   _HTTPError("https://example.supabase.co", 500, "boom", {}, _io.BytesIO(b""))])
+                                   _HTTPError("https://example.supabase.co", 500, "boom", _Message(), _io.BytesIO(b""))])
 def test_supabase_timeout_or_500_falls_back_without_breaking_chat(client, fake, memories, error):
     memories.error = error
     r = client.post("/api/chat", headers=OWNER_HEADERS,
@@ -424,7 +427,11 @@ def test_streamed_reply_with_conversation_id_saves_user_turn_then_full_reply(cli
 
 
 def test_agent_reply_is_saved_with_the_dua_work_agent_id(client, fake, memories, monkeypatch):
+    seen = {}
+
     def agent_producer(messages, attachments, system, owner, cancelled=None):
+        seen["trace_context"] = owner["trace_context"]
+
         def run(enqueue):
             enqueue("event", {"type": "text", "delta": "Fareed"})
             enqueue("done")
@@ -434,8 +441,76 @@ def test_agent_reply_is_saved_with_the_dua_work_agent_id(client, fake, memories,
     r = client.post("/api/chat", headers=OWNER_HEADERS, json={
         "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID})
     assert r.status_code == 200 and events(r)[-1] == {"type": "done"}
-    assert _posted_rows(memories)[-1] == {"owner_id": "verified-owner", "conversation_id": CONV_ID,
-                                          "role": "assistant", "content": "Fareed", "agent_id": "dua-ai"}
+    row = _posted_rows(memories)[-1]
+    trace_id = row.pop("trace_id")
+    assert row == {"owner_id": "verified-owner", "conversation_id": CONV_ID,
+                   "role": "assistant", "content": "Fareed", "agent_id": "dua-ai"}
+    # No incoming traceparent: the engine fixed one trace id for the agent's Trace and the saved reply.
+    assert re.fullmatch(r"[0-9a-f]{32}", trace_id) and seen["trace_context"] == {"trace_id": trace_id}
+    # The user turn never carries a trace id.
+    assert all("trace_id" not in r for r in _posted_rows(memories)[:-1])
+
+
+def test_agent_reply_keeps_the_incoming_trace_id(client, fake, memories, monkeypatch):
+    incoming = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+    def agent_producer(messages, attachments, system, owner, cancelled=None):
+        def run(enqueue):
+            enqueue("event", {"type": "text", "delta": "ok"})
+            enqueue("done")
+        return run
+
+    monkeypatch.setattr(engine, "agent_producer", agent_producer)
+    headers = {**OWNER_HEADERS, "traceparent": f"00-{incoming}-00f067aa0ba902b7-01"}
+    r = client.post("/api/chat", headers=headers, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID})
+    assert events(r)[-1] == {"type": "done"}
+    assert _posted_rows(memories)[-1]["trace_id"] == incoming
+
+
+def test_plain_chat_reply_has_no_trace_id(client, fake, memories):
+    client.post("/api/chat", headers=OWNER_HEADERS,
+                json={"model": "Dua", "messages": HISTORY, "stream": True, "conversation_id": CONV_ID}).get_data()
+    assert all("trace_id" not in row for row in _posted_rows(memories))
+
+
+class _RefuseTraceId(MemoryOpener):
+    """A database before migration 202612220001: an insert naming trace_id is a 400 (unknown column),
+    or a 403 when the column exists without its insert grant."""
+
+    def __init__(self, status=400):
+        super().__init__()
+        self.status = status
+
+    def open(self, request, timeout=None):
+        if request.get_method() == "POST" and "trace_id" in json.loads(request.data):
+            self.requests.append(request)
+            raise _HTTPError(request.full_url, self.status, "refused", _Message(), _io.BytesIO(b""))
+        return super().open(request, timeout)
+
+
+@pytest.mark.parametrize("status", [400, 403])
+def test_reply_is_saved_without_trace_id_when_the_column_is_missing(monkeypatch, memories, status):
+    opener = _RefuseTraceId(status)
+    trace_id = "a" * 32
+    assert agent_context.save_conversation_message("o", "t", CONV_ID, "assistant", "hi", trace_id=trace_id,
+                                                   opener=opener) is True
+    bodies = [json.loads(r.data) for r in opener.requests]
+    assert [("trace_id" in b) for b in bodies] == [True, False]
+    assert bodies[1] == {"owner_id": "o", "conversation_id": CONV_ID, "role": "assistant", "content": "hi"}
+
+
+def test_trace_id_is_only_sent_when_valid_and_on_assistant_rows(memories):
+    for role, trace_id in [("assistant", "A" * 32), ("assistant", "a" * 31), ("assistant", 7), ("user", "a" * 32)]:
+        memories.requests.clear()
+        assert agent_context.save_conversation_message("o", "t", CONV_ID, role, "hi", trace_id=trace_id) is True
+        assert "trace_id" not in json.loads(memories.requests[-1].data), (role, trace_id)
+
+
+def test_other_refusals_are_not_retried(memories):
+    memories.error = _HTTPError("https://example.supabase.co", 409, "conflict", _Message(), _io.BytesIO(b""))
+    assert agent_context.save_conversation_message("o", "t", CONV_ID, "assistant", "hi", trace_id="a" * 32) is False
+    assert len(memories.requests) == 1
 
 
 def test_without_conversation_id_or_owner_token_nothing_is_saved(client, fake, memories):
@@ -452,7 +527,7 @@ def test_non_stream_reply_is_not_saved(client, fake, memories):
 
 
 def test_a_refused_user_turn_skips_the_reply_save_and_chat_still_answers(client, fake, memories):
-    memories.error = _HTTPError("https://example.supabase.co", 409, "conflict", {}, _io.BytesIO(b""))
+    memories.error = _HTTPError("https://example.supabase.co", 409, "conflict", _Message(), _io.BytesIO(b""))
     r = client.post("/api/chat", headers=OWNER_HEADERS,
                     json={"model": "Dua", "messages": HISTORY, "stream": True, "conversation_id": CONV_ID})
     assert events(r) == [{"type": "text", "delta": "Hello"}, {"type": "text", "delta": " there"}, {"type": "done"}]
@@ -535,7 +610,7 @@ def test_save_chat_artifact_drops_bad_ids_and_never_raises(memories):
     agent_context.save_chat_artifact("o", "t", "not-a-uuid", "```html\n" + ARTIFACT_PAGE + "\n```", agent_id="Bad Id")
     row = json.loads(memories.requests[0].data)
     assert row["conversation_id"] is None and row["agent_id"] is None
-    memories.error = _HTTPError("https://example.supabase.co", 400, "bad", {}, _io.BytesIO(b""))
+    memories.error = _HTTPError("https://example.supabase.co", 400, "bad", _Message(), _io.BytesIO(b""))
     memories.requests.clear()
     assert agent_context.save_chat_artifact("o", "t", CONV_ID, "```html\n" + ARTIFACT_PAGE + "\n```") is None
     assert len(memories.requests) == 1  # version 1 is never written when the artifact row is refused

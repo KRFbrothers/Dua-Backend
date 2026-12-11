@@ -30,6 +30,8 @@ export const OWNED_TABLES = Object.freeze([
   // 202612100001: shares and comments are readable by group members too, but A and B share no group
   // in this run, so B must see, change and forge none of A's rows.
   'dua_artifact_shares', 'dua_artifact_comments',
+  // 202612220001: feedback rows point at A's own message (composite FK on message_id, owner_id).
+  'dua_feedback_events',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -75,7 +77,7 @@ export const SHARED_READ_ONLY_TABLES = Object.freeze(['dua_skill_catalog', 'dua_
 
 // Tables where the owner cannot delete or update through PostgREST, so S3/S4 are not applicable.
 // dua_messages and dua_task_events are append-only by design (select + insert policies only).
-const APPEND_ONLY = new Set(['dua_messages', 'dua_task_events']);
+const APPEND_ONLY = new Set(['dua_messages', 'dua_task_events', 'dua_feedback_events']);
 
 // Tables whose insert needs a parent row first. The parent is created as A in the same run.
 const NEEDS_PARENT = Object.freeze({
@@ -85,6 +87,8 @@ const NEEDS_PARENT = Object.freeze({
   dua_artifact_comments: 'dua_artifacts',
   // Two parents: the shared artifact and the conversation it is shared into. Both are A's.
   dua_artifact_shares: ['dua_artifacts', 'dua_conversations'],
+  // A chain: each parent gets the previous parent's id, so the message lands in A's conversation.
+  dua_feedback_events: ['dua_conversations', 'dua_messages'],
 });
 
 const fail = reason => ({ ok: false, reason });
@@ -116,6 +120,7 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_memory_versions': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant' };
     case 'dua_artifact_comments': return { owner_id: ownerId, artifact_id: parentId, body: 'rls-cross-tenant' };
     case 'dua_artifact_shares': return { artifact_id: parentId.dua_artifacts, conversation_id: parentId.dua_conversations };
+    case 'dua_feedback_events': return { message_id: parentId.dua_messages, kind: 'thumbs_up' };
     default: return null;
   }
 }
@@ -261,7 +266,7 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
       const parentIds = {};
       let parentFailed = false;
       for (const parentTable of parentTables) {
-        const parentBody = insertBody(parentTable, userA.id, null);
+        const parentBody = insertBody(parentTable, userA.id, Object.values(parentIds).at(-1) ?? null);
         const parent = await rest(fetcher, config, `/rest/v1/${parentTable}`, {
           token: userA.token, method: 'POST', body: parentBody, prefer: 'return=representation',
         });

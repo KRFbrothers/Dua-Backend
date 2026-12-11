@@ -202,6 +202,11 @@ def register_chat_routes(app):
             return clean
 
         from dua_engine.agent import agent_suggest
+        trace_context = engine.incoming_trace_context()
+        if agent and not trace_context.get("trace_id"):
+            # Fixed up front so the agent's Trace and the saved reply (dua_messages.trace_id) share one id.
+            import uuid
+            trace_context = {"trace_id": uuid.uuid4().hex}
         owner = {"id": getattr(g, "owner_id", None), "token": getattr(g, "owner_token", ""),
                  "conversation_id": conversation_id,
                  "memory": "\n\n".join(part for part in (
@@ -216,7 +221,7 @@ def register_chat_routes(app):
                  # Skill ids the app sent; only the shadow skill router reads them (skill_router.py).
                  "requested_skills": list(data.get("skills") or []) if agent and isinstance(data.get("skills"), list) else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
-                 "trace_context": engine.incoming_trace_context(),
+                 "trace_context": trace_context,
                  "adk_request": _trim_adk_request(data)}
 
         # Save this turn in the owner's conversation (dua_messages) when the app sent a conversation_id:
@@ -229,11 +234,13 @@ def register_chat_routes(app):
             if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id, "user",
                                                        agent_context.last_user_text(data.get("messages"))):
                 reply_agent = "dua-ai" if agent else None
+                reply_trace = trace_context.get("trace_id") if agent else None
                 save_user_text = agent_context.last_user_text(data.get("messages"))
 
                 def save_reply(text):
                     if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
-                                                               "assistant", text, agent_id=reply_agent):
+                                                               "assistant", text, agent_id=reply_agent,
+                                                               trace_id=reply_trace):
                         # Artifacts v2: a page, image or long document in the reply goes into the library.
                         agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
                                                          save_user_text, agent_id=reply_agent)

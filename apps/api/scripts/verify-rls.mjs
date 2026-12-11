@@ -30,6 +30,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_artifact_shares', 'dua_artifact_comments',
   // 202612120001: earlier memory page versions, written only by security definer triggers.
   'dua_memory_versions',
+  // 202612220001: append-only thumbs/regenerate signals on the owner's own assistant messages.
+  'dua_feedback_events',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

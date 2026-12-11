@@ -19,6 +19,7 @@ import { handleBuildPr } from '../core/build-pr.mjs';
 import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
 import { handleMemoryReorganize } from '../core/memory-reorganize.mjs';
 import { handleArtifactShares, shareRoute } from '../core/artifact-shares.mjs';
+import { feedbackRoute, handleFeedback } from '../core/feedback.mjs';
 import { handleConversations, loadSuggestionAgents } from '../core/conversations.mjs';
 import { handleAgentsSkills } from '../core/agents-skills.mjs';
 import { handleTeams } from '../core/teams.mjs';
@@ -112,6 +113,8 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(shareRoute(path))return handleArtifactShares(request,{env,fetcher});
  if(path==='/api/memories/reorganize'&&request.method==='POST')return handleMemoryReorganize(request,{env,fetcher});
  if(path==='/api/artifacts'||path.startsWith('/api/artifacts/')||path==='/api/memories'||path.startsWith('/api/memories/'))return handleArtifactsMemories(request,{env,fetcher});
+ // Feedback on assistant replies (/api/messages/:id/feedback): AI owner only, user token + anon key, checked inside handleFeedback.
+ if(feedbackRoute(path)!==null)return handleFeedback(request,{env,fetcher});
  // Conversations and messages: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleConversations.
  if(path==='/api/conversations'||path.startsWith('/api/conversations/'))return handleConversations(request,{env,fetcher});
  // Agents and skills: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleAgentsSkills.
