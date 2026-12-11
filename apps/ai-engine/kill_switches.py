@@ -3,7 +3,8 @@
 DUA_DISABLE_AGENT and DUA_DISABLE_IMAGINE pause the corresponding engine work.
 DUA_MAINTENANCE pauses selected AI work; DUA_MAINTENANCE_MESSAGE is optional.
 DUA_DISABLE_MCP stops external MCP tool calls; DUA_DISABLE_A2A pauses agent-to-agent calls;
-DUA_ENABLE_LEGACY_LOOP opts back into the legacy agent loop. These three are engine-only.
+DUA_ENABLE_LEGACY_LOOP opts back into the legacy agent loop; DUA_ENABLE_SKILL_ROUTER_SHADOW turns on the
+shadow skill router (log only, one embedding call per turn). These four are engine-only.
 DUA_DISABLE_VOICE belongs to the API only; this engine does not implement it.
 All switches default off. Each service reads its own Cloud Run environment;
 shared names/messages do not synchronize service configuration automatically.
@@ -39,6 +40,10 @@ def a2a_disabled():
 
 def legacy_loop_enabled():
     return on("DUA_ENABLE_LEGACY_LOOP")
+
+
+def skill_router_shadow_enabled():
+    return on("DUA_ENABLE_SKILL_ROUTER_SHADOW")
 
 
 def maintenance_message():

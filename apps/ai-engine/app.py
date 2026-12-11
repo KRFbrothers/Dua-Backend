@@ -1093,6 +1093,14 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             current_owner["trace"] = trace
             produce.trace = trace
         get_model(system)
+        if not current_owner.get("adk_resume"):
+            # Phase 1 shadow skill router: logs a ranking on its own thread, never changes this turn.
+            from dua_engine.agent import skill_router
+            if skill_router.enabled():
+                from dua_engine.agent import agent_documents
+                shadow_trace = current_owner.get("trace")
+                skill_router.shadow(shadow_trace, last_user_text(messages), current_owner.get("requested_skills"),
+                                    lambda: agent_documents.VertexEmbeddings(get_adc_client(), shadow_trace))
         if current_owner.get("adk_resume"):
             route = "agent"
         elif agent_adk.enabled() and agent_models.routes():
