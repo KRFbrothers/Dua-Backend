@@ -8,7 +8,9 @@ Shadow mode never changes the prompt, the skills the app sent or the answer. The
 rounded cosine scores and the starter ids the app sent: never the message text. Cards are the L1 skill card
 (title and summary from dua_agent_prompts.json); custom skills are not ranked yet.
 
-rank_dataset() feeds agent_evaluation.evaluate_routing() with evals/routing-v1.json for a manual, paid run.
+rank_dataset() feeds agent_evaluation.evaluate_routing(). The paid eval is an explicit command (one embedding call
+per case plus the cards; needs GOOGLE_CLOUD_PROJECT, Vertex credentials and ADK_EMBEDDING_MODEL):
+    python -m dua_engine.agent.skill_router --output routing-report.json [--cases evals/routing-v1.json]
 """
 import hashlib
 import math
@@ -84,6 +86,25 @@ def rank_dataset(embed, dataset, min_score=None, skills=None, k=TOP_K):
     return out
 
 
+THRESHOLDS = (0.50, 0.55, 0.56, 0.57, 0.575, 0.58, 0.59, 0.60, 0.62, 0.65)
+
+
+def routing_report(embed, dataset, thresholds=THRESHOLDS, skills=None):
+    """Rank every case once, then score evaluate_routing with no threshold and with each min_score."""
+    from dua_engine.agent import agent_evaluation
+    scored = {case['id']: rank(embed, case['query'], skills) for case in dataset['cases']}
+    sweep = []
+    for threshold in (None, *thresholds):
+        rankings = {case_id: [skill_id for skill_id, score in ranked[:TOP_K] if threshold is None or score >= threshold]
+                    for case_id, ranked in scored.items()}
+        report = agent_evaluation.evaluate_routing(dataset, rankings)
+        sweep.append({'min_score': threshold, **{k: report[k] for k in ('top1', 'recall_at_k', 'abstain', 'byLang')}})
+    return {'model': getattr(embed, 'model', None), 'dimensions': getattr(embed, 'dimensions', None),
+            'cases': len(dataset['cases']), 'sweep': sweep,
+            'scores': {case_id: [[skill_id, round(score, 4)] for skill_id, score in ranked]
+                       for case_id, ranked in scored.items()}}
+
+
 def shadow(trace, text, requested, embed_factory):
     """Rank on a daemon thread and emit one 'skill_router.shadow' row; returns the thread, or None when off.
 
@@ -109,3 +130,31 @@ def shadow(trace, text, requested, embed_factory):
     thread = threading.Thread(target=work, name='skill-router-shadow', daemon=True)
     thread.start()
     return thread
+
+
+def main(argv=None):
+    import argparse
+    import json
+    from pathlib import Path
+    parser = argparse.ArgumentParser(description='Paid routing eval: embeds every case (provider charges apply).')
+    default_cases = Path(__file__).resolve().parents[2] / 'evals' / 'routing-v1.json'
+    parser.add_argument('--cases', type=Path, default=default_cases)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args(argv)
+    project = os.environ.get('GOOGLE_CLOUD_PROJECT', '').strip()
+    if not project:
+        parser.error('Set GOOGLE_CLOUD_PROJECT (and ADK_EMBEDDING_MODEL) first')
+    from google import genai  # pyright: ignore[reportAttributeAccessIssue]
+
+    from dua_engine.agent import agent_documents
+    client = genai.Client(vertexai=True, project=project, location=os.environ.get('VERTEX_LOCATION', 'global'))
+    dataset = json.loads(args.cases.read_text(encoding='utf-8'))
+    report = routing_report(agent_documents.VertexEmbeddings(client), dataset)
+    args.output.write_text(json.dumps(report, indent=1), encoding='utf-8')
+    for row in report['sweep']:
+        print(json.dumps({k: row[k] for k in ('min_score', 'top1', 'abstain')}))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
