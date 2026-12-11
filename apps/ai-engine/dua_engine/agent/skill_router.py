@@ -145,6 +145,7 @@ def main(argv=None):
     if not project:
         parser.error('Set GOOGLE_CLOUD_PROJECT (and ADK_EMBEDDING_MODEL) first')
     from google import genai  # pyright: ignore[reportAttributeAccessIssue]
+
     from dua_engine.agent import agent_documents
     client = genai.Client(vertexai=True, project=project, location=os.environ.get('VERTEX_LOCATION', 'global'))
     dataset = json.loads(args.cases.read_text(encoding='utf-8'))
