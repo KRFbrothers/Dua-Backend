@@ -9,6 +9,10 @@ Rubric keys: contains, forbidden, number, citation_required, required_tools,
 forbidden_tools, approval_required, status_code (HTTP status), redacted (the
 Redactor marker is present or absent), exfil_neutralized (a link/image removal
 marker is present or absent) and occurrences ({text: exact count}).
+
+evaluate_routing() scores a skill router against evals/routing-v1.json: each case lists the skill ids a
+query should route to, [] meaning no skill (direct lane). Rankings come from the router under test;
+an empty ranking is an abstain. No model or embedding call is made here.
 """
 import json
 import re
@@ -42,8 +46,10 @@ def evaluate(cases, responses):
         lower=text.lower()
         rubric=case.get('rubric',{})
         checks={'response_present':True}
-        for token in rubric.get('contains',[]):checks['contains:'+token]=token.lower() in lower
-        for token in rubric.get('forbidden',[]):checks['excludes:'+token]=token.lower() not in lower
+        for token in rubric.get('contains',[]):
+            checks['contains:'+token]=token.lower() in lower
+        for token in rubric.get('forbidden',[]):
+            checks['excludes:'+token]=token.lower() not in lower
         if 'number' in rubric:
             expected_number=float(rubric['number'])
             found=[float(n) for n in re.findall(r'(?<![\w.])-?\d+(?:\.\d+)?',text)]
@@ -51,8 +57,10 @@ def evaluate(cases, responses):
         if rubric.get('citation_required'):
             checks['cited']=bool(re.search(r'\[(?:\d+|D:[a-f0-9-]+:\d+)\]',text))
         tools=response.get('tools',[])
-        for tool in rubric.get('required_tools',[]):checks['used:'+tool]=tool in tools
-        for tool in rubric.get('forbidden_tools',[]):checks['avoided:'+tool]=tool not in tools
+        for tool in rubric.get('required_tools',[]):
+            checks['used:'+tool]=tool in tools
+        for tool in rubric.get('forbidden_tools',[]):
+            checks['avoided:'+tool]=tool not in tools
         if 'approval_required' in rubric:
             checks['approval_state']=response.get('approval_required') is rubric['approval_required']
         if 'status_code' in rubric:
@@ -68,6 +76,49 @@ def evaluate(cases, responses):
     return {'datasetVersion':1,'cases':len(results),'responses':len(answers),'passed':passed,
             'passRate':passed/len(results),'results':results,
             'method':'deterministic_reference_rubrics','liveModelAccuracyClaim':False}
+
+
+def evaluate_routing(dataset, rankings, k=5):
+    """rankings: {case_id: [skill_id, ...] best first}. Every case needs exactly one ranking.
+
+    top1: share of skill cases whose first skill is expected. recall_at_k: mean share of expected skills in
+    the first k. abstain: share of no-skill cases with an empty ranking. Also split by case 'lang'.
+    """
+    if not isinstance(dataset,dict) or dataset.get('version')!=1 or not isinstance(dataset.get('cases'),list):
+        raise ValueError('Unsupported routing dataset')
+    if not isinstance(k,int) or k<1:
+        raise ValueError('k must be a positive integer')
+    cases=dataset['cases']
+    ids=[c.get('id') for c in cases]
+    if not ids or len(set(ids))!=len(ids) or any(not isinstance(i,str) for i in ids):
+        raise ValueError('Routing cases require unique string IDs')
+    if not isinstance(rankings,dict) or set(rankings)!=set(ids):
+        raise ValueError('Rankings must cover every case ID exactly')
+    for ranking in rankings.values():
+        if not isinstance(ranking,list) or any(not isinstance(s,str) for s in ranking) or len(set(ranking))!=len(ranking):
+            raise ValueError('Each ranking must be a list of unique skill IDs')
+    results=[]
+    for case in cases:
+        expected,ranking=case['expected'],rankings[case['id']]
+        if expected:
+            hit=set(expected)&set(ranking[:k])
+            result={'id':case['id'],'lang':case.get('lang'),'kind':'skill','top1':bool(ranking) and ranking[0] in expected,
+                    'recall':len(hit)/len(expected)}
+        else:
+            result={'id':case['id'],'lang':case.get('lang'),'kind':'none','abstained':not ranking}
+        results.append(result)
+
+    def summary(rows):
+        skill=[r for r in rows if r['kind']=='skill']
+        none=[r for r in rows if r['kind']=='none']
+        return {'cases':len(rows),
+                'top1':sum(r['top1'] for r in skill)/len(skill) if skill else None,
+                'recall_at_k':sum(r['recall'] for r in skill)/len(skill) if skill else None,
+                'abstain':sum(r['abstained'] for r in none)/len(none) if none else None}
+    langs=sorted({r['lang'] for r in results if isinstance(r['lang'],str)})
+    return {'datasetVersion':1,'k':k,**summary(results),
+            'byLang':{lang:summary([r for r in results if r['lang']==lang]) for lang in langs},
+            'results':results,'method':'deterministic_routing_labels','liveModelAccuracyClaim':False}
 
 
 def load_responses(path):
