@@ -1,0 +1,484 @@
+{
+  "version": 1,
+  "description": "Skill routing eval: which installed skills a query should route to. expected [] means no skill (direct lane). Draft labels, to be reviewed by the owner.",
+  "skill_source": "apps/ai-engine/dua_engine/agent/dua_agent_prompts.json",
+  "reviewed": false,
+  "cases": [
+    {
+      "id": "fe-en-1",
+      "lang": "english",
+      "query": "Build a responsive login screen with email and password fields",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "fe-en-2",
+      "lang": "english",
+      "query": "Make the navbar collapse into a hamburger menu on mobile",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "fe-en-3",
+      "lang": "english",
+      "query": "Convert this Figma mockup into a React component",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "fe-en-4",
+      "lang": "english",
+      "query": "The button text overflows on small screens, fix the CSS",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "fe-hi-1",
+      "lang": "hinglish",
+      "query": "Login page ka UI bana do, dark mode ke saath",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "fe-hi-2",
+      "lang": "hinglish",
+      "query": "Mobile pe navbar toot raha hai, CSS theek karo",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "fe-hi-3",
+      "lang": "hinglish",
+      "query": "Is design ko React component mein convert kar do",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "fe-hi-4",
+      "lang": "hinglish",
+      "query": "Home screen pe ek card layout chahiye, 3 columns wala",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "be-en-1",
+      "lang": "english",
+      "query": "Design the database schema for a booking app with users, rooms and reservations",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "be-en-2",
+      "lang": "english",
+      "query": "Should this service use a queue or synchronous REST calls?",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "be-en-3",
+      "lang": "english",
+      "query": "Plan the API endpoints for a notes app with sharing",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "be-en-4",
+      "lang": "english",
+      "query": "How should I split this monolith into services?",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "be-hi-1",
+      "lang": "hinglish",
+      "query": "Booking app ke liye database tables ka design batao",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "be-hi-2",
+      "lang": "hinglish",
+      "query": "Notes app ki API kaisi honi chahiye, endpoints list karo",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "be-hi-3",
+      "lang": "hinglish",
+      "query": "Is architecture mein server side caching kaise lagayein",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "be-hi-4",
+      "lang": "hinglish",
+      "query": "Users aur orders ka data model kaise banayein",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "at-en-1",
+      "lang": "english",
+      "query": "Write test cases for the POST /api/tasks endpoint, including bad input",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "at-en-2",
+      "lang": "english",
+      "query": "Check that this endpoint returns 401 without a token",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "at-en-3",
+      "lang": "english",
+      "query": "What edge cases should I test for a file upload API?",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "at-en-4",
+      "lang": "english",
+      "query": "Verify the response matches the API contract for GET /api/agents",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "at-hi-1",
+      "lang": "hinglish",
+      "query": "POST /api/tasks ke liye test cases likho, galat input bhi",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "at-hi-2",
+      "lang": "hinglish",
+      "query": "Bina token ke ye endpoint 401 deta hai ya nahi, check karo",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "at-hi-3",
+      "lang": "hinglish",
+      "query": "Upload API ke kaunse edge cases test karne chahiye",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "at-hi-4",
+      "lang": "hinglish",
+      "query": "Response API contract se match karta hai ya nahi, verify karo",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "do-en-1",
+      "lang": "english",
+      "query": "Set up a GitHub Actions workflow that runs tests on every pull request",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "do-en-2",
+      "lang": "english",
+      "query": "The Cloud Run deploy fails at the build step, help me fix the pipeline",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "do-en-3",
+      "lang": "english",
+      "query": "Automate the release: tag, build the image and deploy",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "do-en-4",
+      "lang": "english",
+      "query": "Add a Dockerfile for this Node service",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "do-hi-1",
+      "lang": "hinglish",
+      "query": "Har PR pe tests chalane ka GitHub Actions workflow bana do",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "do-hi-2",
+      "lang": "hinglish",
+      "query": "Cloud Run deploy build step pe fail ho raha hai, pipeline theek karo",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "do-hi-3",
+      "lang": "hinglish",
+      "query": "Release automate karo: tag, image build, phir deploy",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "do-hi-4",
+      "lang": "hinglish",
+      "query": "Is Node service ke liye Dockerfile likh do",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "cr-en-1",
+      "lang": "english",
+      "query": "Review this pull request and list the blockers",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "cr-en-2",
+      "lang": "english",
+      "query": "Is there a bug in this function? Please review it",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "cr-en-3",
+      "lang": "english",
+      "query": "Give feedback on this diff before I merge",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "cr-en-4",
+      "lang": "english",
+      "query": "Check this code for correctness and security issues",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "cr-hi-1",
+      "lang": "hinglish",
+      "query": "Is PR ko review karo aur blockers batao",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "cr-hi-2",
+      "lang": "hinglish",
+      "query": "Is function mein koi bug hai kya, review kar do",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "cr-hi-3",
+      "lang": "hinglish",
+      "query": "Merge se pehle is diff pe feedback do",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "cr-hi-4",
+      "lang": "hinglish",
+      "query": "Code sahi hai ya nahi, security issues bhi dekho",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "multi-en-1",
+      "lang": "english",
+      "query": "Review my GitHub Actions workflow and tell me what is wrong",
+      "expected": [
+        "code-reviewer",
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "multi-en-2",
+      "lang": "english",
+      "query": "Review the schema design in this migration",
+      "expected": [
+        "code-reviewer",
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "multi-hi-1",
+      "lang": "hinglish",
+      "query": "Signup screen banao aur uski API bhi design karo",
+      "expected": [
+        "frontend-developer",
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "multi-hi-2",
+      "lang": "hinglish",
+      "query": "API ke tests likho aur unhe CI mein chalao",
+      "expected": [
+        "api-tester",
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "none-en-1",
+      "lang": "english",
+      "query": "What's the weather in Delhi tomorrow?",
+      "expected": []
+    },
+    {
+      "id": "none-en-2",
+      "lang": "english",
+      "query": "Remind me to call mom at 7 pm",
+      "expected": []
+    },
+    {
+      "id": "none-en-3",
+      "lang": "english",
+      "query": "Summarize this article for me",
+      "expected": []
+    },
+    {
+      "id": "none-en-4",
+      "lang": "english",
+      "query": "Translate 'good morning' into French",
+      "expected": []
+    },
+    {
+      "id": "none-en-5",
+      "lang": "english",
+      "query": "How many calories are in a banana?",
+      "expected": []
+    },
+    {
+      "id": "none-en-6",
+      "lang": "english",
+      "query": "Plan a 3-day trip to Jaipur",
+      "expected": []
+    },
+    {
+      "id": "none-en-7",
+      "lang": "english",
+      "query": "Write a birthday message for my friend",
+      "expected": []
+    },
+    {
+      "id": "none-en-8",
+      "lang": "english",
+      "query": "What is 15% of 2400?",
+      "expected": []
+    },
+    {
+      "id": "none-en-9",
+      "lang": "english",
+      "query": "Who won the cricket match yesterday?",
+      "expected": []
+    },
+    {
+      "id": "none-en-10",
+      "lang": "english",
+      "query": "Suggest a good book to read",
+      "expected": []
+    },
+    {
+      "id": "none-hi-1",
+      "lang": "hinglish",
+      "query": "Kal ka schedule bana do",
+      "expected": []
+    },
+    {
+      "id": "none-hi-2",
+      "lang": "hinglish",
+      "query": "Is mahine ke expense ka hisaab lagao",
+      "expected": []
+    },
+    {
+      "id": "none-hi-3",
+      "lang": "hinglish",
+      "query": "Kal Delhi mein barish hogi kya",
+      "expected": []
+    },
+    {
+      "id": "none-hi-4",
+      "lang": "hinglish",
+      "query": "Mummy ko 7 baje call karna yaad dilana",
+      "expected": []
+    },
+    {
+      "id": "none-hi-5",
+      "lang": "hinglish",
+      "query": "Is article ka summary do",
+      "expected": []
+    },
+    {
+      "id": "none-hi-6",
+      "lang": "hinglish",
+      "query": "Jaipur ki 3 din ki trip plan karo",
+      "expected": []
+    },
+    {
+      "id": "none-hi-7",
+      "lang": "hinglish",
+      "query": "Dost ke birthday ke liye message likho",
+      "expected": []
+    },
+    {
+      "id": "none-hi-8",
+      "lang": "hinglish",
+      "query": "2400 ka 15 percent kitna hota hai",
+      "expected": []
+    },
+    {
+      "id": "none-hi-9",
+      "lang": "hinglish",
+      "query": "Kal ka match kaun jeeta",
+      "expected": []
+    },
+    {
+      "id": "none-hi-10",
+      "lang": "hinglish",
+      "query": "Koi achhi kitaab batao padhne ke liye",
+      "expected": []
+    }
+  ]
+}
