@@ -479,6 +479,152 @@
       "lang": "hinglish",
       "query": "Koi achhi kitaab batao padhne ke liye",
       "expected": []
+    },
+    {
+      "id": "pin-en-1",
+      "lang": "english",
+      "query": "Use the code-reviewer skill on this file",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "pin-hi-1",
+      "lang": "hinglish",
+      "query": "api-tester skill se /api/login check karo",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "pin-hi-2",
+      "lang": "hinglish",
+      "query": "Frontend developer wali skill lagao aur button ka color theek karo",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "slang-hi-1",
+      "lang": "hinglish",
+      "query": "Bhai ye PR ek baar dekh lo",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "slang-hi-2",
+      "lang": "hinglish",
+      "query": "Yaar deploy phir se phat gaya",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "slang-hi-3",
+      "lang": "hinglish",
+      "query": "Schema theek hai na ya badalna padega?",
+      "expected": [
+        "backend-architect"
+      ]
+    },
+    {
+      "id": "slang-hi-4",
+      "lang": "hinglish",
+      "query": "Endpoint galat data bhej raha hai, test likho",
+      "expected": [
+        "api-tester"
+      ]
+    },
+    {
+      "id": "typo-hi-1",
+      "lang": "hinglish",
+      "query": "Node app ka dockerfil bana do",
+      "expected": [
+        "devops-automator"
+      ]
+    },
+    {
+      "id": "typo-hi-2",
+      "lang": "hinglish",
+      "query": "Loign page ka css kharab hai",
+      "expected": [
+        "frontend-developer"
+      ]
+    },
+    {
+      "id": "typo-en-1",
+      "lang": "english",
+      "query": "Reveiw my pull reqest please",
+      "expected": [
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "near-en-1",
+      "lang": "english",
+      "query": "What does API stand for?",
+      "expected": []
+    },
+    {
+      "id": "near-en-2",
+      "lang": "english",
+      "query": "Suggest a good course to learn React",
+      "expected": []
+    },
+    {
+      "id": "near-hi-1",
+      "lang": "hinglish",
+      "query": "Docker aur Kubernetes mein kya farak hai, simple mein samjhao",
+      "expected": []
+    },
+    {
+      "id": "near-hi-2",
+      "lang": "hinglish",
+      "query": "GitHub ka password reset kaise karte hain",
+      "expected": []
+    },
+    {
+      "id": "life-hi-1",
+      "lang": "hinglish",
+      "query": "Is hafte ka kharcha 3 categories mein baant do",
+      "expected": []
+    },
+    {
+      "id": "life-hi-2",
+      "lang": "hinglish",
+      "query": "Shaadi ke liye guest list bana do",
+      "expected": []
+    },
+    {
+      "id": "life-hi-3",
+      "lang": "hinglish",
+      "query": "Kal subah 6 baje uthna hai, yaad dilana",
+      "expected": []
+    },
+    {
+      "id": "life-en-1",
+      "lang": "english",
+      "query": "Make a grocery list for the week",
+      "expected": []
+    },
+    {
+      "id": "multi-hi-3",
+      "lang": "hinglish",
+      "query": "Dockerfile banao aur phir uska review bhi kar do",
+      "expected": [
+        "devops-automator",
+        "code-reviewer"
+      ]
+    },
+    {
+      "id": "multi-en-3",
+      "lang": "english",
+      "query": "Design the orders API and write tests for it",
+      "expected": [
+        "backend-architect",
+        "api-tester"
+      ]
     }
   ]
 }
