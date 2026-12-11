@@ -97,7 +97,7 @@ def shadow(trace, text, requested, embed_factory):
         started = time.monotonic()
         try:
             ranked = rank(embed_factory(), text)[:TOP_K]
-        except Exception:  # shadow mode must never affect the answer; the row says it failed, not why
+        except Exception:  # noqa: BLE001  # shadow mode must never affect the answer; the row says it failed, not why
             trace.emit('skill_router.shadow', status='error',
                        duration_ms=round((time.monotonic() - started) * 1000))
             return

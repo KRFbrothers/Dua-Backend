@@ -128,7 +128,7 @@ def test_shadow_row_has_ids_and_scores_never_the_message(on):
     secret_text = 'please review this bug, my card number is 4111 1111'
     thread = skill_router.shadow(trace, secret_text, ['code-reviewer', 'not-a-skill', 7], FakeEmbed)
     thread.join(5)
-    row = [r for r in out if r['action'] == 'skill_router.shadow'][0]
+    row = next(r for r in out if r['action'] == 'skill_router.shadow')
     assert row['status'] == 'ok'
     assert row['ranked_skills'][0] == 'code-reviewer'
     assert len(row['ranked_skills']) == len(row['skill_scores']) == min(skill_router.TOP_K, len(SKILLS))
@@ -143,7 +143,7 @@ def test_shadow_failure_is_an_error_row_and_never_raises(on):
     def broken():
         raise RuntimeError('no credentials for user@example.com')
     skill_router.shadow(trace, 'deploy it', [], broken).join(5)
-    row = [r for r in out if r['action'] == 'skill_router.shadow'][0]
+    row = next(r for r in out if r['action'] == 'skill_router.shadow')
     assert row['status'] == 'error' and 'ranked_skills' not in row
     assert 'example.com' not in json.dumps(out)
 
