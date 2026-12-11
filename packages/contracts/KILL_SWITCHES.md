@@ -48,6 +48,10 @@ does not update or configure the other. There is no cross-service flag polling.
     "DUA_ENABLE_LEGACY_LOOP": {
       "kind": "switch", "default": false,
       "implementedBy": ["engine"]
+    },
+    "DUA_ENABLE_SKILL_ROUTER_SHADOW": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
     }
   },
   "messages": {
@@ -61,7 +65,7 @@ does not update or configure the other. There is no cross-service flag polling.
 ```
 
 Shared: Agent, Imagine, maintenance and the optional maintenance message.
-API-only: Voice. Engine-only: MCP, A2A and the legacy loop. The engine header
+API-only: Voice. Engine-only: MCP, A2A, the legacy loop and the skill router shadow. The engine header
 documents its complete set and identifies Voice as API-only; the API does not
 implement the engine-only switches.
 
@@ -80,6 +84,12 @@ Engine-only switches:
   `agent_tools.run` loop; if ADK cannot start it answers with an error instead.
   On, simple requests and ADK start failures use the old loop again (rollback).
   Coding mode and engines without `AGENT_ENGINE=adk` keep the old loop either way.
+- `DUA_ENABLE_SKILL_ROUTER_SHADOW` is an opt-in that defaults off: on (and with
+  `ADK_EMBEDDING_MODEL` set), each agent turn ranks the starter skills with one
+  Vertex embedding call on a background thread and logs a `skill_router.shadow`
+  trace row (skill ids and scores, never the message text). It never changes the
+  prompt or the answer. Off, or with no embedding model, nothing is called; this
+  is the switch that stops the cost (`skill_router.py`).
 
 Environment values are strings. Switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other

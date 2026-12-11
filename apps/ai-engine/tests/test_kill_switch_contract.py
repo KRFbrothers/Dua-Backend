@@ -39,6 +39,7 @@ class KillSwitchContractTests(unittest.TestCase):
             "DUA_DISABLE_MCP": kill_switches.mcp_disabled,
             "DUA_DISABLE_A2A": kill_switches.a2a_disabled,
             "DUA_ENABLE_LEGACY_LOOP": kill_switches.legacy_loop_enabled,
+            "DUA_ENABLE_SKILL_ROUTER_SHADOW": kill_switches.skill_router_shadow_enabled,
         }
         expected = {name for name, flag in CONTRACT["flags"].items()
                     if flag["kind"] == "switch" and "engine" in flag["implementedBy"]}

@@ -213,6 +213,8 @@ def register_chat_routes(app):
                  "thinking_level": thinking_hint if agent else None,
                  # #3: the caller's own agents Dua AI may suggest, added by dua-api's gateway (agent_suggest.py).
                  "suggest_agents": agent_suggest.clean_agents(data.get("agents")) if agent else [],
+                 # Skill ids the app sent; only the shadow skill router reads them (skill_router.py).
+                 "requested_skills": list(data.get("skills") or []) if agent and isinstance(data.get("skills"), list) else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
                  "trace_context": engine.incoming_trace_context(),
                  "adk_request": _trim_adk_request(data)}

@@ -120,7 +120,8 @@ class Trace:
         # Callers pass action labels/statuses/numbers only; never arbitrary payloads.
         safe = {k: v for k, v in fields.items() if k in (
             'agent', 'tool', 'model', 'status', 'duration_ms', 'attempt', 'calls', 'usage_complete',
-            'thinking_level', 'thinking_tokens', 'parent_span_id')}
+            'thinking_level', 'thinking_tokens', 'parent_span_id',
+            'ranked_skills', 'skill_scores', 'requested_skills')}  # skill_router shadow: ids and scores only
         row = {'source': 'dua-adk', 'request_id': self.id, 'trace_id': self.trace_id, 'action': action,
                'elapsed_ms': round((self.clock() - self.started) * 1000), **safe}
         with self.lock:
