@@ -3,6 +3,7 @@ import copy
 import json
 import re
 import unicodedata
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
 
@@ -130,7 +131,7 @@ def _conversation_has_members(url, headers, conversation_id, timeout, opener):
                 return True
             raw = response.read(MAX_MEMORY_BYTES + 1)
         rows = json.loads(raw) if raw and len(raw) <= MAX_MEMORY_BYTES else None
-    except Exception:
+    except Exception:  # noqa: BLE001 - a failed group check fails closed (treated as shared)
         return True
     return not isinstance(rows, list) or len(rows) > 0
 
@@ -187,7 +188,8 @@ def rank_memory_graph(rows, query, limit=10):
         topic_str = _normalize_graph_key(row.get("topic"))
         topic_set = set(_graph_tokens(row.get("topic") or "", 32))
         summary_set = set(_graph_tokens(row.get("summary") or "", 128))
-        raw_tags = row.get("tags") if isinstance(row.get("tags"), list) else []
+        tags = row.get("tags")
+        raw_tags = tags if isinstance(tags, list) else []
         tags_list = [_normalize_graph_key(t) for t in raw_tags if isinstance(t, str) and _normalize_graph_key(t)]
         tag_token_set = {tok for tag in tags_list for tok in _graph_tokens(tag, 16)}
 
@@ -277,7 +279,7 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
         if len(raw) > MAX_MEMORY_BYTES:
             return ""
         rows = json.loads(raw) if raw else []
-    except Exception:
+    except Exception:  # noqa: BLE001 - memories are optional; any read failure means none
         return ""
     if not isinstance(rows, list):
         return ""
@@ -289,9 +291,16 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
 MAX_MESSAGE_CHARS = 200000  # dua_messages.content check (char_length <= 200000)
 
 
+TRACE_ID = re.compile(r"[0-9a-f]{32}")  # dua_messages_trace_id_check (migration 202612220001)
+
+
 def save_conversation_message(owner_id, owner_token, conversation_id, role, content, agent_id=None,
-                              timeout=5.0, opener=None):
+                              timeout=5.0, opener=None, trace_id=None):
     """Insert one dua_messages row for the owner's conversation. Returns True when the row was stored.
+
+    trace_id (32 lowercase hex, assistant rows only) links the reply to its engine trace for feedback. When
+    the insert with it is refused with 400 (the column is not migrated yet) or 403 (no column grant), the
+    row is written once more without it, so a missing migration never loses a reply.
 
     Written with the anon/publishable key plus the owner's own bearer token, so RLS
     (dua_messages_insert_own) only accepts the owner's own rows, and the (conversation_id, owner_id)
@@ -313,13 +322,26 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
            "content": content[:MAX_MESSAGE_CHARS]}
     if isinstance(agent_id, str) and agent_id:
         row["agent_id"] = agent_id
-    request = Request(url + "/rest/v1/dua_messages", data=json.dumps(row).encode(), method="POST", headers={
-        "apikey": key, "Authorization": "Bearer " + owner_token, "Content-Type": "application/json",
-        "Prefer": "return=minimal"})
-    try:
+    if role == "assistant" and isinstance(trace_id, str) and TRACE_ID.fullmatch(trace_id):
+        row["trace_id"] = trace_id
+
+    def insert(body):
+        request = Request(url + "/rest/v1/dua_messages", data=json.dumps(body).encode(), method="POST", headers={
+            "apikey": key, "Authorization": "Bearer " + owner_token, "Content-Type": "application/json",
+            "Prefer": "return=minimal"})
         with (opener or auth_opener).open(request, timeout=timeout) as response:
             return getattr(response, "status", 201) in (200, 201, 204)
-    except Exception:
+
+    try:
+        return insert(row)
+    except HTTPError as error:
+        if error.code not in (400, 403) or "trace_id" not in row:
+            return False
+    except Exception:  # noqa: BLE001 - a storage problem never breaks chat
+        return False
+    try:
+        return insert({k: v for k, v in row.items() if k != "trace_id"})
+    except Exception:  # noqa: BLE001 - a storage problem never breaks chat
         return False
 
 
@@ -346,14 +368,14 @@ def artifact_preview(content):
     """Plain text for the library card (202612110001 `preview`). Mirrors artifactPreview in
     apps/api/src/core/artifact-autosave.mjs: tags, fences, markdown marks and image links dropped."""
     text = str(content or "")
-    text = re.sub(r"<(script|style)[\s\S]*?</\1>", " ", text, flags=re.I)
+    text = re.sub(r"<(script|style)[\s\S]*?</\1>", " ", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]*>", " ", text)
     # &amp; is decoded last, so "&amp;lt;" stays the literal text "&lt;" instead of becoming "<".
     text = text.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"```[^\n]*", " ", text)
-    text = re.sub(r"^\s{0,3}(#{1,6}|>|[-*+]|\d+\.)\s+", "", text, flags=re.M)
+    text = re.sub(r"^\s{0,3}(#{1,6}|>|[-*+]|\d+\.)\s+", "", text, flags=re.MULTILINE)
     text = re.sub(r"[*_`~|]", "", text)
     return _clip(text, ARTIFACT_PREVIEW_MAX)
 
@@ -391,18 +413,18 @@ def detect_chat_artifact(assistant_text, user_text=""):
 
     for lang, body in blocks:
         if lang in ("html", "htm", "") and len(body) >= _ARTIFACT_MIN_HTML and re.search(
-                r"<(!doctype html|html[\s>]|body[\s>])", body, re.I):
+                r"<(!doctype html|html[\s>]|body[\s>])", body, re.IGNORECASE):
             if len(body) > ARTIFACT_MAX_CONTENT:
                 return None
-            named = re.search(r"<title[^>]*>([\s\S]*?)</title>", body, re.I) or re.search(r"<h1[^>]*>([\s\S]*?)</h1>", body, re.I)
+            named = re.search(r"<title[^>]*>([\s\S]*?)</title>", body, re.IGNORECASE) or re.search(r"<h1[^>]*>([\s\S]*?)</h1>", body, re.IGNORECASE)
             title = _clip(_strip_tags(named.group(1) if named else ""), 120) or _fallback_title(user_text, "website")
             return {"kind": "website", "type": "Website", "title": title, "content": body, "url": None}
 
     for lang, body in blocks:
-        if lang in ("svg", "xml", "") and re.match(r"^\s*<svg[\s>]", body, re.I) and re.search(r"</svg>\s*$", body, re.I):
+        if lang in ("svg", "xml", "") and re.match(r"^\s*<svg[\s>]", body, re.IGNORECASE) and re.search(r"</svg>\s*$", body, re.IGNORECASE):
             if len(body) > ARTIFACT_MAX_CONTENT:
                 return None
-            named = re.search(r"<title[^>]*>([\s\S]*?)</title>", body, re.I)
+            named = re.search(r"<title[^>]*>([\s\S]*?)</title>", body, re.IGNORECASE)
             title = _clip(_strip_tags(named.group(1) if named else ""), 120) or _fallback_title(user_text, "image")
             return {"kind": "image", "type": "Image", "title": title, "content": body, "url": None}
 
@@ -419,11 +441,11 @@ def detect_chat_artifact(assistant_text, user_text=""):
         if lang in ("markdown", "md") and len(body) >= _ARTIFACT_MIN_MARKDOWN_BLOCK:
             if len(body) > ARTIFACT_MAX_CONTENT:
                 return None
-            heading = re.search(r"^#{1,3}\s+(.+)$", body, re.M)
+            heading = re.search(r"^#{1,3}\s+(.+)$", body, re.MULTILINE)
             title = _clip(heading.group(1) if heading else "", 120) or _fallback_title(user_text, "document")
             return {"kind": "document", "type": "Document", "title": title, "content": body, "url": None}
 
-    headings = re.findall(r"^#{1,3}\s+\S.*$", outside_code, re.M)
+    headings = re.findall(r"^#{1,3}\s+\S.*$", outside_code, re.MULTILINE)
     if _ARTIFACT_MIN_DOCUMENT <= len(text) <= ARTIFACT_MAX_CONTENT and len(headings) >= _ARTIFACT_MIN_HEADINGS:
         title = _clip(re.sub(r"[*_`]", "", re.sub(r"^#{1,3}\s+", "", headings[0])), 120) or _fallback_title(user_text, "document")
         return {"kind": "document", "type": "Document", "title": title, "content": text, "url": None}
@@ -475,7 +497,7 @@ def save_chat_artifact(owner_id, owner_token, conversation_id, assistant_text, u
                 if getattr(response, "status", 201) not in (200, 201, 204):
                     return None
         return artifact_id
-    except Exception:
+    except Exception:  # noqa: BLE001 - the artifact library is best effort
         return None
 
 

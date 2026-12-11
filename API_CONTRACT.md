@@ -302,6 +302,17 @@ Needs `supabase/migrations/202612100001_dua_artifact_shares.sql`; before it thes
 
 **Notifications.** With `SUPABASE_SERVICE_ROLE_KEY` set, the API writes `dua_notifications` rows (`status` `"pending"`, or `"sent"` after FCM HTTP v1 delivery when `FCM_PROJECT_ID` is configured) and never notifies the sender or private 1-on-1 chats: a share notifies the group's owner and members except the sharer (`data.type` `artifact_share`, with `artifactId`, `ownerId`, `conversationId`); a comment notifies the artifact owner unless they wrote it (`data.type` `artifact_comment`, with `artifactId`, `ownerId`, `commentId`); a new group/DM message (`POST /api/conversations/:id/messages`) or shared-group AI reply notifies the other participants (`data.type` `group_message`, `dm_message`, or `group_agent_reply` with `conversationId`, `messageId`, and `senderId` or `agentId`). A failed notification never fails the share, comment or message. On shares, `notified` is how many rows were written.
 
+### Feedback on assistant replies
+
+Needs `supabase/migrations/202612220001_dua_feedback_events.sql`; before it these routes answer `503`. Thumbs up/down and regenerate signals on one assistant message, kept as append-only events in `dua_feedback_events` (the newest `thumbs_*` event is the current rating). Dua AI is owner-only, so only the AI owner may call them: friends and invited members get `403`. Reads and writes use the caller's token, so RLS keeps every row on the owner's own message. `:id` is a message UUID from `GET /api/conversations/:id/messages`. Every response is `Cache-Control: no-store`; errors are `{ "error": "..." }`. Limit 60 calls a minute per owner (`429` with `Retry-After`). No comment text is stored.
+
+| Method and path | Request | Response |
+|---|---|---|
+| `POST /api/messages/:id/feedback` | `{ "kind": "thumbs_up" \| "thumbs_down" \| "thumbs_cleared" \| "regenerate" }` | `201` `{ "feedback": { "id", "messageId", "kind", "createdAt" } }`. `thumbs_cleared` undoes a rating; send `regenerate` when the user asks for a new reply to this message. `400` for another `kind` or a message that is not `role: "assistant"`, `404` when the caller has no such message |
+| `GET /api/messages/:id/feedback` | none | `{ "messageId", "rating": "up" \| "down" \| null, "regenerations": 0 }`, from the newest 200 events; `404` as above |
+
+Agent replies saved by the engine also carry the request's `trace_id` (32 hex) in `dua_messages.trace_id`, so a rating can be matched with its engine trace. It is not returned in the message shape. Replies saved by the Node `/api/chat` path, and every `user` row, have none.
+
 ### Memories (Phase 3 — Universal Living Memory)
 
 Owner-only persistent memory (`dua_memories`). The API uses the owner's token and the anon key only. Every response is `Cache-Control: no-store`; errors are `{ "error": "..." }`. `:id` matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (anything else is `404`), wrong methods are `405`, bodies limited to 96 KB (a memory page body is up to 20000 characters).
