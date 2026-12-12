@@ -403,7 +403,7 @@ Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills
 - Every agent carries `avatar` (`null`, `look:<part>.<part>...` (up to 8 dot-separated parts of `a-z0-9_-`, the app's character builder choices), `shape:<Silhouette>.<Swatch>` (the app's shape and colour avatar; two parts of `A-Za-z0-9_-`, 24 characters each) or a `data:image/(jpeg|png|webp);base64,...` picture of at most 30000 characters; anything else is `400 Invalid avatar.`, `null` or `""` clears it). Team agents show their avatar to friends; saving follows the same edit rules as the rest of the agent (owner of the row, or the Dua AI owner for Dua AI). Needs migration `202612190001`.
 - Only the Dua AI owner (`DUA_AI_OWNER_USER_ID`) creates team agents: `POST /api/agents` with `"kind": "team"`, or `PUT /api/agents/:id` with `"kind": "team"` or `"personal"` to share or unshare one. Anyone else sending `"kind": "team"` gets `403 Only the owner can create team agents.`; any other `kind` value is `400`.
 - Every friend gets the Dua AI owner's team agents at the end of `GET /api/agents`, and from `GET /api/agents/:id`, with `kind: "team"`, `editable: false`, `systemPrompt: ""` and `model: null`. They can pick one with `agent_id` or `@mention` it in `POST /api/chat`, in their own chats and in any group they are in, and a group owner can add one with `POST /api/conversations/:id/agents`.
-- For a friend, `PUT` and `DELETE /api/agents/:id` and every `/api/agents/:id/instructions*` and `/api/agents/:id/triggers*` route on a team agent answer `403 Only the owner can change a team agent.` Hide edit and delete when `editable` is `false`.
+- For a friend, `PUT` and `DELETE /api/agents/:id` and every `/api/agents/:id/instructions*` route on a team agent answer `403 Only the owner can change a team agent.` Every `/api/agents/:id/triggers*` route answers a friend `403 Only the Dua AI owner can use agent triggers.` on any agent (see Agent Triggers). Hide edit and delete when `editable` is `false`.
 - A friend's own agent with the same id as a team agent wins: the team agent is then not listed for them.
 - Team agents need `DUA_AI_OWNER_USER_ID` and `SUPABASE_SERVICE_ROLE_KEY` on the server. Without either, or before the migration, there are simply no team agents.
 
@@ -541,7 +541,7 @@ Owner-only instructions for autonomous and proactive agent behavior (`dua_agent_
 
 #### Agent Triggers (Phase 4C — Proactive Agents)
 
-Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the agent slug, `:triggerId` is a UUID. Supported trigger types: `schedule`, `webhook`, `missed_summary`.
+Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the agent slug, `:triggerId` is a UUID. Supported trigger types: `schedule`, `webhook`, `missed_summary`. Only the Dua AI owner (`isAiOwner` in `account.mjs`) reaches these routes, on any agent: a friend, an invited member, or the allowed email when `DUA_AI_OWNER_USER_ID` names someone else gets `403 Only the Dua AI owner can use agent triggers.` on every `/api/agents/:id/triggers*` route, before any read or write.
 
 | Method and path | Request | Response |
 |---|---|---|

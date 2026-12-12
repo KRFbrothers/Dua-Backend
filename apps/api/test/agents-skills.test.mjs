@@ -588,6 +588,39 @@ test('Phase 4C: Proactive Agents — Validation & 404s for nonexistent agents or
   assert.equal(badRun.status, 404);
 });
 
+test('agent triggers are owner-only: a friend or any non-owner gets 403 on every trigger route, with no trigger read or write', async () => {
+  const TID = '33333333-4444-4555-8666-777777777777';
+  const routes = [
+    ['GET', '/api/agents/dua-ai/triggers'],
+    ['POST', '/api/agents/dua-ai/triggers', { triggerType: 'schedule', cronExpr: '0 8 * * *', prompt: 'Morning brief' }],
+    ['GET', `/api/agents/dua-ai/triggers/${TID}`],
+    ['PUT', `/api/agents/dua-ai/triggers/${TID}`, { enabled: false }],
+    ['DELETE', `/api/agents/dua-ai/triggers/${TID}`],
+    ['POST', `/api/agents/dua-ai/triggers/${TID}/run`],
+    ['GET', '/api/agents/my-bot/triggers'],
+    ['POST', '/api/agents/my-bot/triggers', { triggerType: 'webhook', prompt: 'x' }],
+  ];
+  // A friend from DUA_FRIEND_EMAILS, and the allowed email when DUA_AI_OWNER_USER_ID names someone else.
+  const cases = [
+    { email: 'friend@example.com', env: { ...workflowEnv, DUA_FRIEND_EMAILS: 'friend@example.com' } },
+    { email: 'owner@example.com', env: { ...workflowEnv, DUA_AI_OWNER_USER_ID: OTHER } },
+  ];
+  for (const { email, env: caseEnv } of cases) {
+    const db = database();
+    db.triggers.push({ id: TID, owner_id: UID, agent_id: 'dua-ai', trigger_type: 'schedule', cron_expr: '0 8 * * *', prompt: 'p', enabled: true });
+    const fetcher = router(db.routes, { email });
+    for (const [method, path, body] of routes) {
+      const res = await handleService(call(method, path, body), { env: caseEnv, fetcher });
+      assert.equal(res.status, 403, `${email} ${method} ${path}`);
+      assert.equal((await res.json()).error, 'Only the Dua AI owner can use agent triggers.');
+    }
+    assert.equal(fetcher.find(`${SUPA}/rest/v1/dua_agent_triggers`).length, 0, 'no trigger row is read or written');
+    assert.equal(fetcher.find(`${SUPA}/rest/v1/dua_agents`).length, 0, 'no agent row is read');
+    assert.equal(db.enqueued.length, 0, 'no run is queued');
+    assert.equal(db.triggers.length, 1);
+  }
+});
+
 // Skill catalog (migration 202612050001): shared read-only rows, read with the user's token + anon key.
 function catalogRoute(rows, table = 'dua_skill_catalog') {
   const writes = [];
