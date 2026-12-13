@@ -106,10 +106,11 @@ export async function handleArtifactShares(request, { env = process.env, fetcher
   const artifactOwner = url.searchParams.get('owner') || me;
   if (!UUID_REGEX.test(artifactOwner)) return noStore('Invalid owner.', 400);
   const artifactFilter = `owner_id=eq.${encodeURIComponent(artifactOwner)}&artifact_id=eq.${encodeURIComponent(route.artifactId || '')}`;
+  // A soft-deleted artifact (202612240001) is never shown, shared or listed in a group.
 
   try {
     if (route.kind === 'group') {
-      const res = await rest(`dua_artifact_shares?select=owner_id,artifact_id,shared_at,dua_artifacts(*)&conversation_id=eq.${route.conversationId}&order=shared_at.desc&limit=200`);
+      const res = await rest(`dua_artifact_shares?select=owner_id,artifact_id,shared_at,dua_artifacts(*)&dua_artifacts.deleted_at=is.null&conversation_id=eq.${route.conversationId}&order=shared_at.desc&limit=200`);
       if (!res.ok) return failure(res.status);
       const list = await rows(res);
       if (!list) return noStore('Artifact sharing returned an invalid list.', 502);
@@ -125,7 +126,7 @@ export async function handleArtifactShares(request, { env = process.env, fetcher
     }
 
     if (route.kind === 'view') {
-      const res = await rest(`dua_artifacts?select=*&${artifactFilter}&limit=1`);
+      const res = await rest(`dua_artifacts?select=*&${artifactFilter}&deleted_at=is.null&limit=1`);
       if (!res.ok) return failure(res.status);
       const found = await rows(res);
       if (!found?.length) return noStore('That artifact was not found.', 404);
@@ -158,7 +159,7 @@ export async function handleArtifactShares(request, { env = process.env, fetcher
       try { data = await readJsonLimited(request, 4096); } catch { return noStore('Invalid JSON body.', 400); }
       const conversationId = data?.conversationId;
       if (typeof conversationId !== 'string' || !UUID_REGEX.test(conversationId)) return noStore('Invalid conversationId.', 400);
-      const art = await rest(`dua_artifacts?select=artifact_id,title,owner_id&${artifactFilter}&limit=1`);
+      const art = await rest(`dua_artifacts?select=artifact_id,title,owner_id&${artifactFilter}&deleted_at=is.null&limit=1`);
       if (!art.ok) return failure(art.status);
       const artifact = (await rows(art))?.[0];
       if (!artifact || artifact.owner_id !== me) return noStore('That artifact was not found.', 404);

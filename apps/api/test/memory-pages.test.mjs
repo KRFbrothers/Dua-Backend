@@ -208,7 +208,9 @@ test('the topics path answers GET only; PUT and DELETE still reach a memory whos
   assert.equal(put.status, 200);
   assert.equal((await put.json()).memory.topic, 'Meta');
   assert.equal((await handleService(call('DELETE', '/api/memories/topics'), { env, fetcher })).status, 204);
-  assert.equal(rows.length, 0);
+  // Soft delete (202612240001): the row stays, marked deleted.
+  assert.equal(rows.length, 1);
+  assert.equal(typeof rows[0].deleted_at, 'string');
 });
 
 test('a row read before the migration answers with empty body, tags and topic', async () => {

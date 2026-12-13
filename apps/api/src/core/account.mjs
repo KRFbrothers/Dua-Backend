@@ -53,8 +53,9 @@ export const MAX_FRIENDS=20;
  * DUA_FRIEND_EMAILS: the friend circle allowed besides the owner, as a Set of normalized emails.
  * Comma, semicolon, space or newline separated. Malformed entries and the owner are ignored, and
  * only the first MAX_FRIENDS are kept, so a typo can never widen access. Friends may sign in and
- * use their own chats, memories, artifacts, agents, skills and notifications (their rows, RLS);
- * owner-only features (files, voice, imagine, projects, build, workflows, tasks, cloud) stay owner-only.
+ * use their own chats, agents, skills and notifications (their rows, RLS); owner-only features (files,
+ * voice, imagine, projects, build, workflows, tasks, cloud, and since Space Phase 1 the Artifacts and
+ * Memory lists in artifacts-memories.mjs) stay owner-only.
  */
 export function friendEmails(value,owner=''){
  const out=new Set();

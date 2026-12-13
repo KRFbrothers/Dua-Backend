@@ -192,7 +192,8 @@ export async function reorganizeMemories({ owner, env = process.env, fetcher = f
     if (!response.ok) throw new StorageError('Memory reorganize could not save a change. Retry.', response.status === 401 ? 401 : 502);
   };
 
-  const listed = await rest(`?select=${COLUMNS}&owner_id=eq.${ownerId}&order=updated_at_ms.desc&limit=1000`, { method: 'GET' });
+  // Soft-deleted memories (202612240001) are not reorganized.
+  const listed = await rest(`?select=${COLUMNS}&owner_id=eq.${ownerId}&deleted_at=is.null&order=updated_at_ms.desc&limit=1000`, { method: 'GET' });
   if (!listed.ok) throw new StorageError('Memory could not be read. Retry.', listed.status === 401 ? 401 : 502);
   let rows = await listed.json().catch(() => null);
   if (!Array.isArray(rows)) throw new StorageError('Memory returned an invalid list.', 502);
