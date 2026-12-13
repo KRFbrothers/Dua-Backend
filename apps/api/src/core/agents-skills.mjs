@@ -34,6 +34,7 @@ export const SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 export const TRIGGER_TYPES = new Set(['schedule', 'webhook', 'missed_summary']);
 export const TRIGGERS_OWNER_ONLY_ERROR = 'Only the Dua AI owner can use agent triggers.';
+export const DUA_AI_INSTRUCTIONS_OWNER_ONLY_ERROR = 'Only the Dua AI owner can change Dua AI instructions.';
 const MAX_BODY = 64 * 1024;
 const MODES = new Set(['auto', 'agent', 'reasoning', 'build']);
 
@@ -416,6 +417,11 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         const agentId = sub.toLowerCase();
         if (!SLUG_REGEX.test(agentId)) return noStore('Not found.', 404);
         const isOfficial = OFFICIAL_AGENTS.some(o => o.id === agentId);
+        // Dua AI is 100% owner-only (AGENTS.md rule 4.8), so its instructions are too. A friend keeps
+        // instructions on their own custom agents only. Checked before any database read.
+        if (parts[3] === 'instructions' && isOfficial && !isAiOwner(owner.user, env)) {
+          return noStore(DUA_AI_INSTRUCTIONS_OWNER_ONLY_ERROR, 403);
+        }
         if (!isOfficial) {
           const chk = await db('dua_agents', `?select=id&id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&limit=1`, { method: 'GET' });
           if (!chk.ok) return upstreamFailure(chk.status, 'Agents');
