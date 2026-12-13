@@ -368,6 +368,27 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
 }
 ```
 
+### Space Phase 1: Artifacts and Memories (migration `202612240001_dua_space_phase1.sql`)
+
+Extends `/api/artifacts` and `/api/memories` above; it adds no new table. Owner decision 2026-12-13: no workspaces and no `visibility`, so every row stays private to its owner (`owner_id`, RLS unchanged).
+
+- **Owner-only.** Every `/api/artifacts*` and `/api/memories*` route in `artifacts-memories.mjs` now answers `403` to anyone but the Dua AI owner (`resolveOwner` without friends, then `isAiOwner`, the check behind `ai_access`). Friends and invited members lose these two lists. Artifact sharing and comments (`artifact-shares.mjs`) and `POST /api/memories/reorganize` keep their own rules.
+- **Soft delete.** `DELETE` sets `deleted_at` and still answers `204`; a second `DELETE` is `404`. A soft-deleted row is left out of every list, `GET /:id`, `PUT`, `PATCH`, read, topics, sharing, chat memory context and reorganize. `POST` of the same `id` (the app's undo) brings it back.
+- **New fields.** artifact: `tags` (same rule as memory tags), `openedAt`, `createdAt`, `updatedAt` (ISO-8601 or `null`). memory: `importance` (0 to 100, default 50), `readAt`, `is_new` (`true` while `readAt` is `null`), `createdAt`, `updatedAt`. `createdAt` never changes. `saved` stays the bookmark; `is_bookmarked` is accepted as its Space name in `PATCH` and `bookmarked` as a list filter. Memories that existed when the migration ran start as read.
+- **Keyset pages.** `?cursor=` or `?limit=` on `GET /api/artifacts` or `GET /api/memories` returns one page ordered by `createdAt` then `id`, newest first. `limit` defaults to 20 and is capped at 50 (not a positive integer is `400` `Invalid limit.`). The server asks for `limit + 1` rows to set `has_more`; `next_cursor` is `base64url({ "ca": createdAt, "id": id })` of the last row, or `null` on the last page. An unreadable cursor is `400` `{ "error": "Invalid cursor.", "code": "INVALID_CURSOR" }`. On a page, `q` searches only from 2 characters: artifacts match `title` or a tag, memories match `title`, `topic`, `summary` or a tag, all case-insensitive. **Without `cursor` and `limit` the list keeps its old shape and order** (`{ "artifacts": [...] }` / `{ "memories": [...] }`, `updatedAtMs` newest first, at most 200, old `q` rule), so older app builds see no change.
+
+| Method and path | Request | Response |
+|---|---|---|
+| `GET /api/artifacts?limit=20&cursor=` | optional `q`, `type` (a `kind` value: `website`, `document`, `image`, `code`, `data`, `other`), `source` (`chat`\|`agent` or `manual`\|`user`), `bookmarked=true\|false`, plus the old `saved`, `kind`, `conversation_id` | `{ "artifacts": [ artifact ], "has_more": true, "next_cursor": "eyJjYSI6..." }`. A bad filter is `400` |
+| `GET /api/artifacts/:id` | none | `{ "artifact": artifact }`; `404` when it is not the caller's or is soft-deleted |
+| `PATCH /api/artifacts/:id` | `{ "title"?: "", "tags"?: [], "saved"?: true, "is_bookmarked"?: true, "opened_at"?: "ISO-8601"\|null }` | `{ "artifact": artifact }`. `created_at`, `createdAt`, `created_at_ms` or `createdAtMs` in the body is `400` `created_at cannot be changed.`; nothing to change is `400`; `404` when not found. A title or tags change moves `updatedAtMs`; a bookmark or open does not. `PUT` is unchanged |
+| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters. `unread` also works without paging |
+| `GET /api/memories/:id` | none | `{ "memory": memory }`; `404` when not the caller's or soft-deleted. `GET /api/memories/topics` is still the topic list |
+| `POST /api/memories/:id/read` | none | `{ "memory": memory }` with `readAt` set to now and `is_new` `false`; `404` when not found |
+| `POST /api/memories/read-all` | none | `{ "updated": 2, "unread_count": 0 }`: marks only the caller's own live unread memories. Matched before `/:id`; `PUT`/`DELETE` on this path still address a memory whose id is `read-all` |
+
+Until the migration is applied, these routes and the old list (which now filters `deleted_at`) answer `502`: apply `202612240001` before deploying this API.
+
 ### Agents and skills
 
 Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills`). The API uses the owner's token and the anon key only. Every response is `Cache-Control: no-store`; errors are `{ "error": "..." }`. `:id` is a slug matching `^[a-z0-9][a-z0-9-]{0,63}$` (anything else is `404`), wrong methods are `405`, and bodies are limited to 64 KB.

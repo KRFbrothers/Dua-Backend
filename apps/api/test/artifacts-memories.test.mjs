@@ -36,6 +36,8 @@ function store(table, idColumn) {
       const scopeParam = query.get('scope');
       const conversationIdParam = query.get('conversation_id');
       let list = rows.filter(row => !owner || row.owner_id === owner.replace('eq.', ''));
+      // Soft delete (202612240001): deleted_at=is.null skips a deleted row.
+      if (query.get('deleted_at') === 'is.null') list = list.filter(row => !row.deleted_at);
       // scope=in.(global,group:<id>) filter
       if (scopeParam && scopeParam.startsWith('in.(')) {
         const values = scopeParam.slice(4, -1).split(',');
@@ -58,7 +60,8 @@ function store(table, idColumn) {
     if (method === 'PATCH') {
       const id = query.get(idColumn)?.replace('eq.', '');
       const owner = query.get('owner_id')?.replace('eq.', '');
-      const idx = rows.findIndex(row => row[idColumn] === id && (!owner || row.owner_id === owner));
+      const live = query.get('deleted_at') === 'is.null';
+      const idx = rows.findIndex(row => row[idColumn] === id && (!owner || row.owner_id === owner) && (!live || !row.deleted_at));
       if (idx < 0) return Response.json([]);
       rows[idx] = { ...rows[idx], ...body };
       return Response.json([rows[idx]]);
@@ -81,13 +84,16 @@ const artifact = { id: 'art_q3_deck', title: 'Q3 Launch Deck', type: 'Webpage', 
 // Artifacts v2 (202612070001) adds five fields to every response; an old-shape create gets these defaults.
 // Artifact files (202612110001) add filePath, mimeType, preview and thumbnailUrl to every response; a
 // create without a file gets these empty values. A website link is not a thumbnail.
+// Space Phase 1 (202612240001) adds tags, openedAt, createdAt and updatedAt; a row without those columns
+// answers with these defaults.
 const artifactOut = { ...artifact, kind: 'website', saved: false, source: 'manual', conversationId: null, agentId: null,
-  filePath: null, mimeType: null, preview: '', thumbnailUrl: null };
+  filePath: null, mimeType: null, preview: '', thumbnailUrl: null, tags: [], openedAt: null, createdAt: null, updatedAt: null };
 // Phase 3: memory now includes scope and sourceConversationId.
 const memory = { id: 'mem_brand_green', title: 'Brand green is #087C45', summary: 'Never purple or blue.', timestamp: '4 din pehle', category: 'Preference', url: null, scope: 'global', sourceConversationId: null };
 // Memory pages (202612080001) add body, tags, topic and the two row times to every response; an
 // old-shape create gets these defaults. The times are the server clock, so `withoutTimes` drops them.
-const memoryOut = { ...memory, body: '', tags: [], topic: '' };
+// Space Phase 1 (202612240001) adds importance, readAt, is_new, createdAt and updatedAt, with these defaults.
+const memoryOut = { ...memory, body: '', tags: [], topic: '', importance: 50, readAt: null, is_new: true, createdAt: null, updatedAt: null };
 const withoutTimes = ({ createdAtMs, updatedAtMs, ...rest }) => rest;
 
 test('artifacts: create, list and delete round-trip through the owner-scoped table', async () => {
@@ -106,9 +112,12 @@ test('artifacts: create, list and delete round-trip through the owner-scoped tab
   assert.equal(listed.status, 200);
   assert.deepEqual((await listed.json()).artifacts, [artifactOut]);
 
+  // DELETE is a soft delete (202612240001): the row stays with deleted_at set and leaves the list.
   const deleted = await handleService(call('DELETE', '/api/artifacts/art_q3_deck'), { env, fetcher });
   assert.equal(deleted.status, 204);
-  assert.equal(rows.length, 0);
+  assert.equal(rows.length, 1);
+  assert.equal(typeof rows[0].deleted_at, 'string');
+  assert.deepEqual((await (await handleService(call('GET', '/api/artifacts'), { env, fetcher })).json()).artifacts, []);
 });
 
 test('memories: create, list and delete round-trip, and a null url stays null', async () => {
@@ -128,7 +137,8 @@ test('memories: create, list and delete round-trip, and a null url stays null', 
   assert.deepEqual((await listed.json()).memories, [saved]);
 
   assert.equal((await handleService(call('DELETE', '/api/memories/mem_brand_green'), { env, fetcher })).status, 204);
-  assert.equal(rows.length, 0);
+  assert.equal(typeof rows[0].deleted_at, 'string');
+  assert.deepEqual((await (await handleService(call('GET', '/api/memories'), { env, fetcher })).json()).memories, []);
 });
 
 test('a repeated POST upserts instead of failing, so the undo path can re-add an item', async () => {
@@ -190,8 +200,8 @@ test('a different account is refused with 403', async () => {
   const fetcher = router([], { email: 'someone-else@example.com' });
   const response = await handleService(call('GET', '/api/memories'), { env, fetcher });
   assert.equal(response.status, 403);
-  // The only database call allowed is the friend-circle membership lookup (dua_members); no data table is read.
-  assert.deepEqual(fetcher.find(SUPA + '/rest/v1/').map(call => call.url.split('?')[0]), [SUPA + '/rest/v1/dua_members']);
+  // Space Phase 1: owner-only, so not even the friend-circle lookup (dua_members) runs; no table is read.
+  assert.deepEqual(fetcher.find(SUPA + '/rest/v1/').map(call => call.url.split('?')[0]), []);
 });
 
 test('unknown paths, bad ids and wrong methods are 404/405, not a database call', async () => {

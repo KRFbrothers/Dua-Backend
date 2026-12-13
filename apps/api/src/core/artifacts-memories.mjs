@@ -18,7 +18,17 @@
 //
 // Memory pages (202612080001): a memory also carries a markdown `body`, up to 10 `tags` and one
 // `topic`. GET /api/memories/topics counts the owner's memories per topic for the topic chips.
+//
+// Space Phase 1 (202612240001):
+// - Owner-only: resolveOwner (no friends) then isAiOwner, the same check behind `ai_access` and
+//   guardChatAccess. guardChatAccess itself is not called here: it would spend the owner's AI
+//   per-minute and daily request budget on every list scroll.
+// - Soft delete: DELETE sets `deleted_at`; every read and update here skips such rows (LIVE).
+// - Keyset pages: ?cursor= or ?limit= on a list returns { items, has_more, next_cursor } ordered by
+//   created_at desc, id desc. Without either the old list (updated_at_ms desc, 200) is unchanged.
+// - GET /:id, PATCH /api/artifacts/:id, POST /api/memories/:id/read, POST /api/memories/read-all.
 import { readJsonLimited } from './limited-json.mjs';
+import { isAiOwner } from './account.mjs';
 import { resolveOwner, StorageError, storageConfig, signDownload, signDownloads } from './storage.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { ownsPath, storedType } from './file-types.mjs';
@@ -44,6 +54,52 @@ export const MEMORY_TOPIC_MAX = 40;
 // marks, so Hindi and other Indic scripts work), digits, space, `_`, `.`, `-`.
 const TAG = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} _.-]{0,29}$/u;
 const LIST_LIMIT = 200;
+// Space Phase 1 keyset pages: default and largest page, and the shortest q that searches.
+export const SPACE_PAGE_DEFAULT = 20;
+export const SPACE_PAGE_MAX = 50;
+const SPACE_QUERY_MIN = 2;
+// ?source=: the stored values are 'chat' and 'manual'; 'agent' and 'user' are the Space names for them.
+const SPACE_SOURCES = Object.freeze({ chat: 'chat', agent: 'chat', manual: 'manual', user: 'manual' });
+// Every read and update skips a soft-deleted row (202612240001).
+const LIVE = '&deleted_at=is.null';
+// A PostgREST timestamptz as the cursor carries it: up to microseconds, with its offset.
+const CURSOR_TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}(:?\d{2})?)$/;
+
+/** The keyset cursor: base64url of { ca: created_at, id }. */
+export function encodeCursor(ca, id) {
+  return Buffer.from(JSON.stringify({ ca, id }), 'utf8').toString('base64url');
+}
+
+/** Decodes a cursor from encodeCursor, or returns null when it is not one. */
+export function decodeCursor(value) {
+  if (typeof value !== 'string' || value.length > 256 || !/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  let data;
+  try { data = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')); } catch { return null; }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const { ca, id } = data;
+  if (typeof ca !== 'string' || !CURSOR_TIME.test(ca) || !Number.isFinite(Date.parse(ca.replace(' ', 'T')))) return null;
+  if (typeof id !== 'string' || !ID.test(id)) return null;
+  return { ca, id };
+}
+
+const invalidCursor = () => Response.json({ error: 'Invalid cursor.', code: 'INVALID_CURSOR' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+
+/** ?limit= for a keyset page: blank is the default, above the max is clamped, anything else is null. */
+function spaceLimit(raw) {
+  if (raw === null || raw === '') return SPACE_PAGE_DEFAULT;
+  if (!/^[0-9]{1,4}$/.test(raw) || Number(raw) < 1) return null;
+  return Math.min(Number(raw), SPACE_PAGE_MAX);
+}
+
+/** A value double-quoted for a PostgREST or=() / and=() group; `\` and `"` are escaped. */
+const quoted = value => `"${value.replace(/[\\"]/g, match => '\\' + match)}"`;
+
+/** An ISO timestamp for opened_at, or null. Returns undefined when the value is unusable. */
+function timestampOrNull(value) {
+  if (value === null) return null;
+  if (typeof value !== 'string' || !CURSOR_TIME.test(value) || !Number.isFinite(Date.parse(value))) return undefined;
+  return value;
+}
 
 const SECRET_PATTERNS = [
   /[^\s@]+@[^\s@]+\.[^\s@]+/i,                         // email
@@ -92,6 +148,11 @@ const RESOURCES = {
       preview: typeof row.preview === 'string' ? row.preview : '',
       // Filled on the owner's list only: a signed link for a stored image, or the image's own url.
       thumbnailUrl: null,
+      // Space Phase 1 (202612240001). A row read before that migration has none of these columns.
+      tags: Array.isArray(row.tags) ? row.tags.filter(tag => typeof tag === 'string') : [],
+      openedAt: row.opened_at || null,
+      createdAt: row.created_at || null,
+      updatedAt: row.updated_at || null,
     }),
   },
   memories: {
@@ -118,6 +179,12 @@ const RESOURCES = {
       topic: typeof row.topic === 'string' ? row.topic : '',
       createdAtMs: Number(row.created_at_ms) || 0,
       updatedAtMs: Number(row.updated_at_ms) || 0,
+      // Space Phase 1 (202612240001). A row read before that migration has none of these columns.
+      importance: Number.isInteger(row.importance) ? row.importance : 50,
+      readAt: row.read_at || null,
+      is_new: !row.read_at,
+      createdAt: row.created_at || null,
+      updatedAt: row.updated_at || null,
     }),
   },
 };
@@ -228,7 +295,8 @@ function rowFrom(resource, data, ownerId, now) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { error: 'Invalid request.' };
   const id = typeof data.id === 'string' ? data.id.trim() : '';
   if (!ID.test(id)) return { error: 'Invalid id.' };
-  const row = { owner_id: ownerId, [resource.idColumn]: id, created_at_ms: now, updated_at_ms: now };
+  // deleted_at: null, so the undo path's re-add brings back a soft-deleted item (202612240001).
+  const row = { owner_id: ownerId, [resource.idColumn]: id, created_at_ms: now, updated_at_ms: now, deleted_at: null };
   for (const [field, max, required] of resource.text) {
     const value = text(data[field], max, required);
     if (value === null) return { error: `Invalid ${field}.` };
@@ -248,12 +316,23 @@ function rowFrom(resource, data, ownerId, now) {
     const extras = artifactExtras(data, row.type, ownerId);
     if (extras.error) return extras;
     Object.assign(row, extras.fields);
+    // Artifact tags (202612240001), same rule as memory tags. Sent only when the request has them.
+    if (data.tags !== undefined && data.tags !== null) {
+      const tags = memoryTags(data.tags);
+      if (tags === null) return { error: 'Invalid tags.' };
+      row.tags = tags;
+    }
   }
   if (resource.table === 'dua_memories') {
     const tags = memoryTags(data.tags);
     if (tags === null) return { error: 'Invalid tags.' };
     row.tags = tags;
     row.topic = memoryTopic(row.topic);
+    // importance 0-100 (202612240001). Sent only when the request has it; the column defaults to 50.
+    if (data.importance !== undefined && data.importance !== null) {
+      if (!Number.isInteger(data.importance) || data.importance < 0 || data.importance > 100) return { error: 'Invalid importance.' };
+      row.importance = data.importance;
+    }
     if (data.scope !== undefined && data.scope !== null) {
       if (typeof data.scope !== 'string' || !SCOPE_REGEX.test(data.scope)) return { error: 'Invalid scope.' };
       row.scope = data.scope;
@@ -309,15 +388,22 @@ function upstreamFailure(status) {
  * Handles /api/artifacts and /api/memories.
  *
  *   GET    /api/artifacts            -> { artifacts: [...] }
+ *          ?cursor= or ?limit=       -> { artifacts, has_more, next_cursor }  (keyset page, ?q= ?type= ?source= ?bookmarked=)
  *   POST   /api/artifacts            -> { artifact: {...} }   (201)
+ *   GET    /api/artifacts/:id        -> { artifact: {...} }   (404 when not the caller's or soft-deleted)
  *   PUT    /api/artifacts/:id        -> { artifact: {...} }   (200, rename / saved / kind)
- *   DELETE /api/artifacts/:id        -> 204
+ *   PATCH  /api/artifacts/:id        -> { artifact: {...} }   (200, title / tags / saved (is_bookmarked) / opened_at; never created_at)
+ *   DELETE /api/artifacts/:id        -> 204                   (soft delete: sets deleted_at)
  *   GET    /api/artifacts/:id/file   -> { url, mimeType, expiresIn }  (a stored file, signed for 10 minutes)
- *   GET    /api/memories             -> { memories: [...] }   (?scope=, ?conversation_id=, ?topic=, ?tag=, ?q=)
+ *   GET    /api/memories             -> { memories: [...] }   (?scope=, ?conversation_id=, ?topic=, ?tag=, ?q=, ?unread=)
+ *          ?cursor= or ?limit=       -> { memories, has_more, next_cursor, unread_count }  (keyset page)
  *   GET    /api/memories/topics      -> { topics: [{ topic, count }] }
+ *   POST   /api/memories/read-all    -> { updated, unread_count: 0 }  (the caller's unread memories)
  *   POST   /api/memories             -> { memory: {...} }     (201)
+ *   GET    /api/memories/:id         -> { memory: {...} }     (404 when not the caller's or soft-deleted)
  *   PUT    /api/memories/:id         -> { memory: {...} }     (200, scope toggle / edit, body, tags, topic)
- *   DELETE /api/memories/:id         -> 204
+ *   POST   /api/memories/:id/read    -> { memory: {...} }     (sets read_at)
+ *   DELETE /api/memories/:id         -> 204                   (soft delete: sets deleted_at)
  *   GET    /api/memories/:id/versions -> { versions: [...] } (earlier versions of the page, newest first)
  *   POST   /api/memories/:id/restore  -> { memory: {...} }   ({ versionId }: puts that version back)
  */
@@ -328,23 +414,29 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   const id = parts[2] || '';
   const action = parts[3] || '';
   if (parts.length >= 3 && !ID.test(id)) return noStore('Not found.', 404);
-  const subActions = parts[1] === 'artifacts' ? ['versions', 'revise', 'file'] : ['versions', 'restore'];
+  const subActions = parts[1] === 'artifacts' ? ['versions', 'revise', 'file'] : ['versions', 'restore', 'read'];
   if (parts.length === 4 && !subActions.includes(action)) return noStore('Not found.', 404);
   // GET /api/memories/topics: the topic chips. PUT and DELETE on that path still reach a memory with that id.
   const topicsRoute = parts.length === 3 && parts[1] === 'memories' && id === 'topics' && request.method === 'GET';
+  // POST /api/memories/read-all is matched before /:id, so "read-all" is never taken as a memory id.
+  // PUT and DELETE on that path still reach a memory with that id, as with topics.
+  const readAllRoute = parts.length === 3 && parts[1] === 'memories' && id === 'read-all' && request.method === 'POST';
 
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
     topicsRoute ? ['GET'] :
-    parts.length === 3 ? ['DELETE', 'PUT'] :
+    readAllRoute ? ['POST'] :
+    parts.length === 3 ? (parts[1] === 'artifacts' ? ['DELETE', 'GET', 'PATCH', 'PUT'] : ['DELETE', 'GET', 'PUT']) :
     (action === 'versions' || action === 'file' ? ['GET'] : ['POST']);
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource.feature, allowFriends: true });
+    owner = await resolveOwner(request, { env, fetcher, feature: resource.feature });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }
+  // Space Phase 1: owner-only, the same check as ai_access (isAiOwner, DUA_AI_OWNER_USER_ID when set).
+  if (!isAiOwner(owner.user, env)) return noStore(`${resource.feature} is only for the owner account.`, 403);
 
   const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
   const key = String(env.SUPABASE_ANON_KEY || '');
@@ -360,6 +452,34 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
 
   try {
     if (topicsRoute) return await memoryTopics(db, owner.user.id);
+
+    const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
+
+    // POST /api/memories/read-all: marks only the caller's own unread, live memories as read.
+    if (readAllRoute) {
+      const response = await db(`?select=memory_id&${ownerFilter}${LIVE}&read_at=is.null`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({ read_at: new Date().toISOString() }),
+      });
+      if (!response.ok) return upstreamFailure(response.status);
+      const updated = await response.json().catch(() => null);
+      if (!Array.isArray(updated)) return noStore('Memory returned an invalid list.', 502);
+      return ok({ updated: updated.length, unread_count: 0 });
+    }
+
+    // POST /api/memories/:id/read: sets read_at on the caller's own live memory.
+    if (parts.length === 4 && parts[1] === 'memories' && action === 'read') {
+      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({ read_at: new Date().toISOString() }),
+      });
+      if (!response.ok) return upstreamFailure(response.status);
+      const updated = await response.json().catch(() => []);
+      if (!Array.isArray(updated) || updated.length === 0) return noStore('That item was not found.', 404);
+      return ok({ memory: resource.present(updated[0]) });
+    }
 
     if (parts.length === 4 && parts[1] === 'memories') {
       const versions = (query) => fetcher(`${base}/rest/v1/dua_memory_versions?${query}&memory_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
@@ -390,7 +510,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       const vRows = await vRes.json().catch(() => []);
       if (!Array.isArray(vRows) || vRows.length === 0) return noStore('That version was not found.', 404);
       const version = vRows[0];
-      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
+      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}${LIVE}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
         body: JSON.stringify({
@@ -410,7 +530,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
 
     if (parts.length === 4 && parts[1] === 'artifacts') {
       // 1. Verify artifact exists
-      const artRes = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&limit=1`, { method: 'GET' });
+      const artRes = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}${LIVE}&limit=1`, { method: 'GET' });
       if (!artRes.ok) return upstreamFailure(artRes.status);
       const artRows = await artRes.json().catch(() => []);
       if (!Array.isArray(artRows) || artRows.length === 0) return noStore('That item was not found.', 404);
@@ -564,35 +684,71 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       }
     }
 
+    if (request.method === 'GET' && parts.length === 3) {
+      // GET /api/artifacts/:id and /api/memories/:id: the caller's own live row, else 404.
+      const response = await db(`?select=*&${resource.idColumn}=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}&limit=1`, { method: 'GET' });
+      if (!response.ok) return upstreamFailure(response.status);
+      const found = await response.json().catch(() => null);
+      if (!Array.isArray(found) || found.length === 0) return noStore('That item was not found.', 404);
+      if (resource.table === 'dua_artifacts') return ok({ artifact: (await withThumbnails(found.slice(0, 1), owner, env, fetcher, request.signal))[0] });
+      return ok({ memory: resource.present(found[0]) });
+    }
+
     if (request.method === 'GET') {
       const url = new URL(request.url);
-      let filter = `order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
+      const params = url.searchParams;
+      // ?cursor= or ?limit= asks for a keyset page (Space Phase 1). Without either the list keeps its
+      // old shape and order (updated_at_ms desc, at most LIST_LIMIT), so older app builds see no change.
+      const paged = params.has('cursor') || params.has('limit');
+      let limit = 0;
+      let cursor = null;
+      if (paged) {
+        limit = spaceLimit(params.get('limit'));
+        if (limit === null) return noStore('Invalid limit.', 400);
+        const rawCursor = params.get('cursor');
+        if (rawCursor) {
+          cursor = decodeCursor(rawCursor);
+          if (!cursor) return invalidCursor();
+        }
+      }
+      // A keyset page searches only from SPACE_QUERY_MIN characters; the old list keeps its own rule.
+      const rawQuery = params.get('q');
+      const pattern = searchPattern(paged && (rawQuery || '').trim().length < SPACE_QUERY_MIN ? null : rawQuery);
+      if (pattern === null) return noStore('Invalid q.', 400);
+      let filter = `${ownerFilter}${LIVE}`;
+      // PostgREST logic groups (one or= each), ANDed together when there is more than one.
+      const groups = [];
       if (resource.table === 'dua_artifacts') {
-        const savedParam = url.searchParams.get('saved');
-        const kindParam = url.searchParams.get('kind');
-        const convParam = url.searchParams.get('conversation_id') || url.searchParams.get('conversationId');
-        const pattern = searchPattern(url.searchParams.get('q'));
-        if (pattern === null) return noStore('Invalid q.', 400);
+        const savedParam = params.get('saved') ?? params.get('bookmarked');
+        const kindParam = params.get('kind') ?? params.get('type');
+        const sourceParam = params.get('source');
+        const convParam = params.get('conversation_id') || params.get('conversationId');
         if (savedParam !== null) {
-          if (savedParam !== 'true' && savedParam !== 'false') return noStore('Invalid saved.', 400);
+          if (savedParam !== 'true' && savedParam !== 'false') return noStore(params.has('saved') ? 'Invalid saved.' : 'Invalid bookmarked.', 400);
           filter += `&saved=is.${savedParam}`;
         }
         if (kindParam !== null && kindParam !== '' && kindParam !== 'all') {
-          if (!ARTIFACT_KINDS.includes(kindParam)) return noStore('Invalid kind.', 400);
+          if (!ARTIFACT_KINDS.includes(kindParam)) return noStore(params.has('kind') ? 'Invalid kind.' : 'Invalid type.', 400);
           filter += `&kind=eq.${kindParam}`;
+        }
+        if (sourceParam !== null && sourceParam !== '' && sourceParam !== 'all') {
+          const source = Object.hasOwn(SPACE_SOURCES, sourceParam) ? SPACE_SOURCES[sourceParam] : null;
+          if (!source) return noStore('Invalid source.', 400);
+          filter += `&source=eq.${source}`;
         }
         if (convParam) {
           if (!UUID_REGEX.test(convParam)) return noStore('Invalid conversation_id.', 400);
           filter += `&conversation_id=eq.${convParam}`;
         }
+        // The old list matches the title only; a page matches the title or a tag (tags_text).
         // A plain (not or=) filter takes the value literally, so it is only URL-encoded.
-        if (pattern) filter += `&title=ilike.${encodeURIComponent(pattern)}`;
+        if (pattern && paged) groups.push(`title.ilike.${quoted(pattern)},tags_text.ilike.${quoted(pattern)}`);
+        else if (pattern) filter += `&title=ilike.${encodeURIComponent(pattern)}`;
       }
       if (resource.table === 'dua_memories') {
-        const scopeParam = url.searchParams.get('scope');
-        const convParam = url.searchParams.get('conversation_id') || url.searchParams.get('conversationId');
-        const pattern = searchPattern(url.searchParams.get('q'));
-        if (pattern === null) return noStore('Invalid q.', 400);
+        const scopeParam = params.get('scope');
+        const convParam = params.get('conversation_id') || params.get('conversationId');
+        const unreadParam = params.get('unread');
         if (convParam) {
           if (!UUID_REGEX.test(convParam)) return noStore('Invalid conversation_id.', 400);
           // Privacy boundary: retrieve global + current thread memories only
@@ -601,32 +757,59 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
           if (!SCOPE_REGEX.test(scopeParam)) return noStore('Invalid scope.', 400);
           filter += `&scope=eq.${encodeURIComponent(scopeParam)}`;
         }
-        if (url.searchParams.has('topic')) {
+        if (params.has('topic')) {
           // An empty topic lists the memories that have none yet.
-          const topicParam = url.searchParams.get('topic');
+          const topicParam = params.get('topic');
           if (topicParam.length > MEMORY_TOPIC_MAX || topicParam !== memoryTopic(topicParam)) return noStore('Invalid topic.', 400);
           filter += `&topic=eq.${encodeURIComponent(topicParam)}`;
         }
-        const tagParam = url.searchParams.get('tag');
+        const tagParam = params.get('tag');
         if (tagParam !== null && tagParam !== '') {
           if (!TAG.test(tagParam)) return noStore('Invalid tag.', 400);
           // tags=cs.{"x"}: the array contains this tag. The tag rule allows no `"`, `\`, `,` or braces.
           filter += `&tags=cs.${encodeURIComponent(`{"${tagParam}"}`)}`;
         }
-        if (pattern) {
-          // Title or summary, matched literally. The value is double-quoted for PostgREST's or=(),
-          // so commas and parentheses are safe; `\` and `"` are escaped for the quoted form.
-          const quoted = `"${pattern.replace(/[\\"]/g, match => '\\' + match)}"`;
-          filter += `&or=${encodeURIComponent(`(title.ilike.${quoted},summary.ilike.${quoted})`)}`;
+        if (unreadParam !== null && unreadParam !== '') {
+          if (unreadParam !== 'true' && unreadParam !== 'false') return noStore('Invalid unread.', 400);
+          filter += unreadParam === 'true' ? '&read_at=is.null' : '&read_at=not.is.null';
+        }
+        // Title or summary, matched literally (a page also matches topic and tags). The value is
+        // double-quoted for PostgREST's or=(), so commas and parentheses are safe.
+        if (pattern && paged) {
+          groups.push(['title', 'topic', 'summary', 'tags_text'].map(column => `${column}.ilike.${quoted(pattern)}`).join(','));
+        } else if (pattern) {
+          groups.push(`title.ilike.${quoted(pattern)},summary.ilike.${quoted(pattern)}`);
         }
       }
+      const idColumn = resource.idColumn;
+      // Keyset: rows strictly after the cursor in (created_at desc, id desc) order.
+      if (cursor) groups.push(`created_at.lt.${quoted(cursor.ca)},and(created_at.eq.${quoted(cursor.ca)},${idColumn}.lt.${quoted(cursor.id)})`);
+      if (groups.length === 1) filter += `&or=${encodeURIComponent(`(${groups[0]})`)}`;
+      else if (groups.length > 1) filter += `&and=${encodeURIComponent(`(${groups.map(group => `or(${group})`).join(',')})`)}`;
+      // One row past the page tells whether there is a next page.
+      filter += paged ? `&order=created_at.desc,${idColumn}.desc&limit=${limit + 1}` : `&order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
 
       const response = await db(`?select=*&${filter}`, { method: 'GET' });
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await response.json();
       if (!Array.isArray(rows)) return noStore(`${resource.feature} returned an invalid list.`, 502);
-      if (resource.table === 'dua_artifacts') return ok({ artifacts: await withThumbnails(rows, owner, env, fetcher, request.signal) });
-      return ok({ [parts[1]]: rows.map(resource.present) });
+      const pageRows = paged ? rows.slice(0, limit) : rows;
+      const items = resource.table === 'dua_artifacts'
+        ? await withThumbnails(pageRows, owner, env, fetcher, request.signal)
+        : pageRows.map(resource.present);
+      if (!paged) return ok({ [parts[1]]: items });
+      const hasMore = rows.length > limit;
+      let nextCursor = null;
+      if (hasMore) {
+        const last = pageRows[pageRows.length - 1];
+        if (!last || typeof last.created_at !== 'string' || !CURSOR_TIME.test(last.created_at) || !ID.test(String(last[idColumn] ?? ''))) {
+          return noStore(`${resource.feature} returned an invalid list.`, 502);
+        }
+        nextCursor = encodeCursor(last.created_at, last[idColumn]);
+      }
+      const body = { [parts[1]]: items, has_more: hasMore, next_cursor: nextCursor };
+      if (resource.table === 'dua_memories') body.unread_count = await unreadCount(db, ownerFilter);
+      return ok(body);
     }
 
     const maxRequest = resource.table === 'dua_memories' ? MEMORY_MAX_REQUEST : MAX_BODY;
@@ -651,13 +834,14 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       return Response.json({ [resource.itemKey]: resource.present(stored) }, { status: 201, headers: { 'Cache-Control': 'no-store' } });
     }
 
-    if (request.method === 'PUT') {
+    if (request.method === 'PUT' || request.method === 'PATCH') {
       let data;
       try { data = await readJsonLimited(request, maxRequest); }
       catch (error) { return noStore(error.status === 413 ? 'This item is too large.' : 'Invalid request.', error.status || 400); }
       if (!data || typeof data !== 'object' || Array.isArray(data)) return noStore('Invalid request.', 400);
 
-      if (resource.table === 'dua_artifacts') return await updateArtifact(db, resource, id, owner.user.id, data);
+      // PATCH reaches here for artifacts only (the allowed methods above).
+      if (resource.table === 'dua_artifacts') return await updateArtifact(db, resource, id, owner.user.id, data, { patch: request.method === 'PATCH' });
 
       const patch = { updated_at_ms: Date.now() };
       if (data.scope !== undefined) {
@@ -711,7 +895,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         patch.topic = memoryTopic(topicVal);
       }
 
-      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
+      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}${LIVE}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
         body: JSON.stringify(patch),
@@ -722,11 +906,13 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       return ok({ memory: resource.present(updated[0]) });
     }
 
-    // DELETE: the owner filter is explicit as well as enforced by RLS, so a
-    // missing policy can never turn this into a cross-account delete.
-    const response = await db(`?${resource.idColumn}=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
-      method: 'DELETE',
-      headers: { Prefer: 'return=representation' },
+    // DELETE is a soft delete (202612240001): it sets deleted_at, and every read skips the row. The
+    // owner filter is explicit as well as enforced by RLS, so a missing policy can never turn this
+    // into a cross-account change. A second DELETE of the same item is 404.
+    const response = await db(`?select=${resource.idColumn}&${resource.idColumn}=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+      body: JSON.stringify({ deleted_at: new Date().toISOString() }),
     });
     if (!response.ok) return upstreamFailure(response.status);
     const removed = await response.json().catch(() => []);
@@ -741,8 +927,16 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
 /**
  * PUT /api/artifacts/:id: rename, bookmark (saved) or change kind. At least one field is required.
  * Renaming or re-kinding moves the artifact to the top (updated_at_ms); toggling saved does not.
+ *
+ * PATCH /api/artifacts/:id (Space Phase 1) also takes tags and opened_at, and is_bookmarked as the
+ * Space name for saved (saved is the bookmark column; there is no second one). created_at can never
+ * change: a request naming it is 400, and the database guard (space_guard_created_at) refuses it too.
+ * Re-tagging moves the artifact to the top like a rename; opening it does not.
  */
-async function updateArtifact(db, resource, id, ownerId, data) {
+async function updateArtifact(db, resource, id, ownerId, data, { patch: isPatch = false } = {}) {
+  if (isPatch && ['created_at', 'createdAt', 'created_at_ms', 'createdAtMs'].some(key => data[key] !== undefined)) {
+    return noStore('created_at cannot be changed.', 400);
+  }
   const patch = {};
   if (data.title !== undefined) {
     const titleVal = text(data.title, 200, true);
@@ -753,13 +947,25 @@ async function updateArtifact(db, resource, id, ownerId, data) {
     if (typeof data.kind !== 'string' || !ARTIFACT_KINDS.includes(data.kind)) return noStore('Invalid kind.', 400);
     patch.kind = data.kind;
   }
-  if (data.saved !== undefined) {
-    if (typeof data.saved !== 'boolean') return noStore('Invalid saved.', 400);
-    patch.saved = data.saved;
+  const saved = data.saved !== undefined || !isPatch ? data.saved : data.is_bookmarked;
+  if (saved !== undefined) {
+    if (typeof saved !== 'boolean') return noStore(data.saved !== undefined ? 'Invalid saved.' : 'Invalid is_bookmarked.', 400);
+    patch.saved = saved;
+  }
+  if (isPatch && data.tags !== undefined) {
+    const tags = data.tags === null ? null : memoryTags(data.tags);
+    if (tags === null) return noStore('Invalid tags.', 400);
+    patch.tags = tags;
+  }
+  const openedAt = isPatch ? (data.opened_at !== undefined ? data.opened_at : data.openedAt) : undefined;
+  if (openedAt !== undefined) {
+    const value = timestampOrNull(openedAt);
+    if (value === undefined) return noStore('Invalid opened_at.', 400);
+    patch.opened_at = value;
   }
   if (Object.keys(patch).length === 0) return noStore('Nothing to update.', 400);
-  if (patch.title !== undefined || patch.kind !== undefined) patch.updated_at_ms = Date.now();
-  const response = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(ownerId)}`, {
+  if (patch.title !== undefined || patch.kind !== undefined || patch.tags !== undefined) patch.updated_at_ms = Date.now();
+  const response = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
     body: JSON.stringify(patch),
@@ -771,12 +977,23 @@ async function updateArtifact(db, resource, id, ownerId, data) {
 }
 
 /**
+ * The caller's live unread memories, counted by PostgREST (Prefer: count=exact, Content-Range
+ * "0-0/N"). Null when the count is missing; an upstream failure is thrown as its safe Response.
+ */
+async function unreadCount(db, ownerFilter) {
+  const response = await db(`?select=memory_id&${ownerFilter}${LIVE}&read_at=is.null&limit=1`, { method: 'GET', headers: { Prefer: 'count=exact' } });
+  if (!response.ok) throw upstreamFailure(response.status);
+  const total = Number(String(response.headers.get('content-range') || '').split('/')[1]);
+  return Number.isSafeInteger(total) && total >= 0 ? total : null;
+}
+
+/**
  * GET /api/memories/topics: { topics: [{ topic, count }] }, most memories first, then by name.
  * The empty topic (memories with none yet) is listed too, as "". The prune keeps at most 200
  * memories without a body per owner, so one page of 1000 rows covers every memory in practice.
  */
 async function memoryTopics(db, ownerId) {
-  const response = await db(`?select=topic&owner_id=eq.${encodeURIComponent(ownerId)}&limit=1000`, { method: 'GET' });
+  const response = await db(`?select=topic&owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}&limit=1000`, { method: 'GET' });
   if (!response.ok) return upstreamFailure(response.status);
   const rows = await response.json().catch(() => null);
   if (!Array.isArray(rows)) return noStore('Memory returned an invalid list.', 502);
@@ -909,7 +1126,7 @@ export async function loadPrivacySafeMemories({ base, headers, ownerId, conversa
   const scopeFilter = groupOnly ? `scope=eq.group:${conversationId}`
     : validConversation ? `scope=in.(global,group:${conversationId})`
     : 'scope=eq.global';
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(ownerId)}`;
+  const ownerFilter = `owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}`;
   const hasQuery = typeof query === 'string' && query.trim().length > 0;
   const fetchLimit = hasQuery ? Math.min(80, Math.max((Number(limit) || 10) * 6, 40)) : limit;
   const fields = hasQuery
@@ -948,7 +1165,7 @@ export function formatMemories(rows) {
  */
 async function knownTopics({ base, key, owner, fetcher }) {
   try {
-    const res = await fetcher(`${base}/rest/v1/dua_memories?select=topic&owner_id=eq.${encodeURIComponent(owner.user.id)}&topic=neq.&limit=1000`, {
+    const res = await fetcher(`${base}/rest/v1/dua_memories?select=topic&owner_id=eq.${encodeURIComponent(owner.user.id)}${LIVE}&topic=neq.&limit=1000`, {
       method: 'GET',
       headers: { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' },
       redirect: 'error',

@@ -39,14 +39,14 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 53 |
-| Rollback possible (YES) | 47 |
+| Total migrations | 55 |
+| Rollback possible (YES) | 49 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 28 |
+| Rollback file present | 30 |
 
-Read the counts as: 47 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 28 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+Read the counts as: 49 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 30 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
@@ -130,6 +130,8 @@ into `supabase/rollbacks/`.
 | 51 | `202612200001_dua_task_events_account_delete.sql` | Account deletion fix: replaces the body of `dua_task_events_immutable()` so a DELETE on `dua_task_events` is allowed only once the owner row is gone from `auth.users` (the FK cascade) and is still refused while the owner exists. UPDATE is always refused. Trigger, grants, policies and FK unchanged | YES | `supabase/rollbacks/202612200001_dua_task_events_account_delete.rollback.sql`: restores the original function body that refuses every UPDATE and DELETE | None: no data changes. After a rollback, account deletion fails again for accounts that have task events |
 | 52 | `202612210001_dua_memories_scope_history_account_delete.sql` | Account deletion follow-up: replaces the body of `dua_memories_scope_history_immutable()` with the same rule as 202612200001 (DELETE allowed only once the owner is gone from `auth.users`, UPDATE always refused), deletes history rows whose owner is already gone, and adds `dua_memories_scope_history_owner_fk` (`owner_id` -> `auth.users(id)`, `on delete cascade`). Trigger, grants and policies unchanged | YES | `supabase/rollbacks/202612210001_dua_memories_scope_history_account_delete.rollback.sql`: drops the foreign key and restores the original guard that refuses every UPDATE and DELETE | Lossy in one way: the leftover rows of already deleted accounts are not restored. After a rollback, deleting an account leaves its memory scope history behind again |
 | 53 | `202612220001_dua_feedback_events.sql` | Feedback signals: adds nullable `dua_messages.trace_id` (32 lowercase hex, `dua_messages_trace_id_check`) and the unique key `dua_messages_id_owner_key (id, owner_id)`, then creates the append-only `dua_feedback_events` table (`kind` thumbs_up / thumbs_down / thumbs_cleared / regenerate) whose composite foreign key `(message_id, owner_id)` keeps a row on the owner's own message. RLS on, select and insert policies for the owner only, no update or delete for `authenticated` | YES | `supabase/rollbacks/202612220001_dua_feedback_events.rollback.sql`: drops the table, the unique key, the check and the `trace_id` column | Lossy: every feedback event and every saved `trace_id` is deleted. Messages themselves are untouched. Roll back the API and engine first, or the feedback routes answer `503` and the engine retries each agent reply save without `trace_id` |
+| 54 | `202612230001_dua_messages_pin_delete.sql` | Message pin and delete: adds `dua_messages.pinned` (default false) and `pinned_at`, the index `dua_messages_conversation_pinned`, and owner-only `update` (pinned columns) and `delete` grants and policies on `dua_messages` | YES | `supabase/rollbacks/202612230001_dua_messages_pin_delete.rollback.sql`: drops both policies and grants, the index and both columns | Lossy: every pin is lost. Messages themselves are kept |
+| 55 | `202612240001_dua_space_phase1.sql` | Space Phase 1 on `dua_artifacts` / `dua_memories` (no new table, no workspaces): timestamptz `created_at` / `updated_at` backfilled from the `_ms` columns, `deleted_at` (soft delete), artifact `opened_at` and `tags`, memory `read_at` (existing rows backfilled as read) and `importance`, generated `tags_text`, keyset indexes `(owner_id, created_at desc, <id> desc)` with a `pg_indexes` shape guard, and `space_guard_created_at()` before-update triggers (created_at immutable, SQLSTATE 23514; updated_at upkeep) | YES | `supabase/rollbacks/202612240001_dua_space_phase1.rollback.sql`: hard-deletes soft-deleted rows, then drops the triggers, function, indexes, `tags_text` and its function, both checks and every added column | Lossy: soft-deleted rows are deleted for real (so none comes back), read state, importance, artifact tags and opened times are lost. Roll back the API first, or the Space routes and the list answer `502` |
 
 ## The six that cannot be rolled back
 
