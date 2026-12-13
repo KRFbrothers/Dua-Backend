@@ -204,3 +204,33 @@ test('Google sign-in returns the https profile photo and drops unsafe ones', asy
     assert.equal(body.user.avatarUrl, expected);
   }
 });
+
+test('PUT /api/account/profile persists extended fields and session returns realtime config to members only', async () => {
+  const initialUser = {
+    id, email: 'fareed@example.com',
+    user_metadata: { full_name: 'Fareed', dua_about: 'Hi', dua_username: 'fareed', dua_links: 'https://dua.ai', dua_location: 'Delhi', dua_gender: 'Male', dua_tags: ['ai', 'android'] }
+  };
+  const updatedUser = {
+    id, email: 'fareed@example.com',
+    user_metadata: { full_name: 'Fareed A.', dua_about: 'Builder', dua_username: 'fareed_k', dua_links: 'https://krf.dev', dua_location: 'Mumbai', dua_gender: 'Prefer not to say', dua_tags: ['android', 'ai'] }
+  };
+  const putRes = await call('/api/account/profile', {
+    method: 'PUT',
+    body: { expectedAccountId: id, displayName: 'Fareed A.', about: 'Builder', username: 'Fareed_K', links: 'https://krf.dev', location: 'Mumbai', gender: 'Prefer not to say', tags: ['android', 'ai'] }
+  }, mockFetch(Response.json(initialUser), Response.json(updatedUser)));
+  assert.equal(putRes.status, 200);
+  const putJson = await putRes.json();
+  assert.equal(putJson.profileUpdated, true);
+  assert.equal(putJson.user.about, 'Builder');
+  assert.equal(putJson.user.username, 'fareed_k');
+  assert.equal(putJson.user.location, 'Mumbai');
+  assert.deepEqual(putJson.user.tags, ['android', 'ai']);
+
+  // Signed-in allowed member receives realtime Supabase url & anonKey on session; stranger does not.
+  const ownerSession = await (await call('/api/account/session', {}, mockFetch(Response.json(updatedUser)))).json();
+  assert.equal(ownerSession.realtime.enabled, true);
+  assert.equal(ownerSession.realtime.url, 'https://project.supabase.co');
+  assert.equal(ownerSession.realtime.anonKey, 'public-anon-key');
+  const strangerSession = await (await call('/api/account/session', {}, mockFetch(userJson('stranger@example.com', strangerId)))).json();
+  assert.equal(strangerSession.realtime, undefined);
+});

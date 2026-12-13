@@ -80,7 +80,23 @@ function cookies(req){return readCookies(req.headers.get('cookie'));}
 export function metadataName(metadata){for(const key of ['full_name','name','display_name']){const value=metadata?.[key];if(typeof value==='string'&&value.trim())return value.trim().slice(0,80);}return '';}
 // Google profile photo (Supabase stores it as avatar_url / picture); https only.
 export function metadataAvatar(metadata){for(const key of ['avatar_url','picture']){const value=metadata?.[key];if(typeof value==='string'&&/^https:\/\/\S+$/.test(value.trim())&&value.length<=2048)return value.trim();}return '';}
-function publicUser(user){if(!user||typeof user.id!=='string'||!USER_ID.test(user.id))throw Error('Invalid account response');return {id:user.id,email:typeof user.email==='string'?user.email:'',displayName:metadataName(user.user_metadata),avatarUrl:metadataAvatar(user.user_metadata),phoneNumber:typeof user.user_metadata?.dua_phone_number==='string'&&/^\+[1-9][0-9]{6,14}$/.test(user.user_metadata.dua_phone_number)?user.user_metadata.dua_phone_number:''};}
+const PROFILE_CTRL=/[\u0000-\u0008\u000b-\u001f\u007f]/;
+const PROFILE_SINGLE_CTRL=/[\u0000-\u001f\u007f]/;
+const cleanMetaText=(raw,max,multiline=false)=>typeof raw!=='string'?'':(multiline?PROFILE_CTRL:PROFILE_SINGLE_CTRL).test(raw)?'':raw.trim().slice(0,max);
+const cleanUsername=raw=>typeof raw==='string'&&/^[a-zA-Z0-9_.-]{2,32}$/.test(raw.trim())?raw.trim().toLowerCase():'';
+const cleanTags=raw=>Array.isArray(raw)?[...new Set(raw.filter(v=>typeof v==='string'&&!PROFILE_SINGLE_CTRL.test(v)).map(v=>v.trim().slice(0,24)).filter(Boolean))].slice(0,8):[];
+export function metadataProfileExtras(metadata){
+ const m=metadata&&typeof metadata==='object'?metadata:{};
+ return {
+  about:cleanMetaText(m.dua_about,280,true),
+  username:cleanUsername(m.dua_username),
+  links:cleanMetaText(m.dua_links,240),
+  location:cleanMetaText(m.dua_location,80),
+  gender:cleanMetaText(m.dua_gender,32),
+  tags:cleanTags(m.dua_tags),
+ };
+}
+function publicUser(user){if(!user||typeof user.id!=='string'||!USER_ID.test(user.id))throw Error('Invalid account response');return {id:user.id,email:typeof user.email==='string'?user.email:'',displayName:metadataName(user.user_metadata),avatarUrl:metadataAvatar(user.user_metadata),phoneNumber:typeof user.user_metadata?.dua_phone_number==='string'&&/^\+[1-9][0-9]{6,14}$/.test(user.user_metadata.dua_phone_number)?user.user_metadata.dua_phone_number:'',...metadataProfileExtras(user.user_metadata)};}
 function sessionCookies(session,clear=false){return [cookieNames.access,cookieNames.refresh].map((name,index)=>`${name}=${clear?'':index===0?session.access_token:session.refresh_token}; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=${clear?0:index===0?Math.min(86400,Math.max(60,session.expires_in||3600)):2592000}`);}
 // A listed web origin never receives the refresh token in a response body. It gets it in this
 // HttpOnly cookie instead, so page scripts (and an XSS on that origin) cannot read it. SameSite=None
@@ -139,7 +155,16 @@ export async function handleAccount(req,env={}){
  }
  try{
   // ai_access: true only for the Dua AI owner (isAiOwner); friends, invited members and signed-out callers get false.
-  if(url.pathname==='/api/account/session'&&req.method==='GET'){const user=await authenticated();return json({configured:true,user,ai_access:!!user&&isAiOwner(user,env)});}
+  if(url.pathname==='/api/account/session'&&req.method==='GET'){
+   const user=await authenticated();
+   const allowed=Boolean(user)&&await memberAllowed(user);
+   return json({
+    configured:true,
+    user,
+    ai_access:Boolean(user)&&isAiOwner(user,env),
+    ...(allowed?{realtime:{enabled:true,url:config.url,anonKey:config.key,tables:['dua_conversations','dua_messages','dua_agents','dua_artifacts','dua_artifact_versions']}}:{}),
+   });
+  }
   if(url.pathname==='/api/account/features'&&req.method==='GET')return json({passwordReset:true,emailAuth:!!owner,accountDeletion:!!privilegedKey(env.serviceRoleKey)});
   if(!['POST','PUT','DELETE'].includes(req.method))return json({error:'Method not allowed.'},405);
   if(owner===null&&url.pathname!=='/api/account/logout')return json({error:'Allowed account email setup is invalid.'},503);
@@ -250,17 +275,51 @@ export async function handleAccount(req,env={}){
    return json({phoneUpdated:true,ownerId:user.id,user:updated});
   }
   if(url.pathname==='/api/account/profile'){
-   // The display name the friend circle sees (Supabase user_metadata.full_name). Owner and friends.
+   // Full friend-circle profile stored in Supabase user_metadata (owner and friends).
    if(req.method!=='PUT')return json({error:'Method not allowed.'},405);
    if(body.expectedAccountId!==user.id)return json({error:'Account changed. Review the current account before editing your name.'},409);
-   if(Object.keys(body).some(key=>!['displayName','expectedAccountId'].includes(key)))return json({error:'Only the display name can be updated here.'},400);
-   if(typeof body.displayName!=='string'||body.displayName.length>200||/[\u0000-\u001f\u007f]/.test(body.displayName))return json({error:'Use a name of 1\u201360 characters.'},400);
-   const displayName=body.displayName.normalize('NFC').replace(/\s+/g,' ').trim();
-   if(!displayName||displayName.length>60)return json({error:'Use a name of 1\u201360 characters.'},400);
-   const result=await request('/auth/v1/user','PUT',{data:{full_name:displayName}},token);
-   if(!result.response.ok)return json({error:'Name could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
+   const allowedKeys=['displayName','expectedAccountId','about','username','links','location','gender','tags','avatarUrl'];
+   if(Object.keys(body).some(key=>!allowedKeys.includes(key)))return json({error:'Only profile fields can be updated here.'},400);
+   const meta={};
+   if(body.displayName!==undefined){
+    if(typeof body.displayName!=='string'||body.displayName.length>200||PROFILE_SINGLE_CTRL.test(body.displayName))return json({error:'Use a name of 1\u201360 characters.'},400);
+    const displayName=body.displayName.normalize('NFC').replace(/\s+/g,' ').trim();
+    if(!displayName||displayName.length>60)return json({error:'Use a name of 1\u201360 characters.'},400);
+    meta.full_name=displayName;
+   }
+   if(body.about!==undefined){
+    if(typeof body.about!=='string'||body.about.length>280||PROFILE_CTRL.test(body.about))return json({error:'About must be up to 280 characters.'},400);
+    meta.dua_about=body.about.trim();
+   }
+   if(body.username!==undefined){
+    if(typeof body.username!=='string'||(body.username.trim()&&!/^[a-zA-Z0-9_.-]{2,32}$/.test(body.username.trim())))return json({error:'Use 2\u201332 letters, numbers, dots, hyphens, or underscores for username.'},400);
+    meta.dua_username=body.username.trim().toLowerCase();
+   }
+   if(body.links!==undefined){
+    if(typeof body.links!=='string'||body.links.length>240||PROFILE_SINGLE_CTRL.test(body.links))return json({error:'Links must be up to 240 characters.'},400);
+    meta.dua_links=body.links.trim();
+   }
+   if(body.location!==undefined){
+    if(typeof body.location!=='string'||body.location.length>80||PROFILE_SINGLE_CTRL.test(body.location))return json({error:'Location must be up to 80 characters.'},400);
+    meta.dua_location=body.location.trim();
+   }
+   if(body.gender!==undefined){
+    if(typeof body.gender!=='string'||body.gender.length>32||PROFILE_SINGLE_CTRL.test(body.gender))return json({error:'Gender must be up to 32 characters.'},400);
+    meta.dua_gender=body.gender.trim();
+   }
+   if(body.tags!==undefined){
+    if(!Array.isArray(body.tags)||body.tags.length>8||body.tags.some(t=>typeof t!=='string'||t.trim().length>24||PROFILE_SINGLE_CTRL.test(t)))return json({error:'Use up to 8 tags of at most 24 characters.'},400);
+    meta.dua_tags=cleanTags(body.tags);
+   }
+   if(body.avatarUrl!==undefined){
+    if(typeof body.avatarUrl!=='string'||(body.avatarUrl.trim()&&(!/^https:\/\/\S+$/.test(body.avatarUrl.trim())||body.avatarUrl.trim().length>2048)))return json({error:'Avatar URL must be an https URL or blank.'},400);
+    meta.avatar_url=body.avatarUrl.trim();
+   }
+   if(!Object.keys(meta).length)return json({error:'No profile field to update.'},400);
+   const result=await request('/auth/v1/user','PUT',{data:meta},token);
+   if(!result.response.ok)return json({error:'Profile could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
    const updated=publicUser(result.data);
-   if(updated.id!==user.id||!await memberAllowed(updated)||updated.displayName!==displayName)throw Error('Invalid profile update response');
+   if(updated.id!==user.id||!await memberAllowed(updated)||(meta.full_name!==undefined&&updated.displayName!==meta.full_name))throw Error('Invalid profile update response');
    return json({profileUpdated:true,user:updated});
   }
   if(url.pathname==='/api/account/password'&&req.method==='PUT'){
