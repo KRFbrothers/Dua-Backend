@@ -621,6 +621,32 @@ test('agent triggers are owner-only: a friend or any non-owner gets 403 on every
   }
 });
 
+test('Dua AI instructions are owner-only: a friend or any non-owner gets 403, with no instruction read or write', async () => {
+  const IID = '44444444-5555-4666-8777-888888888888';
+  const routes = [
+    ['GET', '/api/agents/dua-ai/instructions'],
+    ['POST', '/api/agents/dua-ai/instructions', { instruction: 'Answer in Hinglish' }],
+    ['GET', `/api/agents/dua-ai/instructions/${IID}`],
+    ['PUT', `/api/agents/dua-ai/instructions/${IID}`, { isActive: false }],
+    ['DELETE', `/api/agents/dua-ai/instructions/${IID}`],
+  ];
+  const cases = [
+    { email: 'friend@example.com', env: { ...env, DUA_FRIEND_EMAILS: 'friend@example.com' } },
+    { email: 'owner@example.com', env: { ...env, DUA_AI_OWNER_USER_ID: OTHER } },
+  ];
+  for (const { email, env: caseEnv } of cases) {
+    const db = database();
+    const fetcher = router(db.routes, { email });
+    for (const [method, path, body] of routes) {
+      const res = await handleService(call(method, path, body), { env: caseEnv, fetcher });
+      assert.equal(res.status, 403, `${email} ${method} ${path}`);
+      assert.equal((await res.json()).error, 'Only the Dua AI owner can change Dua AI instructions.');
+    }
+    assert.equal(fetcher.find(`${SUPA}/rest/v1/dua_agent_instructions`).length, 0, 'no instruction row is read or written');
+    assert.equal(db.instructions.length, 0);
+  }
+});
+
 // Skill catalog (migration 202612050001): shared read-only rows, read with the user's token + anon key.
 function catalogRoute(rows, table = 'dua_skill_catalog') {
   const writes = [];
