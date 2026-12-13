@@ -21,6 +21,9 @@
 //   POST   /api/conversations/dms  { userId }            -> 201 or 200 { conversation }  (friend circle)
 //   GET    /api/conversations/:id/messages?limit=&before= -> { messages, hasMore }
 //   POST   /api/conversations/:id/messages  { content }  -> 201 { message }    (owner and members)
+//   DELETE /api/conversations/:id/messages/:msgId        -> 204                (owner only)
+//   PUT    /api/conversations/:id/messages/:msgId/pin { pinned } -> { message }  (owner only)
+//   GET    /api/conversations/:id/pins                   -> { messages }         (owner and members)
 //   GET    /api/conversations/:id/members                 -> { ownerId, members } (owner and members)
 //   POST   /api/conversations/:id/members  { userId }     -> 201 { member }     (group owner only)
 //   DELETE /api/conversations/:id/members/:userId         -> 204 (owner removes, a member leaves)
@@ -90,6 +93,11 @@ const presentMessage = row => ({
   // Who wrote it; null on messages saved before shared groups (shown as the conversation owner).
   senderId: row.sender_id ?? null,
 });
+const presentPinnedMessage = row => ({
+  ...presentMessage(row),
+  pinned: row.pinned === true,
+  pinnedAt: row.pinned_at ?? null,
+});
 
 /** Whole-number query parameter within [min, max]; the fallback when absent; null when invalid. */
 function integerParam(params, name, fallback, min, max) {
@@ -152,17 +160,20 @@ function conversationRow(data, ownerId) {
 export async function handleConversations(request, { env = process.env, fetcher = fetch } = {}) {
   const url = new URL(request.url);
   const parts = url.pathname.split('/').filter(Boolean);
-  if (parts[0] !== 'api' || parts[1] !== 'conversations' || parts.length > 5) return noStore('Not found.', 404);
+  if (parts[0] !== 'api' || parts[1] !== 'conversations' || parts.length > 6) return noStore('Not found.', 404);
   const id = parts[2] || '';
   const action = parts[3] || '';
   const subId = parts[4] || '';
+  const tailAction = parts[5] || '';
   const dmCreate = parts.length === 3 && id === 'dms';
   if (parts.length >= 3 && !dmCreate && !UUID.test(id)) return noStore('Not found.', 404);
-  if (parts.length === 4 && !['messages', 'pin', 'agents', 'members'].includes(action)) return noStore('Not found.', 404);
-  if (parts.length === 5 && !((action === 'agents' && AGENT_ID.test(subId)) || (action === 'members' && UUID.test(subId)))) return noStore('Not found.', 404);
+  if (parts.length === 4 && !['messages', 'pin', 'pins', 'agents', 'members'].includes(action)) return noStore('Not found.', 404);
+  if (parts.length === 5 && !((action === 'agents' && AGENT_ID.test(subId)) || (action === 'members' && UUID.test(subId)) || (action === 'messages' && UUID.test(subId)))) return noStore('Not found.', 404);
+  if (parts.length === 6 && !(action === 'messages' && UUID.test(subId) && tailAction === 'pin')) return noStore('Not found.', 404);
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
     parts.length === 3 ? (dmCreate ? ['POST'] : ['DELETE']) :
-    parts.length === 4 ? (action === 'messages' ? ['GET', 'POST'] : action === 'pin' ? ['PUT'] : ['GET', 'POST']) :
+    parts.length === 4 ? (action === 'messages' ? ['GET', 'POST'] : action === 'pin' ? ['PUT'] : action === 'pins' ? ['GET'] : ['GET', 'POST']) :
+    parts.length === 6 ? ['PUT'] :
     ['DELETE'];
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
@@ -299,6 +310,54 @@ export async function handleConversations(request, { env = process.env, fetcher 
       if (!rows.length) throw noStore('That conversation was not found.', 404);
       return rows[0];
     };
+
+    if (action === 'pins' && request.method === 'GET') {
+      const conversation = await visibleConversation();
+      const messageOwnerFilter = `owner_id=eq.${encodeURIComponent(conversation.owner_id)}`;
+      const response = await db('dua_messages',
+        `?select=${MESSAGE_COLUMNS},pinned,pinned_at&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${messageOwnerFilter}&pinned=eq.true&order=pinned_at.desc,created_at.desc`,
+        { method: 'GET' });
+      if (response.status === 400 || response.status === 404) {
+        return noStore('Message pinning is not set up. Apply the dua-messages-pin-delete migration.', 503);
+      }
+      if (!response.ok) return upstreamFailure(response.status);
+      const rows = await rowsOf(response);
+      if (!rows) return noStore(`${FEATURE} returned an invalid list.`, 502);
+      return ok({ messages: rows.map(presentPinnedMessage) });
+    }
+
+    if (action === 'messages' && parts.length === 6 && tailAction === 'pin' && request.method === 'PUT') {
+      const { data, response: invalid } = await readBody(request);
+      if (invalid) return invalid;
+      if (!isObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
+      const response = await db('dua_messages',
+        `?select=${MESSAGE_COLUMNS},pinned,pinned_at&id=eq.${encodeURIComponent(subId.toLowerCase())}&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${ownerFilter}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+          body: JSON.stringify({ pinned: data.pinned, pinned_at: data.pinned ? new Date().toISOString() : null }),
+        });
+      if (response.status === 400 || response.status === 404) {
+        return noStore('Message pinning is not set up. Apply the dua-messages-pin-delete migration.', 503);
+      }
+      if (!response.ok) return upstreamFailure(response.status);
+      const rows = await rowsOf(response);
+      if (!rows || !rows.length) return noStore('That message was not found.', 404);
+      return ok({ message: presentPinnedMessage(rows[0]) });
+    }
+
+    if (action === 'messages' && parts.length === 5 && request.method === 'DELETE') {
+      const response = await db('dua_messages',
+        `?id=eq.${encodeURIComponent(subId.toLowerCase())}&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${ownerFilter}`,
+        {
+          method: 'DELETE',
+          headers: { Prefer: 'return=representation' },
+        });
+      if (!response.ok) return upstreamFailure(response.status);
+      const removed = await rowsOf(response);
+      if (!removed || removed.length === 0) return noStore('That message was not found.', 404);
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
+    }
 
     if (action === 'messages' && request.method === 'POST') {
       const { data, response: invalid } = await readBody(request);

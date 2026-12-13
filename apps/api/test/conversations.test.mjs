@@ -48,6 +48,7 @@ function database() {
   const filter = (rows, query, owner) => rows.filter(row => {
     if (row.owner_id !== owner) return false;
     for (const name of ['id', 'owner_id', 'conversation_id', 'agent_id']) if (query.has(name) && row[name] !== eq(query, name)) return false;
+    if (query.has('pinned') && String(row.pinned === true) !== eq(query, 'pinned')) return false;
     if (query.has('title') && !ilike(query.get('title').replace(/^ilike\./, '')).test(row.title)) return false;
     if (query.has('created_at') && !(row.created_at < query.get('created_at').replace(/^lt\./, ''))) return false;
     if (query.has('or')) {
@@ -995,4 +996,41 @@ test('PR D-fix-2: preview guard migration is additive, guarded and narrows the i
   for (const forbidden of [/create\s+table/i, /alter\s+table/i, /\bdrop\s+(table|trigger|function)\b/i, /\bupdate\s+public\.dua_conversations\s+set[\s\S]*\bwhere\b[\s\S]*;\s*$/i, /\bdelete\s+from\b/i, /service_role/i]) {
     assert.doesNotMatch(code.replace(/\$\$[\s\S]*?\$\$/g, ''), forbidden, String(forbidden));
   }
+});
+
+test('Phase 2B: owner can pin, list pins, unpin, and delete messages; strangers/non-owners get 404', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1 });
+  const m1 = db.addMessage(conv, { id: '20000000-0000-4000-8000-000000000001', role: 'assistant', content: 'Key architectural takeaway' });
+  const m2 = db.addMessage(conv, { id: '20000000-0000-4000-8000-000000000002', role: 'user', content: 'Temporary note' });
+  const fetcher = router(db.routes);
+
+  const pinRes = await handleService(call('PUT', `/api/conversations/${C1}/messages/${m1.id}/pin`, { pinned: true }), { env, fetcher });
+  assert.equal(pinRes.status, 200);
+  const pinnedBody = await pinRes.json();
+  assert.equal(pinnedBody.message.pinned, true);
+  assert.ok(pinnedBody.message.pinnedAt);
+
+  const pinsList = await (await handleService(call('GET', `/api/conversations/${C1}/pins`), { env, fetcher })).json();
+  assert.equal(pinsList.messages.length, 1);
+  assert.equal(pinsList.messages[0].id, m1.id);
+
+  // Another user's token cannot pin or delete owner's message (owner_id filter returns 404).
+  const strangerConvRes = await handleService(
+    new Request(`https://dua.example/api/conversations/${C1}/messages/${m1.id}/pin`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer other-token', 'x-dua-native': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ pinned: false }),
+    }),
+    { env: { ...env, DUA_FRIEND_EMAILS: 'friend@example.com' }, fetcher: router(db.routes, { id: '99999999-0000-4000-8000-000000000099', email: 'friend@example.com' }) },
+  );
+  assert.equal(strangerConvRes.status, 404);
+
+  const delRes = await handleService(call('DELETE', `/api/conversations/${C1}/messages/${m2.id}`), { env, fetcher });
+  assert.equal(delRes.status, 204);
+  assert.equal(db.messages.some(m => m.id === m2.id), false);
+
+  const unpinRes = await handleService(call('PUT', `/api/conversations/${C1}/messages/${m1.id}/pin`, { pinned: false }), { env, fetcher });
+  assert.equal(unpinRes.status, 200);
+  assert.equal((await unpinRes.json()).message.pinned, false);
 });

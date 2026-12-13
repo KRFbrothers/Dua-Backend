@@ -5,7 +5,7 @@
 //   DELETE /api/members/:userId      -> remove a friend (their own data is not deleted)
 // A friend redeems a code through /api/account/* (inviteCode in the sign-up or sign-in body).
 import { resolveOwner, StorageError } from './storage.mjs';
-import { friendEmails, metadataAvatar, metadataName, ownerEmail } from './account.mjs';
+import { friendEmails, metadataAvatar, metadataName, metadataProfileExtras, ownerEmail } from './account.mjs';
 import { INVITE_DAYS, MAX_MEMBERS, inviteHash, memberStore, newInviteCode, normalizeInviteCode, storeCall } from './members.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -160,7 +160,15 @@ export async function loadCircleProfiles(store, env, { fetcher, signal } = {}) {
       const role = owner && email === owner ? 'owner'
         : memberIds.has(user.id.toLowerCase()) || listed.has(email) ? 'friend' : null;
       if (!role) continue;
-      profiles.push({ userId: user.id.toLowerCase(), displayName: metadataName(user.user_metadata), avatarUrl: metadataAvatar(user.user_metadata), role });
+      const extras = metadataProfileExtras(user.user_metadata);
+      profiles.push({
+        userId: user.id.toLowerCase(),
+        displayName: metadataName(user.user_metadata),
+        avatarUrl: metadataAvatar(user.user_metadata),
+        role,
+        ...(extras.about ? { about: extras.about } : {}),
+        ...(extras.username ? { username: extras.username } : {}),
+      });
     }
     if (users.length < ADMIN_PAGE) break;
   }
