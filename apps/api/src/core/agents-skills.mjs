@@ -25,6 +25,7 @@ import { extractReply } from './adapters.mjs';
 import { geminiModel } from './gemini.mjs';
 import { agentTriggerDefinition, enqueueExecution, requireEnabled, WorkflowError } from './workflow-execution.mjs';
 import { memberStore, storeCall } from './members.mjs';
+import { isAiOwner } from './account.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -32,6 +33,7 @@ const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cac
 export const SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 export const TRIGGER_TYPES = new Set(['schedule', 'webhook', 'missed_summary']);
+export const TRIGGERS_OWNER_ONLY_ERROR = 'Only the Dua AI owner can use agent triggers.';
 const MAX_BODY = 64 * 1024;
 const MODES = new Set(['auto', 'agent', 'reasoning', 'build']);
 
@@ -407,6 +409,10 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
       }
 
       if (parts.length >= 4) {
+        // Triggers queue workflow runs, and workflows are owner-only (AGENTS.md rule 4.8; friendEmails in
+        // account.mjs). Only the Dua AI owner (isAiOwner) reaches any /api/agents/:id/triggers* route, on
+        // any agent, before any database read, so a friend can neither list nor create nor run one.
+        if (parts[3] === 'triggers' && !isAiOwner(owner.user, env)) return noStore(TRIGGERS_OWNER_ONLY_ERROR, 403);
         const agentId = sub.toLowerCase();
         if (!SLUG_REGEX.test(agentId)) return noStore('Not found.', 404);
         const isOfficial = OFFICIAL_AGENTS.some(o => o.id === agentId);
