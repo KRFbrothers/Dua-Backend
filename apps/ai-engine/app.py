@@ -11,7 +11,7 @@ Endpoints
                     for (agent_safety.py). Owner only, single use, expires after 15 minutes, args stored server-side.
 - POST /api/tasks/plan and /api/tasks/step  owner-only Dua AI task plan and one agent step. The Node API stores the task.
 Route handlers live in dua_engine/agent/routes.py (/api/agent/*), dua_engine/chat/routes.py (/api/chat,
-/api/title) and dua_engine/tasks/routes.py; /, /api/imagine/image and the shared helpers stay here.
+/api/title, /api/brief, /api/page) and dua_engine/tasks/routes.py; /, /api/imagine/image and the shared helpers stay here.
 
 Configuration comes only from environment variables; no secrets in code.
   GOOGLE_CLOUD_PROJECT (required), VERTEX_LOCATION (default global),

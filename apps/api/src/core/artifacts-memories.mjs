@@ -35,6 +35,7 @@ import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
 import { ARTIFACT_KINDS, kindFromType, artifactPreview } from './artifact-autosave.mjs';
 import { geminiModel } from './gemini.mjs';
+import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -47,6 +48,9 @@ export const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-f
 const MAX_BODY = 16 * 1024;
 const ARTIFACT_EDIT_MAX_REQUEST = 256 * 1024;
 const ARTIFACT_EDIT_MAX_CHARS = 200_000;
+// One website page is capped here, under the model's 8192 output tokens in page.py.
+export const WEBSITE_HTML_MAX_BYTES = 60 * 1024;
+const PAGE_ERROR = 'The page could not be made. Nothing was saved.';
 // A memory page body is up to MEMORY_BODY_MAX characters, so its request may be larger than MAX_BODY.
 const MEMORY_MAX_REQUEST = 96 * 1024;
 export const MEMORY_BODY_MAX = 20000;
@@ -452,6 +456,96 @@ function upstreamFailure(status) {
   return noStore('The list is temporarily unavailable. Retry.', 502);
 }
 
+function unwrapHtmlFence(text) {
+  const trimmed = String(text || '').trim();
+  const fenced = trimmed.match(/^```(?:html)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+/** Drop every script tag that loads a file (`src=`), including a tag that never closes. */
+export function stripOutsideScripts(html) {
+  const source = String(html || '');
+  const closed = /<script\b[^>]*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)[^>]*>[\s\S]*?<\/script\s*>/gi;
+  const open = /<script\b[^>]*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)[^>]*\/?>/gi;
+  return source.replace(closed, '').replace(open, '');
+}
+
+function capUtf8(text, maxBytes) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  const cut = text.slice(0, low);
+  const last = cut.lastIndexOf('>');
+  return last > 0 ? cut.slice(0, last + 1) : cut;
+}
+
+/** Fence off, outside scripts off, then at most WEBSITE_HTML_MAX_BYTES. Empty when it is not an HTML page. */
+export function prepareWebsiteHtml(raw) {
+  const stripped = stripOutsideScripts(unwrapHtmlFence(raw)).trim();
+  if (!/<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(stripped)) return '';
+  const capped = capUtf8(stripped, WEBSITE_HTML_MAX_BYTES).trim();
+  return /<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(capped) ? capped : '';
+}
+
+function artifactKind(row) {
+  return ARTIFACT_KINDS.includes(row?.kind) ? row.kind : kindFromType(row?.type);
+}
+
+function withAccessHeaders(response, access) {
+  if (!access?.headers) return response;
+  for (const [name, value] of access.headers) {
+    if (!['set-cookie', 'content-type', 'cache-control'].includes(name)) response.headers.set(name, value);
+  }
+  for (const cookie of access.headers.getSetCookie?.() || []) response.headers.append('Set-Cookie', cookie);
+  return response;
+}
+
+/**
+ * One engine call for the first version of a website artifact. A failure returns an error
+ * response and the caller saves nothing. There is no second call and no Gemini fallback.
+ */
+async function generateWebsitePage(topic, ownerToken, { env, fetcher, signal, incoming }) {
+  const target = engineEndpoint(env, '/api/page');
+  if (!target) return { error: noStore('The page engine is not configured on this server.', 503) };
+  let headers;
+  try {
+    headers = await resolveEngineHeaders(env, ownerToken, { native: true, fetcher, incoming });
+  } catch (error) {
+    const message = error instanceof EngineAuthError ? error.message : 'The page engine is not configured on this server.';
+    return { error: noStore(message, 503) };
+  }
+  let response;
+  try {
+    response = await fetcher(target, {
+      method: 'POST',
+      redirect: 'error',
+      headers,
+      body: JSON.stringify({ topic }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+    });
+  } catch {
+    return { error: noStore(PAGE_ERROR, 502) };
+  }
+  const body = await response.json().catch(() => null);
+  if (response.status === 429 && body?.code === 'token_limit') {
+    const message = typeof body.error === 'string' && body.error.trim() ? body.error : 'Daily agent token limit reached.';
+    return { error: noStore(message, 429) };
+  }
+  const html = response.ok && typeof body?.html === 'string' ? prepareWebsiteHtml(body.html) : '';
+  if (!response.ok || !html) {
+    if (response.status === 503 && typeof body?.error === 'string' && body.error.trim() && body.error.length <= 300) {
+      return { error: noStore(body.error, 503) };
+    }
+    return { error: noStore(PAGE_ERROR, 502) };
+  }
+  return { html };
+}
+
 /**
  * Handles /api/artifacts and /api/memories.
  *
@@ -772,6 +866,21 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         const latestRows = latestRes.ok ? await latestRes.json().catch(() => []) : [];
         const latestRow = Array.isArray(latestRows) && latestRows.length > 0 ? latestRows[0] : null;
         const currentContent = latestRow ? latestRow.content : `${currentArtifact.title}\n${currentArtifact.url || ''}`;
+        const kind = artifactKind(currentArtifact);
+
+        // A website with no version yet is the page itself: one engine call, then save.
+        // A later edit of that page stays on the document editor below. Neither path retries the model.
+        if (kind === 'website' && !latestRow) {
+          const access = await guardChatAccess(request, { env, fetcher });
+          if (!access.allowed) return access.response;
+          const page = await generateWebsitePage(instruction, owner.token, {
+            env, fetcher, signal: request.signal, incoming: request.headers,
+          });
+          if (page.error) return page.error;
+          const saved = await saveArtifactVersion(page.html, instruction);
+          if (saved.errorResponse) return saved.errorResponse;
+          return withAccessHeaders(ok(saved.body, 201), access);
+        }
 
         // A missing key is a server configuration error, not an empty revision.
         if (!env.GEMINI_API_KEY) return noStore('AI revision is not configured on this server.', 503);
@@ -799,16 +908,12 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
             revisedContent = gJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
           }
         } catch {}
+        if (kind === 'website') revisedContent = prepareWebsiteHtml(revisedContent);
         if (!revisedContent.trim()) return noStore('Artifact revision failed. Retry.', 502);
 
         const saved = await saveArtifactVersion(revisedContent, instruction);
         if (saved.errorResponse) return saved.errorResponse;
-        const response = ok(saved.body, 201);
-        if (access.headers) {
-          for (const [k, v] of access.headers) if (!['set-cookie', 'content-type', 'cache-control'].includes(k)) response.headers.set(k, v);
-          for (const cookie of access.headers.getSetCookie?.() || []) response.headers.append('Set-Cookie', cookie);
-        }
-        return response;
+        return withAccessHeaders(ok(saved.body, 201), access);
       }
     }
 
