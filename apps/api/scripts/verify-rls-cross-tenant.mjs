@@ -35,6 +35,8 @@ export const OWNED_TABLES = Object.freeze([
   // 202612250001: a link between two of A's nodes (one artifact, one memory). B's own row that points at
   // A's nodes is refused by the degree trigger (23503), so S7 cannot attach to A's parents either.
   'space_edges',
+  // 202612280001: latest morning brief per owner (owner_id PK, owner-only RLS).
+  'dua_morning_briefs',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -130,6 +132,7 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_artifact_shares': return { artifact_id: parentId.dua_artifacts, conversation_id: parentId.dua_conversations };
     case 'dua_feedback_events': return { message_id: parentId.dua_messages, kind: 'thumbs_up' };
     case 'space_edges': return { from_type: 'artifact', from_id: parentId.dua_artifacts, to_type: 'memory', to_id: parentId.dua_memories, kind: 'related' };
+    case 'dua_morning_briefs': return { text: 'rls-cross-tenant', status: 'ok', slot_day: '2026-12-14' };
     default: return null;
   }
 }
@@ -152,6 +155,7 @@ function rowFilter(table, row) {
     case 'dua_cloud_snapshots': return `owner_id=eq.${encodeURIComponent(row.owner_id)}`;
     case 'dua_workflow_executions': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_workflow_automation': return `id=eq.${encodeURIComponent(row.id)}`;
+    case 'dua_morning_briefs': return `owner_id=eq.${encodeURIComponent(row.owner_id)}`;
     default: return `id=eq.${encodeURIComponent(row.id)}`;
   }
 }

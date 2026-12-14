@@ -4,6 +4,7 @@ import { guardChatAccess } from './access-policy.mjs';
 import { executionConfig, executionDb, requireEnabled, WorkflowError, WORKFLOW_TOOLS } from './workflow-execution.mjs';
 import { tickAgentTriggers } from './workflow-automation.mjs';
 import { maybeNightlyReorganize } from './memory-reorganize.mjs';
+import { maybeMorningBrief } from './morning-brief.mjs';
 import { dispatchPushNotification } from './notifications.mjs';
 import { createWorkflowIdentity } from './workflow-identity.mjs';
 import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
@@ -162,6 +163,9 @@ export async function runWorkerOnce({ env = process.env, fetcher = fetch, signal
     catch { log('trigger_tick_unavailable'); }
     // Step 5: the owner's memory is reorganized once a night (03:00 IST); it never blocks runs.
     await maybeNightlyReorganize({ owner, env, fetcher, signal, log });
+    // Real Morning brief: runs at the owner's brief schedule (default 11:00 AM IST); never blocks runs.
+    try { await maybeMorningBrief({ owner, env, fetcher, signal, log }); }
+    catch { log('morning_brief_unavailable'); }
   }
   const worker = randomUUID();
   const rows = await db('rpc/dua_workflow_claim', { body: { p_worker: worker, p_owner: owner.user.id } });

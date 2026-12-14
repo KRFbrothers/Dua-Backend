@@ -36,6 +36,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'space_edges',
   // 202612270001: linked computers (Computers Phase 1). service_role only, anon gets nothing.
   'dua_computers',
+  // 202612280001: latest morning brief per owner (owner-only RLS).
+  'dua_morning_briefs',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

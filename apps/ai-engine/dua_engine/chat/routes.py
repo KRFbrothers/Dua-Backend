@@ -423,6 +423,40 @@ def register_chat_routes(app):
             return jsonify({"error": engine.GENERIC_ERROR}), 502
         return jsonify({"title": title})
 
+    @app.route("/api/brief", methods=["POST"])
+    def api_brief():
+        """One short model call for Dua AI's daily Morning brief, owner-only with AGENT_DAILY_TOKEN_LIMIT."""
+        import app as engine
+        import kill_switches
+        from dua_engine.chat import brief as brief_mod
+
+        denied = engine.owner_access_error()
+        if denied is not None:
+            return denied
+        paused = kill_switches.maintenance_message()
+        if paused:
+            return engine.no_store(jsonify({"error": paused, "maintenance": True}), 503)
+        if kill_switches.agent_disabled():
+            return engine.no_store(jsonify({"error": kill_switches.AGENT_PAUSED, "paused": "agent"}), 503)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return engine.no_store(jsonify({"error": "Invalid request."}), 400)
+        summary = str(data.get("summary", "")).strip()
+        if not summary:
+            return engine.no_store(jsonify({"error": "Brief summary data is required."}), 400)
+        if len(summary) > brief_mod.BRIEF_MAX_INPUT_CHARS:
+            return engine.no_store(jsonify({"error": "Brief summary data is too long."}), 413)
+        try:
+            text = brief_mod.generate_brief(summary, getattr(g, "owner_id", None))
+        except brief_mod.BriefTokenLimitError:
+            return engine.no_store(jsonify({"error": "Daily agent token limit reached.", "code": "token_limit"}), 429)
+        except Exception:  # noqa: BLE001  # provider failure is masked as a generic 502
+            app.logger.warning("morning brief generation failed")
+            return engine.no_store(jsonify({"error": engine.GENERIC_ERROR}), 502)
+        if not text:
+            return engine.no_store(jsonify({"error": engine.GENERIC_ERROR}), 502)
+        return engine.no_store(jsonify({"text": text}), 200)
+
     @app.route("/chat", methods=["POST"])
     def chat():
         import app as engine

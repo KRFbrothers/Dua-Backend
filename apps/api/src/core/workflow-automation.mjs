@@ -4,6 +4,7 @@ import { readJsonLimited } from './limited-json.mjs';
 import { agentTriggerDefinition, enqueueExecution, executionConfig, executionDb, normalizeDefinition, requireEnabled, WorkflowError } from './workflow-execution.mjs';
 import { createWorkflowIdentity } from './workflow-identity.mjs';
 import { browserOriginAllowed } from './cors.mjs';
+import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const reply = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -165,6 +166,17 @@ export function latestCronSlot(cron, now = new Date()) {
   return null;
 }
 
+/** True when `trigger` is Dua AI's Morning brief schedule trigger (handled by morning-brief.mjs). */
+export function isMorningBriefTrigger(trigger) {
+  return Boolean(
+    trigger &&
+    trigger.agent_id === OFFICIAL_AGENT_ID &&
+    trigger.trigger_type === 'schedule' &&
+    typeof trigger.prompt === 'string' &&
+    /brief/i.test(trigger.prompt),
+  );
+}
+
 /**
  * Worker tick (only with DUA_WORKFLOW_AUTOMATION_ENABLED=1): for each enabled schedule trigger of the
  * owner, queue only the latest due IST slot that is newer than last_run_at (or created_at). Request key
@@ -182,6 +194,7 @@ export async function tickAgentTriggers({ owner, env, fetcher = fetch, signal, n
   let agents = null;
   let queued = 0;
   for (const trigger of Array.isArray(triggers) ? triggers : []) {
+    if (isMorningBriefTrigger(trigger)) continue;
     const cron = parseCron(trigger.cron_expr);
     if (!cron) { log('trigger_cron_invalid', { triggerId: trigger.id }); continue; }
     const slot = latestCronSlot(cron, now);
