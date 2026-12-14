@@ -372,5 +372,6 @@ test('restore answers 404 when the memory itself is gone, and the history routes
   assert.equal((await handleService(call('POST', '/api/memories/mem_a/versions'), { env, fetcher: store.fetcher })).status, 405);
   assert.equal((await handleService(call('GET', '/api/memories/mem_a/restore'), { env, fetcher: store.fetcher })).status, 405);
   assert.equal((await handleService(call('GET', '/api/memories/mem_a/revise'), { env, fetcher: store.fetcher })).status, 404);
-  assert.equal((await handleService(call('GET', '/api/artifacts/art_a/restore'), { env, fetcher: store.fetcher })).status, 404);
+  assert.equal((await handleService(call('GET', '/api/artifacts/art_a/restore'), { env, fetcher: store.fetcher })).status, 405);
+  assert.equal((await handleService(call('GET', '/api/artifacts/art_a/unknown'), { env, fetcher: store.fetcher })).status, 404);
 });
