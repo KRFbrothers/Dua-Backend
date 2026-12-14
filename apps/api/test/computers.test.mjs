@@ -1,0 +1,185 @@
+// Computers Phase 1 (migration 202612270001): the owner makes a one-time pair code, the Dua helper
+// pairs with it and sends heartbeats with folder names. A fake Supabase (auth + dua_computers)
+// stands in for the network, so nothing leaves the process.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { handleService } from '../src/server/service-handler.mjs';
+import { cleanFolders, pairCodeHash, tokenHash, presentComputer, ONLINE_SECONDS, MAX_COMPUTERS } from '../src/core/computers.mjs';
+import { normalizeInviteCode } from '../src/core/members.mjs';
+import { filesEnv } from './files-helpers.mjs';
+import { MIGRATIONS } from './migration-tables.mjs';
+
+const SERVICE = filesEnv.SUPABASE_SERVICE_ROLE_KEY;
+const OWNER_ID = '11111111-2222-4333-8444-555555555555';
+const FRIEND_ID = '22222222-2222-4333-8444-555555555555';
+const env = { ...filesEnv, DUA_FRIEND_EMAILS: 'friend@example.com' };
+
+function supabase() {
+  const rows = [];
+  const calls = [];
+  const accounts = { 'owner-token': { id: OWNER_ID, email: 'owner@example.com' }, 'friend-token': { id: FRIEND_ID, email: 'friend@example.com' } };
+  const json = (value, status = 200) => Response.json(value, { status });
+  let nextId = 1;
+  const fetcher = async (input, init = {}) => {
+    const url = new URL(String(input));
+    const method = init.method || 'GET';
+    const headers = new Headers(init.headers);
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ path: url.pathname + url.search, method, auth: headers.get('authorization'), body });
+    if (url.pathname === '/auth/v1/user') {
+      const account = accounts[headers.get('authorization')?.slice(7)];
+      return account ? json({ ...account, email_confirmed_at: '2026-12-01T00:00:00Z', user_metadata: {} }) : json({ msg: 'bad jwt' }, 401);
+    }
+    if (url.pathname === '/rest/v1/dua_members') return json([]);
+    assert.equal(url.pathname, '/rest/v1/dua_computers', 'only dua_computers is touched');
+    assert.equal(headers.get('authorization'), 'Bearer ' + SERVICE, 'dua_computers uses the service key only');
+    const match = row => {
+      for (const [key, value] of url.searchParams) {
+        if (['select', 'order', 'limit'].includes(key)) continue;
+        const field = row[key] ?? null;
+        if (value === 'is.null') { if (field !== null) return false; continue; }
+        if (value === 'not.is.null') { if (field === null) return false; continue; }
+        if (value.startsWith('eq.')) { if (String(field) !== value.slice(3)) return false; continue; }
+        if (value.startsWith('gt.')) { if (!(field && Date.parse(field) > Date.parse(value.slice(3)))) return false; continue; }
+        throw Error('Unexpected filter ' + key + '=' + value);
+      }
+      return true;
+    };
+    if (method === 'GET') return json(rows.filter(match));
+    if (method === 'POST') {
+      const row = { id: `00000000-0000-4000-8000-00000000000${nextId++}`, name: '', platform: '', folders: [], token_hash: null, paired_at: null, last_seen_at: null, created_at: new Date().toISOString(), ...body };
+      rows.push(row);
+      return json([row], 201);
+    }
+    if (method === 'PATCH') { const hit = rows.filter(match); hit.forEach(row => Object.assign(row, body)); return json(hit); }
+    if (method === 'DELETE') {
+      const hit = rows.filter(match);
+      for (const row of hit) rows.splice(rows.indexOf(row), 1);
+      return json(hit);
+    }
+    throw Error('Unexpected method ' + method);
+  };
+  return { fetcher, rows, calls };
+}
+
+const request = (path, { method = 'GET', token, body } = {}) => new Request('https://dua.test' + path, {
+  method,
+  headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
+  ...(body ? { body: JSON.stringify(body) } : {}),
+});
+const send = (fake, path, options) => handleService(request(path, options), { env, fetcher: fake.fetcher });
+
+async function pairOne(fake, name = 'Fareed PC') {
+  const made = await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
+  assert.equal(made.status, 201);
+  const { code } = await made.json();
+  const paired = await send(fake, '/api/computers/pair', { method: 'POST', body: { code, name, platform: 'windows' } });
+  assert.equal(paired.status, 201);
+  return paired.json();
+}
+
+test('owner makes a code, the helper pairs once, sends folder names and shows as on', async () => {
+  const fake = supabase();
+  const made = await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
+  assert.equal(made.status, 201);
+  const { code, expiresAt } = await made.json();
+  assert.match(code, /^DUA-[A-HJKMNP-Z2-9]{4}-[A-HJKMNP-Z2-9]{4}$/);
+  assert.ok(Date.parse(expiresAt) > Date.now());
+  assert.equal(fake.rows[0].pair_code_hash, pairCodeHash(normalizeInviteCode(code)));
+  assert.ok(!JSON.stringify(fake.rows).includes(code), 'the code itself is never stored');
+
+  const listedBefore = await (await send(fake, '/api/computers', { token: 'owner-token' })).json();
+  assert.deepEqual(listedBefore.computers, [], 'an unused code is not listed as a computer');
+
+  const paired = await send(fake, '/api/computers/pair', { method: 'POST', body: { code: code.toLowerCase(), name: 'Fareed PC', platform: 'Windows' } });
+  assert.equal(paired.status, 201);
+  const { token, computer } = await paired.json();
+  assert.match(token, /^duapc_[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(computer, { id: fake.rows[0].id, name: 'Fareed PC', platform: 'windows' });
+  assert.equal(fake.rows[0].token_hash, tokenHash(token));
+  assert.equal(fake.rows[0].pair_code_hash, null, 'the code is cleared once used');
+  assert.ok(!JSON.stringify(fake.rows).includes(token), 'the token itself is never stored');
+
+  const again = await send(fake, '/api/computers/pair', { method: 'POST', body: { code, name: 'Other PC', platform: 'linux' } });
+  assert.equal(again.status, 403, 'a code pairs only one computer');
+
+  const beat = await send(fake, '/api/computers/heartbeat', { method: 'POST', token, body: { folders: ['Projects', 'Notes', 'Projects'] } });
+  assert.equal(beat.status, 200);
+  assert.deepEqual((await beat.json()).computer.folders, ['Projects', 'Notes']);
+
+  const listed = await (await send(fake, '/api/computers', { token: 'owner-token' })).json();
+  assert.equal(listed.computers.length, 1);
+  assert.equal(listed.computers[0].online, true);
+  assert.equal(listed.computers[0].folderCount, 2);
+  assert.equal(listed.computers[0].name, 'Fareed PC');
+  assert.ok(!('token_hash' in listed.computers[0]) && !('tokenHash' in listed.computers[0]));
+  assert.ok(Date.parse(listed.checkedAt) > 0);
+});
+
+test('a friend gets nothing: every owner route answers 403 and touches no computer row', async () => {
+  const fake = supabase();
+  await pairOne(fake);
+  for (const [path, method] of [['/api/computers', 'GET'], ['/api/computers/pair-code', 'POST'], [`/api/computers/${fake.rows[0].id}`, 'DELETE']]) {
+    fake.calls.length = 0;
+    const response = await send(fake, path, { method, token: 'friend-token' });
+    assert.equal(response.status, 403, `${method} ${path}`);
+    assert.equal(fake.calls.filter(call => call.path.startsWith('/rest/v1/dua_computers')).length, 0, `${method} ${path} read no computer`);
+  }
+  assert.equal(fake.rows.length, 1);
+  assert.equal((await send(fake, '/api/computers')).status, 401, 'no session is refused');
+});
+
+test('removing a computer stops its token, and a wrong or missing token is refused', async () => {
+  const fake = supabase();
+  const { token, computer } = await pairOne(fake);
+  assert.equal((await send(fake, '/api/computers/heartbeat', { method: 'POST', token: 'duapc_' + 'x'.repeat(43), body: { folders: [] } })).status, 401);
+  assert.equal((await send(fake, '/api/computers/heartbeat', { method: 'POST', token: 'owner-token', body: { folders: [] } })).status, 401, 'a user session is not a computer token');
+  assert.equal((await send(fake, '/api/computers/heartbeat', { method: 'POST', body: { folders: [] } })).status, 401);
+  const removed = await send(fake, `/api/computers/${computer.id}`, { method: 'DELETE', token: 'owner-token' });
+  assert.deepEqual(await removed.json(), { removed: true, id: computer.id });
+  assert.equal((await send(fake, '/api/computers/heartbeat', { method: 'POST', token, body: { folders: [] } })).status, 401);
+  assert.equal((await send(fake, `/api/computers/${computer.id}`, { method: 'DELETE', token: 'owner-token' })).status, 404);
+});
+
+test('expired, malformed and bad pair requests are refused', async () => {
+  const fake = supabase();
+  const { code } = await (await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' })).json();
+  for (const body of [{ code: 'nope', name: 'PC', platform: 'windows' }, { code, name: '', platform: 'windows' }, { code, name: 'C:\\Users', platform: 'windows' },
+    { code, name: 'PC', platform: 'android' }, { code, name: 'x'.repeat(81), platform: 'linux' }]) {
+    assert.equal((await send(fake, '/api/computers/pair', { method: 'POST', body })).status, 400, JSON.stringify(body).slice(0, 60));
+  }
+  fake.rows[0].pair_expires_at = new Date(Date.now() - 1000).toISOString();
+  assert.equal((await send(fake, '/api/computers/pair', { method: 'POST', body: { code, name: 'PC', platform: 'macos' } })).status, 403);
+  assert.equal((await send(fake, '/api/computers/pair', { method: 'GET' })).status, 405);
+});
+
+test('a new code drops the earlier unused one, and the limit is enforced', async () => {
+  const fake = supabase();
+  await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
+  await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
+  assert.equal(fake.rows.filter(row => row.token_hash === null).length, 1, 'one live code at a time');
+  for (let i = fake.rows.length; i < MAX_COMPUTERS + 1; i++) fake.rows.push({ id: `10000000-0000-4000-8000-0000000000${String(i).padStart(2, '0')}`, owner_id: OWNER_ID, token_hash: 'a'.repeat(64), paired_at: '2026-12-14T00:00:00Z', folders: [] });
+  assert.equal((await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' })).status, 409);
+});
+
+test('folder names are names, not paths, and online follows the last heartbeat', () => {
+  assert.deepEqual(cleanFolders(['A', ' B ']), ['A', 'B']);
+  for (const bad of [['a/b'], ['C:\\x'], [''], ['x'.repeat(101)], Array(21).fill('x').map((x, i) => x + i), 'Projects', [3]]) assert.equal(cleanFolders(bad), null);
+  const now = Date.parse('2026-12-14T07:00:00Z');
+  const at = seconds => new Date(now - seconds * 1000).toISOString();
+  assert.equal(presentComputer({ id: 'x', last_seen_at: at(ONLINE_SECONDS) }, now).online, true);
+  assert.equal(presentComputer({ id: 'x', last_seen_at: at(ONLINE_SECONDS + 1) }, now).online, false);
+  assert.equal(presentComputer({ id: 'x', last_seen_at: null }, now).online, false);
+});
+
+test('202612270001 keeps dua_computers service_role only, and its rollback drops it', async () => {
+  const sql = (await readFile(MIGRATIONS + '202612270001_dua_computers.sql', 'utf8')).replace(/^\s*--.*$/gm, '');
+  assert.match(sql, /enable row level security/);
+  assert.match(sql, /revoke all on public\.dua_computers from public, anon, authenticated;/);
+  assert.match(sql, /grant all on public\.dua_computers to service_role;/);
+  assert.doesNotMatch(sql, /create\s+policy/i, 'no policy: no app token can reach a row');
+  assert.match(sql, /references auth\.users\(id\) on delete cascade/);
+  const rollback = await readFile(MIGRATIONS + '../rollbacks/202612270001_dua_computers.rollback.sql', 'utf8');
+  assert.match(rollback, /drop table if exists public\.dua_computers;/);
+});

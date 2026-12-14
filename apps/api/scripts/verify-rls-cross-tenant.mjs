@@ -43,6 +43,9 @@ export const OWNED_TABLES = Object.freeze([
 export const RPC_ONLY_TABLES = Object.freeze([
   'dua_daily_usage', 'dua_imagine_usage', 'dua_voice_usage', 'dua_voice_sessions',
   'dua_workflow_credentials',
+  // 202612270001: linked computers. service_role only: the Node API reads and writes it with the service
+  // key after checking the owner (computers.mjs), so no token may read or write a row directly.
+  'dua_computers',
 ]);
 
 // Tables that carry owner_id and have a select policy only. The owner cannot insert, update or
