@@ -39,14 +39,14 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 56 |
-| Rollback possible (YES) | 50 |
+| Total migrations | 57 |
+| Rollback possible (YES) | 51 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 31 |
+| Rollback file present | 32 |
 
-Read the counts as: 50 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 31 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+Read the counts as: 51 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 32 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
@@ -133,6 +133,7 @@ into `supabase/rollbacks/`.
 | 54 | `202612230001_dua_messages_pin_delete.sql` | Message pin and delete: adds `dua_messages.pinned` (default false) and `pinned_at`, the index `dua_messages_conversation_pinned`, and owner-only `update` (pinned columns) and `delete` grants and policies on `dua_messages` | YES | `supabase/rollbacks/202612230001_dua_messages_pin_delete.rollback.sql`: drops both policies and grants, the index and both columns | Lossy: every pin is lost. Messages themselves are kept |
 | 55 | `202612240001_dua_space_phase1.sql` | Space Phase 1 on `dua_artifacts` / `dua_memories` (no new table, no workspaces): timestamptz `created_at` / `updated_at` backfilled from the `_ms` columns, `deleted_at` (soft delete), artifact `opened_at` and `tags`, memory `read_at` (existing rows backfilled as read) and `importance`, generated `tags_text`, keyset indexes `(owner_id, created_at desc, <id> desc)` with a `pg_indexes` shape guard, and `space_guard_created_at()` before-update triggers (created_at immutable, SQLSTATE 23514; updated_at upkeep) | YES | `supabase/rollbacks/202612240001_dua_space_phase1.rollback.sql`: hard-deletes soft-deleted rows, then drops the triggers, function, indexes, `tags_text` and its function, both checks and every added column | Lossy: soft-deleted rows are deleted for real (so none comes back), read state, importance, artifact tags and opened times are lost. Roll back the API first, or the Space routes and the list answer `502` |
 | 56 | `202612250001_dua_space_graph.sql` | Space Week 3 Graph View: adds `connection_count` (0 or more) and an owner degree index to `dua_artifacts` and `dua_memories`, creates `space_edges` (owner-only RLS, text ids, kind and weight checks, unique edge key, traversal indexes), the degree trigger `trg_space_edges_degree`, after-delete cleanup and soft-delete recount triggers on both node tables, a backfill, and the read functions `space_graph` and `space_graph_view` (STABLE, security invoker, `statement_timeout` 3000ms) | YES | `supabase/rollbacks/202612250001_dua_space_graph.rollback.sql`: drops both read functions, the four node triggers, `space_edges`, the helper functions, both indexes, both checks and both `connection_count` columns; safe to run twice | Lossy: every link and count is deleted. Artifacts and memories themselves are untouched. Roll back the API first, or `GET /api/graph` answers `500` |
+| 57 | `202612260001_dua_space_graph_timeout_live_prune.sql` | Space audit fixes: replaces `space_graph` with the same body plus `statement_timeout` 3000ms (the direct `/rpc/space_graph` path is bounded like `space_graph_view`) and a last `k.t` tie-breaker in the node order, and replaces `dua_artifacts_prune()` and `dua_memories_prune()` so the newest-200 caps count and remove live rows only (`deleted_at is null`; soft-deleted rows are left alone). Refuses to run before 202612240001 and 202612250001. No table, column or data change | YES | `supabase/rollbacks/202612260001_dua_space_graph_timeout_live_prune.rollback.sql`: restores the 202612250001 `space_graph` body (only if the function still exists) and the 202612070001 / 202612080001 prune bodies; safe to run twice | No data. Soft-deleted rows count toward the caps again. Run it before the file 56 and file 55 rollbacks |
 
 ## The six that cannot be rolled back
 
@@ -186,6 +187,11 @@ order, with these extra constraints:
 - File 18 before file 14, because it alters `dua_memories`.
 - File 36 before files 14 and 16, because it alters `dua_artifacts` and references `dua_conversations`.
 - File 37 before file 14, because it alters `dua_memories` and replaces file 14's prune function.
+- File 57 (`202612260001`) before files 56 and 55: its prune bodies read `deleted_at`, which the file 55
+  rollback drops, so every insert into `dua_artifacts` / `dua_memories` would fail until file 57 is rolled back.
+- File 56 (`202612250001`, Graph View) before file 55 (`202612240001`, Space Phase 1): the graph functions and
+  triggers read `deleted_at`, which the file 55 rollback drops. Full Space order: 57, then 56, then 55, and
+  roll the API back first (`GET /api/graph` and the Space routes need these objects).
 - File 4 last among the storage files, and only after the bucket is empty.
 
 ## What this document does not do

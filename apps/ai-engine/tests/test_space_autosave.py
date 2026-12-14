@@ -122,6 +122,8 @@ def test_memory_from_a_shared_chat_stays_in_that_group(store):
 
 @pytest.mark.parametrize("extra, why", [
     ({"request_text": "write me a short poem"}, "did not ask"),
+    ({"request_text": "do you remember my name?"}, "did not ask"),
+    ({"request_text": "yaad hai kal kya kaha tha?"}, "did not ask"),
     ({"owner_token": ""}, "signed-in"),
 ])
 def test_no_save_without_an_explicit_request_or_an_owner_session(store, extra, why):
@@ -184,4 +186,45 @@ def test_space_tools_are_declared_for_both_loops_but_are_not_approval_gated_writ
     assert {"save_space_artifact", "save_space_memory"} <= set(agent_adk.SPECIALISTS["actions"][1])
     assert at.LIMITS["save_space_artifact"] == 2 and at.LIMITS["save_space_memory"] == 3
     assert not {"save_space_artifact", "save_space_memory"} & set(agent_safety.WRITE_TOOLS)
-    assert at.SAVE_INTENT.search("Bookmark this") and not at.SAVE_INTENT.search("savemore deals")
+    assert at.asks_to_save("Bookmark this") and not at.asks_to_save("savemore deals")
+
+
+@pytest.mark.parametrize("text", [
+    "save this", "Save it", "Bookmark this", "store this recipe", "save karo", "ok, save it",
+    "Please save these deploy notes to my Space", "read this page and save a summary", "summarize this and save it",
+    "remember that I like masala chai", "Remember: I am vegetarian", "please remember my wife's birthday is 3 May",
+    "Could you remember that I hate onions?", "can you save this?", "note down my flight PNR",
+    "add this to my memory", "put it in Space",
+    "yaad rakhna, mujhe window seat pasand hai", "yaad rakh lo bhai", "ise yaad kar lo", "isko save kar do",
+    "memory mein daal do ye", "sambhal ke rakhna", "kya tum ye save kar sakte ho?",
+])
+def test_save_intent_matches_explicit_save_requests_in_english_and_hinglish(text):
+    assert at.asks_to_save(text)
+
+
+@pytest.mark.parametrize("text", [
+    "do you remember my name?", "Do you remember what I said yesterday", "what do you remember about me?",
+    "remember when we went to Goa?", "you remember my birthday?", "I can't remember the password",
+    "how do I save a file in Android?", "did you save it?", "have you saved my note?", "is it saved?",
+    "what did I save last week?", "where is the save button", "tips to save money", "Store hours are 9 to 5",
+    "yaad hai?", "kya tumhe yaad hai mera naam?", "kya tumne save kar diya?", "savemore deals",
+    "write me a short poem", "", None,
+])
+def test_save_intent_ignores_questions_and_unrelated_text(text):
+    assert not at.asks_to_save(text)
+
+
+def test_a_question_and_a_save_request_in_one_message_still_counts_as_a_request():
+    assert at.asks_to_save("Do you remember my PNR? Also save this one: ABC123")
+
+
+def test_fields_are_redacted_before_they_are_cut_so_a_key_at_the_limit_never_leaks(store):
+    # Cutting first would keep "sk-A1b2C3d": too short for the sk- pattern, so part of the key would be saved.
+    body = "x" * (agent_context.MEMORY_BODY_MAX - 10) + " " + SECRET
+    model = Script([call("save_space_memory", {"topic": "Keys", "summary": "a key", "body": body}), final("ok")])
+    run(model, **owner("save this to my memory"))
+    [row] = store.posts("dua_memories")
+    assert len(row["body"]) <= agent_context.MEMORY_BODY_MAX
+    assert SECRET[:6] not in row["body"] and row["body"].startswith("x" * 100)
+    [[(_, result)]] = tool_results(model)
+    assert result["saved"] is True and "note" in result
