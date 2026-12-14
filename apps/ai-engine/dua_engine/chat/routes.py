@@ -228,6 +228,7 @@ def register_chat_routes(app):
         # the user turn now, the reply after "done", like Node's /api/chat. Fails open (a storage problem
         # never breaks chat), needs the owner's token (RLS), and a resumed run is not saved twice.
         save_reply = None  # pyright: ignore[reportAssignmentType]
+        space_artifact_saved = []  # events() marks it when save_space_artifact already saved this reply's artifact
         if conversation_id and resume_id is None and getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
             from dua_engine.agent import agent_context
             save_owner = (g.owner_id, g.owner_token)
@@ -240,8 +241,9 @@ def register_chat_routes(app):
                 def save_reply(text):
                     if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
                                                                "assistant", text, agent_id=reply_agent,
-                                                               trace_id=reply_trace):
-                        # Artifacts v2: a page, image or long document in the reply goes into the library.
+                                                               trace_id=reply_trace) and not space_artifact_saved:
+                        # Artifacts v2: a page, image or long document in the reply goes into the library,
+                        # unless save_space_artifact already saved it in this request (no second copy).
                         agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
                                                          save_user_text, agent_id=reply_agent)
 
@@ -337,6 +339,8 @@ def register_chat_routes(app):
                         break
                     if kind == "event":
                         sent = sent or chunk.get("type") == "text"
+                        if chunk.get("type") == "space_artifact_saved":
+                            space_artifact_saved.append(True)
                         if chunk.get("type") == "text" and isinstance(chunk.get("delta"), str):
                             reply_parts.append(chunk["delta"])
                         yield engine.sse(chunk)

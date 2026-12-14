@@ -25,6 +25,9 @@
  *   event: progress  data: {"type":"progress","step":"search","label":"Searching the web…","state":"active|done"}
  *                    Cloud Run Agent only: a user-facing step for the app's live progress UI (the raw details stay
  *                    in thinking). A newer step finishes the earlier ones; clients ignore unknown event types.
+ *   event: space_artifact_saved  data: {"type":"space_artifact_saved","id":"art_…","title_or_topic":"…","kind":"document"}
+ *   event: space_memory_saved    data: {"type":"space_memory_saved","id":"mem_…","title_or_topic":"…","kind":"memory"}
+ *                    Agent mode saved what the owner asked for into Space (engine, Space Week 3); show a chip.
  *   event: done      data: {"type":"done","truncated":false,"usage":{...}}  last event of a successful reply
  *   event: saved     owner/chat/message-bound receipt with revision, chat metadata, replyHash and original metadata
  *                    before done, only when persistence was requested (see reply-persistence.mjs)
@@ -38,7 +41,9 @@ export const SSE_HEADERS = Object.freeze({
   'X-Accel-Buffering': 'no',
   'X-Content-Type-Options': 'nosniff'
 });
-const TYPES = new Set(['thinking', 'text', 'sources', 'notice', 'files', 'context', 'code', 'build', 'proposal', 'progress', 'saved', 'done', 'error', 'agent_done']);
+const TYPES = new Set(['thinking', 'text', 'sources', 'notice', 'files', 'context', 'code', 'build', 'proposal', 'progress', 'saved', 'done', 'error', 'agent_done',
+  // Space Week 3: the engine saved an artifact or memory the owner asked for (chips in chat).
+  'space_artifact_saved', 'space_memory_saved']);
 
 export function formatEvent(event) {
   if (!event || !TYPES.has(event.type)) throw new TypeError('Unknown stream event type.');

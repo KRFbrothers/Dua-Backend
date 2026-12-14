@@ -346,7 +346,9 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
 
 
 # Artifacts v2: the same rules as apps/api/src/core/artifact-autosave.mjs (detectArtifact). Change both together.
-ARTIFACT_KIND_LABELS = {"website": "Website", "document": "Document", "image": "Image"}
+# Same kinds and labels as ARTIFACT_KIND_LABELS in apps/api/src/core/artifact-autosave.mjs (dua_artifacts_kind_check).
+ARTIFACT_KIND_LABELS = {"website": "Website", "document": "Document", "image": "Image", "code": "Code", "data": "Data",
+                        "other": "File"}
 ARTIFACT_MAX_CONTENT = 200_000
 _ARTIFACT_MIN_HTML = 200
 _ARTIFACT_MIN_MARKDOWN_BLOCK = 400
@@ -486,19 +488,164 @@ def save_chat_artifact(owner_id, owner_token, conversation_id, assistant_text, u
         "agent_id": agent_id if isinstance(agent_id, str) and _AGENT_SLUG.match(agent_id) else None,
         "preview": artifact_preview(content) or None,
     }
+    return artifact_id if _insert_artifact(url, key, owner_token, row, content, timeout, opener) else None
+
+
+def _insert_artifact(url, key, owner_token, row, content, timeout, opener, note="Saved from chat"):
+    """POST one dua_artifacts row plus version 1 (the content) with the owner's token (RLS). True when both landed."""
     headers = {"apikey": key, "Authorization": "Bearer " + owner_token, "Content-Type": "application/json",
                "Prefer": "return=minimal"}
-    version = {"owner_id": owner_id, "artifact_id": artifact_id, "version_num": 1, "content": content,
-               "prompt_note": "Saved from chat"}
+    version = {"owner_id": row["owner_id"], "artifact_id": row["artifact_id"], "version_num": 1, "content": content,
+               "prompt_note": note}
     try:
         for table, body in (("dua_artifacts", row), ("dua_artifact_versions", version)):
             request = Request(url + "/rest/v1/" + table, data=json.dumps(body).encode(), method="POST", headers=headers)
             with (opener or auth_opener).open(request, timeout=timeout) as response:
                 if getattr(response, "status", 201) not in (200, 201, 204):
-                    return None
-        return artifact_id
+                    return False
+        return True
     except Exception:  # noqa: BLE001 - the artifact library is best effort
+        return False
+
+
+# --- Space Week 3: what the owner asks Agent mode to save (save_space_artifact / save_space_memory) ----------
+# Same columns and limits as POST /api/artifacts|memories (artifacts-memories.mjs). Source stays 'chat' with
+# agent_id 'dua-ai' (dua_artifacts_source_check allows manual|chat); the chat id is conversation_id on an
+# artifact and source_conversation_id on a memory. A new memory has read_at NULL, so the app shows it as new.
+SPACE_AGENT_ID = "dua-ai"  # the official agent that answers Agent mode (chat/routes.py reply_agent)
+SPACE_TAGS_MAX = 10
+SPACE_TAG_MAX_CHARS = 30
+MEMORY_TOPIC_MAX = 40
+MEMORY_SUMMARY_MAX = 2000
+MEMORY_BODY_MAX = 20000
+_KIND_ALIASES = {"html": "website", "web": "website", "webpage": "website", "page": "website", "site": "website",
+                 "doc": "document", "markdown": "document", "md": "document", "text": "document", "note": "document",
+                 "report": "document", "svg": "image", "picture": "image", "photo": "image", "snippet": "code",
+                 "script": "code", "json": "data", "csv": "data", "table": "data", "spreadsheet": "data", "file": "other"}
+
+
+def space_kind(value):
+    """The dua_artifacts kind for a tool's free 'type' word: a known kind, a common alias, or 'other'."""
+    word = _one_line(value).lower()
+    return word if word in ARTIFACT_KIND_LABELS else _KIND_ALIASES.get(word, "other")
+
+
+def _tag_ok(tag):
+    if not 1 <= len(tag) <= SPACE_TAG_MAX_CHARS or unicodedata.category(tag[0])[0] not in "LN":
+        return False
+    return all(unicodedata.category(ch)[0] in "LMN" or ch in " _.-" for ch in tag[1:])
+
+
+def space_tags(value):
+    """Tags as the API stores them (memoryTags in artifacts-memories.mjs): trimmed, inner spaces collapsed, a
+    letter or digit first, then letters, marks, digits, space, _ . -, 1-30 characters, unique ignoring case, at
+    most 10. Unlike the API (400), an invalid tag is dropped so the save itself still happens."""
+    tags, seen = [], set()
+    for raw in value if isinstance(value, list) else []:
+        tag = _one_line(raw) if isinstance(raw, str) else ""
+        if not _tag_ok(tag) or tag.lower() in seen:
+            continue
+        seen.add(tag.lower())
+        tags.append(tag)
+        if len(tags) == SPACE_TAGS_MAX:
+            break
+    return tags
+
+
+def _owner_ready(owner_id, owner_token):
+    return isinstance(owner_id, str) and bool(owner_id) and isinstance(owner_token, str) and bool(owner_token)
+
+
+def save_space_artifact(owner_id, owner_token, conversation_id, title, kind_word, content, tags=None,
+                        timeout=5.0, opener=None):
+    """One dua_artifacts row (source 'chat', agent_id 'dua-ai') plus version 1 with the content.
+
+    The caller has already redacted every field (agent_tools.AgentRun). Returns {"id", "title", "kind"} or None
+    (DISABLE_ARTIFACT_AUTOSAVE=1, no owner session, empty content, too large, or storage failed). Never raises.
+    """
+    import os
+    import time
+    import uuid
+    if os.environ.get("DISABLE_ARTIFACT_AUTOSAVE") == "1" or not _owner_ready(owner_id, owner_token):
         return None
+    text = content if isinstance(content, str) else ""
+    if not text.strip() or len(text) > ARTIFACT_MAX_CONTENT:
+        return None
+    from dua_engine.agent.agent_notes import _config as supabase_config
+    config = supabase_config()
+    if not config:
+        return None
+    url, key = config
+    kind = space_kind(kind_word)
+    label = ARTIFACT_KIND_LABELS[kind]
+    clean_title = _clip(title, 200) or label + " from chat"
+    now = int(time.time() * 1000)
+    artifact_id = "art_" + uuid.uuid4().hex[:20]
+    row = {
+        "owner_id": owner_id, "artifact_id": artifact_id, "title": clean_title, "type": label,
+        "timestamp": "Just now", "size_bytes": len(text.encode("utf-8")), "url": None,
+        "created_at_ms": now, "updated_at_ms": now, "kind": kind, "saved": False, "source": "chat",
+        "conversation_id": conversation_id.lower() if valid_conversation_id(conversation_id) else None,
+        "agent_id": SPACE_AGENT_ID, "preview": artifact_preview(text) or None, "tags": space_tags(tags),
+    }
+    if not _insert_artifact(url, key, owner_token, row, text, timeout, opener, note="Saved to Space from chat"):
+        return None
+    return {"id": artifact_id, "title": clean_title, "kind": kind}
+
+
+def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, body="", tags=None, importance=50,
+                      timeout=5.0, opener=None):
+    """One dua_memories row with read_at NULL (new). Its title is the topic, else the summary's first 200 chars.
+
+    Scope follows the privacy fence of load_scoped_memories: a shared group conversation (or a failed check)
+    keeps the memory in 'group:<conversation_id>'; otherwise it is global. Fields are already redacted by the
+    caller. Returns {"id", "title", "kind": "memory"} or None (DISABLE_MEMORY_AUTOSAVE=1, no owner session,
+    nothing to save, storage failed). Never raises.
+    """
+    import os
+    import time
+    import uuid
+    if os.environ.get("DISABLE_MEMORY_AUTOSAVE") == "1" or not _owner_ready(owner_id, owner_token):
+        return None
+    clean_topic = _one_line(topic)[:MEMORY_TOPIC_MAX].strip()
+    clean_summary = (summary.strip() if isinstance(summary, str) else "")[:MEMORY_SUMMARY_MAX]
+    clean_body = (body.strip() if isinstance(body, str) else "")[:MEMORY_BODY_MAX]
+    title = clean_topic or _clip(clean_summary, 200) or _clip(clean_body, 200)
+    if not title:
+        return None
+    try:
+        level = int(importance)
+    except (TypeError, ValueError):
+        level = 50
+    if isinstance(importance, bool):
+        level = 50
+    from dua_engine.agent.agent_notes import _config as supabase_config
+    config = supabase_config()
+    if not config:
+        return None
+    url, key = config
+    auth = {"apikey": key, "Authorization": "Bearer " + owner_token}
+    headers = {**auth, "Content-Type": "application/json", "Prefer": "return=minimal"}
+    chat_id = conversation_id.lower() if valid_conversation_id(conversation_id) else None
+    shared = chat_id is not None and _conversation_has_members(url, {**auth, "Accept": "application/json"}, chat_id,
+                                                                timeout, opener)
+    now = int(time.time() * 1000)
+    memory_id = "mem_" + uuid.uuid4().hex[:20]
+    row = {
+        "owner_id": owner_id, "memory_id": memory_id, "title": title, "summary": clean_summary,
+        "timestamp": "Just now", "category": "fact", "url": None,
+        "scope": f"group:{chat_id}" if shared else "global", "source_conversation_id": chat_id,
+        "topic": clean_topic, "body": clean_body, "tags": space_tags(tags), "importance": max(0, min(100, level)),
+        "created_at_ms": now, "updated_at_ms": now,
+    }
+    request = Request(url + "/rest/v1/dua_memories", data=json.dumps(row).encode(), method="POST", headers=headers)
+    try:
+        with (opener or auth_opener).open(request, timeout=timeout) as response:
+            if getattr(response, "status", 201) not in (200, 201, 204):
+                return None
+    except Exception:  # noqa: BLE001 - Memory is best effort; the tool reports the failure to the model
+        return None
+    return {"id": memory_id, "title": title, "kind": "memory"}
 
 
 def last_user_text(messages):

@@ -32,6 +32,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_memory_versions',
   // 202612220001: append-only thumbs/regenerate signals on the owner's own assistant messages.
   'dua_feedback_events',
+  // 202612250001: Space Graph View links between the owner's artifacts and memories (owner-only RLS).
+  'space_edges',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

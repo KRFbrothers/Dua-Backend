@@ -117,3 +117,14 @@ When changing this contract, update the affected implementation and its tests
 in the same PR. Do not enable a switch by default or change deployed values as
 part of a documentation update. Operator commands live only in the operations
 guide; this contract requires no deployment or environment changes.
+
+## Engine auto-save switches (outside the JSON contract)
+
+These two switches are not `DUA_*` contract flags, so they are not in the JSON block above and do not
+appear in `/api/config`. The engine reads them from its own environment on every save; only the
+exact value `1` turns a switch on. Both default to off.
+
+| Name | Read by | Effect when `1` |
+| --- | --- | --- |
+| `DISABLE_ARTIFACT_AUTOSAVE` | API and engine | No artifact is saved from chat replies, and the engine's Agent tool `save_space_artifact` saves nothing |
+| `DISABLE_MEMORY_AUTOSAVE` | engine | The engine's Agent tool `save_space_memory` saves nothing, and `remember` falls back to a Memory suggestion the user confirms in the app |

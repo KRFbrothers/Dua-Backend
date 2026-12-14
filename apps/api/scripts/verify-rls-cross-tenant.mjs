@@ -32,6 +32,9 @@ export const OWNED_TABLES = Object.freeze([
   'dua_artifact_shares', 'dua_artifact_comments',
   // 202612220001: feedback rows point at A's own message (composite FK on message_id, owner_id).
   'dua_feedback_events',
+  // 202612250001: a link between two of A's nodes (one artifact, one memory). B's own row that points at
+  // A's nodes is refused by the degree trigger (23503), so S7 cannot attach to A's parents either.
+  'space_edges',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -89,6 +92,8 @@ const NEEDS_PARENT = Object.freeze({
   dua_artifact_shares: ['dua_artifacts', 'dua_conversations'],
   // A chain: each parent gets the previous parent's id, so the message lands in A's conversation.
   dua_feedback_events: ['dua_conversations', 'dua_messages'],
+  // Two independent parents (the link's two ends), both A's.
+  space_edges: ['dua_artifacts', 'dua_memories'],
 });
 
 const fail = reason => ({ ok: false, reason });
@@ -121,6 +126,7 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_artifact_comments': return { owner_id: ownerId, artifact_id: parentId, body: 'rls-cross-tenant' };
     case 'dua_artifact_shares': return { artifact_id: parentId.dua_artifacts, conversation_id: parentId.dua_conversations };
     case 'dua_feedback_events': return { message_id: parentId.dua_messages, kind: 'thumbs_up' };
+    case 'space_edges': return { from_type: 'artifact', from_id: parentId.dua_artifacts, to_type: 'memory', to_id: parentId.dua_memories, kind: 'related' };
     default: return null;
   }
 }
@@ -139,6 +145,7 @@ function rowFilter(table, row) {
     case 'dua_conversation_agents': return `conversation_id=eq.${encodeURIComponent(row.conversation_id)}`;
     case 'dua_artifact_versions': return `artifact_id=eq.${encodeURIComponent(row.artifact_id)}`;
     case 'dua_artifact_shares': return `artifact_id=eq.${encodeURIComponent(row.artifact_id)}`;
+    case 'space_edges': return `from_id=eq.${encodeURIComponent(row.from_id)}`;
     case 'dua_cloud_snapshots': return `owner_id=eq.${encodeURIComponent(row.owner_id)}`;
     case 'dua_workflow_executions': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_workflow_automation': return `id=eq.${encodeURIComponent(row.id)}`;
@@ -275,8 +282,9 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
           parentFailed = true;
           break;
         }
-        // dua_artifacts is keyed on (owner_id, artifact_id), so the child needs artifact_id, not id.
-        parentIds[parentTable] = parentTable === 'dua_artifacts' ? parent.rows[0].artifact_id : parent.rows[0].id;
+        // dua_artifacts / dua_memories are keyed on (owner_id, <text id>), so the child needs that id, not id.
+        parentIds[parentTable] = parentTable === 'dua_artifacts' ? parent.rows[0].artifact_id
+          : parentTable === 'dua_memories' ? parent.rows[0].memory_id : parent.rows[0].id;
       }
       if (parentFailed) continue;
       // One parent: its id. Two parents: { table: id }.
