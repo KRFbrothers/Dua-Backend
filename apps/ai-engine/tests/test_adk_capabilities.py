@@ -72,7 +72,7 @@ def test_real_adk_preserves_multimodal_context_and_streams_merger_deltas(monkeyp
             assert 'Owner system instruction' in str(llm_request.config.system_instruction)
             observed.append(self.model)
             if self.model=='controller':
-                text=json.dumps({'split':True,'subtasks':[{'kind':'research','task':'research A'},{'kind':'notes','task':'notes B'}]})
+                text=json.dumps({'split':True,'subtasks':[{'kind':'research','task':'research A'},{'kind':'code','task':'code B'}]})
             elif self.model=='helper':
                 text='Helper result'
             else:
