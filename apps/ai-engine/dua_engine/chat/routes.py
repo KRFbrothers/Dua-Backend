@@ -1,4 +1,4 @@
-"""Chat routes: /api/chat (JSON or SSE stream, plain chat and Agent mode), /api/title and legacy /chat.
+"""Chat routes: /api/chat (JSON or SSE stream, plain chat and Agent mode) and /api/title.
 
 Moved from app.py without behaviour changes. Handlers import ``app`` at request time and read every
 app-level helper or setting as ``engine.NAME``, so monkeypatching ``app`` in tests still applies.
@@ -455,26 +455,3 @@ def register_chat_routes(app):
         if not text:
             return engine.no_store(jsonify({"error": engine.GENERIC_ERROR}), 502)
         return engine.no_store(jsonify({"text": text}), 200)
-
-    @app.route("/chat", methods=["POST"])
-    def chat():
-        import app as engine
-        denied = engine.owner_access_error()
-        if denied is not None:
-            return denied
-        import kill_switches
-        paused = kill_switches.maintenance_message()
-        if paused:
-            return engine.no_store(jsonify({"error": paused, "maintenance": True}), 503)
-        data = request.get_json(silent=True) or {}
-        user_message = str(data.get("message", "")).strip()
-        if not user_message:
-            return jsonify({"error": "Message is empty"}), 400
-        if len(user_message) > engine.MAX_MESSAGE_CHARS:
-            return jsonify({"error": "Message is too long"}), 413
-        try:
-            response = engine.get_model().generate_content(user_message)
-            return jsonify({"reply": response.text})
-        except Exception:  # don't leak internal error details to clients
-            app.logger.exception("chat failed")
-            return jsonify({"error": "The Dua AI engine could not answer right now."}), 500

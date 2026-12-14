@@ -923,8 +923,6 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
 
 `stream: true` is SSE in the same event shape as the Node API, plus agent events the engine emits (`progress`, approval requests, image results). While an Agent stream is waiting, the engine also sends the existing `progress` event (`{"type":"progress","step":"wait","label":"Still working…","state":"active"}`) next to `: heartbeat` comments; clients may ignore this keepalive. Thought summaries go out as `{"type":"thinking","delta":"…"}` before the answer text on a plain streamed chat and on the Agent direct reply (route `chat`, including `agentMode: "instant"`); `CHAT_THINKING_EVENTS=0` turns both off. The research and tool loop keeps sending its step lines (`- Step 1: …`, ADK `[Plan]` / `[A]` / `[Merge]`) as `thinking`, unchanged. Agent mode requires `stream: true` or the engine returns `400` `{ "error": "Agent mode needs streaming. Update the app." }`.
 
-`POST /chat` is the old one-turn route. Body `{ "message": "" }`. Response `{ "reply": "" }`.
-
 `POST /api/title` body `{ "user": "", "reply": "" }`. Response `{ "title": "" }`.
 
 ### Semantic Cost Router (Phase 6A)

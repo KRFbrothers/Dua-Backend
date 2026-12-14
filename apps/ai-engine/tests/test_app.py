@@ -97,19 +97,11 @@ def test_errors_do_not_leak(client, fake):
     r = client.post("/api/chat", json={"messages": HISTORY, "stream": True})
     assert events(r) == [{"type": "error", "message": engine.GENERIC_ERROR, "status": 502}]
     assert "secret" not in r.get_data(as_text=True)
-    r = client.post("/chat", json={"message": "hi"})
-    assert r.status_code == 500 and "secret" not in r.get_data(as_text=True)
-
-
-def test_legacy_chat_still_works(client, fake):
-    r = client.post("/chat", json={"message": "hi"})
-    assert r.get_json() == {"reply": "Hello there"}
 
 
 def test_shared_token(client, fake, monkeypatch):
     monkeypatch.setenv("DUA_APP_TOKEN", "abc")
     assert client.post("/api/chat", json={"messages": HISTORY}).status_code == 401
-    assert client.post("/chat", json={"message": "hi"}).status_code == 401
     assert client.post("/api/chat", json={"messages": HISTORY}, headers={"X-Dua-App-Token": "abc"}).status_code == 200
     assert client.get("/").status_code == 200
 
