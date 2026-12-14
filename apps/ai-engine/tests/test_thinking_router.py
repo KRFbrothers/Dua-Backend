@@ -120,12 +120,11 @@ def test_api_rollback_keeps_old_level_and_omits_override(monkeypatch, stream):
 
 
 def test_agent_tool_loop_wires_routed_level_to_factory(monkeypatch):
-    import dua_engine.agent.agent_adk as agent_adk, dua_engine.agent.agent_documents as agent_documents, dua_engine.agent.agent_notes as agent_notes, dua_engine.agent.agent_tools as agent_tools
+    import dua_engine.agent.agent_adk as agent_adk, dua_engine.agent.agent_documents as agent_documents, dua_engine.agent.agent_tools as agent_tools
     captured = []
     monkeypatch.delenv('GITHUB_TOKEN', raising=False)
     monkeypatch.delenv('ADK_SESSION_DB_URL', raising=False)
     monkeypatch.setattr(agent_adk, 'enabled', lambda: False)
-    monkeypatch.setattr(agent_notes, 'for_owner', lambda owner: None)
     monkeypatch.setattr(agent_documents, 'enabled', lambda: False)
     monkeypatch.setattr(engine, 'get_agent_model', lambda system: captured.append(engine._agent_request_level.get()) or object())
     monkeypatch.setattr(engine, 'build_contents', lambda *a: [])

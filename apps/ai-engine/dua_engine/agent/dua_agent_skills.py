@@ -66,7 +66,7 @@ def load_custom_skills(token, skill_ids, opener=None):
     if (len(skill_ids) > MAX_SKILL_IDS or len(set(ids)) != len(ids) or
             any(not isinstance(skill_id, str) or not SKILL_ID.fullmatch(skill_id) for skill_id in ids)):
         raise SkillSelectionError("Invalid skills.")
-    from dua_engine.agent.agent_notes import _config as supabase_config  # shared URL + anon key reader
+    from dua_engine.agent.agent_context import supabase_config
     config = supabase_config()
     if not config or not isinstance(token, str) or not token:
         raise SkillStorageError("Skills are unavailable.")

@@ -64,7 +64,7 @@ def test_native_postgres_sessions_approvals_vectors_and_private_schema(monkeypat
         assert len(matches)==1 and matches[0]['id']==doc['id'] and matches[0]['score']==1
         assert not other.delete(doc['id'])['deleted']
         assert owned.delete(doc['id'])['deleted'] and not owned.search('automobile')
-        action=agent_store.SqlPendingStore().create('owner-a','save_note',{'note':'Synthetic pg test'},request_key='once')
+        action=agent_store.SqlPendingStore().create('owner-a','create_issue',{'title':'Synthetic pg test','body':'Body'},request_key='once')
         assert agent_store.SqlPendingStore().take(action['id'],'owner-a')['id']==action['id']
         with psycopg.connect(target) as con:
             assert not con.execute('SELECT has_table_privilege(%s,%s,%s)',(role,'public.unrelated_private_data','SELECT')).fetchone()[0]

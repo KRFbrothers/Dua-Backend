@@ -93,7 +93,23 @@ const memory = { id: 'mem_brand_green', title: 'Brand green is #087C45', summary
 // Memory pages (202612080001) add body, tags, topic and the two row times to every response; an
 // old-shape create gets these defaults. The times are the server clock, so `withoutTimes` drops them.
 // Space Phase 1 (202612240001) adds importance, readAt, is_new, createdAt and updatedAt, with these defaults.
-const memoryOut = { ...memory, body: '', tags: [], topic: '', importance: 50, readAt: null, is_new: true, createdAt: null, updatedAt: null };
+const memoryOut = {
+  ...memory,
+  text: 'Brand green is #087C45: Never purple or blue.',
+  source_type: null,
+  source_label: '',
+  body: '',
+  tags: [],
+  topic: '',
+  importance: 50,
+  readAt: null,
+  is_new: true,
+  createdAt: null,
+  updatedAt: null,
+  created_at: null,
+  forgotten: false,
+  forgotten_at: null,
+};
 const withoutTimes = ({ createdAtMs, updatedAtMs, ...rest }) => rest;
 
 test('artifacts: create, list and delete round-trip through the owner-scoped table', async () => {
@@ -637,4 +653,92 @@ test('Phase 2C: POST /api/artifacts/:id/edit saves manual edit and POST /api/art
 
   const badRestore = await handleService(call('POST', '/api/artifacts/art_edit_1/restore', { versionId: '99999999-0000-4000-8000-000000000999' }), { env, fetcher });
   assert.equal(badRestore.status, 404);
+});
+
+test('memories: POST /api/memories/:id/forget hides row from lists/prompts and blocks extractor re-saving normalized fact', async () => {
+  const { rows, routes } = store('dua_memories', 'memory_id');
+  rows.push({
+    owner_id: UID,
+    memory_id: 'mem_forget_1',
+    title: 'Prefers Kotlin',
+    summary: 'Uses Kotlin for Android UI.',
+    timestamp: 'Just now',
+    category: 'preference',
+    url: null,
+    scope: 'global',
+    source_conversation_id: CONV_A,
+    source_type: 'chat',
+    source_label: 'Android chat',
+    topic: 'Coding',
+    forgotten: false,
+    forgotten_at: null,
+    created_at_ms: 1000,
+    updated_at_ms: 1000,
+    deleted_at: null,
+  });
+  const baseFetcher = router(routes);
+
+  const forgetRes = await handleService(call('POST', '/api/memories/mem_forget_1/forget'), { env, fetcher: baseFetcher });
+  assert.equal(forgetRes.status, 200);
+  const forgottenBody = await forgetRes.json();
+  assert.equal(forgottenBody.memory.forgotten, true);
+  assert.equal(typeof forgottenBody.memory.forgotten_at, 'string');
+  assert.equal(forgottenBody.memory.source_type, 'chat');
+  assert.equal(forgottenBody.memory.source_label, 'Android chat');
+  assert.equal(rows[0].forgotten, true);
+
+  // Active list and GET /:id skip forgotten items.
+  const listRes = await handleService(call('GET', '/api/memories'), { env, fetcher: baseFetcher });
+  assert.deepEqual((await listRes.json()).memories, []);
+  const getRes = await handleService(call('GET', '/api/memories/mem_forget_1'), { env, fetcher: baseFetcher });
+  assert.equal(getRes.status, 404);
+
+  // Auto-extraction skips matching normalized facts (case/punctuation/spacing) and saves non-matching ones.
+  let postDone;
+  const donePromise = new Promise(resolve => { postDone = resolve; });
+  const postedRows = [];
+  const extractFetcher = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes(':generateContent')) {
+      return Response.json({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                memories: [
+                  { title: '  prefers  kotlin! ', summary: 'Uses Kotlin', category: 'preference', scope: 'global', topic: 'Coding' },
+                  { title: 'Drinks chai', summary: 'Evening masala chai', category: 'preference', scope: 'global', topic: 'Habits' },
+                ],
+              }),
+            }],
+          },
+        }],
+      });
+    }
+    if (u.startsWith(`${SUPA}/rest/v1/dua_memories`) && init.method === 'POST') {
+      postedRows.push(JSON.parse(init.body));
+      postDone();
+      return new Response(null, { status: 201 });
+    }
+    if (u.startsWith(`${SUPA}/rest/v1/dua_memories`)) {
+      return baseFetcher(url, init);
+    }
+    return Response.json([]);
+  };
+
+  triggerMemoryAutoExtraction({
+    userText: 'I prefer Kotlin and drink masala chai in the evening.',
+    assistantText: 'Noted.',
+    conversationId: CONV_A,
+    sourceType: 'task',
+    sourceLabel: 'Nightly summary task',
+    owner: { user: { id: UID }, token: 'user-token' },
+    env,
+    fetcher: extractFetcher,
+  });
+  await donePromise;
+  assert.equal(postedRows.length, 1);
+  assert.equal(postedRows[0].title, 'Drinks chai');
+  assert.equal(postedRows[0].source_type, 'task');
+  assert.equal(postedRows[0].source_label, 'Nightly summary task');
 });

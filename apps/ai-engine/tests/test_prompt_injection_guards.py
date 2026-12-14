@@ -96,8 +96,8 @@ def test_after_tool_guard_redacts_inside_existing_fence_and_keeps_markers():
 
 def test_after_tool_guard_scope_predicate_and_errors():
     guard = agent_safety.after_tool_guard(lambda name: name.startswith("mcp_"), Redactor(secrets=[SECRET]))
-    trusted = {"saved": True, "note": "ok"}
-    assert guard(tool("save_note"), {}, None, trusted) is None
+    trusted = {"facts": "ok"}
+    assert guard(tool("recall"), {}, None, trusted) is None
     assert agent_safety.is_fenced(guard(tool("mcp_docs_search"), {}, None, {"hits": ["a"]}))
     error = guard(tool("mcp_docs_search"), {}, None, {"error": f"bad key {SECRET}"})
     assert error == {"error": "bad key [redacted secret]"}

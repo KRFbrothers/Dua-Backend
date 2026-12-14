@@ -66,11 +66,11 @@ def test_requires_service_role_key():
 def test_tables_are_exported_dated_gzip_with_paging(monkeypatch):
     monkeypatch.setattr(backup, "PAGE", 2)
     rows = [{"id": i} for i in range(5)]
-    fake = Fake(tables={"agent_notes": rows}, missing=("dua_voice_sessions",))
+    fake = Fake(tables={"dua_cloud_snapshots": rows}, missing=("dua_voice_sessions",))
     result, logs = run(fake, BACKUP_FILES="0")
-    data = json.loads(gzip.decompress(fake.gcs["db/2026-10-17/agent_notes.json.gz"]))
+    data = json.loads(gzip.decompress(fake.gcs["db/2026-10-17/dua_cloud_snapshots.json.gz"]))
     assert data["rows"] == rows and data["date"] == "2026-10-17"
-    assert result["tables"]["agent_notes"] == 5 and result["tables"]["dua_voice_sessions"] is None
+    assert result["tables"]["dua_cloud_snapshots"] == 5 and result["tables"]["dua_voice_sessions"] is None
     assert "db/2026-10-17/_summary.json" in fake.gcs and "files" not in result
     assert any("not found" in line for line in logs)
 
@@ -78,7 +78,7 @@ def test_tables_are_exported_dated_gzip_with_paging(monkeypatch):
 def test_files_are_mirrored_incrementally():
     files = {"u1/a.png": b"aaaa", "u1/sub/b.png": b"bb"}
     fake = Fake(files=files, gcs={"files/u1/a.png": b"aaaa"})
-    result, _ = run(fake, BACKUP_TABLES="agent_notes")
+    result, _ = run(fake, BACKUP_TABLES="dua_cloud_snapshots")
     assert result["files"] == {"copied": 1, "skipped": 1}
     assert fake.gcs["files/u1/sub/b.png"] == b"bb"
 

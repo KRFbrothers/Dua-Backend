@@ -105,7 +105,6 @@ def test_title_and_legacy_chat_still_answer_without_maintenance(monkeypatch):
     ("POST", "/api/agent/documents", {"name": "Example", "text": "Document"}),
     ("POST", "/api/agent/documents", {"query": "Find a document"}),
     ("DELETE", "/api/agent/documents", {"id": "invalid"}),
-    ("POST", "/api/agent/notes/reindex", {"offset": 0, "limit": 20}),
 ])
 def test_paused_document_operations_do_not_initialize_providers(monkeypatch, switch, method, path, body):
     import dua_engine.agent.agent_documents as agent_documents

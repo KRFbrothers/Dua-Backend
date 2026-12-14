@@ -1,4 +1,4 @@
-"""Owner-only Dua AI routes: capabilities, workspaces, documents, notes and approved actions.
+"""Owner-only Dua AI routes: capabilities, workspaces, documents and approved actions.
 
 Moved from app.py without behaviour changes. Handlers import ``app`` at request time and read every
 app-level helper or setting as ``engine.NAME``, so monkeypatching ``app`` in tests still applies.
@@ -30,12 +30,10 @@ def register_agent_routes(app):
                     github = coding_agent.GitHubClient(token, coding_agent.repo_name())
                 except Exception:
                     github = None
-            import dua_engine.agent.agent_notes as agent_notes
             import dua_engine.agent.agent_tools as agent_tools
-            notes = agent_notes.for_owner({"id": g.owner_id, "token": getattr(g, "owner_token", "")})
             documents_enabled = agent_documents.enabled()
             available_tools = agent_tools.declarations(
-                github is not None, github is not None and github.issues_enabled(), notes is not None, documents_enabled)
+                github is not None, github is not None and github.issues_enabled(), documents_enabled)
             names = {item["name"] for item in available_tools}
             if agent_adk.enabled() and agent_available:
                 names.update(custom_tools.tools)
@@ -47,7 +45,7 @@ def register_agent_routes(app):
             import dua_engine.coding.coding_agent as coding_agent
             import dua_engine.coding.pr_flow as pr_flow
             catalog = {item["name"] for item in agent_tools.BASE_TOOLS + agent_automation.TOOLS +
-                       agent_tools.ISSUE_TOOLS + agent_notes.TOOLS + coding_agent.TOOLS}
+                       agent_tools.ISSUE_TOOLS + coding_agent.TOOLS}
             catalog.add("search_documents")
             if pr_flow.enabled():
                 catalog.add("check_pr_ci")
@@ -128,46 +126,6 @@ def register_agent_routes(app):
             return engine.no_store(jsonify({"error": "Invalid document ID, text, name or query."}), 400)
         except Exception:
             return engine.no_store(jsonify({"error": "Document storage or embeddings are unavailable."}), 503)
-
-    @app.route("/api/agent/notes/reindex", methods=["POST"])
-    def agent_notes_reindex():
-        import app as engine
-        denied=engine.owner_access_error()
-        if denied is not None:return denied
-        import kill_switches
-        paused = kill_switches.maintenance_message()
-        if paused:
-            return engine.no_store(jsonify({"error": paused, "maintenance": True}), 503)
-        if kill_switches.agent_disabled():
-            return engine.no_store(jsonify({"error": kill_switches.AGENT_PAUSED, "paused": "agent"}), 503)
-        import dua_engine.agent.agent_notes as agent_notes,dua_engine.agent.agent_documents as agent_documents
-        if not agent_documents.enabled():
-            return engine.no_store(jsonify({"error":"Semantic memory is not configured."}),503)
-        try:
-            store=agent_notes.for_owner({"id":g.owner_id,"token":g.owner_token})
-            if store is None:return engine.no_store(jsonify({"error":"Notes are not configured."}),503)
-            store.semantic=agent_documents.Documents(g.owner_id,agent_documents.VertexEmbeddings(engine.get_adc_client()))
-            data=request.get_json(silent=True)
-            if not isinstance(data,dict):raise ValueError()
-            return engine.no_store(jsonify(store.reindex(data.get("offset",0),data.get("limit",20))))
-        except (ValueError,TypeError):
-            return engine.no_store(jsonify({"error":"Invalid reindex batch."}),400)
-        except Exception:
-            return engine.no_store(jsonify({"error":"Reindex stopped; retry the same explicit batch after checking storage/provider readiness."}),503)
-
-    @app.route("/api/agent/notes/status", methods=["GET"])
-    def agent_notes_status():
-        """Owner-only: whether the Agent's notes table is reachable. Never returns note data or counts."""
-        import app as engine
-        denied = engine.owner_access_error()
-        if denied:
-            return denied
-        import dua_engine.agent.agent_notes as agent_notes
-        store = agent_notes.for_owner({"id": getattr(g, "owner_id", None), "token": getattr(g, "owner_token", "")})
-        ready, reason = agent_notes.probe(store)
-        response = jsonify({"enabled": store is not None, "ready": ready, "reason": reason})
-        response.headers["Cache-Control"] = "no-store"
-        return response
 
     @app.route("/api/agent/action", methods=["POST"])
     def agent_action():

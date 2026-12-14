@@ -64,12 +64,10 @@ def test_revision_that_drops_pr_link_is_rejected():
 
 
 def test_tool_loop_runs_verify_only_when_enabled(monkeypatch):
-    import dua_engine.agent.agent_notes as agent_notes
     import dua_engine.agent.agent_tools as agent_tools
     import app as engine
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.setenv("AGENT_ENGINE", "loop")
-    monkeypatch.setattr(agent_notes, "for_owner", lambda owner, opener=None: None)
     monkeypatch.setattr(engine, "get_agent_model", lambda system: "ARGON")
     monkeypatch.setattr(engine, "get_model", lambda system=None: "FLASH")
     monkeypatch.setattr(engine, "build_contents", lambda m, a: [])

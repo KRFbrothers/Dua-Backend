@@ -410,23 +410,6 @@ def test_explicit_tool_policy_blocks_execution_and_approval(monkeypatch):
     assert called == [] and run.pending == []
 
 
-def test_hanging_notes_http_uses_short_timeout(monkeypatch):
-    import dua_engine.agent.agent_notes as agent_notes
-    monkeypatch.setenv("SUPABASE_URL", "https://p.supabase.co")
-    monkeypatch.setenv("SUPABASE_ANON_KEY", "anon")
-    monkeypatch.setenv("AGENT_NOTES", "1")
-    seen = []
-
-    class Opener:
-        def open(self, request, timeout=None):
-            seen.append(timeout)
-            raise socket.timeout("timed out")
-    store = agent_notes.for_owner({"id": "u", "token": "t"}, Opener())
-    assert "UNAVAILABLE" in agent_notes.load_prompt(store, "q", log=lambda m: None)
-    assert seen == [5]
-    assert "unavailable" in agent_notes.run_tool(store, "search_notes", {"query": "x"})["error"]
-
-
 def test_genai_config_sets_http_timeout():
     import app as engine
     pytest.importorskip("google.genai")

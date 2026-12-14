@@ -302,9 +302,18 @@ def test_scoped_memories_with_conversation_query_global_and_this_thread_only(mem
     assert text == ("- [global (preference)] Likes tea: Green, no sugar\n"
                     "- [thread (project)] Repo: dua-backend")
     url = unquote(opener.requests[0].full_url)
-    assert url == ("https://example.supabase.co/rest/v1/dua_memories?select=memory_id,title,summary,category,scope"
-                   f"&owner_id=eq.{OWNER}&scope=in.(global,group:{CONV})&order=updated_at_ms.desc&limit=10")
+    assert url == ("https://example.supabase.co/rest/v1/dua_memories?select=memory_id,title,summary,category,scope,forgotten,deleted_at"
+                   f"&owner_id=eq.{OWNER}&deleted_at=is.null&forgotten=not.is.true&scope=in.(global,group:{CONV})&order=updated_at_ms.desc&limit=10")
     assert opener.requests[0].get_method() == "GET"
+
+
+def test_scoped_memories_and_format_memories_skip_forgotten_rows(memory_env):
+    active = memory_row("Uses Kotlin", "For Android", "preference", "global")
+    forgotten = {**memory_row("Old theme", "Should never appear", "fact", "global"), "forgotten": True}
+    opener = FakeOpener([active, forgotten])
+    text = load_scoped_memories(OWNER, TOKEN, CONV, opener=opener)
+    assert "Uses Kotlin" in text and "Old theme" not in text
+    assert "Old theme" not in format_memories([active, forgotten])
 
 
 def test_scoped_memories_in_a_shared_group_read_only_that_group(memory_env):
@@ -390,7 +399,6 @@ def test_scoped_memories_use_5s_timeout_and_format_like_node(memory_env):
 
 
 def test_casual_route_drops_skill_bodies(monkeypatch):
-    import dua_engine.agent.agent_notes as agent_notes
     systems = []
 
     class M:
@@ -403,7 +411,6 @@ def test_casual_route_drops_skill_bodies(monkeypatch):
     monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: M(system))
     monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
     monkeypatch.setattr(engine, "build_contents", lambda m, a: [])
-    monkeypatch.setattr(agent_notes, "for_owner", lambda owner, opener=None: None)
     system = engine.system_text({"mode": "agent", "skills": ["frontend-developer", "code-reviewer"]})
     assert "You are Frontend Developer" in system
     events = []

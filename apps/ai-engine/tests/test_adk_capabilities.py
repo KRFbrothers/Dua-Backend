@@ -112,8 +112,8 @@ def sql_store(tmp_path,monkeypatch):
 
 def test_durable_approvals_survive_restart_dedupe_and_claim_once(sql_store):
     from dua_engine.agent import agent_safety
-    action=sql_store.SqlPendingStore().create('owner-a','save_note',{'note':'Hello'},request_key='task:note:hash')
-    assert sql_store.SqlPendingStore().create('owner-a','save_note',{'note':'Hello'},request_key='task:note:hash')['id']==action['id']
+    action=sql_store.SqlPendingStore().create('owner-a','create_issue',{'title':'Hello','body':'World'},request_key='task:issue:hash')
+    assert sql_store.SqlPendingStore().create('owner-a','create_issue',{'title':'Hello','body':'World'},request_key='task:issue:hash')['id']==action['id']
     with pytest.raises(agent_safety.ApprovalError):
         sql_store.SqlPendingStore().take(action['id'],'owner-b')
     barrier=threading.Barrier(2)
@@ -130,7 +130,7 @@ def test_durable_approvals_survive_restart_dedupe_and_claim_once(sql_store):
     for t in threads:t.join(timeout=5)
     assert sorted(outcomes)==['blocked','claimed']
     with pytest.raises(agent_safety.ApprovalError):
-        sql_store.SqlPendingStore().create('owner-a','save_note',{'note':'Hello'},request_key='task:note:hash')
+        sql_store.SqlPendingStore().create('owner-a','create_issue',{'title':'Hello','body':'World'},request_key='task:issue:hash')
 
 
 def test_vectors_retrieve_synonyms_isolate_owners_and_delete(sql_store):
@@ -348,7 +348,7 @@ def test_cli_scaffolds_real_adk_package_without_overwrite(tmp_path,monkeypatch):
 def test_resume_api_uses_only_owned_stored_input(monkeypatch):
     pytest.importorskip('google.adk')
     import app as engine
-    from dua_engine.agent import agent_notes, agent_store
+    from dua_engine.agent import agent_store
     monkeypatch.setenv('AGENT_ENGINE','adk')
     monkeypatch.delenv('ADK_EMBEDDING_MODEL',raising=False)
     monkeypatch.delenv('GITHUB_TOKEN',raising=False)
@@ -357,7 +357,6 @@ def test_resume_api_uses_only_owned_stored_input(monkeypatch):
     monkeypatch.setattr(engine,'verify_owner',lambda _: 'verified-owner')
     monkeypatch.setattr(engine,'get_model',lambda *a:object())
     monkeypatch.setattr(engine,'get_agent_model',lambda *a:object())
-    monkeypatch.setattr(agent_notes,'for_owner',lambda _:None)
     # Storage configuration is a service setting, never chosen by the caller.
     monkeypatch.setattr(agent_store,'database_url',lambda:'configured-server-storage')
     monkeypatch.setattr(agent_store,'approvals',lambda:None)
@@ -491,31 +490,3 @@ def test_evaluation_cli_writes_a_report_and_fails_missing_answers(tmp_path):
     assert adk_cli.main(['evaluate','--cases',str(cases),'--responses',str(responses),'--output',str(report)])==1
     result=json.loads(report.read_text())
     assert result['passed']==1 and result['cases']==2
-
-
-def test_existing_notes_reindex_is_explicit_bounded_and_owner_store_scoped():
-    from dua_engine.agent import agent_notes
-    store=object.__new__(agent_notes.NotesStore)
-    store._cache=[{'id':str(i),'note':'Owned note '+str(i)} for i in range(30)]
-    calls=[]
-    store.semantic=SimpleNamespace(add=lambda name,text,document_id,kind:calls.append((document_id,text,kind)))
-    result=store.reindex(offset=10,limit=5)
-    assert [c[0] for c in calls]==['10','11','12','13','14']
-    assert result=={'indexed':5,'nextOffset':15,'more':True}
-    with pytest.raises(ValueError):store.reindex(limit=21)
-
-
-def test_approved_notes_use_the_same_semantic_index(monkeypatch):
-    import app as engine
-    from dua_engine.agent import agent_documents, agent_notes, agent_toolkit
-    notes=SimpleNamespace(semantic=None)
-    client=object()
-    monkeypatch.setenv('GITHUB_TOKEN','')
-    monkeypatch.setattr(agent_notes,'for_owner',lambda owner:notes)
-    monkeypatch.setattr(agent_documents,'enabled',lambda:True)
-    monkeypatch.setattr(engine,'get_client',lambda:client)
-    monkeypatch.setattr(agent_documents,'VertexEmbeddings',lambda c:('embedding',c))
-    monkeypatch.setattr(agent_documents,'Documents',lambda owner,embed:(owner,embed))
-    monkeypatch.setattr(agent_toolkit,'configured',lambda:None)
-    env=engine.approval_env('owner-a','test-owner-token')
-    assert env['notes'] is notes and notes.semantic==('owner-a',('embedding',client))

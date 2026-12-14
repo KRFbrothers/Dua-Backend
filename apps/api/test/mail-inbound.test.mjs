@@ -167,7 +167,7 @@ test('worker completion uses notificationTitle and channel metadata for mail dra
     status: 'running',
     attempt: 1,
     definition: {
-      steps: [{ id: 'triage', agentId: 'dua-ai', agentName: 'Dua AI', prompt: 'Triage', instructions: '', allowedTools: ['search_notes'] }],
+      steps: [{ id: 'triage', agentId: 'dua-ai', agentName: 'Dua AI', prompt: 'Triage', instructions: '', allowedTools: ['search_documents'] }],
       trigger: { type: 'manual' },
       source: { type: 'agent_trigger', triggerId: null, triggerType: 'webhook', channel: 'mail', agentId: 'dua-ai', conversationId: CONV_ID, notificationTitle: 'Mail draft: Hello', messageId: 'msg-99' },
     },
@@ -179,7 +179,7 @@ test('worker completion uses notificationTitle and channel metadata for mail dra
       runRow = { ...runRow, status: call.json.p_status, steps: call.json.p_steps ?? runRow.steps };
       return Response.json(runRow);
     }],
-    ['https://dua-engine.test/api/agent/capabilities', () => Response.json({ tools: ['search_notes'], toolCatalog: [{ id: 'search_notes' }] })],
+    ['https://dua-engine.test/api/agent/capabilities', () => Response.json({ tools: ['search_documents'], toolCatalog: [{ id: 'search_documents' }] })],
     [SUPA + '/auth/v1/user', () => Response.json({ id: UID, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z', app_metadata: { provider: 'email' } })],
     [SUPA + '/rest/v1/dua_agents?', () => Response.json([])],
     ['https://dua-engine.test/api/chat', () => new Response('data: {"type":"text","delta":"Priority: Action Needed\\nDraft: Sounds good!"}\n\ndata: {"type":"done"}\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } })],

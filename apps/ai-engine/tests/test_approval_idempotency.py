@@ -27,20 +27,20 @@ def test_default_approval_window_is_five_minutes(monkeypatch):
 
 def test_idempotency_key_is_canonical_and_owner_bound():
     key = agent_safety.idempotency_key
-    assert key("o", "save_note", {"a": 1, "b": 2}) == key("o", "save_note", {"b": 2, "a": 1})
-    assert key("o", "save_note", {"a": 1}) != key("other", "save_note", {"a": 1})
-    assert key("o", "save_note", {"a": 1}) != key("o", "delete_note", {"a": 1})
-    assert key("o", "save_note", {"a": 1}, "run:1") == key("o", "save_note", {"a": 2}, "run:1")
-    assert key("o", "save_note", {"a": 1}, "run:1") != key("o", "save_note", {"a": 1})
-    assert len(key("o", "save_note", {"note": "secret text"})) == 64 and "secret" not in key("o", "x", {})
+    assert key("o", "create_issue", {"a": 1, "b": 2}) == key("o", "create_issue", {"b": 2, "a": 1})
+    assert key("o", "create_issue", {"a": 1}) != key("other", "create_issue", {"a": 1})
+    assert key("o", "create_issue", {"a": 1}) != key("o", "comment_on_issue", {"a": 1})
+    assert key("o", "create_issue", {"a": 1}, "run:1") == key("o", "create_issue", {"a": 2}, "run:1")
+    assert key("o", "create_issue", {"a": 1}, "run:1") != key("o", "create_issue", {"a": 1})
+    assert len(key("o", "create_issue", {"title": "secret text"})) == 64 and "secret" not in key("o", "x", {})
 
 
 def test_repeated_create_returns_the_same_pending_action():
     store = make_store([1000.0])
-    first = store.create("owner-1", "save_note", {"note": "x", "kind": "fact"})
-    again = store.create("owner-1", "save_note", {"kind": "fact", "note": "x"})
+    first = store.create("owner-1", "create_issue", {"title": "x", "body": "b"})
+    again = store.create("owner-1", "create_issue", {"body": "b", "title": "x"})
     assert again["id"] == first["id"] and len(store) == 1
-    other_owner = store.create("owner-2", "save_note", {"note": "x", "kind": "fact"})
+    other_owner = store.create("owner-2", "create_issue", {"title": "x", "body": "b"})
     assert other_owner["id"] != first["id"] and len(store) == 2
 
 
@@ -61,26 +61,26 @@ def test_create_after_approval_cannot_queue_a_second_run():
 
 def test_caller_supplied_key_dedupes_even_with_changed_args():
     store = make_store([1000.0])
-    first = store.create("owner-1", "save_note", {"note": "x"}, request_key="run-1:save_note:abc")
-    assert store.create("owner-1", "save_note", {"note": "y"}, request_key="run-1:save_note:abc")["id"] == first["id"]
+    first = store.create("owner-1", "create_issue", {"title": "x", "body": "1"}, request_key="run-1:issue:abc")
+    assert store.create("owner-1", "create_issue", {"title": "y", "body": "2"}, request_key="run-1:issue:abc")["id"] == first["id"]
 
 
 def test_reaper_drops_expired_actions_and_used_keys():
     now = [1000.0]
     store = make_store(now)
-    stale = store.create("owner-1", "save_note", {"note": "old"})
-    used = store.create("owner-1", "save_note", {"note": "used"})
+    stale = store.create("owner-1", "create_issue", {"title": "old", "body": "b"})
+    used = store.create("owner-1", "create_issue", {"title": "used", "body": "b"})
     store.take(used["id"], "owner-1")
     assert len(store) == 1 and len(store._used) == 1
     now[0] += 301
-    store.create("owner-1", "save_note", {"note": "new"})
+    store.create("owner-1", "create_issue", {"title": "new", "body": "b"})
     assert stale["id"] not in store._items and len(store) == 1 and store._used == {}
 
 
 def test_expired_message_uses_the_configured_window():
     now = [1000.0]
     store = make_store(now)
-    action = store.create("owner-1", "save_note", {"note": "x"})
+    action = store.create("owner-1", "create_issue", {"title": "x", "body": "b"})
     now[0] += 301
     with pytest.raises(agent_safety.ApprovalError) as expired:
         store.take(action["id"], "owner-1")
@@ -94,7 +94,7 @@ def test_production_without_session_db_fails_closed(monkeypatch, value):
     monkeypatch.delenv("ADK_SESSION_DB_URL", raising=False)
     store = agent_store.approvals()
     assert isinstance(store, agent_safety.ClosedStore)
-    for call in (lambda: store.create("owner-1", "save_note", {"note": "x"}), lambda: store.take("a" * 24, "owner-1")):
+    for call in (lambda: store.create("owner-1", "create_issue", {"title": "x", "body": "b"}), lambda: store.take("a" * 24, "owner-1")):
         with pytest.raises(agent_safety.ApprovalError) as error:
             call()
         assert error.value.status == 503 and error.value.message == "Approval store unavailable in production."
@@ -110,8 +110,8 @@ def test_agent_loop_turns_a_closed_store_into_a_model_message():
     from dua_engine.agent import agent_tools
 
     run = agent_tools.AgentRun({"approvals": agent_safety.ClosedStore(), "owner_id": "owner-1",
-                                "notes": object(), "enqueue": lambda *a: True})
-    result = run.request_approval("save_note", {"note": "x"})
+                                "enqueue": lambda *a: True})
+    result = run.request_approval("create_issue", {"title": "x", "body": "b"})
     assert result == {"error": "Approval store unavailable in production."} and run.pending == []
 
 
@@ -139,10 +139,10 @@ def test_sql_store_dedupes_by_args_and_refuses_a_replay_after_claim(sql):
 def test_sql_store_reaps_expired_rows_on_create(sql, monkeypatch):
     from sqlalchemy import func, select
 
-    old = sql.create("owner-a", "save_note", {"note": "old"})
+    old = sql.create("owner-a", "create_issue", {"title": "old", "body": "b"})
     real = agent_store.time.time
     monkeypatch.setattr(agent_store.time, "time", lambda: real() + agent_safety.APPROVAL_SECONDS + 5)
-    fresh = sql.create("owner-a", "save_note", {"note": "old"})
+    fresh = sql.create("owner-a", "create_issue", {"title": "old", "body": "b"})
     assert fresh["id"] != old["id"]  # the expired row was reaped, so the same call is a new decision
     _, table = agent_store.tables()
     db = agent_store.engine()

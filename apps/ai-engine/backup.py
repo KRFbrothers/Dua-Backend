@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-TABLES = ("dua_cloud_snapshots", "agent_notes", "dua_daily_usage", "dua_imagine_usage", "dua_voice_usage",
+TABLES = ("dua_cloud_snapshots", "dua_daily_usage", "dua_imagine_usage", "dua_voice_usage",
           "dua_voice_sessions")
 PAGE = 1000
 MAX_ROWS = 200_000

@@ -201,8 +201,6 @@ FRIEND_ROUTES = [
     ("GET", "/api/agent/connectors", None),
     ("GET", "/api/agent/workspaces", None),
     ("GET", "/api/agent/documents", None),
-    ("GET", "/api/agent/notes/status", None),
-    ("POST", "/api/agent/notes/reindex", {}),
     ("POST", "/api/agent/action", {"id": "x", "decision": "approve"}),
     ("POST", "/api/tasks/plan", {"goal": "x"}),
     ("POST", "/api/tasks/step", {"goal": "x"}),

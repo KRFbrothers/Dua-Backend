@@ -70,7 +70,7 @@ test('two-way Telegram webhook authenticates, calls engine with read-only tools,
   const sent = [];
   const fetcher = router([
     ...ownerSessionRoutes(),
-    [ENGINE_URL + '/api/agent/capabilities', () => Response.json({ tools: ['search_notes', 'edit_file', 'fetch_url'] })],
+    [ENGINE_URL + '/api/agent/capabilities', () => Response.json({ tools: ['search_documents', 'edit_file', 'fetch_url'] })],
     [ENGINE_URL + '/api/chat', (_u, _i, call) => {
       chatBody = call.json;
       return new Response('data: {"type":"text","delta":"Here are your notes summary."}\n\ndata: {"type":"done"}\n\n', {
@@ -87,7 +87,7 @@ test('two-way Telegram webhook authenticates, calls engine with read-only tools,
   const res = await handleTelegramWebhook(tgUpdate(), { env: tgEnv, fetcher, limiter: new RequestRateLimiter(), seen });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true, updateId: 1001, sentChunks: 1 });
-  assert.deepEqual(chatBody.allowedTools, ['fetch_url', 'search_notes']);
+  assert.deepEqual(chatBody.allowedTools, ['fetch_url', 'search_documents']);
   assert.equal(chatBody.messages.at(-1).text, 'Summarize my open notes');
   assert.equal(sent.length, 1);
   assert.equal(sent[0].chat_id, 987654321);

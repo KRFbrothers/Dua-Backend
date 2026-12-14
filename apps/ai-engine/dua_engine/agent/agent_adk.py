@@ -2,7 +2,7 @@
 
 Flow per request:
 1. Controller (ADK LlmAgent on AGENT_MODEL, e.g. Argon) plans: does the request have 2-3 independent parts
-   among research / code / notes? If not, the request runs in the ADK direct lane: one LlmAgent with the
+   among research / code / connectors / actions? If not, the request runs in the ADK direct lane: one LlmAgent with the
    same tools and guards. Only DUA_ENABLE_LEGACY_LOOP=1 (kill_switches.legacy_loop_enabled) returns None
    instead, so app.py runs the old agent_tools loop (instant rollback).
 2. One ADK Workflow graph: START -> helper waves (fan-out when ADK_HELPERS_SEQUENTIAL=0, else one after
@@ -14,7 +14,7 @@ Flow per request:
 3. Progress goes out as the app's existing "progress" chips (sub_a/sub_b/sub_c, merge) and "thinking" lines.
 Errors before tools fall back to the old loop; errors after tools stop without replaying their work.
 A total deadline (AGENT_ADK_SECONDS) stops the request and signals the ADK worker to close.
-Safety (same as the old loop, agent_safety.py): write tools (propose_changes, save_note, ...) are only stored for the
+Safety (same as the old loop, agent_safety.py): write tools (propose_changes, create_issue, ...) are only stored for the
 user's approval, never executed here; untrusted tool output is fenced; when the app disconnects (env["cancelled"]),
 tools raise Cancelled and a before_model_callback skips every further model call.
 Layered guards (agent_safety, deterministic, no extra model call): after_tool_callback redacts and fences untrusted,
@@ -77,9 +77,6 @@ SPECIALISTS = {
                 ("You handle quick personal actions: generate_image for a requested picture, remember to keep one "
                 "short fact in the user's Memory, recall to read saved Memory, and save_space_memory / "
                 "save_space_artifact only when the user asked in this message to save something to Memory or Space.")),
-    "notes": ("Notes", ("search_notes", "save_note"),
-              ("You manage your private notes from earlier tasks: search_notes to look things up, save_note for a "
-              "durable lesson. Never store secrets or emails.")),
     "connectors": ("Connectors", (),
                    ("You work with connected external apps and MCP tools. Use read tools to gather accurate facts, "
                    "citing exact details returned. Only call write tools when the user explicitly asked for that "
@@ -88,9 +85,9 @@ SPECIALISTS = {
 
 PLAN_PROMPT = (
     "You are the controller of Dua AI. Decide whether the user's LAST message has 2-3 distinct parts that "
-    "fit these helpers: research (web facts), code (read/change the app repository{code_note}), notes (the agent's "
-    "private notes{notes_note}), connectors (connected external apps and MCP tools{connectors_note}), actions (create an image, remember/recall Memory, or configured paired-device/terminal automation). Parts may run independently or depend on earlier helpers via depends_on (for example, research or connectors before code or actions). Do not split simple single-helper tasks. Each kind at most "
-    'once. Reply with JSON only: {{"split": true|false, "subtasks": [{{"kind": "research|code|notes|connectors|actions", '
+    "fit these helpers: research (web facts), code (read/change the app repository{code_note}), "
+    "connectors (connected external apps and MCP tools{connectors_note}), actions (create an image, remember/recall Memory, or configured paired-device/terminal automation). Parts may run independently or depend on earlier helpers via depends_on (for example, research or connectors before code or actions). Do not split simple single-helper tasks. Each kind at most "
+    'once. Reply with JSON only: {{"split": true|false, "subtasks": [{{"kind": "research|code|connectors|actions", '
     '"task": "self-contained instruction", "depends_on": []}}]}}'
 )
 MERGE_PROMPT = (
@@ -656,16 +653,8 @@ def make_tools(names, call, documents=False, allowed_tools=None):
         """Check the GitHub CI status of the pull request you opened in this request."""
         return await call("check_pr_ci", {})
 
-    async def search_notes(query: str) -> dict:
-        """Search your private notes from earlier tasks."""
-        return await call("search_notes", {"query": query})
-
-    async def save_note(note: str, kind: str = "fact") -> dict:
-        """Save one short durable lesson (preference|worked|failed|repo|fact). Never secrets or emails."""
-        return await call("save_note", {"note": note, "kind": kind})
-
     table = {f.__name__: f for f in (update_plan, import_command_changes, checkpoint_workspace, list_workspaces, restore_workspace, list_runner_profiles, run_command, workspace_status, edit_file, workspace_diff, search_documents, google_search, fetch_url, calculator, current_time, run_python, recall, generate_image, remember, save_space_artifact, save_space_memory, list_files, read_file,
-                                     search_code, search_workspace, propose_changes, propose_pr_fix, open_pr_workspace, inspect_pr_ci, check_pr_ci, search_notes, save_note)}
+                                     search_code, search_workspace, propose_changes, propose_pr_fix, open_pr_workspace, inspect_pr_ci, check_pr_ci)}
     from dua_engine.automation import agent_automation
     if agent_automation.status()["configured"] and "current_time" in names:
         device_tools = agent_automation.adk_tools(call)
@@ -830,7 +819,6 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     has_connectors = bool(registry and any(spec.kind == "connectors" for spec in registry.tools.values()))
     if selected_tools is None:
         allowed = ["research"] + (["code"] if env.get("github") is not None else []) + \
-                  (["notes"] if env.get("notes") is not None else []) + \
                   (["connectors"] if has_connectors else [])
     else:
         selected = set(selected_tools)
@@ -840,8 +828,6 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
             if not selected.intersection(set(names) | custom_names):
                 continue
             if kind == "code" and env.get("github") is None and not selected.intersection(custom_names):
-                continue
-            if kind == "notes" and env.get("notes") is None and not selected.intersection(custom_names):
                 continue
             allowed.append(kind)
     extensions = bool(agent_models.routes()) or env.get("documents") is not None or bool(registry and registry.tools)
@@ -1012,7 +998,6 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         planner = adk.LlmAgent(name="controller", model=model_for("controller", agent_model), generate_content_config=cfg_plan, **extra,
                                instruction=lambda ctx: PLAN_PROMPT.format(
                                    code_note="" if "code" in allowed else "; NOT available now",
-                                   notes_note="" if "notes" in allowed else "; NOT available now",
                                    connectors_note="" if "connectors" in allowed else "; NOT available now"))
         if saved is not None:
             subtasks = saved.state["dua_plan"]

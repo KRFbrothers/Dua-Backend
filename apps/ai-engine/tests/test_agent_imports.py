@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 AGENT_MODULES = (
     "agent_adk", "agent_context", "agent_documents", "agent_evaluation", "agent_models",
-    "agent_notes", "agent_observability", "agent_policy", "agent_resilience", "agent_safety",
+    "agent_observability", "agent_policy", "agent_resilience", "agent_safety",
     "agent_store", "agent_toolkit", "agent_tools", "agent_verify",
 )
 
@@ -40,7 +40,7 @@ def test_approval_store_is_shared_between_agent_modules(monkeypatch):
     monkeypatch.delenv("ADK_SESSION_DB_URL", raising=False)
     monkeypatch.setattr(safety, "STORE", safety.PendingStore())
     assert store.approvals() is safety.STORE
-    action = safety.STORE.create("owner", "save_note", {"note": "Synthetic import test"})
+    action = safety.STORE.create("owner", "create_issue", {"title": "Synthetic import test", "body": "Details"})
     assert store.approvals().take(action["id"], "owner") is action
     with pytest.raises(safety.ApprovalError):
         safety.STORE.take(action["id"], "owner")

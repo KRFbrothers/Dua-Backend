@@ -6,9 +6,9 @@ import { browserOriginAllowed } from './cors.mjs';
 
 // Deliberately limited to non-mutating tools. Write approval continuation is not
 // supported by this worker; never silently inherit the engine's unrestricted set.
-export const WORKFLOW_TOOLS = new Set(['google_search', 'fetch_url', 'list_files', 'read_file', 'search_code', 'list_issues', 'read_issue', 'search_issues', 'search_notes', 'check_pr_ci', 'inspect_pr_ci', 'search_documents']);
+export const WORKFLOW_TOOLS = new Set(['google_search', 'fetch_url', 'list_files', 'read_file', 'search_code', 'list_issues', 'read_issue', 'search_issues', 'check_pr_ci', 'inspect_pr_ci', 'search_documents']);
 // K6: agent trigger runs ask for these read tools; the worker keeps only those the engine offers.
-export const TRIGGER_TOOLS = Object.freeze(['fetch_url', 'google_search', 'search_documents', 'search_notes']);
+export const TRIGGER_TOOLS = Object.freeze(['fetch_url', 'google_search', 'search_documents']);
 export const TRIGGER_WORKFLOW_PREFIX = 'agent-trigger:';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const reply = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });

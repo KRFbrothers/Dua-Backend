@@ -1,4 +1,4 @@
-"""Owner-scoped document RAG and semantic note memory on the session SQL store.
+"""Owner-scoped document RAG on the session SQL store.
 
 PostgreSQL uses native pgvector cosine queries; SQLite has an exact offline
 fallback. Vectors are persisted with model/dimension identity, not in process.
@@ -114,7 +114,7 @@ class Documents:
         import dua_engine.agent.agent_store as agent_store
         from sqlalchemy import select, func, insert, update, delete
         document_id = str(uuid.UUID(document_id)) if document_id else str(uuid.uuid4())
-        if not isinstance(name, str) or not name.strip() or len(name) > 200 or kind not in ('document', 'note'):
+        if not isinstance(name, str) or not name.strip() or len(name) > 200 or kind != 'document':
             raise ValueError('Provide a short document name and supported kind')
         parts = chunks(text)
         metadata, table = tables()
@@ -125,7 +125,7 @@ class Documents:
                 raise ValueError('Document not found')
             count=con.execute(select(func.count()).select_from(table).where(
                 table.c.owner==self.owner,table.c.kind==kind)).scalar_one()
-            if not existing and count >= (200 if kind=='note' else MAX_DOCUMENTS):
+            if not existing and count >= MAX_DOCUMENTS:
                 raise ValueError('Document limit reached; remove an old document first')
             return existing
         db = agent_store.engine()
@@ -210,6 +210,6 @@ class Documents:
         try:
             with db.connect() as con:
                 return [dict(r) for r in con.execute(select(table.c.id,table.c.name,table.c.kind).where(
-                    table.c.owner==self.owner).limit(MAX_DOCUMENTS+200)).mappings()]
+                    table.c.owner==self.owner, table.c.kind=='document').limit(MAX_DOCUMENTS)).mappings()]
         finally:
             db.dispose()

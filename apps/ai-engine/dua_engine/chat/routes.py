@@ -94,13 +94,12 @@ def register_chat_routes(app):
             allowed_tools = set(selected)
             try:
                 import kill_switches
-                from dua_engine.agent import agent_adk, agent_documents, agent_notes, agent_toolkit, agent_tools
+                from dua_engine.agent import agent_adk, agent_documents, agent_toolkit, agent_tools
                 from dua_engine.coding import coding_agent
                 token = os.environ.get("GITHUB_TOKEN", "").strip()
                 github = coding_agent.GitHubClient(token, coding_agent.repo_name()) if token else None
-                notes = agent_notes.for_owner({"id": g.owner_id, "token": getattr(g, "owner_token", "")})
                 names = {item["name"] for item in agent_tools.declarations(
-                    github is not None, github is not None and github.issues_enabled(), notes is not None,
+                    github is not None, github is not None and github.issues_enabled(),
                     agent_documents.enabled())}
                 if agent_adk.enabled() and not kill_switches.agent_disabled() and kill_switches.maintenance_message() is None:
                     names.update(agent_toolkit.configured().tools)
