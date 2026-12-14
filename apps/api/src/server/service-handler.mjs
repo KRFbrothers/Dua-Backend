@@ -27,6 +27,7 @@ import { handleTeams } from '../core/teams.mjs';
 import { handleNotifications } from '../core/notifications.mjs';
 import { handleComputers } from '../core/computers.mjs';
 import { handleInvites, handleProfiles } from '../core/invites.mjs';
+import { handleBrief } from '../core/morning-brief.mjs';
 import { resolveOwner, StorageError } from '../core/storage.mjs';
 import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
 import { handleHealth } from '../core/health.mjs';
@@ -134,6 +135,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Computers Phase 1 (202612270001): owner routes check resolveOwner + isAiOwner; the helper's pair and heartbeat
  // routes need a live pair code or a stored token hash. Service key only, checked inside handleComputers.
  if(path==='/api/computers'||path.startsWith('/api/computers/'))return handleComputers(request,{env,fetcher});
+ if(path==='/api/brief'||path.startsWith('/api/brief/'))return handleBrief(request,{env,fetcher});
  if(path.startsWith('/api/devices')||path==='/api/notifications'||path.startsWith('/api/notifications/'))return handleNotifications(request,{env,fetcher});
  if(['/api/chat','/api/search','/api/connectors/github'].includes(path)) {
   if(request.method!=='POST')return Response.json({error:'Method not allowed.'},{status:405,headers:{'Cache-Control':'no-store'}});

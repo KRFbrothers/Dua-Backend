@@ -727,6 +727,16 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 
 `online` is `true` when the last heartbeat is at most 150 seconds old; the helper sends one every 60 seconds.
 
+### Morning brief
+
+Migration `202612280001_dua_morning_briefs.sql`, handler `handleBrief` and worker generator `maybeMorningBrief` in `apps/api/src/core/morning-brief.mjs`, plus single-call engine endpoint `POST /api/brief` in `apps/ai-engine/dua_engine/chat/routes.py` (`apps/ai-engine/dua_engine/chat/brief.py`). Owner-only (`resolveOwner`, same auth as `/api/tasks*`; friends get `403`, unauthenticated gets `401`). Stored in `dua_morning_briefs` (at most one row per owner via `owner_id` primary key, owner-only RLS, `Cache-Control: no-store`).
+
+At the owner's Dua AI brief schedule time (enabled `dua-ai` schedule trigger containing `brief`, or `0 11 * * *` 11:00 AM IST default), the worker gathers today's IST schedules, open/stuck `dua_tasks`, and failed `agent-trigger:*` runs from the last 24 hours without extra model calls. Empty data writes a fixed empty message with zero model calls (`status: "empty"`). Non-empty data makes at most one short call per IST day to engine `POST /api/brief` (enforcing `AGENT_DAILY_TOKEN_LIMIT`), writing `status: "ok"`, or `status: "failed"` (`"brief failed"`) without retrying until the next IST day.
+
+| Method and path | Auth | Request | Response |
+|---|---|---|---|
+| `GET /api/brief/latest` | owner session | none | `200` `{ "text": "3-5 plain lines", "status": "ok"\|"failed"\|"empty", "createdAt": "ISO-8601" }`, or `404` `{ "error": "No morning brief yet." }` when no brief exists yet |
+
 ### Dua AI tasks
 
 Dua AI tasks live at `/api/tasks*` and in the `dua_tasks` table (renamed from the old task table by migration `202612130001_dua_ai_and_tasks_clean.sql`; there is no alias for the old paths). One running task. Research, then Checker, then Writer. Max 12 steps and 10 minutes.
