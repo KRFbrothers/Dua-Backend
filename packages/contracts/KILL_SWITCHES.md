@@ -122,3 +122,5 @@ exact value `1` turns a switch on. Both default to off.
 | --- | --- | --- |
 | `DISABLE_ARTIFACT_AUTOSAVE` | API and engine | No artifact is saved from chat replies, and the engine's Agent tool `save_space_artifact` saves nothing |
 | `DISABLE_MEMORY_AUTOSAVE` | engine | The engine's Agent tool `save_space_memory` saves nothing, and `remember` falls back to a Memory suggestion the user confirms in the app |
+
+The Space Graph `same_chat` links (migration `202612300001`) are made by a database trigger on the saved row, so they have no switch of their own: a switch above stops the save and therefore the link. Removing the links feature is the rollback file `supabase/rollbacks/202612300001_dua_space_autolink_same_chat.rollback.sql`.
