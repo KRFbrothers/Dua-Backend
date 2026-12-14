@@ -154,7 +154,7 @@ def test_durable_run_id_only_for_split_agent_plans(monkeypatch, split, expect_ru
     original = agent_adk.run_agent
     # The fake runner is in-memory; drop session_options so no database is touched.
     monkeypatch.setattr(agent_adk, "run_agent", lambda *a, session_options=None, **k: original(*a, **k))
-    adk, _ = fake_adk(json.dumps(PLAN) if split else '{"split": false}', {"research": ["r"], "general": ["n"]})
+    adk, _ = fake_adk(json.dumps(PLAN) if split else '{"split": false}', {"research": ["r"], "code": ["c"]})
     events = []
     result = agent_adk.run(_adk_env(events), "request", "flash", "argon", cfg, adk=adk, log=lambda m: None)
     sessions = [chunk for kind, chunk in events if kind == "event" and chunk.get("type") == "agent_session"]

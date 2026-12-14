@@ -92,7 +92,7 @@ def test_loop_missing_usage_counts_zero(monkeypatch):
 
 
 # ------------------------------------------------------------------ ADK pipeline (main + sub-agents)
-PLAN = json.dumps({"split": True, "subtasks": [{"kind": "research", "task": "a"}, {"kind": "general", "task": "b"}]})
+PLAN = json.dumps({"split": True, "subtasks": [{"kind": "research", "task": "a"}, {"kind": "code", "task": "b"}]})
 
 
 def fake_adk(tokens_per_call):
@@ -149,14 +149,10 @@ def fake_adk(tokens_per_call):
     return adk, called
 
 
-class Notes:
-    def search(self, query):
-        return []
-
-
 def adk_env():
     return {"progress": lambda *a, **k: None, "thinking": lambda d: None, "enqueue": lambda *a: True,
-            "chunk_text": lambda r: r.text, "request_text": "q", "github": None, "notes": Notes(), "memory": "",
+            "chunk_text": lambda r: r.text, "request_text": "q",
+            "github": SimpleNamespace(issues_enabled=lambda: False), "memory": "",
             "search_tool": lambda: "S", "contents_for": lambda t: [t], "grounding_sources": lambda r: [],
             "model": SimpleNamespace(generate_content=lambda *a, **k: SimpleNamespace(text="x"))}
 
@@ -178,11 +174,11 @@ def run_adk(monkeypatch, cap, tokens):
 
 def test_adk_unchanged_when_cap_off(monkeypatch):
     text, _result, called = run_adk(monkeypatch, None, 10**6)
-    assert text == "MERGED" and called == ["controller", "research_agent", "general_agent", "merger"]
+    assert text == "MERGED" and called == ["controller", "research_agent", "code_agent", "merger"]
 
 
 def test_adk_cap_counts_main_and_sub_agents_and_stops(monkeypatch):
-    # controller 100 + research helper 100 = 200 >= 150: the general helper and merger never call the model.
+    # controller 100 + research helper 100 = 200 >= 150: the code helper and merger never call the model.
     text, result, called = run_adk(monkeypatch, 150, 100)
     assert called == ["controller", "research_agent"]
     assert result.status == "token_cap"
@@ -255,7 +251,7 @@ def test_session_cap_spans_adk_turns_and_stops_before_the_model(monkeypatch):
     adk, called = fake_adk(100)
     text, result = agent_adk.run(session_env(adk_env()), "q", "flash", "main", cfg, adk=adk, log=lambda m: None)
     # 300 used before the merger, so it still runs; the 400 total crosses the cap, so this turn ends with the note.
-    assert called == ["controller", "research_agent", "general_agent", "merger"]
+    assert called == ["controller", "research_agent", "code_agent", "merger"]
     assert text.startswith("MERGED") and text.endswith(coding_agent.SESSION_TOKEN_CAP_NOTE)
     assert coding_agent.SESSION_TOKENS.used(("owner-1", "conv-1")) == 400
     adk, called = fake_adk(100)

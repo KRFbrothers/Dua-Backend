@@ -68,7 +68,7 @@ def test_adk_pipeline_uses_the_tier_per_role(monkeypatch):
     monkeypatch.setenv("ADK_PRO_MODEL", "gemini-pro-x")
     monkeypatch.delenv("DUA_ENABLE_LEGACY_LOOP", raising=False)
     made = {}
-    adk, _ = fake_adk(json.dumps(PLAN), {"research": ["r"], "general": ["n"]}, merge_text="ok")
+    adk, _ = fake_adk(json.dumps(PLAN), {"research": ["r"], "code": ["c"]}, merge_text="ok")
     base = adk.LlmAgent
 
     def agent(**kw):
@@ -79,7 +79,7 @@ def test_adk_pipeline_uses_the_tier_per_role(monkeypatch):
                             log=lambda m: None)
     assert text == "ok"
     assert made == {"controller": "gemini-pro-x", "research_agent": "gemini-flash-x",
-                    "general_agent": "gemini-flash-x", "merger": "gemini-pro-x"}
+                    "code_agent": "gemini-flash-x", "merger": "gemini-pro-x"}
     made.clear()
     adk2, _ = fake_adk('{"split": false}', {})
     adk2.LlmAgent = agent
