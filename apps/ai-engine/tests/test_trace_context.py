@@ -111,8 +111,6 @@ def test_agent_producer_logs_rows_with_the_request_trace_id(monkeypatch, capsys)
     monkeypatch.setattr(engine, 'make_part', lambda text=None, data=None, mime_type=None: ('text', text))
     monkeypatch.setattr(engine, 'make_content', lambda role, parts: {'role': role, 'parts': parts})
     monkeypatch.setattr(engine, 'route_agent', lambda *a, **k: 'chat')
-    from dua_engine.agent import agent_notes
-    monkeypatch.setattr(agent_notes, 'for_owner', lambda owner: None)
     owner = {'id': 'owner-1', 'agent_mode': 'auto',
              'trace_context': obs.trace_context_from_headers({'traceparent': VALID})}
     produce = engine._agent_producer([{'role': 'user', 'text': 'hi'}], [], 'sys', owner, observe=True)

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadPrivacySafeMemories, rankMemoryGraph, triggerMemoryAutoExtraction } from '../src/core/artifacts-memories.mjs';
+import { formatMemories, loadPrivacySafeMemories, rankMemoryGraph, triggerMemoryAutoExtraction } from '../src/core/artifacts-memories.mjs';
 import { conversationHasMembers } from '../src/core/conversations.mjs';
 import { filesEnv, SUPA, UID } from './files-helpers.mjs';
 

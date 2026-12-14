@@ -5,11 +5,13 @@ creates/drops ONLY its own random database and role; it never reuses app tables.
 """
 import asyncio
 import os
-from pathlib import Path
 import secrets
 import sys
 import uuid
+from pathlib import Path
+
 import pytest
+
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
 
@@ -20,8 +22,9 @@ def test_native_postgres_sessions_approvals_vectors_and_private_schema(monkeypat
     import psycopg
     from psycopg import sql
     from sqlalchemy.engine import make_url
-    import dua_engine.agent.agent_store as agent_store,dua_engine.agent.agent_documents as agent_documents
     from test_adk_capabilities import test_official_sql_session_resume_does_not_repeat_completed_tool
+
+    from dua_engine.agent import agent_documents, agent_store
     admin=make_url(source)
     assert admin.host in ('localhost','127.0.0.1','::1'), 'Refuse non-local database integration tests'
     name='dua_audit_'+uuid.uuid4().hex[:12]
@@ -64,7 +67,7 @@ def test_native_postgres_sessions_approvals_vectors_and_private_schema(monkeypat
         assert len(matches)==1 and matches[0]['id']==doc['id'] and matches[0]['score']==1
         assert not other.delete(doc['id'])['deleted']
         assert owned.delete(doc['id'])['deleted'] and not owned.search('automobile')
-        action=agent_store.SqlPendingStore().create('owner-a','save_note',{'note':'Synthetic pg test'},request_key='once')
+        action=agent_store.SqlPendingStore().create('owner-a','create_issue',{'title':'Synthetic pg test','body':'Body'},request_key='once')
         assert agent_store.SqlPendingStore().take(action['id'],'owner-a')['id']==action['id']
         with psycopg.connect(target) as con:
             assert not con.execute('SELECT has_table_privilege(%s,%s,%s)',(role,'public.unrelated_private_data','SELECT')).fetchone()[0]
@@ -79,6 +82,7 @@ def test_native_postgres_sessions_approvals_vectors_and_private_schema(monkeypat
 def _model_supabase_pooler(monkeypatch):
     """Backend sessions start with search_path=public and client startup options are dropped."""
     import re
+
     import asyncpg
     import psycopg
     original=psycopg.Connection.connect.__func__
@@ -102,7 +106,8 @@ def test_private_schema_is_used_when_pooler_overrides_search_path(monkeypatch):
     import psycopg
     from psycopg import sql
     from sqlalchemy.engine import make_url
-    import dua_engine.agent.agent_store as agent_store,dua_engine.agent.agent_documents as agent_documents
+
+    from dua_engine.agent import agent_documents, agent_store
     admin=make_url(source)
     assert admin.host in ('localhost','127.0.0.1','::1'), 'Refuse non-local database integration tests'
     name='dua_audit_'+uuid.uuid4().hex[:12]

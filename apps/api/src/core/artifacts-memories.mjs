@@ -64,6 +64,36 @@ const SPACE_QUERY_MIN = 2;
 const SPACE_SOURCES = Object.freeze({ chat: 'chat', agent: 'chat', manual: 'manual', user: 'manual' });
 // Every read and update skips a soft-deleted row (202612240001).
 const LIVE = '&deleted_at=is.null';
+// Active memory reads also skip forgotten rows (202612290001).
+const ACTIVE_MEMORY = '&forgotten=not.is.true';
+const SOURCE_TYPES = new Set(['chat', 'task']);
+
+/** Normalizes a memory fact string for duplicate/forgotten comparisons without any model call. */
+export function normalizeMemoryFact(value) {
+  return String(value || '').toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/** True when a candidate memory matches any forgotten memory row by normalized text/title/summary. */
+export function isForgottenFactMatch(candidate, forgottenRows) {
+  if (!candidate || !Array.isArray(forgottenRows) || forgottenRows.length === 0) return false;
+  const candTitle = normalizeMemoryFact(candidate.title);
+  const candSummary = normalizeMemoryFact(candidate.summary);
+  const candCombined = normalizeMemoryFact([candidate.title, candidate.summary].filter(Boolean).join(' '));
+  const candText = normalizeMemoryFact(candidate.text);
+  const candKeys = new Set([candTitle, candCombined, candText].filter(Boolean));
+  if (candSummary && candSummary.length >= 8) candKeys.add(candSummary);
+  if (candKeys.size === 0) return false;
+  for (const row of forgottenRows) {
+    if (!row || typeof row !== 'object') continue;
+    for (const field of [row.title, row.text, [row.title, row.summary].filter(Boolean).join(' ')]) {
+      const key = normalizeMemoryFact(field);
+      if (key && candKeys.has(key)) return true;
+    }
+    const sumKey = normalizeMemoryFact(row.summary);
+    if (sumKey && sumKey.length >= 8 && candKeys.has(sumKey)) return true;
+  }
+  return false;
+}
 // A PostgREST timestamptz as the cursor carries it: up to microseconds, with its offset.
 const CURSOR_TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}(:?\d{2})?)$/;
 
@@ -166,28 +196,47 @@ const RESOURCES = {
       ['body', MEMORY_BODY_MAX, false], ['topic', MEMORY_TOPIC_MAX, false]],
     number: [],
     url: true,
-    present: row => ({
-      id: row.memory_id,
-      title: row.title,
-      summary: row.summary || '',
-      timestamp: row.timestamp || '',
-      category: row.category || '',
-      url: row.url || null,
-      scope: row.scope || 'global',
-      sourceConversationId: row.source_conversation_id || null,
-      // Memory pages (202612080001). A row read before that migration has none of these columns.
-      body: typeof row.body === 'string' ? row.body : '',
-      tags: Array.isArray(row.tags) ? row.tags.filter(tag => typeof tag === 'string') : [],
-      topic: typeof row.topic === 'string' ? row.topic : '',
-      createdAtMs: Number(row.created_at_ms) || 0,
-      updatedAtMs: Number(row.updated_at_ms) || 0,
-      // Space Phase 1 (202612240001). A row read before that migration has none of these columns.
-      importance: Number.isInteger(row.importance) ? row.importance : 50,
-      readAt: row.read_at || null,
-      is_new: !row.read_at,
-      createdAt: row.created_at || null,
-      updatedAt: row.updated_at || null,
-    }),
+    present: row => {
+      const rawTitle = typeof row.title === 'string' ? row.title.trim() : '';
+      const rawSummary = typeof row.summary === 'string' ? row.summary.trim() : '';
+      const memoryText = typeof row.text === 'string' && row.text.trim()
+        ? row.text.trim()
+        : (rawSummary && rawSummary !== rawTitle ? (rawTitle ? `${rawTitle}: ${rawSummary}` : rawSummary) : rawTitle);
+      const createdAt = row.created_at || null;
+      const sourceConversationId = row.source_conversation_id || null;
+      const sourceType = SOURCE_TYPES.has(row.source_type)
+        ? row.source_type
+        : (sourceConversationId ? 'chat' : null);
+      const sourceLabel = typeof row.source_label === 'string' ? row.source_label : '';
+      return {
+        id: row.memory_id,
+        text: memoryText,
+        title: row.title,
+        summary: row.summary || '',
+        timestamp: row.timestamp || '',
+        category: row.category || '',
+        url: row.url || null,
+        scope: row.scope || 'global',
+        sourceConversationId,
+        source_type: sourceType,
+        source_label: sourceLabel,
+        // Memory pages (202612080001). A row read before that migration has none of these columns.
+        body: typeof row.body === 'string' ? row.body : '',
+        tags: Array.isArray(row.tags) ? row.tags.filter(tag => typeof tag === 'string') : [],
+        topic: typeof row.topic === 'string' ? row.topic : '',
+        createdAtMs: Number(row.created_at_ms) || 0,
+        updatedAtMs: Number(row.updated_at_ms) || 0,
+        // Space Phase 1 (202612240001). A row read before that migration has none of these columns.
+        importance: Number.isInteger(row.importance) ? row.importance : 50,
+        readAt: row.read_at || null,
+        is_new: !row.read_at,
+        createdAt,
+        created_at: createdAt,
+        updatedAt: row.updated_at || null,
+        forgotten: row.forgotten === true,
+        forgotten_at: row.forgotten_at || null,
+      };
+    },
   },
 };
 
@@ -295,60 +344,77 @@ function artifactExtras(data, type, ownerId) {
 /** Builds the row to insert from the request body, or returns an error message. */
 function rowFrom(resource, data, ownerId, now) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { error: 'Invalid request.' };
-  const id = typeof data.id === 'string' ? data.id.trim() : '';
+  const input = (resource.table === 'dua_memories' && (data.title === undefined || data.title === null || data.title === '')
+    && typeof data.text === 'string' && data.text.trim())
+    ? { ...data, title: data.text.trim().slice(0, 200), summary: data.summary ?? (data.text.trim().length > 200 ? data.text.trim() : '') }
+    : data;
+  const id = typeof input.id === 'string' ? input.id.trim() : '';
   if (!ID.test(id)) return { error: 'Invalid id.' };
   // deleted_at: null, so the undo path's re-add brings back a soft-deleted item (202612240001).
   const row = { owner_id: ownerId, [resource.idColumn]: id, created_at_ms: now, updated_at_ms: now, deleted_at: null };
   for (const [field, max, required] of resource.text) {
-    const value = text(data[field], max, required);
+    const value = text(input[field], max, required);
     if (value === null) return { error: `Invalid ${field}.` };
     row[field] = value;
   }
   for (const [field, column, min, max] of resource.number) {
-    const value = data[field] === undefined || data[field] === null ? 0 : data[field];
+    const value = input[field] === undefined || input[field] === null ? 0 : input[field];
     if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) return { error: `Invalid ${field}.` };
     row[column] = Math.trunc(value);
   }
   if (resource.url) {
-    const value = link(data.url);
+    const value = link(input.url);
     if (value === undefined) return { error: 'Invalid url.' };
     row.url = value;
   }
   if (resource.table === 'dua_artifacts') {
-    const extras = artifactExtras(data, row.type, ownerId);
+    const extras = artifactExtras(input, row.type, ownerId);
     if (extras.error) return extras;
     Object.assign(row, extras.fields);
     // Artifact tags (202612240001), same rule as memory tags. Sent only when the request has them.
-    if (data.tags !== undefined && data.tags !== null) {
-      const tags = memoryTags(data.tags);
+    if (input.tags !== undefined && input.tags !== null) {
+      const tags = memoryTags(input.tags);
       if (tags === null) return { error: 'Invalid tags.' };
       row.tags = tags;
     }
   }
   if (resource.table === 'dua_memories') {
-    const tags = memoryTags(data.tags);
+    const tags = memoryTags(input.tags);
     if (tags === null) return { error: 'Invalid tags.' };
     row.tags = tags;
     row.topic = memoryTopic(row.topic);
     // importance 0-100 (202612240001). Sent only when the request has it; the column defaults to 50.
-    if (data.importance !== undefined && data.importance !== null) {
-      if (!Number.isInteger(data.importance) || data.importance < 0 || data.importance > 100) return { error: 'Invalid importance.' };
-      row.importance = data.importance;
+    if (input.importance !== undefined && input.importance !== null) {
+      if (!Number.isInteger(input.importance) || input.importance < 0 || input.importance > 100) return { error: 'Invalid importance.' };
+      row.importance = input.importance;
     }
-    if (data.scope !== undefined && data.scope !== null) {
-      if (typeof data.scope !== 'string' || !SCOPE_REGEX.test(data.scope)) return { error: 'Invalid scope.' };
-      row.scope = data.scope;
+    if (input.scope !== undefined && input.scope !== null) {
+      if (typeof input.scope !== 'string' || !SCOPE_REGEX.test(input.scope)) return { error: 'Invalid scope.' };
+      row.scope = input.scope;
     } else {
       row.scope = 'global';
     }
-    if (data.sourceConversationId !== undefined && data.sourceConversationId !== null && data.sourceConversationId !== '') {
-      if (typeof data.sourceConversationId !== 'string' || !UUID_REGEX.test(data.sourceConversationId)) return { error: 'Invalid sourceConversationId.' };
-      row.source_conversation_id = data.sourceConversationId;
+    if (input.sourceConversationId !== undefined && input.sourceConversationId !== null && input.sourceConversationId !== '') {
+      if (typeof input.sourceConversationId !== 'string' || !UUID_REGEX.test(input.sourceConversationId)) return { error: 'Invalid sourceConversationId.' };
+      row.source_conversation_id = input.sourceConversationId;
     } else if (row.scope.startsWith('group:')) {
       row.source_conversation_id = row.scope.slice('group:'.length);
     } else {
       row.source_conversation_id = null;
     }
+    const rawSourceType = input.source_type !== undefined ? input.source_type : input.sourceType;
+    if (rawSourceType !== undefined && rawSourceType !== null && rawSourceType !== '') {
+      if (typeof rawSourceType !== 'string' || !SOURCE_TYPES.has(rawSourceType)) return { error: 'Invalid source_type.' };
+      row.source_type = rawSourceType;
+    } else {
+      row.source_type = row.source_conversation_id ? 'chat' : null;
+    }
+    const rawSourceLabel = input.source_label !== undefined ? input.source_label : input.sourceLabel;
+    const sourceLabel = text(rawSourceLabel, 200, false);
+    if (sourceLabel === null) return { error: 'Invalid source_label.' };
+    row.source_label = sourceLabel;
+    row.forgotten = false;
+    row.forgotten_at = null;
   }
   return { row };
 }
@@ -416,7 +482,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   const id = parts[2] || '';
   const action = parts[3] || '';
   if (parts.length >= 3 && !ID.test(id)) return noStore('Not found.', 404);
-  const subActions = parts[1] === 'artifacts' ? ['versions', 'revise', 'edit', 'restore', 'file'] : ['versions', 'restore', 'read'];
+  const subActions = parts[1] === 'artifacts' ? ['versions', 'revise', 'edit', 'restore', 'file'] : ['versions', 'restore', 'read', 'forget'];
   if (parts.length === 4 && !subActions.includes(action)) return noStore('Not found.', 404);
   // GET /api/memories/topics: the topic chips. PUT and DELETE on that path still reach a memory with that id.
   const topicsRoute = parts.length === 3 && parts[1] === 'memories' && id === 'topics' && request.method === 'GET';
@@ -457,9 +523,9 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
 
     const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
 
-    // POST /api/memories/read-all: marks only the caller's own unread, live memories as read.
+    // POST /api/memories/read-all: marks only the caller's own unread, live active memories as read.
     if (readAllRoute) {
-      const response = await db(`?select=memory_id&${ownerFilter}${LIVE}&read_at=is.null`, {
+      const response = await db(`?select=memory_id&${ownerFilter}${LIVE}${ACTIVE_MEMORY}&read_at=is.null`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
         body: JSON.stringify({ read_at: new Date().toISOString() }),
@@ -470,9 +536,23 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       return ok({ updated: updated.length, unread_count: 0 });
     }
 
+    // POST /api/memories/:id/forget: marks forgotten=true + forgotten_at so prompts and lists hide it immediately
+    // and auto-extraction never re-saves the same fact.
+    if (parts.length === 4 && parts[1] === 'memories' && action === 'forget') {
+      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({ forgotten: true, forgotten_at: new Date().toISOString() }),
+      });
+      if (!response.ok) return upstreamFailure(response.status);
+      const updated = await response.json().catch(() => []);
+      if (!Array.isArray(updated) || updated.length === 0) return noStore('That item was not found.', 404);
+      return ok({ memory: resource.present(updated[0]) });
+    }
+
     // POST /api/memories/:id/read: sets read_at on the caller's own live memory.
     if (parts.length === 4 && parts[1] === 'memories' && action === 'read') {
-      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}`, {
+      const response = await db(`?memory_id=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}${ACTIVE_MEMORY}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
         body: JSON.stringify({ read_at: new Date().toISOString() }),
@@ -734,11 +814,13 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
 
     if (request.method === 'GET' && parts.length === 3) {
       // GET /api/artifacts/:id and /api/memories/:id: the caller's own live row, else 404.
-      const response = await db(`?select=*&${resource.idColumn}=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}&limit=1`, { method: 'GET' });
+      const extraActive = resource.table === 'dua_memories' ? ACTIVE_MEMORY : '';
+      const response = await db(`?select=*&${resource.idColumn}=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}${extraActive}&limit=1`, { method: 'GET' });
       if (!response.ok) return upstreamFailure(response.status);
       const found = await response.json().catch(() => null);
       if (!Array.isArray(found) || found.length === 0) return noStore('That item was not found.', 404);
       if (resource.table === 'dua_artifacts') return ok({ artifact: (await withThumbnails(found.slice(0, 1), owner, env, fetcher, request.signal))[0] });
+      if (found[0]?.forgotten === true) return noStore('That item was not found.', 404);
       return ok({ memory: resource.present(found[0]) });
     }
 
@@ -763,7 +845,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       const rawQuery = params.get('q');
       const pattern = searchPattern(paged && (rawQuery || '').trim().length < SPACE_QUERY_MIN ? null : rawQuery);
       if (pattern === null) return noStore('Invalid q.', 400);
-      let filter = `${ownerFilter}${LIVE}`;
+      let filter = `${ownerFilter}${LIVE}${resource.table === 'dua_memories' ? ACTIVE_MEMORY : ''}`;
       // PostgREST logic groups (one or= each), ANDed together when there is more than one.
       const groups = [];
       if (resource.table === 'dua_artifacts') {
@@ -841,12 +923,13 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await response.json();
       if (!Array.isArray(rows)) return noStore(`${resource.feature} returned an invalid list.`, 502);
-      const pageRows = paged ? rows.slice(0, limit) : rows;
+      const visibleRows = resource.table === 'dua_memories' ? rows.filter(row => row?.forgotten !== true) : rows;
+      const pageRows = paged ? visibleRows.slice(0, limit) : visibleRows;
       const items = resource.table === 'dua_artifacts'
         ? await withThumbnails(pageRows, owner, env, fetcher, request.signal)
         : pageRows.map(resource.present);
       if (!paged) return ok({ [parts[1]]: items });
-      const hasMore = rows.length > limit;
+      const hasMore = visibleRows.length > limit;
       let nextCursor = null;
       if (hasMore) {
         const last = pageRows[pageRows.length - 1];
@@ -1029,7 +1112,7 @@ async function updateArtifact(db, resource, id, ownerId, data, { patch: isPatch 
  * "0-0/N"). Null when the count is missing; an upstream failure is thrown as its safe Response.
  */
 async function unreadCount(db, ownerFilter) {
-  const response = await db(`?select=memory_id&${ownerFilter}${LIVE}&read_at=is.null&limit=1`, { method: 'GET', headers: { Prefer: 'count=exact' } });
+  const response = await db(`?select=memory_id&${ownerFilter}${LIVE}${ACTIVE_MEMORY}&read_at=is.null&limit=1`, { method: 'GET', headers: { Prefer: 'count=exact' } });
   if (!response.ok) throw upstreamFailure(response.status);
   const total = Number(String(response.headers.get('content-range') || '').split('/')[1]);
   return Number.isSafeInteger(total) && total >= 0 ? total : null;
@@ -1041,12 +1124,13 @@ async function unreadCount(db, ownerFilter) {
  * memories without a body per owner, so one page of 1000 rows covers every memory in practice.
  */
 async function memoryTopics(db, ownerId) {
-  const response = await db(`?select=topic&owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}&limit=1000`, { method: 'GET' });
+  const response = await db(`?select=topic&owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}${ACTIVE_MEMORY}&limit=1000`, { method: 'GET' });
   if (!response.ok) return upstreamFailure(response.status);
   const rows = await response.json().catch(() => null);
   if (!Array.isArray(rows)) return noStore('Memory returned an invalid list.', 502);
   const counts = new Map();
   for (const row of rows) {
+    if (row?.forgotten === true) continue;
     const topic = typeof row?.topic === 'string' ? row.topic : '';
     counts.set(topic, (counts.get(topic) || 0) + 1);
   }
@@ -1174,7 +1258,7 @@ export async function loadPrivacySafeMemories({ base, headers, ownerId, conversa
   const scopeFilter = groupOnly ? `scope=eq.group:${conversationId}`
     : validConversation ? `scope=in.(global,group:${conversationId})`
     : 'scope=eq.global';
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}`;
+  const ownerFilter = `owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}${ACTIVE_MEMORY}`;
   const hasQuery = typeof query === 'string' && query.trim().length > 0;
   const fetchLimit = hasQuery ? Math.min(80, Math.max((Number(limit) || 10) * 6, 40)) : limit;
   const fields = hasQuery
@@ -1190,7 +1274,8 @@ export async function loadPrivacySafeMemories({ base, headers, ownerId, conversa
     if (!res.ok) return [];
     const rows = await res.json().catch(() => []);
     if (!Array.isArray(rows)) return [];
-    return hasQuery ? rankMemoryGraph(rows, query, { limit }) : rows;
+    const active = rows.filter(r => r && !r.deleted_at && r.forgotten !== true);
+    return hasQuery ? rankMemoryGraph(active, query, { limit }) : active;
   } catch {
     return [];
   }
@@ -1199,7 +1284,7 @@ export async function loadPrivacySafeMemories({ base, headers, ownerId, conversa
 /** Formats memory rows into a structured notes block for context injection. */
 export function formatMemories(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return '';
-  return rows.map(r => {
+  return rows.filter(r => r && !r.deleted_at && r.forgotten !== true).map(r => {
     const scopeLabel = r.scope === 'global' ? 'global' : 'thread';
     const cat = r.category ? ` (${r.category})` : '';
     const body = r.summary ? `${r.title}: ${r.summary}` : r.title;
@@ -1213,7 +1298,7 @@ export function formatMemories(rows) {
  */
 async function knownTopics({ base, key, owner, fetcher }) {
   try {
-    const res = await fetcher(`${base}/rest/v1/dua_memories?select=topic&owner_id=eq.${encodeURIComponent(owner.user.id)}${LIVE}&topic=neq.&limit=1000`, {
+    const res = await fetcher(`${base}/rest/v1/dua_memories?select=topic&owner_id=eq.${encodeURIComponent(owner.user.id)}${LIVE}${ACTIVE_MEMORY}&topic=neq.&limit=1000`, {
       method: 'GET',
       headers: { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' },
       redirect: 'error',
@@ -1233,11 +1318,28 @@ async function knownTopics({ base, key, owner, fetcher }) {
   }
 }
 
+async function loadForgottenFacts({ base, key, owner, fetcher }) {
+  try {
+    const res = await fetcher(`${base}/rest/v1/dua_memories?select=title,summary,forgotten&owner_id=eq.${encodeURIComponent(owner.user.id)}${LIVE}&forgotten=is.true&limit=200`, {
+      method: 'GET',
+      headers: { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const rows = await res.json().catch(() => []);
+    if (!Array.isArray(rows)) return [];
+    return rows.filter(row => row && row.forgotten === true && !row.deleted_at);
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Background auto-extraction: extracts durable facts/preferences from a chat turn.
+ * Background auto-extraction: extracts durable facts/preferences from a chat or task turn.
  * Runs non-blockingly via queueMicrotask, never affects the ongoing chat stream/response.
  */
-export function triggerMemoryAutoExtraction({ userText, assistantText, conversationId = null, groupOnly = false, owner, env = process.env, fetcher = fetch }) {
+export function triggerMemoryAutoExtraction({ userText, assistantText, conversationId = null, groupOnly = false, sourceType = 'chat', sourceLabel = '', owner, env = process.env, fetcher = fetch }) {
   if (env.DISABLE_MEMORY_EXTRACTION === '1' || !owner?.user?.id || !owner?.token) return;
   // A shared group keeps what is said there inside the group: nothing from it becomes a global memory.
   if (groupOnly && !(conversationId && UUID_REGEX.test(conversationId))) return;
@@ -1273,12 +1375,16 @@ export function triggerMemoryAutoExtraction({ userText, assistantText, conversat
       const cleanJson = textVal.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
       const parsed = JSON.parse(cleanJson);
       const items = Array.isArray(parsed?.memories) ? parsed.memories : [];
+      const forgottenRows = items.length ? await loadForgottenFacts({ base, key, owner, fetcher }) : [];
+      const cleanSourceType = sourceType === 'task' ? 'task' : 'chat';
+      const cleanSourceLabel = typeof sourceLabel === 'string' ? sourceLabel.trim().slice(0, 200) : '';
 
       for (const item of items.slice(0, 2)) {
         if (!item || typeof item !== 'object') continue;
         const title = (typeof item.title === 'string' ? item.title.trim() : '').slice(0, 200);
         const summary = (typeof item.summary === 'string' ? item.summary.trim() : '').slice(0, 2000);
         if (!title || isUnsafeMemory(title) || isUnsafeMemory(summary)) continue;
+        if (isForgottenFactMatch({ title, summary }, forgottenRows)) continue;
         const topicRaw = memoryTopic(item.topic);
         const topic = topicRaw && !isUnsafeMemory(topicRaw) ? topicRaw : '';
 
@@ -1297,7 +1403,11 @@ export function triggerMemoryAutoExtraction({ userText, assistantText, conversat
           url: null,
           scope,
           source_conversation_id: isThread ? conversationId : null,
+          source_type: cleanSourceType,
+          source_label: cleanSourceLabel,
           topic,
+          forgotten: false,
+          forgotten_at: null,
           created_at_ms: now,
           updated_at_ms: now,
         };

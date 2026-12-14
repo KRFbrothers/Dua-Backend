@@ -3,18 +3,20 @@
 Only server-configured Python modules are loaded; no HTTP request may supply code,
 module names, credentials or endpoints. Write tools always use owner approval.
 """
-from dataclasses import dataclass
 import functools
 import importlib
 import inspect
 import json
 import os
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
 class Tool:
-    function: object
+    function: Callable[..., Any]
     kind: str = 'research'
     write: bool = False
     limit: int = 3
@@ -27,10 +29,13 @@ class Tool:
     @property
     def identity(self):
         import hashlib
+        mod = inspect.getmodule(self.function)
         try:
-            source=inspect.getsource(inspect.getmodule(self.function))
-        except (OSError,TypeError):
-            source=inspect.getsource(self.function)
+            if mod is None:
+                raise TypeError
+            source = inspect.getsource(mod)
+        except (OSError, TypeError):
+            source = inspect.getsource(self.function)
         return hashlib.sha256((self.revision+'\n'+source).encode()).hexdigest()
 
     def validate(self, args):
@@ -77,18 +82,17 @@ class Registry:
                 async def wrapped(**args):
                     clean = tool.validate(args)
                     return await call(tool.name, clean)
-                wrapped.__signature__ = inspect.signature(tool.function)
+                wrapped.__signature__ = inspect.signature(tool.function)  # type: ignore[attr-defined]
                 return wrapped
             result.append(make(spec))
         return result
 
 
 def configured():
-    import dua_engine.automation.agent_automation as agent_automation
-    import dua_engine.agent.agent_tools as agent_tools
-    import dua_engine.agent.agent_notes as agent_notes
-    import dua_engine.coding.coding_agent as coding_agent
-    reserved = {d['name'] for d in agent_tools.BASE_TOOLS + agent_tools.ISSUE_TOOLS + agent_notes.TOOLS + coding_agent.TOOLS}
+    from dua_engine.agent import agent_tools
+    from dua_engine.automation import agent_automation
+    from dua_engine.coding import coding_agent
+    reserved = {d['name'] for d in agent_tools.BASE_TOOLS + agent_tools.ISSUE_TOOLS + coding_agent.TOOLS}
     reserved |= {'search_documents', 'check_pr_ci'}
     reserved.update(agent_automation.NAMES)
     specs = []

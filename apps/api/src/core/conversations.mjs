@@ -1037,6 +1037,8 @@ export async function prepareConversationChat(request, data, { env = process.env
           assistantText: text,
           conversationId,
           groupOnly: sharedGroup,
+          sourceType: 'chat',
+          sourceLabel: typeof conv.title === 'string' ? conv.title : '',
           owner,
           env,
           fetcher,

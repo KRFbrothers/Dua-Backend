@@ -97,7 +97,7 @@ def format_memories(rows):
     """
     lines = []
     for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or row.get("forgotten") is True or row.get("deleted_at"):
             continue
         title = _one_line(row.get("title"))
         if not title:
@@ -131,7 +131,7 @@ def _conversation_has_members(url, headers, conversation_id, timeout, opener):
                 return True
             raw = response.read(MAX_MEMORY_BYTES + 1)
         rows = json.loads(raw) if raw and len(raw) <= MAX_MEMORY_BYTES else None
-    except Exception:  # noqa: BLE001 - a failed group check fails closed (treated as shared)
+    except Exception:  # noqa: BLE001
         return True
     return not isinstance(rows, list) or len(rows) > 0
 
@@ -241,17 +241,27 @@ def rank_memory_graph(rows, query, limit=10):
     return [rows[idx] for idx, _ in ranked[:safe_limit]]
 
 
+def supabase_config():
+    """Shared Supabase REST URL + anon/publishable key reader (never a service-role key)."""
+    import os
+    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+    key = (os.environ.get("SUPABASE_PUBLISHABLE_KEY") or os.environ.get("SUPABASE_ANON_KEY") or "").strip()
+    if not url.startswith("https://") or not key or key.startswith("sb_secret_"):
+        return None
+    return url, key
+
+
 def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, max_chars=4000, timeout=5.0,
                          opener=None, query=""):
     """Owner's newest dua_memories: 'global' plus 'group:<conversation_id>' when the id is a valid UUID,
     and only 'group:<conversation_id>' when that conversation is a shared group with members.
 
     When `query` is non-empty, loads a wider bounded pool (with tags/topic) and ranks it via
-    rank_memory_graph while preserving the exact same scope privacy fence.
+    rank_memory_graph while preserving the exact same scope privacy fence. Forgotten and soft-deleted
+    memories are always excluded.
     """
     if not isinstance(owner_id, str) or not owner_id or not isinstance(owner_token, str) or not owner_token:
         return ""
-    from dua_engine.agent.agent_notes import _config as supabase_config  # shared URL + anon key reader
     config = supabase_config()
     if not config:
         return ""
@@ -266,10 +276,10 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
         scope = f"scope=in.(global,group:{conversation_id})"
     has_query = isinstance(query, str) and bool(query.strip())
     fetch_limit = min(80, max(int(limit) * 6, 40)) if has_query else int(limit)
-    select_fields = ("memory_id,title,summary,category,scope,tags,topic"
-                     if has_query else "memory_id,title,summary,category,scope")
+    select_fields = ("memory_id,title,summary,category,scope,tags,topic,forgotten,deleted_at"
+                     if has_query else "memory_id,title,summary,category,scope,forgotten,deleted_at")
     query_str = (f"?select={select_fields}&owner_id=eq.{quote(owner_id, safe='')}"
-                 f"&{scope}&order=updated_at_ms.desc&limit={fetch_limit}")
+                 f"&deleted_at=is.null&forgotten=not.is.true&{scope}&order=updated_at_ms.desc&limit={fetch_limit}")
     request = Request(url + "/rest/v1/dua_memories" + query_str, method="GET", headers=headers)
     try:
         with (opener or auth_opener).open(request, timeout=timeout) as response:
@@ -279,10 +289,11 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
         if len(raw) > MAX_MEMORY_BYTES:
             return ""
         rows = json.loads(raw) if raw else []
-    except Exception:  # noqa: BLE001 - memories are optional; any read failure means none
+    except Exception:  # noqa: BLE001
         return ""
     if not isinstance(rows, list):
         return ""
+    rows = [r for r in rows if isinstance(r, dict) and r.get("forgotten") is not True and not r.get("deleted_at")]
     if has_query:
         rows = rank_memory_graph(rows, query, limit=limit)
     return _cap(format_memories(rows), max_chars)
@@ -313,7 +324,6 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
             or not valid_conversation_id(conversation_id) or role not in ("user", "assistant")
             or not isinstance(content, str) or not content.strip()):
         return False
-    from dua_engine.agent.agent_notes import _config as supabase_config  # shared URL + anon key reader
     config = supabase_config()
     if not config:
         return False
@@ -337,11 +347,11 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
     except HTTPError as error:
         if error.code not in (400, 403) or "trace_id" not in row:
             return False
-    except Exception:  # noqa: BLE001 - a storage problem never breaks chat
+    except Exception:  # noqa: BLE001
         return False
     try:
         return insert({k: v for k, v in row.items() if k != "trace_id"})
-    except Exception:  # noqa: BLE001 - a storage problem never breaks chat
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -472,7 +482,6 @@ def save_chat_artifact(owner_id, owner_token, conversation_id, assistant_text, u
     found = detect_chat_artifact(assistant_text, user_text)
     if not found:
         return None
-    from dua_engine.agent.agent_notes import _config as supabase_config
     config = supabase_config()
     if not config:
         return None
@@ -504,7 +513,7 @@ def _insert_artifact(url, key, owner_token, row, content, timeout, opener, note=
                 if getattr(response, "status", 201) not in (200, 201, 204):
                     return False
         return True
-    except Exception:  # noqa: BLE001 - the artifact library is best effort
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -571,7 +580,6 @@ def save_space_artifact(owner_id, owner_token, conversation_id, title, kind_word
     text = content if isinstance(content, str) else ""
     if not text.strip() or len(text) > ARTIFACT_MAX_CONTENT:
         return None
-    from dua_engine.agent.agent_notes import _config as supabase_config
     config = supabase_config()
     if not config:
         return None
@@ -594,7 +602,7 @@ def save_space_artifact(owner_id, owner_token, conversation_id, title, kind_word
 
 
 def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, body="", tags=None, importance=50,
-                      timeout=5.0, opener=None):
+                      timeout=5.0, opener=None, source_type="chat", source_label=""):
     """One dua_memories row with read_at NULL (new). Its title is the topic, else the summary's first 200 chars.
 
     Scope follows the privacy fence of load_scoped_memories: a shared group conversation (or a failed check)
@@ -619,7 +627,6 @@ def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, bo
         level = 50
     if isinstance(importance, bool):
         level = 50
-    from dua_engine.agent.agent_notes import _config as supabase_config
     config = supabase_config()
     if not config:
         return None
@@ -635,6 +642,8 @@ def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, bo
         "owner_id": owner_id, "memory_id": memory_id, "title": title, "summary": clean_summary,
         "timestamp": "Just now", "category": "fact", "url": None,
         "scope": f"group:{chat_id}" if shared else "global", "source_conversation_id": chat_id,
+        "source_type": source_type if source_type in ("chat", "task") else "chat",
+        "source_label": _one_line(source_label)[:200],
         "topic": clean_topic, "body": clean_body, "tags": space_tags(tags), "importance": max(0, min(100, level)),
         "created_at_ms": now, "updated_at_ms": now,
     }
@@ -643,7 +652,7 @@ def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, bo
         with (opener or auth_opener).open(request, timeout=timeout) as response:
             if getattr(response, "status", 201) not in (200, 201, 204):
                 return None
-    except Exception:  # noqa: BLE001 - Memory is best effort; the tool reports the failure to the model
+    except Exception:  # noqa: BLE001
         return None
     return {"id": memory_id, "title": title, "kind": "memory"}
 

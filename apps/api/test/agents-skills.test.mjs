@@ -536,7 +536,7 @@ test('K6: trigger run queues a real agent run for the worker and sends no push a
   assert.equal(run.definition.steps.length, 1);
   assert.equal(run.definition.steps[0].prompt, 'Morning research digest');
   assert.equal(run.definition.steps[0].agentId, 'research-bot');
-  assert.deepEqual(run.definition.steps[0].allowedTools, ['fetch_url', 'google_search', 'search_documents', 'search_notes']);
+  assert.deepEqual(run.definition.steps[0].allowedTools, ['fetch_url', 'google_search', 'search_documents']);
 
   // A second run while the first is still active is refused, not duplicated.
   const again = await handleService(call('POST', '/api/agents/research-bot/triggers/22222222-3333-4444-8555-666666666666/run'), { env: workflowEnv, fetcher });

@@ -14,7 +14,7 @@ The model decides which tools to call; every tool runs here on the server with i
   field passed through agent_policy.Redactor first; an SSE space_artifact_saved / space_memory_saved event follows.
   Not a WRITE_TOOL: the user's own request is the approval. Off switches: DISABLE_ARTIFACT_AUTOSAVE,
   DISABLE_MEMORY_AUTOSAVE.
-- Write tools (agent_safety.WRITE_TOOLS: propose_changes, propose_pr_fix, create_issue, comment_on_issue, save_note, delete_note)
+- Write tools (agent_safety.WRITE_TOOLS: propose_changes, propose_pr_fix, create_issue, comment_on_issue)
   never run inside the loop: the call is stored server-side and the user approves or rejects it in the app.
 - Untrusted tool output goes back to the model inside UNTRUSTED_DATA markers (agent_safety.fence).
 - env["cancelled"] (the app disconnected): the loop stops before the next model call or tool.
@@ -70,14 +70,9 @@ LIMITS = {"google_search": 3, "fetch_url": 5, "run_python": 2, "generate_image":
           "workspace_status": 12, "edit_file": 30, "workspace_diff": 8, "update_plan": 12,
           "run_command": 4, "list_runner_profiles": 3, "inspect_pr_ci": 2, "search_workspace": 6,
           "import_command_changes": 4, "checkpoint_workspace": 4, "list_workspaces": 3, "restore_workspace": 2,
-          # Agent notes (agent_notes.py): the agent's own private lessons, separate from the app's Memory.
-          "save_note": 3, "search_notes": 3, "delete_note": 3, "search_documents": 3}
-NOTE_TOOLS = ("save_note", "search_notes", "delete_note")
+          "search_documents": 3}
 LIMITS.update(automation_targets=3, observe_device=6, read_terminal=8,
               control_device=1, open_terminal=1, write_terminal=1, close_terminal=1)
-NOTES_HINT = (". Your private notes from earlier tasks may appear below; save_note a durable lesson (preference, what "
-              "worked or failed, repo fact) when you learn one, search_notes to look one up, delete_note to remove a "
-              "wrong one. Never put secrets or emails in notes")
 ISSUE_READ_TOOLS = ("list_issues", "read_issue", "search_issues")
 FETCH_MAX_BYTES = 2 * 1024 * 1024
 FETCH_MAX_CHARS = 20_000
@@ -199,9 +194,6 @@ PROGRESS = {
     "comment_on_issue": ("issue_comment", "Commenting on issue\u2026"),
     "check_pr_ci": ("ci", "Checking CI\u2026"),
     "inspect_pr_ci": ("ci", "Reading PR failure evidence\u2026"),
-    "save_note": ("notes", "Saving a note\u2026"),
-    "search_notes": ("notes", "Checking notes\u2026"),
-    "delete_note": ("notes", "Updating notes\u2026"),
 }
 
 S, O = "STRING", "OBJECT"
@@ -270,30 +262,29 @@ def hidden_tools():
     try:
         if not coding_terminal.status().get("configured"):
             hidden.update(RUNNER_TOOLS)
-    except Exception:  # noqa: BLE001 - optional runner probe: any failure hides runner tools
+    except Exception:  # noqa: BLE001
         hidden.update(RUNNER_TOOLS)
     try:
         if not coding_checkpoints.enabled():
             hidden.update(CHECKPOINT_TOOLS)
-    except Exception:  # noqa: BLE001 - optional checkpoint probe: any failure hides its tools
+    except Exception:  # noqa: BLE001
         hidden.update(CHECKPOINT_TOOLS)
     return hidden
 
 
-def declarations(github, issues=False, notes=False, documents=False):
-    from dua_engine.agent import agent_notes
+def declarations(github, issues=False, documents=False):
     from dua_engine.automation import agent_automation
     from dua_engine.coding import coding_agent, pr_flow
     ci = [coding_agent.CHECK_CI_TOOL] if github and pr_flow.enabled() else []
     hidden = hidden_tools() if github else set()
     coding = [t for t in coding_agent.TOOLS if t["name"] not in hidden] if github else []
     return (BASE_TOOLS + (agent_automation.TOOLS if agent_automation.status()["configured"] else []) + ([SEARCH_DOCUMENTS_TOOL] if documents else []) + coding + ci +
-            (ISSUE_TOOLS if github and issues else []) + (agent_notes.TOOLS if notes else []))
+            (ISSUE_TOOLS if github and issues else []))
 
 
-def default_tools(github, issues=False, notes=False, documents=False, allowed_tools=None):
+def default_tools(github, issues=False, documents=False, allowed_tools=None):
     from google.genai import types
-    available = declarations(github, issues, notes, documents)
+    available = declarations(github, issues, documents)
     if allowed_tools is not None:
         allowed = set(allowed_tools)
         available = [tool for tool in available if tool["name"] in allowed]
@@ -585,8 +576,6 @@ class AgentRun:
             return {"error": "GitHub tools are not set up."}
         if name in ("create_issue", "comment_on_issue") and (env.get("github") is None or not env["github"].issues_enabled()):
             return {"error": "Issue tools are not set up for this repository."}
-        if name in NOTE_TOOLS and env.get("notes") is None:
-            return {"error": "Agent notes are turned off."}
         if len(self.pending) >= agent_safety.MAX_PENDING_PER_REQUEST:
             return {"error": "Enough actions are already waiting for the user's approval. Finish your answer now."}
         try:
@@ -610,7 +599,7 @@ class AgentRun:
                 stored = {**spec.validate(stored), "__dua_tool_revision": revision}
         except (ValueError, coding_agent.CodingError) as error:
             return {"error": str(error)[:600]}
-        except Exception:  # noqa: BLE001 - validation must never crash the loop; the model gets a safe message
+        except Exception:  # noqa: BLE001
             return {"error": "The tool failed."}
         over = self.use_budget(name)
         if over is not None:
@@ -885,9 +874,6 @@ class AgentRun:
                 if self.prflow is None:
                     return {"error": "No pull request was opened in this request yet."}
                 return self.prflow.ci_status()
-            if name in NOTE_TOOLS:
-                from dua_engine.agent import agent_notes
-                return agent_notes.run_tool(env.get("notes"), name, args)
             if name == "recall":
                 query_text = str(args.get("query") or "").strip()[:300]
                 if query_text and env.get("owner_id") and env.get("owner_token"):
@@ -922,7 +908,7 @@ class AgentRun:
                     return self.coding.run_tool(name, args, command_progress=command_progress)
                 return self.coding.run_tool(name, args)
             return {"error": "Unknown tool."}
-        except Exception as error:  # noqa: BLE001 - every tool failure goes back to the model as a safe message
+        except Exception as error:  # noqa: BLE001
             message = str(error) if type(error).__name__ in ("FetchError", "ValueError", "ImagineError", "CodingError",
                                                              "BlockedRequest", "ZeroDivisionError") else "The tool failed."
             if type(error).__name__ == "ImagineError":
@@ -959,7 +945,7 @@ def call_with_deadline(fn, seconds, tick=None, every=TICK_SECONDS, cancel=None):
     def work():
         try:
             box["value"] = fn()
-        except BaseException as error:  # noqa: BLE001 - handed back to the caller
+        except BaseException as error:  # noqa: BLE001
             box["error"] = error
         finally:
             done.set()

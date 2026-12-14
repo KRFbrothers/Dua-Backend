@@ -189,7 +189,7 @@ function triggerHarness({ engineOk = true, fcm = false } = {}) {
     }],
     [SUPA + '/rest/v1/dua_device_tokens', () => Response.json([{ token: 'device-fcm-token', platform: 'android' }])],
     [url => url.includes('fcm.googleapis.com'), (_url, _init, call) => { saved.pushes.push(call.json); return Response.json({ name: 'projects/p/messages/1' }); }],
-    ['https://engine.test/api/agent/capabilities', () => Response.json({ tools: ['google_search', 'search_notes'], toolCatalog: [] })],
+    ['https://engine.test/api/agent/capabilities', () => Response.json({ tools: ['google_search', 'search_documents'], toolCatalog: [] })],
     ['https://engine.test/api/chat', (_url, _init, call) => {
       saved.chats.push(call.json);
       if (!engineOk) return Response.json({ error: 'down' }, { status: 502 });
@@ -207,7 +207,7 @@ test('K6 worker: trigger run uses the agent persona, keeps only engine-offered r
   assert.equal(h.run.status, 'succeeded');
   assert.equal(h.saved.chats.length, 1);
   assert.equal(h.saved.chats[0].systemInstruction, 'You are Research Bot.');
-  assert.deepEqual(h.saved.chats[0].allowedTools, ['google_search', 'search_notes']);
+  assert.deepEqual(h.saved.chats[0].allowedTools, ['google_search', 'search_documents']);
   assert.equal(h.saved.chats[0].messages.at(-1).text, 'Morning research digest');
   assert.deepEqual(h.saved.messages, [{ conversation_id: TRIGGER.conversation_id, owner_id: UID, agent_id: 'research-bot', role: 'assistant', content: 'Digest ready', model: null }]);
   assert.equal(h.saved.notifications.length, 1);

@@ -160,7 +160,6 @@ def test_shadow_skips_without_trace_or_text(on, trace, text):
 # ------------------------------------------------------------------ wiring in app._agent_producer
 def _run_producer(monkeypatch, owner):
     import app as engine
-    from dua_engine.agent import agent_notes
 
     class Model:
         def generate_content(self, contents, **kw):
@@ -168,7 +167,6 @@ def _run_producer(monkeypatch, owner):
     monkeypatch.setattr(engine, "get_model", lambda system=None: Model())
     monkeypatch.setattr(engine, "build_contents", lambda m, a: [])
     monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
-    monkeypatch.setattr(agent_notes, "for_owner", lambda owner, opener=None: None)
     calls = []
     monkeypatch.setattr(skill_router, "shadow", lambda *a: calls.append(a))
     events = []

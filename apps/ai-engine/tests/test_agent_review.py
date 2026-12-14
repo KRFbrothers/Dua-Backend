@@ -15,7 +15,7 @@ from test_agent_adk import PLAN, FakeAgent, cfg, make_env
 from dua_engine.agent import agent_adk
 
 SCRIPTS = {"research": [("google_search", {"query": "gemini news"}), "Gemini 4 launched [1]"],
-           "notes": [("search_notes", {"query": "preference"}), "User likes short Hinglish answers"]}
+           "code": [("search_code", {"query": "readme"}), "README.md found"]}
 
 
 def fake_adk(review_text, revised_text="REVISED [1]"):
@@ -175,9 +175,9 @@ def test_real_adk_reviewer_offline(monkeypatch, verdict, expected, revise_calls)
                 yield LlmResponse(content=types.Content(role="model", parts=[types.Part(
                     function_call=types.FunctionCall(name="google_search", args={"query": "gemini"}))]))
                 return
-            elif "private notes" in system and "Your part" in system and not responded:
+            elif "You work on" in system and "Your part" in system and not responded:
                 yield LlmResponse(content=types.Content(role="model", parts=[types.Part(
-                    function_call=types.FunctionCall(name="search_notes", args={"query": "pref"}))]))
+                    function_call=types.FunctionCall(name="search_code", args={"query": "readme"}))]))
                 return
             else:
                 text = "found [1]"

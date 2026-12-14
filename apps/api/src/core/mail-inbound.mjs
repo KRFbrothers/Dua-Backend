@@ -9,8 +9,8 @@ import { createWorkflowIdentity } from './workflow-identity.mjs';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL = /^[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
-// Only non-mutating lookup tools so background triage can check existing notes/docs without side effects.
-export const MAIL_TRIAGE_TOOLS = Object.freeze(['search_notes', 'search_documents']);
+// Only non-mutating lookup tools so background triage can check existing indexed docs without side effects.
+export const MAIL_TRIAGE_TOOLS = Object.freeze(['search_documents']);
 export const mailRateLimiter = new RequestRateLimiter();
 
 const reply = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });

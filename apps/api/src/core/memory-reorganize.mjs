@@ -31,7 +31,7 @@ const GENERATED_IDS = new Set([PROFILE_MEMORY_ID, NEXT_ACTIONS_MEMORY_ID]);
 const PROFILE_SOURCE_MAX = 80;
 const UNTOPICKED_MAX = 60;
 export const REORGANIZE_COOLDOWN_MS = 60 * 1000;
-const COLUMNS = 'memory_id,title,summary,category,scope,body,tags,topic,source_conversation_id,created_at_ms,updated_at_ms';
+const COLUMNS = 'memory_id,title,summary,category,scope,body,tags,topic,source_conversation_id,created_at_ms,updated_at_ms,forgotten';
 
 const noStore = (error, status, extra = {}) => Response.json({ error, ...extra }, { status, headers: { 'Cache-Control': 'no-store' } });
 
@@ -193,11 +193,12 @@ export async function reorganizeMemories({ owner, env = process.env, fetcher = f
     if (!response.ok) throw new StorageError('Memory reorganize could not save a change. Retry.', response.status === 401 ? 401 : 502);
   };
 
-  // Soft-deleted memories (202612240001) are not reorganized.
-  const listed = await rest(`?select=${COLUMNS}&owner_id=eq.${ownerId}&deleted_at=is.null&order=updated_at_ms.desc&limit=1000`, { method: 'GET' });
+  // Soft-deleted (202612240001) and forgotten (202612290001) memories are not reorganized.
+  const listed = await rest(`?select=${COLUMNS}&owner_id=eq.${ownerId}&deleted_at=is.null&forgotten=not.is.true&order=updated_at_ms.desc&limit=1000`, { method: 'GET' });
   if (!listed.ok) throw new StorageError('Memory could not be read. Retry.', listed.status === 401 ? 401 : 502);
   let rows = await listed.json().catch(() => null);
   if (!Array.isArray(rows)) throw new StorageError('Memory returned an invalid list.', 502);
+  rows = rows.filter(row => row && !row.deleted_at && row.forgotten !== true);
 
   const previous = rows.find(row => row.memory_id === PROFILE_MEMORY_ID);
   if (!force && previous && now - (Number(previous.updated_at_ms) || 0) < REORGANIZE_COOLDOWN_MS) {
@@ -372,7 +373,7 @@ export async function handleMemoryEnhancePrompt(request, { env = process.env, fe
   try {
     const ownerId = encodeURIComponent(owner.user.id);
     const listed = await fetcher(
-      `${base}/rest/v1/dua_memories?select=${COLUMNS}&owner_id=eq.${ownerId}&scope=eq.global&deleted_at=is.null&order=updated_at_ms.desc&limit=40`,
+      `${base}/rest/v1/dua_memories?select=${COLUMNS}&owner_id=eq.${ownerId}&scope=eq.global&deleted_at=is.null&forgotten=not.is.true&order=updated_at_ms.desc&limit=40`,
       {
         method: 'GET',
         redirect: 'error',
@@ -385,7 +386,7 @@ export async function handleMemoryEnhancePrompt(request, { env = process.env, fe
     if (!Array.isArray(rows)) throw new StorageError('Memory returned an invalid list.', 502);
 
     const safeGlobal = rows.filter((row) => {
-      if ((row.scope || 'global') !== 'global' || GENERATED_IDS.has(row.memory_id)) return false;
+      if ((row.scope || 'global') !== 'global' || row.forgotten === true || GENERATED_IDS.has(row.memory_id)) return false;
       const sample = [row.title, row.summary, row.body].filter(Boolean).join(' ');
       return !isUnsafeMemory(sample);
     });

@@ -17,8 +17,8 @@ Route handlers live in dua_engine/agent/routes.py (/api/agent/*), dua_engine/cha
 Configuration comes only from environment variables; no secrets in code.
   GOOGLE_CLOUD_PROJECT (required), VERTEX_LOCATION (default global),
   VERTEX_MODEL (default gemini-3.8-flash), AGENT_MODEL (Agent tool loop only, default VERTEX_MODEL),
-  AGENT_THINKING_LEVEL (low|medium|high; default low when AGENT_MODEL differs), AGENT_STEP_SECONDS, AGENT_TOOL_SECONDS, AGENT_NOTES (0 turns off
-  the Agent's private Supabase notes; see agent_notes.py), VERTEX_THINKING_LEVEL (Gemini 3: low|medium|high, default low),
+  AGENT_THINKING_LEVEL (low|medium|high; default low when AGENT_MODEL differs), AGENT_STEP_SECONDS, AGENT_TOOL_SECONDS,
+  VERTEX_THINKING_LEVEL (Gemini 3: low|medium|high, default low),
   THINKING_ROUTER (default 1; 0 restores env levels), THINKING_MAX_LEVEL (low|medium|high, default high),
   CHAT_MODEL_ROUTER (default 0; 1 sends complex plain chats to AGENT_MODEL with VERTEX_MODEL fallback, see get_chat_model),
   SUPABASE_URL, SUPABASE_ANON_KEY (or SUPABASE_PUBLISHABLE_KEY), DUA_ALLOWED_EMAIL (required owner authentication).
@@ -31,7 +31,7 @@ import binascii
 import hmac
 import json
 import os
-import queue  # noqa: F401  # kept: dua_engine/chat/routes.py uses engine.queue and tests patch engine.queue.Queue
+import queue  # noqa: F401 - kept: dua_engine/chat/routes.py uses engine.queue and tests patch engine.queue.Queue
 import random
 import re
 import threading
@@ -59,7 +59,7 @@ def _configure_tracing():
     try:
         from dua_engine.agent.agent_observability import configure_tracing
         return configure_tracing(log=app.logger.warning)
-    except Exception as error:  # noqa: BLE001  # tracing must never stop the engine from starting
+    except Exception as error:  # noqa: BLE001 - tracing must never stop the engine from starting
         app.logger.warning("tracing setup skipped (%s)", type(error).__name__)
         return None
 
@@ -603,7 +603,7 @@ _TASK_WORDS = re.compile(
     r"search|find|look\s+up|launch\w*|release\w*|what'?s\s+new|kya\s+naya|suggest\w*)\b", re.IGNORECASE)
 
 
-# Notes / memory / preference requests need the tool loop (save_note/search_notes/remember), never the casual path.
+# Memory / preference requests need the tool loop (remember/recall), never the casual path.
 _NOTE_WORDS = re.compile(
     r"\b(notes?|remember|recall|yaad\w*|pasand|preferences?|prefer|memory|save\s+(this|it|that|karo|kar\s*do)|"
     r"bhool\w*|forget)\b", re.IGNORECASE)
@@ -746,7 +746,7 @@ def route_agent(messages, attachments, system, observer=None):
                                                    "required": ["route"]}})
         route = json.loads(chunk_text(response) or "{}").get("route")
         return route if route in ("chat", "agent", "code") else fallback
-    except Exception:  # noqa: BLE001  # any router failure falls back to the default route
+    except Exception:  # noqa: BLE001 - any router failure falls back to the default route
         app.logger.warning("agent router failed; using fallback route")
         return fallback
 
@@ -777,7 +777,6 @@ def imagine_for_agent(owner):
 
 
 VERIFY_SYSTEM = "You are a careful fact-checker for an AI assistant's answers."
-NOTES_SYSTEM = "You extract short, durable, non-sensitive lessons for an AI agent's private notes. Reply with JSON only."
 
 
 def adk_config(model_name, max_tokens, json_out=False, thinking_level=None):
@@ -802,7 +801,7 @@ ADK_UNAVAILABLE = ("Agent could not start right now. Please try again in a momen
 
 
 def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cancelled=None):
-    from dua_engine.agent import agent_notes, agent_safety, agent_tools
+    from dua_engine.agent import agent_safety, agent_tools
     from dua_engine.coding import coding_agent
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if coding and not token:
@@ -822,10 +821,6 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
     if coding and github:
         prompt += "\n\n" + coding_agent.CODING_PROMPT.format(repo=repo, max_files=coding_agent.MAX_FILES_CHANGED)
     last = last_user_text(messages)
-    notes = agent_notes.for_owner(owner)
-    notes_context = agent_notes.load_prompt(notes, last) if notes is not None else ""
-    if notes is not None:
-        prompt += agent_tools.NOTES_HINT + notes_context
     prompt += agent_safety.SAFETY_PROMPT
     from dua_engine.automation import agent_automation
     automation_hint = agent_automation.HINT if agent_automation.status()["configured"] else ""
@@ -844,7 +839,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "model": model, "enqueue": enqueue, "chunk_text": chunk_text, "grounding_sources": grounding_sources,
         "search_tool": google_search_tool, "code_tool": agent_tools.code_tool, "fetch": agent_tools.fetch_page,
         "contents_for": lambda text: [make_content("user", [make_part(text=text)])],
-        "imagine": imagine_for_agent(owner), "memory": owner.get("memory", ""), "github": github, "request_text": last, "notes": notes,
+        "imagine": imagine_for_agent(owner), "memory": owner.get("memory", ""), "github": github, "request_text": last,
         "progress": lambda step, label, state="active": enqueue("event", progress_event(step, label, state)),
         "thinking": lambda delta: enqueue("event", {"type": "thinking", "delta": delta}),
         # Write tools wait for the owner's approval (agent_safety); a disconnect stops the loop.
@@ -853,9 +848,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "adk_run_id": owner.get("adk_run_id"), "adk_resume": owner.get("adk_resume", False),
         "adk_request": owner.get("adk_request", {}),
         "allowed_tools": owner.get("allowed_tools"),
-        "adk_system": system + "\n\n" + agent_safety.SAFETY_PROMPT + "\n\n" +
-                      agent_safety.fence("search_notes", {"notes": notes_context}).get("untrusted_data", "") +
-                      automation_hint,
+        "adk_system": system + "\n\n" + agent_safety.SAFETY_PROMPT + automation_hint,
     }
     adk_result = None
     from dua_engine.agent import agent_adk
@@ -876,8 +869,6 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         if agent_documents.enabled():
             env["documents"] = agent_documents.Documents(owner.get("id"),
                 agent_documents.VertexEmbeddings(get_adc_client(), env["trace"]))
-            if notes is not None:
-                notes.semantic = env["documents"]  # pyright: ignore[reportAttributeAccessIssue]
         env["adk_contents"] = build_contents(messages, attachments)
         env["stream_text"] = (lambda delta: enqueue("event", {"type": "text", "delta": delta}))
         os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
@@ -899,14 +890,9 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
             env["documents"] = agent_documents.Documents(owner.get("id"), agent_documents.VertexEmbeddings(get_adc_client()))
         docs = env.get("documents") is not None
         if docs:
-            tool_config = (agent_tools.default_tools(github is not None, issues, notes is not None, documents=True)
+            tool_config = (agent_tools.default_tools(github is not None, issues, documents=True)
                            if env.get("allowed_tools") is None else
-                           agent_tools.default_tools(github is not None, issues, notes is not None, documents=True,
-                                                     allowed_tools=env.get("allowed_tools")))
-        elif notes is not None:
-            tool_config = (agent_tools.default_tools(github is not None, issues, True)
-                           if env.get("allowed_tools") is None else
-                           agent_tools.default_tools(github is not None, issues, True,
+                           agent_tools.default_tools(github is not None, issues, documents=True,
                                                      allowed_tools=env.get("allowed_tools")))
         else:
             tool_config = (agent_tools.default_tools(github is not None, issues)
@@ -939,11 +925,6 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
     footer = sources_footer(sources)
     if footer and not enqueue("event", {"type": "text", "delta": footer}):
         return
-    if notes is not None and run is not None:
-        learner = get_model(NOTES_SYSTEM)
-        if env.get("trace"):
-            learner = ObservedModel(learner, env["trace"])
-        agent_notes.learn(notes, learner, last, "".join(run.steps), text)
     if env.get("trace"):
         summary = env["trace"].summary()
         env["trace"].emit("request.end", status=getattr(run,"status","ok"), calls=summary["calls"], usage_complete=summary["usageComplete"])
@@ -983,7 +964,7 @@ def tokens_used_today(owner_id):
                                   {"owner": str(owner_id), "day": day}).scalar()
                 if val is not None:
                     return int(val)
-    except Exception:  # noqa: BLE001, S110  # durable counter unavailable: use the in-memory count below
+    except Exception:  # noqa: BLE001, S110 - durable counter unavailable: use the in-memory count below
         pass
     with _TOKEN_LOCK:
         return _TOKEN_USAGE.get((owner_id, day), 0)
@@ -1006,7 +987,7 @@ def add_tokens(owner_id, tokens):
                     SET tokens = dua_adk.owner_usage.tokens + EXCLUDED.tokens
                 """), {"owner": str(owner_id), "day": day, "tokens": int(tokens)})
                 return
-    except Exception:  # noqa: BLE001, S110  # durable counter unavailable: keep the in-memory count below
+    except Exception:  # noqa: BLE001, S110 - durable counter unavailable: keep the in-memory count below
         pass
     with _TOKEN_LOCK:
         for key in [k for k in _TOKEN_USAGE if k[1] != day]:
@@ -1119,25 +1100,18 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             level = direct_reply_level(level, current_owner.get("agent_mode"), current_owner.get("thinking_level"), last_user_text(turn))
         app.logger.info("thinking level: %s", level)
         if route == "chat":
-            # Casual message: one streamed reply with full history, no Search/tools. The owner's notes (cheap, capped)
-            # are still loaded, and lessons are learned after the reply.
-            from dua_engine.agent import agent_notes
-            notes = agent_notes.for_owner(current_owner)
-            last = last_user_text(turn)
-            block = agent_notes.load_prompt(notes, last)
-            # Casual replies keep identity, memory and notes, but not the full skill bodies.
+            # Casual message: one streamed reply with full history, no Search/tools.
+            # Casual replies keep identity and scoped memory, without the full skill bodies.
             from dua_engine.agent.dua_agent_skills import without_skill_instruction
             casual_system = without_skill_instruction(system)
-            casual = get_model(casual_system + block) if block else get_model(casual_system)
+            casual = get_model(casual_system)
             if trace:
                 from dua_engine.agent.agent_observability import ObservedModel
                 casual = ObservedModel(casual, trace)
-            parts = []
             show_thoughts = CHAT_THINKING_EVENTS != "0"
             for chunk in casual.generate_content(build_contents(turn, attachments),
                                                  generation_config={"max_output_tokens": AGENT_ANSWER_TOKENS, **({"thinking_level": level} if THINKING_ROUTER != "0" else {}),
                                                                     **({"include_thoughts": True} if show_thoughts else {})}, stream=True):
-                parts.append(chunk_text(chunk))
                 # Same "thinking" event as plain chat (routes.py), sent before this chunk's answer text.
                 thought = chunk_thoughts(chunk) if show_thoughts else ""
                 if thought and not enqueue("event", {"type": "thinking", "delta": thought}):
@@ -1153,11 +1127,6 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
                            thinking_level=level if THINKING_ROUTER != "0" else None, thinking_tokens=thinking_tokens)
                 enqueue("event", {"type": "usage", **summary})
             enqueue("done")
-            # After "done" so the notes.learn Flash call cannot delay the client. The chat
-            # route joins this worker while the request is still open (Cloud Run CPU).
-            if notes is not None:
-                learner = ObservedModel(get_model(NOTES_SYSTEM), trace) if trace else get_model(NOTES_SYSTEM)
-                agent_notes.learn(notes, learner, last, "", "".join(parts))
             return
         if cancelled is not None and cancelled():
             return
@@ -1263,8 +1232,8 @@ def no_store(response, status=200):
 
 
 def approval_env(owner_id, owner_token):
-    """GitHub client and notes store for running one approved action (same setup as tool_loop)."""
-    from dua_engine.agent import agent_notes
+    """GitHub client and custom tools for running one approved action (same setup as tool_loop)."""
+    from dua_engine.agent import agent_toolkit
     from dua_engine.coding import coding_agent
     github = None
     token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -1273,11 +1242,7 @@ def approval_env(owner_id, owner_token):
             github = coding_agent.GitHubClient(token, coding_agent.repo_name())
         except coding_agent.CodingError:
             github = None
-    from dua_engine.agent import agent_documents, agent_toolkit
-    notes=agent_notes.for_owner({"id":owner_id,"token":owner_token})
-    if notes is not None and agent_documents.enabled():
-        notes.semantic=agent_documents.Documents(owner_id,agent_documents.VertexEmbeddings(get_adc_client()))  # pyright: ignore[reportAttributeAccessIssue]
-    return {"custom_tools": agent_toolkit.configured(), "github": github, "notes": notes,
+    return {"custom_tools": agent_toolkit.configured(), "github": github,
             "memory": "", "imagine": None, "request_text": ""}
 
 
