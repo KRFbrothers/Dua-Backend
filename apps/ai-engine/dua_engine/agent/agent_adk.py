@@ -73,9 +73,10 @@ SPECIALISTS = {
              "That separate approval is required to commit to the existing branch; never use propose_changes on a PR workspace. "
              "Call propose_changes at most once, "
              "only if the part asks for a change; the user approves it in the app, then it opens a pull request (never merges).")),
-    "actions": ("Actions", ("generate_image", "remember", "recall", "current_time"),
-                ("You handle quick personal actions: generate_image for a requested picture, remember to suggest one "
-                "short fact for the user's Memory (they confirm it in the app), recall to read saved Memory.")),
+    "actions": ("Actions", ("generate_image", "remember", "recall", "current_time", "save_space_artifact", "save_space_memory"),
+                ("You handle quick personal actions: generate_image for a requested picture, remember to keep one "
+                "short fact in the user's Memory, recall to read saved Memory, and save_space_memory / "
+                "save_space_artifact only when the user asked in this message to save something to Memory or Space.")),
     "notes": ("Notes", ("search_notes", "save_note"),
               ("You manage your private notes from earlier tasks: search_notes to look things up, save_note for a "
               "durable lesson. Never store secrets or emails.")),
@@ -552,6 +553,15 @@ def make_tools(names, call, documents=False, allowed_tools=None):
         """Suggest one short fact (max 200 characters) for the user's Memory; they confirm it in the app."""
         return await call("remember", {"fact": fact})
 
+    async def save_space_artifact(title: str, type: str, content: str, tags: list[str] = []) -> dict:  # noqa: B006 -- ADK reads this signature as the tool schema; never mutated
+        """Save one finished piece (type website|document|image|code|data|other) to the owner's Space library. Only when the user asked to save it in this message; never secrets."""
+        return await call("save_space_artifact", {"title": title, "type": type, "content": content, "tags": tags})
+
+    async def save_space_memory(topic: str, summary: str, body: str = "", tags: list[str] = [], importance: int = 50) -> dict:  # noqa: B006 -- ADK reads this signature as the tool schema; never mutated
+        """Save one memory (topic max 40 characters, short summary, optional markdown body, tags, importance 0-100) to the owner's Memory. Only when the user asked to save or remember it in this message."""
+        return await call("save_space_memory", {"topic": topic, "summary": summary, "body": body, "tags": tags,
+                                                "importance": importance})
+
     async def recall(query: str = "") -> dict:
         """Search or read facts saved in the owner-approved Memory. Optional short query activates Memory Graph lookup."""
         return await call("recall", {"query": query} if query else {})
@@ -654,7 +664,7 @@ def make_tools(names, call, documents=False, allowed_tools=None):
         """Save one short durable lesson (preference|worked|failed|repo|fact). Never secrets or emails."""
         return await call("save_note", {"note": note, "kind": kind})
 
-    table = {f.__name__: f for f in (update_plan, import_command_changes, checkpoint_workspace, list_workspaces, restore_workspace, list_runner_profiles, run_command, workspace_status, edit_file, workspace_diff, search_documents, google_search, fetch_url, calculator, current_time, run_python, recall, generate_image, remember, list_files, read_file,
+    table = {f.__name__: f for f in (update_plan, import_command_changes, checkpoint_workspace, list_workspaces, restore_workspace, list_runner_profiles, run_command, workspace_status, edit_file, workspace_diff, search_documents, google_search, fetch_url, calculator, current_time, run_python, recall, generate_image, remember, save_space_artifact, save_space_memory, list_files, read_file,
                                      search_code, search_workspace, propose_changes, propose_pr_fix, open_pr_workspace, inspect_pr_ci, check_pr_ci, search_notes, save_note)}
     from dua_engine.automation import agent_automation
     if agent_automation.status()["configured"] and "current_time" in names:
@@ -888,6 +898,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
 
     def on_injection(tool, hits):
         log(f"[dua-agent] injection guard: tool={tool} patterns={','.join(hits)}")
+        shared.flag_injection(tool, hits)  # Space Week 3: no Space save for the rest of this request
 
     def guard_in(callback):
         return agent_safety.injection_guard(callback, on_flag=on_injection)

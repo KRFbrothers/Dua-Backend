@@ -8,6 +8,12 @@ The model decides which tools to call; every tool runs here on the server with i
 - Images: the existing Imagine path (owner storage, daily cap), one image per request.
 - Memory: `remember` sends the fact back to the app as a suggestion; the user reviews it in the existing Memory
   review list before it is saved (nothing is stored on the server). `recall` reads the Memory the app sent.
+- Space (Space Week 3): `save_space_artifact` / `save_space_memory` write the owner's dua_artifacts / dua_memories rows
+  with the owner's token (agent_context.save_space_*), and `remember` saves the same way instead of suggesting. Only
+  when the user asked to save in this message, never after a tool result looked like a prompt injection, with every
+  field passed through agent_policy.Redactor first; an SSE space_artifact_saved / space_memory_saved event follows.
+  Not a WRITE_TOOL: the user's own request is the approval. Off switches: DISABLE_ARTIFACT_AUTOSAVE,
+  DISABLE_MEMORY_AUTOSAVE.
 - Write tools (agent_safety.WRITE_TOOLS: propose_changes, propose_pr_fix, create_issue, comment_on_issue, save_note, delete_note)
   never run inside the loop: the call is stored server-side and the user approves or rejects it in the app.
 - Untrusted tool output goes back to the model inside UNTRUSTED_DATA markers (agent_safety.fence).
@@ -55,6 +61,7 @@ def search_seconds():
 SLOW_TOOL_SECONDS = {"google_search": search_seconds(), "run_python": 90, "generate_image": 120, "run_command": 240, "inspect_pr_ci": 120, "open_pr_workspace": 120, "search_workspace": 120}
 TICK_SECONDS = 15
 LIMITS = {"google_search": 3, "fetch_url": 5, "run_python": 2, "generate_image": 1, "remember": 3,
+          "save_space_artifact": 2, "save_space_memory": 3,
           "calculator": 20, "current_time": 5, "recall": 3,
           # Issues: list/read/search share one read budget; one new issue and one comment per request.
           "issue_reads": 5, "create_issue": 1, "comment_on_issue": 1,
@@ -78,12 +85,16 @@ FETCH_TIMEOUT = 10
 MAX_REDIRECTS = 3
 MAX_SOURCES = 12
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30), "IST")
+SPACE_TOOLS = ("save_space_artifact", "save_space_memory")
+# The user's own words in this turn must ask for a save (English or Hinglish); a tool result never can.
+SAVE_INTENT = re.compile(r"\b(?:save|store|remember|bookmark)\b|\byaad\s*(?:rakh|kar)|\bsambhal|\bsahej", re.IGNORECASE)
 
 AGENT_PROMPT = (
     "You are Dua AI inside the user's own Dua AI app. Use tools when they help: google_search for current "
     "facts, fetch_url to read a specific page, run_python for exact calculations or data work, calculator for quick "
     "math, current_time for today's date/time in India (IST), generate_image when the user wants a picture, "
-    "remember/recall for short personal facts the user asks you to keep{github}. Plan briefly, call only the tools "
+    "remember/recall for short personal facts the user asks you to keep, save_space_memory/save_space_artifact only "
+    "when the user asks in this message to save something to Memory or Space{github}. Plan briefly, call only the tools "
     "you need (each has a small limit), then answer in simple, Hinglish-friendly English. Cite web facts like [1] "
     "using the source ids returned by google_search. Never claim you did something a tool did not do."
 )
@@ -121,6 +132,8 @@ PROGRESS = {
     "generate_image": ("image", "Creating image\u2026"),
     "remember": ("memory", "Saving to memory\u2026"),
     "recall": ("memory", "Checking memory\u2026"),
+    "save_space_artifact": ("memory", "Saving to Space\u2026"),
+    "save_space_memory": ("memory", "Saving to Memory\u2026"),
     "list_files": ("read", "Reading files\u2026"),
     "read_file": ("read", "Reading files\u2026"),
     "search_code": ("search_code", "Searching the code\u2026"),
@@ -165,6 +178,19 @@ BASE_TOOLS = [
      "parameters": {"type": O, "properties": {"prompt": {"type": S},
                                               "aspect_ratio": {"type": S, "enum": ["1:1", "3:4", "4:3", "9:16", "16:9"]}},
                     "required": ["prompt"]}},
+    {"name": "save_space_artifact",
+     "description": "Save one finished piece (a page, document, code, data or image text) to the user's Space library. "
+                    "Only when the user asked to save it in this message; never secrets.",
+     "parameters": {"type": O, "properties": {"title": {"type": S},
+                                              "type": {"type": S, "enum": ["website", "document", "image", "code", "data", "other"]},
+                                              "content": {"type": S}, "tags": {"type": "ARRAY", "items": {"type": S}}},
+                    "required": ["title", "type", "content"]}},
+    {"name": "save_space_memory",
+     "description": "Save one memory to the user's Memory: a topic (max 40 characters), a short summary, an optional "
+                    "markdown body, tags and importance 0-100. Only when the user asked to save or remember it in this message.",
+     "parameters": {"type": O, "properties": {"topic": {"type": S}, "summary": {"type": S}, "body": {"type": S},
+                                              "tags": {"type": "ARRAY", "items": {"type": S}}, "importance": {"type": "INTEGER"}},
+                    "required": ["topic", "summary"]}},
     {"name": "remember", "description": "Save one short fact about the user (max 200 characters) to the app's Memory.",
      "parameters": {"type": O, "properties": {"fact": {"type": S}}, "required": ["fact"]}},
     {"name": "recall", "description": "Search or read facts saved in the user's Memory. Optionally pass a short query to look up relevant memories and connected topics/tags.",
@@ -453,6 +479,8 @@ class AgentRun:
         self.sources = []
         self.media = []
         self.facts = []
+        self.injection_flagged = False  # a tool result looked like a prompt injection: no Space save this request
+        self.space_saved = []  # [{"type", "id"}] rows saved to Space in this request
         self.coding: Any = None
         self.token_budget: Any = None  # set by run(); never read back
         self.status = "ok"  # same default callers use with getattr(agent, "status", "ok")
@@ -562,6 +590,85 @@ class AgentRun:
     def emit(self, event):
         return self.env["enqueue"]("event", event)
 
+    def flag_injection(self, tool="", hits=()):
+        """Called by the ADK injection_guard (agent_adk.run) and by run_tool_timed's own scan."""
+        with self.lock:
+            self.injection_flagged = True
+
+    def _scan_untrusted(self, name, result):
+        from dua_engine.agent import agent_safety
+        registry = self.env.get("custom_tools")
+        if name not in agent_safety.UNTRUSTED_TOOLS and not (registry and name in registry.tools) \
+                and not name.startswith("mcp_"):
+            return
+        try:
+            text = json.dumps(result, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = str(result)
+        hits = agent_safety.scan_injection(text)
+        if hits:
+            self.flag_injection(name, hits)
+
+    def space_refusal(self, name):
+        """Why a Space save may not run now, or None. Checked on every save_space_* call (and remember)."""
+        switch = "DISABLE_ARTIFACT_AUTOSAVE" if name == "save_space_artifact" else "DISABLE_MEMORY_AUTOSAVE"
+        if os.environ.get(switch) == "1":
+            return "Saving to Space is turned off right now. Nothing was saved."
+        if not self.env.get("owner_id") or not self.env.get("owner_token"):
+            return "Saving needs the owner's signed-in app session. Nothing was saved."
+        if not SAVE_INTENT.search(str(self.env.get("request_text") or "")):
+            return ("The user did not ask to save anything in this message, so nothing was saved. "
+                    "Offer to save it instead.")
+        if self.injection_flagged:
+            return ("A tool result in this request looked like a prompt injection, so nothing was saved automatically. "
+                    "Ask the user to confirm the save in a new message.")
+        return None
+
+    def save_to_space(self, name, args):
+        """save_space_artifact / save_space_memory: refusal checks, Redactor on every field, one row, one SSE event."""
+        refusal = self.space_refusal(name)
+        if refusal:
+            return {"error": refusal, "saved": False}
+        from dua_engine.agent import agent_context
+        from dua_engine.agent.agent_policy import Redactor
+        redactor = Redactor()
+        changed = []
+
+        def clean(value, limit):
+            text = value[:limit] if isinstance(value, str) else ""
+            out = redactor.clean(text)
+            if out != text:
+                changed.append(True)
+            return out
+
+        raw_tags = args.get("tags") if isinstance(args.get("tags"), list) else []
+        tags = [clean(tag, 60) for tag in raw_tags[:20] if isinstance(tag, str)]
+        env = self.env
+        if name == "save_space_artifact":
+            content = args.get("content") if isinstance(args.get("content"), str) else ""
+            if len(content) > agent_context.ARTIFACT_MAX_CONTENT:
+                return {"error": "Too long to save (over 200,000 characters). Nothing was saved.", "saved": False}
+            saved = agent_context.save_space_artifact(env.get("owner_id"), env.get("owner_token"), env.get("conversation_id"),
+                                                      clean(args.get("title"), 400), clean(args.get("type"), 40),
+                                                      clean(content, agent_context.ARTIFACT_MAX_CONTENT), tags)
+            event_type = "space_artifact_saved"
+        else:
+            saved = agent_context.save_space_memory(env.get("owner_id"), env.get("owner_token"), env.get("conversation_id"),
+                                                    clean(args.get("topic"), 200), clean(args.get("summary"), 4000),
+                                                    clean(args.get("body"), agent_context.MEMORY_BODY_MAX), tags,
+                                                    args.get("importance", 50))
+            event_type = "space_memory_saved"
+        if not saved:
+            return {"error": "It could not be saved right now. Nothing was saved; tell the user.", "saved": False}
+        with self.lock:
+            self.space_saved.append({"type": event_type, "id": saved["id"]})
+        if not self.emit({"type": event_type, "id": saved["id"], "title_or_topic": saved["title"], "kind": saved["kind"]}):
+            return {"error": "Stopped."}
+        result = {"saved": True, "id": saved["id"], "title_or_topic": saved["title"], "kind": saved["kind"]}
+        if changed:
+            result["note"] = "Secrets or tokens were removed before saving."
+        return result
+
     def add_sources(self, found):
         with self.lock:
             return self._add_sources(found)
@@ -614,6 +721,7 @@ class AgentRun:
             if command_progress is not None:
                 command_progress.close()
         coding_ui.completed(self, name, result, activity)
+        self._scan_untrusted(name, result)
         if sum(len(e) for e in self.evidence) < 12000:
             try:
                 self.evidence.append(f"{name}: {json.dumps(result, ensure_ascii=False, default=str)[:1500]}")
@@ -708,11 +816,16 @@ class AgentRun:
                 if images and not self.emit({"type": "media", "images": images, "model": result.get("model", "")}):
                     return {"error": "Stopped."}
                 return {"created": len(images), "note": "The image is already shown to the user in the chat; do not link it."}
+            if name in SPACE_TOOLS:
+                return self.save_to_space(name, args)
             if name == "remember":
                 fact = " ".join(str(args.get("fact", "")).split())[:200]
                 if not fact:
                     return {"error": "Nothing to remember."}
                 self.facts.append(fact)
+                if self.space_refusal("save_space_memory") is None:
+                    # Space Week 3 (6A): an asked-for fact is saved to Memory directly instead of a suggestion.
+                    return self.save_to_space("save_space_memory", {"topic": "", "summary": fact})
                 self.emit({"type": "memory", "fact": fact})
                 return {"suggested": True, "note": "Suggested to the user's Memory; they confirm it in the app before it is saved."}
             if name == "list_runner_profiles":

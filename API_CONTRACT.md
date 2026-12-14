@@ -132,7 +132,7 @@ Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mo
 
 `model` is `Dua`, `Gemini`, `ChatGPT`, `Claude`, `Grok`, or `Kimi`. `mode` is `auto`, `reasoning`, or `build`. `messages` is `[{ "role": "user"|"model", "text": "", "attachmentText": "", "files": [] }]`. The last message is `user`.
 
-`stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`.
+`stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`. Agent mode on the engine's `POST /api/chat` (reached through `POST /api/agent/chat`) can also send `space_artifact_saved` and `space_memory_saved`, each `{ "type", "id", "title_or_topic", "kind" }`, after a Space save (see "Space Week 3" below); both are in `apps/api/src/core/sse.mjs` `TYPES`.
 
 `replyLanguage` (engine `POST /api/chat`, also through `POST /api/agent/chat`, Agent mode only) is one of the engine's `REPLY_LANGUAGES` (`English`, `Hindi`, `Hinglish`, `Urdu`, `Bengali`, `Arabic`, `Spanish`, `French`, `German`, `Portuguese`, `Russian`, `Turkish`, `Indonesian`, `Chinese`, `Japanese`, `Korean`). The engine adds "Reply in <language>" to the last user turn. Anything else, or outside Agent mode, is `400` `replyLanguage must be one of the supported languages in Agent mode.` It is never free text.
 
@@ -283,7 +283,7 @@ Needs `supabase/migrations/202612070001_dua_artifacts_v2.sql`. Apply it before d
 4. a fenced ` ```markdown ` / ` ```md ` block of at least 400 chars: `kind: "document"`;
 5. the whole reply, when it is 1,500 to 200,000 chars and has at least 3 `#`/`##`/`###` headings: `kind: "document"`.
 
-Anything over 200,000 chars is not saved. A title falls back to the user's first line (80 chars). Set `DISABLE_ARTIFACT_AUTOSAVE=1` on either service to turn it off. Content lives in `dua_artifact_versions.content`; Supabase Storage for artifact files is not used yet.
+Anything over 200,000 chars is not saved. A title falls back to the user's first line (80 chars). Set `DISABLE_ARTIFACT_AUTOSAVE=1` on either service to turn it off (on the engine it also turns off the Agent tool `save_space_artifact`). In Agent mode, when `save_space_artifact` already saved an artifact in the same request, the engine skips this auto-save, so the reply is not saved twice. Content lives in `dua_artifact_versions.content`; Supabase Storage for artifact files is not used yet.
 
 ### Artifact sharing and comments
 
@@ -388,6 +388,48 @@ Extends `/api/artifacts` and `/api/memories` above; it adds no new table. Owner 
 | `POST /api/memories/read-all` | none | `{ "updated": 2, "unread_count": 0 }`: marks only the caller's own live unread memories. Matched before `/:id`; `PUT`/`DELETE` on this path still address a memory whose id is `read-all` |
 
 Until the migration is applied, these routes and the old list (which now filters `deleted_at`) answer `502`: apply `202612240001` before deploying this API.
+
+### Space Week 3: Graph View and Agent auto-save (migration `202612250001_dua_space_graph.sql`)
+
+Needs `supabase/migrations/202612250001_dua_space_graph.sql` (rollback `supabase/rollbacks/202612250001_dua_space_graph.rollback.sql`). Until it is applied, `GET /api/graph` answers `500` `GRAPH_FAILED`. The engine's Space saves only use Phase 1 columns and work without it.
+
+- **Links.** `space_edges` holds links between the owner's own artifacts and memories: `owner_id`, `from_type` / `to_type` (`artifact` or `memory`), `from_id` / `to_id` (the text ids), `kind` (lowercase word, default `related`), `weight` (above 0, at most 1,000,000) and `created_at`. One row per owner, ends and kind; no self links. Both ends must be the same owner's live rows when a link is written (SQLSTATE `23503` otherwise). RLS is owner only; anon has no access. No API route writes links yet.
+- **connection_count.** `dua_artifacts.connection_count` and `dua_memories.connection_count` (0 or more) count live neighbours. Triggers keep them current when a link is added, changed or removed and when a node is soft-deleted or restored; a hard delete removes the node's links. A recount never moves `updated_at` and never writes a memory version.
+- **SQL.** `public.space_graph_view(p_focus, p_depth, p_max_nodes)` (STABLE, security invoker, `statement_timeout` 3000ms) reads the owner from `auth.uid()` and returns `{ nodes, edges, total_nodes }`. The node list comes from `public.space_graph(p_owner_id, p_focus_type, p_focus_id, p_depth, p_max_nodes)`, which refuses any `p_owner_id` other than `auth.uid()` (`42501`).
+
+`GET /api/graph?focus=<artifact|memory>:<id>&depth=2&max_nodes=300` returns the graph around one item. Owner only (`resolveOwner` without friends, then `isAiOwner`), `Cache-Control: no-store`, one PostgREST call (`GET /rest/v1/rpc/space_graph_view`) with the owner's token and the anon key. Handler: `apps/api/src/core/graph.mjs`.
+
+- `depth` is a whole number from 0 to 3, default 2. It is never clamped.
+- `max_nodes` defaults to 300; it is cut to a whole number (`Math.trunc`) and then kept within 1..300.
+- Nodes are found by walking live links from the focus for up to `depth` hops (cycles are safe). Order: the focus first, then `degree` high to low, newest `created_at`, then id. A node is `{ "id", "node_type": "artifact"|"memory", "label", "degree", "node_depth" }`.
+- Edges are only those whose two ends are both in `nodes`. Order: links that touch the focus first, then `weight` high to low, newest first. At most 600 are returned. An edge is `{ "from_type", "from_id", "to_type", "to_id", "kind", "weight", "created_at" }`.
+
+`200` `{ "focus", "depth", "max_nodes", "nodes": [], "edges": [], "total_nodes": 0, "nodes_truncated": false, "edges_truncated": false }`. `total_nodes` counts every node within reach before the `max_nodes` cut.
+
+Errors are flat `{ "error": "...", "code": "..." }`:
+
+| Status | `code` | When |
+|---|---|---|
+| `400` | `INVALID_DEPTH` | `depth` is not a whole number, or is negative |
+| `400` | `DEPTH_TOO_DEEP` | `depth` is above 3 |
+| `401` | `UNAUTHORIZED` | no valid session |
+| `403` | `FORBIDDEN` | not the Dua AI owner |
+| `404` | `NODE_NOT_FOUND` | `focus` is malformed, missing, not the caller's, or soft-deleted |
+| `405` | `METHOD_NOT_ALLOWED` | anything but `GET` |
+| `503` | `GRAPH_TIMEOUT` | the database cancelled the query (SQLSTATE `57014`) or no answer in 8 seconds |
+| `503` | `UNAVAILABLE` | storage is not configured or the account check is down |
+| `500` | `GRAPH_FAILED` | any other failure |
+
+**Agent auto-save (engine, Agent mode).** Two Agent tools write to the owner's Space with the owner's token and the anon key (RLS), never a service key: `save_space_artifact(title, type, content, tags)` (`type` is a `kind` word: `website`, `document`, `image`, `code`, `data`, `other`, plus common aliases) and `save_space_memory(topic, summary, body, tags, importance)`. An artifact becomes a `source: "chat"`, `agentId: "dua-ai"` row with the chat's `conversationId` and version `1` holding the content. A memory gets `title` from the topic (or the summary), `source_conversation_id` from the chat, `importance` 0 to 100, and no `read_at`, so it shows as new; it is `group:<chat>` scoped in a shared chat (or when that check fails) and `global` otherwise. In Agent mode `remember` saves the same way instead of sending a `memory` suggestion event; it still sends the suggestion when a save is not allowed.
+
+A save runs only when all of these hold, otherwise the tool returns an error and nothing is written:
+
+1. the user's own message in this request asks to save (save, store, remember, bookmark, or Hinglish yaad rakh / yaad kar / sambhal / sahej). A tool result never counts;
+2. no tool result in this request looked like a prompt injection (the ADK injection guard, or the engine's own scan of web, MCP and custom tool results);
+3. the owner has a signed-in session (owner id and token);
+4. the switch is not set: `DISABLE_ARTIFACT_AUTOSAVE=1` (artifacts) or `DISABLE_MEMORY_AUTOSAVE=1` (memories), on the engine.
+
+Every field goes through the engine's secret redactor before it is stored. These tools are not approval-gated write tools: the user's own request is the approval. After a save the stream sends `space_artifact_saved` or `space_memory_saved` `{ "type", "id", "title_or_topic", "kind" }` (`kind` is the artifact kind, or `memory`). A client that sends `allowedTools` must add the two tool names to offer them.
 
 ### Agents and skills
 
