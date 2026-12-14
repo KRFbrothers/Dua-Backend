@@ -87,7 +87,48 @@ MAX_SOURCES = 12
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30), "IST")
 SPACE_TOOLS = ("save_space_artifact", "save_space_memory")
 # The user's own words in this turn must ask for a save (English or Hinglish); a tool result never can.
-SAVE_INTENT = re.compile(r"\b(?:save|store|remember|bookmark)\b|\byaad\s*(?:rakh|kar)|\bsambhal|\bsahej", re.IGNORECASE)
+# asks_to_save() splits the message into clauses and needs one clause that is an explicit request
+# ("save this", "remember that ...", "add it to my Space", "yaad rakhna", "memory mein daal do"). A
+# question about memory ("do you remember X?", "how do I save a file?", "yaad hai?", "kya tumne save
+# kiya?") is never a save request.
+_SAVE_LEAD = r"(?:(?:please|pls|plz|kindly|now|ok|okay|hey|hi|dua|bro|yaar|so|just|can\s+you|could\s+you|would\s+you|will\s+you)[\s,]+)*"
+_SAVE_OBJECT = (r"(?:this|that|it|these|those|them|my|our|the|a|an|me|for\s+me|to|in|into|as|kar|karo|karna|"
+                r"karke|kar\s*do|kar\s*lo|isko|ise|ye|yeh|woh|wo)\b|\s*[!.:]?\s*$")
+SAVE_CLAUSE_SPLIT = re.compile(r"[.!?\n;,]+|\s+(?:and|also|then|aur|phir|fir)\s+", re.IGNORECASE)
+SAVE_QUESTION = re.compile(r"^\s*(?:(?:hey|hi|ok|okay|so|dua|bro|yaar)[\s,]+)*(?:how|what|why|where|when|which|who|whom|"
+                           r"whose|kaise|kaisa|kyu|kyun|kyon|kab|kahan|kaha|kaun|kitna|kitne|did|do|does|have|has|had|"
+                           r"is|are|was|were|am)\b", re.IGNORECASE)
+SAVE_KYA = re.compile(r"^\s*kya\b", re.IGNORECASE)
+SAVE_KYA_REQUEST = re.compile(r"\b(?:sakt[eai]|sakoge|sakogi|karoge|karogi|kar\s*do|kar\s*dena|kar\s*lo)\b", re.IGNORECASE)
+SAVE_INTENT = re.compile(
+    # Imperative at the start of a clause: "save this", "remember that ...", "bookmark this", "note down ...".
+    r"^\s*" + _SAVE_LEAD + r"(?:(?:save|store)\s+(?:" + _SAVE_OBJECT + r")|(?:save|store)\s*$|bookmark\b|"
+    r"remember\b(?!\s+when\b)|memori[sz]e\b|note\s+(?:this|that|it|down)\b)"
+    # Saving into Memory or Space anywhere in the clause: "add it to my memory", "put this in Space".
+    r"|\b(?:save|store|bookmark|keep|put|add|note|log)\b[^\n]{0,40}?\b(?:to|in|into|inside)\s+(?:my\s+|the\s+|your\s+)?"
+    r"(?:memory|memories|space|notes|artifacts?)\b"
+    # Polite requests: "please save ...", "can you remember that ...".
+    r"|\b(?:please|pls|plz|kindly)\s+(?:save|store|bookmark|remember|note)\b"
+    r"|\b(?:can|could|would|will)\s+(?:you|u)\s+(?:please\s+)?(?:save|store|bookmark)\b"
+    r"|\b(?:can|could|would|will)\s+(?:you|u)\s+(?:please\s+)?remember\s+(?:this|that|it|me|my|ki)\b"
+    # Hinglish: "yaad rakhna", "yaad kar lo", "sambhal ke rakh", "sahej lo", "save kar do", "memory mein daal do".
+    r"|\byaad\s*rakh|\byaad\s*kar\s*(?:lo|le|lena|lijiye|lijie|na)\b|\bsambhal\s*(?:ke|kar)?\s*rakh"
+    r"|\bsambhal\s*(?:lo|le|lena|do|dena)\b|\bsahej"
+    r"|\b(?:save|store|bookmark|note)\s*kar\b(?!\s*(?:diya|liya|chuke|chuka|chuki|rahe|raha|rahi)\b)"
+    r"|\b(?:memory|memories|space|notes)\s*(?:me|mein|main|mai|mei)\s*(?:daal|dal|add|save|rakh|store)",
+    re.IGNORECASE)
+
+
+def asks_to_save(text):
+    """True only when the user's own message explicitly asks to save something (English or Hinglish)."""
+    for clause in SAVE_CLAUSE_SPLIT.split(str(text or "")):
+        if not clause.strip() or SAVE_QUESTION.search(clause):
+            continue
+        if SAVE_KYA.search(clause) and not SAVE_KYA_REQUEST.search(clause):
+            continue
+        if SAVE_INTENT.search(clause):
+            return True
+    return False
 
 AGENT_PROMPT = (
     "You are Dua AI inside the user's own Dua AI app. Use tools when they help: google_search for current "
@@ -616,7 +657,7 @@ class AgentRun:
             return "Saving to Space is turned off right now. Nothing was saved."
         if not self.env.get("owner_id") or not self.env.get("owner_token"):
             return "Saving needs the owner's signed-in app session. Nothing was saved."
-        if not SAVE_INTENT.search(str(self.env.get("request_text") or "")):
+        if not asks_to_save(self.env.get("request_text")):
             return ("The user did not ask to save anything in this message, so nothing was saved. "
                     "Offer to save it instead.")
         if self.injection_flagged:
@@ -635,11 +676,12 @@ class AgentRun:
         changed = []
 
         def clean(value, limit):
-            text = value[:limit] if isinstance(value, str) else ""
+            # Redact first, then cut: cutting first can split a key at the limit so no pattern matches it.
+            text = value if isinstance(value, str) else ""
             out = redactor.clean(text)
             if out != text:
                 changed.append(True)
-            return out
+            return out[:limit]
 
         raw_tags = args.get("tags") if isinstance(args.get("tags"), list) else []
         tags = [clean(tag, 60) for tag in raw_tags[:20] if isinstance(tag, str)]

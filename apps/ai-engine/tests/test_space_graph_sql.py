@@ -1,9 +1,9 @@
-"""Space Graph migration 202612250001 on a disposable local PostgreSQL (Supabase stubs, no project).
+"""Space Graph migrations 202612250001 and 202612260001 on a disposable local PostgreSQL (Supabase stubs, no project).
 
 Opt-in like test_adk_postgres.py: ADK_TEST_POSTGRES_URL must be a local administrator connection (CI's
 google-cloud job sets it next to its pg17 service). The module creates ONE random database, applies the
 Space prerequisites plus 202612250001, runs the rollback twice and the migration twice more (AGENTS.md
-4.12), checks behaviour as the Supabase "authenticated" role with request.jwt.claims, and drops the
+4.12), then does the same with 202612260001 (graph timeout, tie-breaker, live-only prune caps), checks behaviour as the Supabase "authenticated" role with request.jwt.claims, and drops the
 database at the end. Skipped when the URL or psycopg is missing (the Flask-only CI run).
 """
 import json
@@ -18,12 +18,17 @@ ROOT = Path(__file__).resolve().parents[3]
 MIGRATIONS = ROOT / "supabase" / "migrations"
 UP = (MIGRATIONS / "202612250001_dua_space_graph.sql").read_text()
 DOWN = (ROOT / "supabase" / "rollbacks" / "202612250001_dua_space_graph.rollback.sql").read_text()
+FIXES = "202612260001_dua_space_graph_timeout_live_prune"
+FIXES_UP = (MIGRATIONS / (FIXES + ".sql")).read_text()
+FIXES_DOWN = (ROOT / "supabase" / "rollbacks" / (FIXES + ".rollback.sql")).read_text()
 # The files that shape dua_artifacts / dua_memories as the graph migration expects (no other table).
 PREREQUISITES = ("202611140002_dua_artifacts_memories.sql", "202612070001_dua_artifacts_v2.sql",
                  "202612080001_dua_memory_pages.sql", "202612120001_dua_memory_versions.sql",
                  "202612240001_dua_space_phase1.sql")
 OWNER_A = "aaaaaaaa-1111-4111-8111-111111111111"
 OWNER_B = "bbbbbbbb-2222-4222-8222-222222222222"
+OWNER_C = "cccccccc-3333-4333-8333-333333333333"
+OWNER_D = "dddddddd-4444-4444-8444-444444444444"
 
 # Just enough of Supabase: the three API roles, auth.users and auth.uid() reading request.jwt.claims,
 # and the dua_conversations key that 202612070001's foreign key points at.
@@ -75,8 +80,13 @@ def db():
             con.execute(DOWN)
             con.execute(UP)
             con.execute(UP)
-            con.execute("insert into auth.users (id, email) values (%s, 'a@example.test'), (%s, 'b@example.test')",
-                        (OWNER_A, OWNER_B))
+            con.execute(FIXES_UP)
+            con.execute(FIXES_DOWN)
+            con.execute(FIXES_DOWN)
+            con.execute(FIXES_UP)
+            con.execute(FIXES_UP)
+            con.execute("insert into auth.users (id, email) values (%s, 'a@example.test'), (%s, 'b@example.test'), "
+                        "(%s, 'c@example.test'), (%s, 'd@example.test')", (OWNER_A, OWNER_B, OWNER_C, OWNER_D))
         yield psycopg, target
     finally:
         with psycopg.connect(admin, autocommit=True) as con:
@@ -133,6 +143,10 @@ def test_migration_reapplies_after_a_double_rollback_and_sets_the_function_timeo
     assert admin(db, "select to_regclass('public.space_edges') is not null")[0][0]
     config, volatility, definer = admin(db, "select proconfig, provolatile, prosecdef from pg_proc "
                                             "where oid = 'public.space_graph_view(text, integer, integer)'::regprocedure")[0]
+    assert "statement_timeout=3000ms" in config and volatility == "s" and definer is False
+    # 202612260001: the direct RPC entry point carries the same bound as the view.
+    config, volatility, definer = admin(db, "select proconfig, provolatile, prosecdef from pg_proc where oid = "
+                                            "'public.space_graph(uuid, text, text, integer, integer)'::regprocedure")[0]
     assert "statement_timeout=3000ms" in config and volatility == "s" and definer is False
     assert admin(db, "select relrowsecurity from pg_class where oid = 'public.space_edges'::regclass")[0][0]
     names = {row[0] for row in admin(db, "select tgname from pg_trigger where not tgisinternal")}
@@ -266,3 +280,101 @@ def test_link_checks(db):
     link(db, OWNER_A, "artifact", "k_a1", "memory", "k_m1")
     with pytest.raises(psycopg.errors.UniqueViolation):
         link(db, OWNER_A, "artifact", "k_a1", "memory", "k_m1")
+
+
+
+# ---------------------------------------------------------------- 202612260001
+def proc(db, signature):
+    config, source = admin(db, "select proconfig, prosrc from pg_proc where oid = %s::regprocedure", (signature,))[0]
+    return config or [], source
+
+
+def test_fixes_rollback_restores_the_old_bodies_and_the_migration_reapplies(db):
+    admin(db, FIXES_DOWN)
+    config, source = proc(db, "public.space_graph(uuid, text, text, integer, integer)")
+    assert not any(c.startswith("statement_timeout") for c in config) and "k.nid desc, k.t" not in source
+    assert "deleted_at" not in proc(db, "public.dua_artifacts_prune()")[1]
+    assert "deleted_at" not in proc(db, "public.dua_memories_prune()")[1]
+    assert admin(db, "select has_function_privilege('authenticated', "
+                     "'public.space_graph(uuid, text, text, integer, integer)', 'execute')")[0][0]
+    admin(db, FIXES_UP)
+    config, source = proc(db, "public.space_graph(uuid, text, text, integer, integer)")
+    assert "statement_timeout=3000ms" in config and "k.nid desc, k.t" in source
+    assert "deleted_at is null" in proc(db, "public.dua_artifacts_prune()")[1]
+    assert "deleted_at is null" in proc(db, "public.dua_memories_prune()")[1]
+    for role, allowed in (("authenticated", True), ("service_role", True), ("anon", False)):
+        assert admin(db, "select has_function_privilege(%s, 'public.space_graph(uuid, text, text, integer, integer)', "
+                         "'execute')", (role,))[0][0] is allowed
+
+
+def test_a_hoisted_function_timeout_cancels_a_slow_graph_request(db):
+    # PostgREST hoists the function's statement_timeout into the request transaction (SET LOCAL) before the
+    # call; a statement that runs longer is cancelled with 57014, which graph.mjs maps to 503 GRAPH_TIMEOUT.
+    psycopg, target = db
+    config, _ = proc(db, "public.space_graph(uuid, text, text, integer, integer)")
+    assert next(c.split("=", 1)[1] for c in config if c.startswith("statement_timeout=")) == "3000ms"
+    with psycopg.connect(target) as con, con.transaction():
+        # The same SET LOCAL that PostgREST issues, scaled down from 3000ms so the test stays fast.
+        con.execute("select set_config('statement_timeout', '50ms', true)")
+        con.execute("select set_config('request.jwt.claims', %s, true)", (json.dumps({"sub": OWNER_A, "role": "authenticated"}),))
+        con.execute("set local role authenticated")
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            con.execute("select pg_sleep(1), count(*) from public.space_graph(%s, 'memory', 'none', 3, 300)", (OWNER_A,))
+
+
+def test_same_id_artifact_and_memory_come_back_in_a_fixed_type_order(db):
+    seed(db, OWNER_A, memories=["tb_focus"])
+    for table, column in (("dua_artifacts", "artifact_id"), ("dua_memories", "memory_id")):
+        extra = ", type" if table == "dua_artifacts" else ""
+        value = ", 'Document'" if table == "dua_artifacts" else ""
+        admin(db, f"insert into public.{table} (owner_id, {column}, title, created_at_ms, updated_at_ms, created_at{extra}) "
+                  f"values (%s, 'tb_same', 'Same', 1, 1, '2026-01-01T00:00:00Z'{value})", (OWNER_A,))
+    link(db, OWNER_A, "memory", "tb_focus", "artifact", "tb_same")
+    link(db, OWNER_A, "memory", "tb_focus", "memory", "tb_same")
+    rows = graph(db, OWNER_A, "memory", "tb_focus", depth=1)
+    assert [(r[0], r[1]) for r in rows] == [("tb_focus", "memory"), ("tb_same", "artifact"), ("tb_same", "memory")]
+    assert rows[1][3] == rows[2][3] == 1
+
+
+def live_and_deleted(db, table, owner):
+    return admin(db, f"select count(*) filter (where deleted_at is null), count(*) filter (where deleted_at is not null) "
+                     f"from public.{table} where owner_id = %s", (owner,))[0]
+
+
+def test_memory_cap_counts_live_rows_only_and_leaves_soft_deleted_rows_alone(db):
+    # 60 soft-deleted rows first, then 150 live ones: before 202612260001 the last inserts hard-deleted live rows.
+    admin(db, "insert into public.dua_memories (owner_id, memory_id, title, created_at_ms, updated_at_ms) "
+              "select %s, 'pd_' || g, 'Gone ' || g, g, g from generate_series(1, 60) g", (OWNER_C,))
+    admin(db, "update public.dua_memories set deleted_at = now() where owner_id = %s", (OWNER_C,))
+    admin(db, "insert into public.dua_memories (owner_id, memory_id, title, created_at_ms, updated_at_ms) "
+              "select %s, 'pl_' || g, 'Live ' || g, 1000 + g, 1000 + g from generate_series(1, 150) g", (OWNER_C,))
+    assert live_and_deleted(db, "dua_memories", OWNER_C) == (150, 60)
+    # A page (a body) is never pruned, live or not.
+    admin(db, "insert into public.dua_memories (owner_id, memory_id, title, body, created_at_ms, updated_at_ms) "
+              "values (%s, 'pp_page', 'Page', 'my notes', 1, 1)", (OWNER_C,))
+    # 55 more live rows: the cap keeps the newest 200 live empty-body rows and removes the 5 oldest live ones.
+    admin(db, "insert into public.dua_memories (owner_id, memory_id, title, created_at_ms, updated_at_ms) "
+              "select %s, 'pn_' || g, 'New ' || g, 5000 + g, 5000 + g from generate_series(1, 55) g", (OWNER_C,))
+    assert live_and_deleted(db, "dua_memories", OWNER_C) == (201, 60)
+    gone = admin(db, "select count(*) from public.dua_memories where owner_id = %s and memory_id = any(%s)",
+                 (OWNER_C, [f"pl_{i}" for i in range(1, 6)]))[0][0]
+    assert gone == 0
+    assert admin(db, "select count(*) from public.dua_memories where owner_id = %s and memory_id in ('pl_6', 'pp_page')",
+                 (OWNER_C,))[0][0] == 2
+
+
+def test_artifact_cap_counts_live_rows_only_and_keeps_saved_and_soft_deleted_rows(db):
+    admin(db, "insert into public.dua_artifacts (owner_id, artifact_id, title, type, created_at_ms, updated_at_ms) "
+              "select %s, 'ad_' || g, 'Gone ' || g, 'Document', g, g from generate_series(1, 60) g", (OWNER_D,))
+    admin(db, "update public.dua_artifacts set deleted_at = now() where owner_id = %s", (OWNER_D,))
+    admin(db, "insert into public.dua_artifacts (owner_id, artifact_id, title, type, saved, created_at_ms, updated_at_ms) "
+              "values (%s, 'as_saved', 'Saved', 'Document', true, 2, 2)", (OWNER_D,))
+    admin(db, "insert into public.dua_artifacts (owner_id, artifact_id, title, type, created_at_ms, updated_at_ms) "
+              "select %s, 'al_' || g, 'Live ' || g, 'Document', 1000 + g, 1000 + g from generate_series(1, 150) g", (OWNER_D,))
+    assert live_and_deleted(db, "dua_artifacts", OWNER_D) == (151, 60)
+    admin(db, "insert into public.dua_artifacts (owner_id, artifact_id, title, type, created_at_ms, updated_at_ms) "
+              "select %s, 'an_' || g, 'New ' || g, 'Document', 5000 + g, 5000 + g from generate_series(1, 55) g", (OWNER_D,))
+    assert live_and_deleted(db, "dua_artifacts", OWNER_D) == (201, 60)
+    assert admin(db, "select count(*) from public.dua_artifacts where owner_id = %s and artifact_id in ('al_1', 'al_5')", (OWNER_D,))[0][0] == 0
+    assert admin(db, "select count(*) from public.dua_artifacts where owner_id = %s and artifact_id in ('al_6', 'as_saved')",
+                 (OWNER_D,))[0][0] == 2

@@ -14,10 +14,24 @@ KEY_NAMES = ('OPENAI_API_KEY','ANTHROPIC_API_KEY','OPENROUTER_API_KEY','GITHUB_T
 # value counts too, because operators put bearer tokens and API keys there.
 MCP_SECRET_KEYS = ('authorization','token','api_key','apikey','secret','password','key')
 MCP_SECRET_MAPS = ('headers','env')
+# Token prefixes that PATTERNS knows. feed() holds back a streamed suffix that could still grow into one.
+TOKEN_PREFIXES = ('sk-','ghp_','github_pat_','AIza','sb_secret_','sb_publishable_','AKIA','ASIA',
+                  'xoxa-','xoxb-','xoxp-','xoxr-','eyJ')
 PATTERNS = (
     re.compile(r'\b(?:sk-|ghp_|github_pat_|AIza)[A-Za-z0-9_-]{12,}'),
     re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----',re.DOTALL),
+    # Supabase API keys (secret and publishable).
+    re.compile(r'\bsb_(?:secret|publishable)_[A-Za-z0-9_-]{12,}'),
+    # AWS access key ids: long-term (AKIA) and temporary STS (ASIA).
+    re.compile(r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'),
+    # Slack tokens: app (xoxa), bot (xoxb), user (xoxp) and refresh (xoxr).
+    re.compile(r'\bxox[abpr]-[A-Za-z0-9-]{10,}'),
+    # JSON Web Tokens: base64url header (always "eyJ", the encoding of '{"'), payload and signature.
+    re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'),
 )
+# A token still streaming at the end of the buffer (no closing character yet).
+UNFINISHED = re.compile(r'\b(?:sk-|ghp_|github_pat_|AIza|sb_secret_|sb_publishable_|AKIA|ASIA|xox[abpr]-)[A-Za-z0-9_-]*$'
+                        r'|\beyJ[A-Za-z0-9_.-]*$')
 # OpenTelemetry span attributes only (chat answers keep PATTERNS above): a header-shaped attribute whose last
 # name segment is one of these is dropped whole, and "Bearer <token>" text is masked wherever it appears.
 SPAN_SECRET_NAMES = ('authorization','proxy_authorization','cookie','set_cookie','x_dua_app_token','x_api_key',
@@ -109,11 +123,11 @@ class Redactor:
         cut=len(self.buffer)
         # Hold only a suffix that could become a key, not every ordinary word.
         # This keeps short safe answer deltas live while protecting split keys.
-        prefixes=self.secrets+['sk-','ghp_','github_pat_','AIza','-----BEGIN ']
+        prefixes=self.secrets+list(TOKEN_PREFIXES)+['-----BEGIN ']
         for value in prefixes:
             for size in range(1,min(len(value),len(self.buffer))+1):
                 if self.buffer.endswith(value[:size]):cut=min(cut,len(self.buffer)-size)
-        unfinished=re.search(r'\b(?:sk-|ghp_|github_pat_|AIza)[A-Za-z0-9_-]*$',self.buffer)
+        unfinished=UNFINISHED.search(self.buffer)
         if unfinished:cut=min(cut,unfinished.start())
         begin=self.buffer.find('-----BEGIN ')
         if begin>=0 and '-----END ' not in self.buffer[begin:]:cut=min(cut,begin)

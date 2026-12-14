@@ -169,6 +169,42 @@ def test_redactor_ignores_bad_or_short_mcp_config(monkeypatch, raw):
     assert agent_policy.Redactor().clean("plain answer") == "plain answer"
 
 
+# Fake credentials built by concatenation, so the repo's secret scan never sees a real-looking literal.
+FAKE_TOKENS = {
+    "jwt": "eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "dozjgNryP4J3jVmNHl0w5N_XgL0n",
+    "supabase_secret": "sb_" + "secret_" + "Zx9TestOnlyValue123456",
+    "supabase_publishable": "sb_" + "publishable_" + "Zx9TestOnlyValue123456",
+    "aws_long_term": "AK" + "IA" + "Z" * 8 + "TESTONLY",
+    "aws_temporary": "AS" + "IA" + "Q" * 8 + "TESTONLY",
+    "slack_bot": "xo" + "xb-" + "1234567890-TestOnlyValue",
+    "slack_user": "xo" + "xp-" + "1234567890-TestOnlyValue",
+    "slack_app": "xo" + "xa-" + "1234567890-TestOnlyValue",
+    "slack_refresh": "xo" + "xr-" + "1234567890-TestOnlyValue",
+}
+
+
+@pytest.mark.parametrize("name", sorted(FAKE_TOKENS))
+def test_redactor_catches_jwt_supabase_aws_and_slack_tokens(monkeypatch, name):
+    monkeypatch.delenv("ADK_MCP_SERVERS", raising=False)
+    token = FAKE_TOKENS[name]
+    cleaned = agent_policy.Redactor(secrets=[]).clean(f"before {token} after")
+    assert cleaned == "before [redacted secret] after"
+
+
+@pytest.mark.parametrize("name", sorted(FAKE_TOKENS))
+def test_redactor_catches_new_tokens_split_across_streamed_deltas(name):
+    token = FAKE_TOKENS[name]
+    redactor = agent_policy.Redactor(secrets=[])
+    out = "".join(redactor.feed(ch) for ch in f"key: {token} done") + redactor.feed(final=True)
+    assert token not in out and token[:6] not in out and out == "key: [redacted secret] done"
+
+
+@pytest.mark.parametrize("text", ["plain answer with eyJ and AKIA words", "sb_publishable_test", "xoxb- short",
+                                  "AKIA1234 is too short", "a.b.c and eyJx.y.z"])
+def test_redactor_leaves_short_or_ordinary_text_alone(text):
+    assert agent_policy.Redactor(secrets=[]).clean(text) == text
+
+
 # ---------------------------------------------------------------- fail-fast production boot
 def test_validate_production_config_is_a_no_op_outside_production(monkeypatch):
     for name in ("ADK_PRODUCTION", "ADK_SESSION_DB_URL", "DUA_ALLOWED_EMAIL", "DUA_AI_OWNER_USER_ID"):
