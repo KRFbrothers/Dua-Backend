@@ -207,3 +207,52 @@ test('the nightly run is opt-in, runs once at 03:00 IST and skips a fresh profil
   assert.equal(fresh.fetcher.find(GEMINI).length, 0);
   resetNightlyReorganize();
 });
+
+test('POST /api/memories/enhance-prompt rewrites a draft with global memories and leaves out group memories', async () => {
+  const { prompts, fetcher } = store(
+    [
+      row('mem_global', { title: 'Prefers Kotlin', summary: 'Use Jetpack Compose without XML.' }),
+      row('mem_group', { title: 'Secret group note', summary: 'Weekend plan', scope: GROUP }),
+      row(PROFILE_MEMORY_ID, { title: 'My profile', summary: 'Generated page' }),
+    ],
+    () => Response.json({ candidates: [{ content: { parts: [{ text: 'Write an Android UI card using Kotlin and Jetpack Compose.' }] } }] }),
+  );
+  const enhanceReq = (body, headers = { authorization: 'Bearer user-token' }) =>
+    new Request('https://dua.test/api/memories/enhance-prompt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+
+  const unauth = await handleService(enhanceReq({ prompt: 'make ui' }, {}), { env, fetcher });
+  assert.equal(unauth.status, 401);
+
+  const invalid = await handleService(enhanceReq({ prompt: '   ' }), { env, fetcher });
+  assert.equal(invalid.status, 400);
+
+  const res = await handleService(enhanceReq({ prompt: 'make an Android UI card', memoryIds: ['mem_global'] }), { env, fetcher });
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.equal(json.enhancedPrompt, 'Write an Android UI card using Kotlin and Jetpack Compose.');
+  assert.equal(json.usedMemoryCount, 1);
+  assert.match(prompts[0], /Prefers Kotlin/);
+  assert.doesNotMatch(prompts[0], /Secret group note/);
+  assert.doesNotMatch(prompts[0], /Generated page/);
+});
+
+test('POST /api/memories/enhance-prompt returns original prompt when no safe global memories exist', async () => {
+  const { prompts, fetcher } = store([row('mem_group', { title: 'Group only', scope: GROUP })]);
+  const res = await handleService(
+    new Request('https://dua.test/api/memories/enhance-prompt', {
+      method: 'POST',
+      headers: { authorization: 'Bearer user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'plan tomorrow' }),
+    }),
+    { env, fetcher },
+  );
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.equal(json.enhancedPrompt, 'plan tomorrow');
+  assert.equal(json.usedMemoryCount, 0);
+  assert.equal(prompts.length, 0);
+});

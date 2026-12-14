@@ -17,7 +17,7 @@ import { handleMailInbound } from '../core/mail-inbound.mjs';
 import { handleTelegramWebhook } from '../core/telegram-channel.mjs';
 import { handleBuildPr } from '../core/build-pr.mjs';
 import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
-import { handleMemoryReorganize } from '../core/memory-reorganize.mjs';
+import { handleMemoryEnhancePrompt, handleMemoryReorganize } from '../core/memory-reorganize.mjs';
 import { handleGraph } from '../core/graph.mjs';
 import { handleArtifactShares, shareRoute } from '../core/artifact-shares.mjs';
 import { feedbackRoute, handleFeedback } from '../core/feedback.mjs';
@@ -113,6 +113,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Step 6: artifact shares and comments (/api/artifacts/:id/shares|comments|view, /api/conversations/:id/artifacts).
  if(shareRoute(path))return handleArtifactShares(request,{env,fetcher});
  if(path==='/api/memories/reorganize'&&request.method==='POST')return handleMemoryReorganize(request,{env,fetcher});
+ if(path==='/api/memories/enhance-prompt'&&request.method==='POST')return handleMemoryEnhancePrompt(request,{env,fetcher});
  if(path==='/api/artifacts'||path.startsWith('/api/artifacts/')||path==='/api/memories'||path.startsWith('/api/memories/'))return handleArtifactsMemories(request,{env,fetcher});
  // Space Graph View (202612250001): owner-only, user token + anon key, one RPC; checked inside handleGraph.
  if(path==='/api/graph')return handleGraph(request,{env,fetcher});
