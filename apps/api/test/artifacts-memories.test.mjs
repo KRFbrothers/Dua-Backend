@@ -651,6 +651,7 @@ test('website HTML is capped at 60 KB and an outside script is removed before th
   assert.equal(split.includes('evil.example'), false);
   assert.equal(/<script\b/i.test(split), false);
   assert.equal(split.includes('<p>ok</p>'), true);
+  assert.equal(stripOutsideScripts('<script>inline()</script><p>ok</p>'), '<script>inline()</script><p>ok</p>');
 });
 
 test('an empty website prompt is rejected and makes no model call', async () => {
