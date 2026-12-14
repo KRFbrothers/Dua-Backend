@@ -2,6 +2,7 @@
 import importlib
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,6 +111,7 @@ def test_agent_loop_turns_a_closed_store_into_a_model_message():
     from dua_engine.agent import agent_tools
 
     run = agent_tools.AgentRun({"approvals": agent_safety.ClosedStore(), "owner_id": "owner-1",
+                                "github": SimpleNamespace(issues_enabled=lambda: True),
                                 "enqueue": lambda *a: True})
     result = run.request_approval("create_issue", {"title": "x", "body": "b"})
     assert result == {"error": "Approval store unavailable in production."} and run.pending == []

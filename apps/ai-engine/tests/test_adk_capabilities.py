@@ -398,7 +398,7 @@ def test_real_sdk_custom_tool_registration_is_an_actual_runtime_caller(monkeypat
             if self.model=='controller':
                 text=json.dumps({"split": True, "subtasks": [
                     {"kind": "research", "task": "Count these three words"},
-                    {"kind": "notes", "task": "No notes lookup is needed"}]})
+                    {"kind": "general", "task": "No extra lookup is needed"}]})
             elif self.model=='merger':text='There are 3 words.'
             elif any(p.function_response for c in llm_request.contents for p in c.parts or []):
                 calls.append('tool-result-observed')
