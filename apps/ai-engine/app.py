@@ -9,10 +9,9 @@ Endpoints
                     tool-calling loop in agent_tools.py (search, pages, code, images, memory, GitHub).
 - POST /api/agent/action  {"id", "decision": "approve"|"reject"}: runs (or drops) ONE write action the Agent asked
                     for (agent_safety.py). Owner only, single use, expires after 15 minutes, args stored server-side.
-- POST /chat        old single-turn endpoint: {"message"} -> {"reply"} (kept for backward compat).
 - POST /api/tasks/plan and /api/tasks/step  owner-only Dua AI task plan and one agent step. The Node API stores the task.
 Route handlers live in dua_engine/agent/routes.py (/api/agent/*), dua_engine/chat/routes.py (/api/chat,
-/api/title, /chat) and dua_engine/tasks/routes.py; /, /api/imagine/image and the shared helpers stay here.
+/api/title) and dua_engine/tasks/routes.py; /, /api/imagine/image and the shared helpers stay here.
 
 Configuration comes only from environment variables; no secrets in code.
   GOOGLE_CLOUD_PROJECT (required), VERTEX_LOCATION (default global),
@@ -89,7 +88,6 @@ THINKING_MAX_LEVEL = os.environ.get("THINKING_MAX_LEVEL", "high").strip().lower(
 THINKING_LEVELS = ("low", "medium", "high")
 if THINKING_MAX_LEVEL not in ("low", "medium", "high"):
     THINKING_MAX_LEVEL = "high"
-MAX_MESSAGE_CHARS = 8000
 MAX_TURNS = 400
 MAX_TURN_CHARS = 100_000
 MAX_MEMORY_CHARS = 8192  # Bounded owner project instructions (4000) plus up to 10 project memories.
@@ -366,7 +364,7 @@ def unauthorized():
 
 def owner_access_error():
     """Owner only, on every route (owner decision 2026-12-09). Friends and invited members get 403:
-    Dua AI has no friend, member or gateway path (no chat, tools, MCP or A2A)."""
+    Dua AI has no friend, member or gateway path (no chat, tools or MCP)."""
     if not app_token_matches():
         return unauthorized()
     try:

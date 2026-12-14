@@ -31,7 +31,7 @@ export function ownerLockProblem(env = process.env) {
 
 /**
  * Gate for every AI request: Dua AI is 100% owner-only. Friends and invited members get 403 (no chat,
- * tools, MCP or A2A); their sign-in, DMs, groups and invites are not routed here. The owner is
+ * tools or MCP); their sign-in, DMs, groups and invites are not routed here. The owner is
  * DUA_ALLOWED_EMAIL and, when set, DUA_AI_OWNER_USER_ID too (isAiOwner in account.mjs). Owner per-minute
  * limit and the optional owner daily cap (DUA_DAILY_REQUEST_LIMIT) apply. Always owner-only: the old
  * `ownerOnly` option is ignored (true is the only behaviour), so no caller can admit a friend.

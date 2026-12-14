@@ -17,7 +17,7 @@ import owner_auth
 
 OWNER = {"id": "d4b75d74-dc27-44d9-834b-2385731b8f47", "email": "owner@example.com",
          "email_confirmed_at": "2026-10-14T00:00:00Z", "is_anonymous": False}
-ROUTES = ["/api/chat", "/chat"]
+ROUTES = ["/api/chat"]
 
 
 class AuthResponse(io.BytesIO):
@@ -141,7 +141,7 @@ def test_network_verification_failure_never_calls_vertex(failure, auth, monkeypa
     def fail(*args, **kwargs):
         raise failure
     monkeypatch.setattr(owner_auth.auth_opener, "open", fail)
-    response = post("/chat")
+    response = post("/api/chat")
     assert response.status_code == 503 and auth[1] == []
     assert "owner.token" not in response.get_data(as_text=True)
 
@@ -167,10 +167,10 @@ def test_shared_apk_token_alone_cannot_authenticate_owner(auth, monkeypatch):
     monkeypatch.setenv("DUA_APP_TOKEN", "apk-token")
     client = engine.app.test_client()
     for route in ROUTES:
-        response = client.post(route, json={"message": "Hi"}, headers={"X-Dua-App-Token": "apk-token"})
+        response = client.post(route, json={"messages": [{"role": "user", "text": "Hi"}]}, headers={"X-Dua-App-Token": "apk-token"})
         assert response.status_code == 401
     assert auth == ([], [])
-    response = client.post("/chat", json={"message": "Hi"},
+    response = client.post("/api/chat", json={"messages": [{"role": "user", "text": "Hi"}]},
                            headers={"Authorization": "Bearer owner.token", "X-Dua-App-Token": "apk-token"})
     assert response.status_code == 200 and len(auth[1]) == 1
 
@@ -178,7 +178,7 @@ def test_shared_apk_token_alone_cannot_authenticate_owner(auth, monkeypatch):
 def test_publishable_key_is_supported(auth, monkeypatch):
     monkeypatch.delenv("SUPABASE_ANON_KEY")
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "public-anon-key")
-    assert post("/chat").status_code == 200
+    assert post("/api/chat").status_code == 200
 
 
 def test_health_does_not_require_owner_setup(auth, monkeypatch):
@@ -195,7 +195,6 @@ FRIEND_ROUTES = [
     ("POST", "/api/chat", {"messages": [{"role": "user", "text": "Hi"}]}),
     ("POST", "/api/chat", {"messages": [{"role": "user", "text": "Hi"}], "mode": "agent", "stream": True,
                            "allowedTools": ["google_search"]}),
-    ("POST", "/chat", {"message": "Hi"}),
     ("POST", "/api/title", {"messages": [{"role": "user", "text": "Hi"}]}),
     ("GET", "/api/agent/capabilities", None),
     ("GET", "/api/agent/connectors", None),
@@ -285,13 +284,13 @@ def test_owner_lists_connector_names_without_secrets(auth, monkeypatch):
 def test_owner_user_id_alone_admits_the_owner(auth, monkeypatch):
     monkeypatch.delenv("DUA_ALLOWED_EMAIL")
     monkeypatch.setenv("DUA_AI_OWNER_USER_ID", "  " + OWNER["id"].upper() + "  ")
-    assert post("/chat").status_code == 200
+    assert post("/api/chat").status_code == 200
 
 
 def test_owner_user_id_alone_refuses_a_friend(friend, monkeypatch):
     monkeypatch.delenv("DUA_ALLOWED_EMAIL")
     monkeypatch.setenv("DUA_AI_OWNER_USER_ID", OWNER["id"])
-    assert post("/chat").status_code == 403 and friend[1] == []
+    assert post("/api/chat").status_code == 403 and friend[1] == []
 
 
 @pytest.mark.parametrize("user", [
@@ -301,24 +300,24 @@ def test_owner_user_id_alone_refuses_a_friend(friend, monkeypatch):
 def test_with_both_set_every_identifier_must_match(user, auth, monkeypatch):
     monkeypatch.setenv("DUA_AI_OWNER_USER_ID", OWNER["id"])
     monkeypatch.setattr(owner_auth.auth_opener, "open", lambda *a, **k: AuthResponse(user))
-    assert post("/chat").status_code == 403 and auth[1] == []
+    assert post("/api/chat").status_code == 403 and auth[1] == []
 
 
 def test_with_both_set_the_owner_is_admitted(auth, monkeypatch):
     monkeypatch.setenv("DUA_AI_OWNER_USER_ID", OWNER["id"])
-    assert post("/chat").status_code == 200
+    assert post("/api/chat").status_code == 200
 
 
 @pytest.mark.parametrize("value", ["not-a-uuid", OWNER["id"] + "x", OWNER["id"].replace("-", "")])
 def test_malformed_owner_user_id_fails_closed(value, auth, monkeypatch):
     monkeypatch.setenv("DUA_AI_OWNER_USER_ID", value)
-    assert post("/chat").status_code == 503 and auth == ([], [])
+    assert post("/api/chat").status_code == 503 and auth == ([], [])
 
 
 def test_no_owner_configured_fails_closed(auth, monkeypatch):
     monkeypatch.delenv("DUA_ALLOWED_EMAIL")
     monkeypatch.delenv("DUA_AI_OWNER_USER_ID", raising=False)
-    assert post("/chat").status_code == 503 and auth == ([], [])
+    assert post("/api/chat").status_code == 503 and auth == ([], [])
 
 
 # --- DUA_APP_TOKEN: optional outside production, required (fail closed) with ADK_PRODUCTION on ----------
@@ -327,15 +326,15 @@ def test_no_owner_configured_fails_closed(auth, monkeypatch):
 def test_app_token_fails_closed_in_production_when_unset(flag, monkeypatch):
     monkeypatch.setenv("ADK_PRODUCTION", flag)
     monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
-    with engine.app.test_request_context("/chat", headers={"X-Dua-App-Token": "anything"}):
+    with engine.app.test_request_context("/api/chat", headers={"X-Dua-App-Token": "anything"}):
         assert engine.app_token_matches() is False
-    with engine.app.test_request_context("/chat"):
+    with engine.app.test_request_context("/api/chat"):
         assert engine.app_token_matches() is False
 
 
 def test_production_without_app_token_refuses_even_the_owner(auth, monkeypatch):
     monkeypatch.setenv("ADK_PRODUCTION", "1")
-    response = post("/chat")
+    response = post("/api/chat")
     assert response.status_code == 401 and auth == ([], [])
 
 
@@ -346,15 +345,15 @@ def test_app_token_is_optional_outside_production(flag, monkeypatch):
     else:
         monkeypatch.setenv("ADK_PRODUCTION", flag)
     monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
-    with engine.app.test_request_context("/chat"):
+    with engine.app.test_request_context("/api/chat"):
         assert engine.app_token_matches() is True
 
 
 def test_app_token_in_production_needs_the_exact_value(monkeypatch):
     monkeypatch.setenv("ADK_PRODUCTION", "1")
     monkeypatch.setenv("DUA_APP_TOKEN", "app-token-value")
-    with engine.app.test_request_context("/chat", headers={"X-Dua-App-Token": "app-token-value"}):
+    with engine.app.test_request_context("/api/chat", headers={"X-Dua-App-Token": "app-token-value"}):
         assert engine.app_token_matches() is True
     for sent in ("", "app-token-valu", "APP-TOKEN-VALUE"):
-        with engine.app.test_request_context("/chat", headers={"X-Dua-App-Token": sent}):
+        with engine.app.test_request_context("/api/chat", headers={"X-Dua-App-Token": sent}):
             assert engine.app_token_matches() is False

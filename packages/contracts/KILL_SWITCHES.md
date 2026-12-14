@@ -41,10 +41,6 @@ does not update or configure the other. There is no cross-service flag polling.
       "kind": "switch", "default": false,
       "implementedBy": ["engine"]
     },
-    "DUA_DISABLE_A2A": {
-      "kind": "switch", "default": false,
-      "implementedBy": ["engine"]
-    },
     "DUA_ENABLE_LEGACY_LOOP": {
       "kind": "switch", "default": false,
       "implementedBy": ["engine"]
@@ -65,7 +61,7 @@ does not update or configure the other. There is no cross-service flag polling.
 ```
 
 Shared: Agent, Imagine, maintenance and the optional maintenance message.
-API-only: Voice. Engine-only: MCP, A2A, the legacy loop and the skill router shadow. The engine header
+API-only: Voice. Engine-only: MCP, the legacy loop and the skill router shadow. The engine header
 documents its complete set and identifies Voice as API-only; the API does not
 implement the engine-only switches.
 
@@ -75,8 +71,6 @@ Engine-only switches:
   it is checked before the per-server circuit breaker and before any McpToolset
   connection is opened, and it also closes every pooled MCP session (`McpPool`),
   so no server process or connection stays open while the switch is on.
-- `DUA_DISABLE_A2A` pauses agent-to-agent calls. The helper exists so the engine
-  has one switch name for them; there is no A2A call site in the engine yet.
 - `DUA_ENABLE_LEGACY_LOOP` is an opt-in, not a kill switch: on means the legacy
   agent loop may be used. It defaults off like every other switch. Off, the ADK
   engine (`AGENT_ENGINE=adk`) answers simple requests in its direct lane
