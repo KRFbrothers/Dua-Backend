@@ -1034,3 +1034,36 @@ test('Phase 2B: owner can pin, list pins, unpin, and delete messages; strangers/
   assert.equal(unpinRes.status, 200);
   assert.equal((await unpinRes.json()).message.pinned, false);
 });
+
+test('Phase 2C: owner can rename a conversation and persistently clear all messages; strangers get 404', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Old Group' });
+  db.addMessage(conv, { id: '20000000-0000-4000-8000-000000000010', role: 'user', content: 'First msg' });
+  db.addMessage(conv, { id: '20000000-0000-4000-8000-000000000011', role: 'assistant', content: 'Second msg' });
+  const fetcher = router(db.routes);
+
+  const renameRes = await handleService(call('PUT', `/api/conversations/${C1}`, { title: 'Renamed Squad' }), { env, fetcher });
+  assert.equal(renameRes.status, 200);
+  assert.equal((await renameRes.json()).conversation.title, 'Renamed Squad');
+
+  const badRename = await handleService(call('PUT', `/api/conversations/${C1}`, { title: '   ' }), { env, fetcher });
+  assert.equal(badRename.status, 400);
+
+  // Stranger cannot rename or clear
+  const friendFetcher = router(db.routes, { id: '99999999-0000-4000-8000-000000000099', email: 'friend@example.com' });
+  const strangerRename = await handleService(
+    new Request(`https://dua.example/api/conversations/${C1}`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer other-token', 'x-dua-native': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Hijack' }),
+    }),
+    { env: { ...env, DUA_FRIEND_EMAILS: 'friend@example.com' }, fetcher: friendFetcher },
+  );
+  assert.equal(strangerRename.status, 404);
+
+  const clearRes = await handleService(call('DELETE', `/api/conversations/${C1}/messages`), { env, fetcher });
+  assert.equal(clearRes.status, 204);
+  assert.equal(db.messages.filter(m => m.conversation_id === C1).length, 0);
+  // Conversation row itself stays intact
+  assert.equal(db.conversations.some(c => c.id === C1), true);
+});

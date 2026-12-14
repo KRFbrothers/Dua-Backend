@@ -187,6 +187,8 @@ Owner-only relational chat history (`dua_conversations`, `dua_messages`). The AP
 | `GET /api/conversations?q=&limit=50&offset=0` | none. `q` matches titles literally (max 100 characters), `limit` 1–100, `offset` 0–10000 | `{ "conversations": [ conversation ], "limit": 50, "offset": 0, "hasMore": false }`, pinned first, then most recent |
 | `POST /api/conversations` | `{ "id"?: "uuid", "title"?: "", "agentId"?: "dua-ai" }` title 1–200 characters | `201` `{ "conversation": conversation }`. Repeating a client `id` returns the saved row; an id owned elsewhere is `409`. Omitting `agentId` stores the column default `dua-agent` |
 | `GET /api/conversations/:id/messages?limit=200&before=ISO&beforeId=uuid` | none. `limit` 1–500, `before` an ISO-8601 timestamp, optional `beforeId` a message UUID (only with `before`: otherwise `400` `beforeId needs before.`; not a UUID is `400` `Invalid beforeId.`) | `{ "messages": [ message ], "hasMore": false }`, oldest first; `404` when the conversation is not the owner's |
+| `DELETE /api/conversations/:id/messages` | none | Owner-only `204` (`404` otherwise); clears all messages while keeping the conversation and members |
+| `PUT /api/conversations/:id` | `{ "title": "Renamed group" }` | Owner-only `200` `{ "conversation": conversation }` (`400` on invalid/empty title, `404` when not found) |
 | `PUT /api/conversations/:id/pin` | `{ "pinned": true }` | `{ "conversation": conversation }`, `404` when not found |
 | `DELETE /api/conversations/:id` | none | `204`, `404` when not found. Its messages are deleted too |
 | `GET /api/conversations/:id/agents` | none | `{ "agents": [ { "conversationId": "uuid", "agentId": "slug", "addedAt": "ISO" } ] }` |
@@ -225,6 +227,8 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
 | `DELETE /api/artifacts/:id` | none | `204`, `404` when not found |
 | `GET /api/artifacts/:id/versions` | none | `{ "versions": [ version ] }`, newest `versionNum` first |
 | `POST /api/artifacts/:id/revise` | `{ "instruction": "Make the header bold and add intro" }` | `201` `{ "artifact": artifact, "version": version }`. Automatically revisions content via AI or fallback and increments `versionNum` |
+| `POST /api/artifacts/:id/edit` | `{ "content": "...", "promptNote"?: "Manual edit" }` | `201` `{ "artifact": artifact, "version": version }`. Saves direct manual content edits without invoking Gemini and updates `sizeBytes`/`preview` |
+| `POST /api/artifacts/:id/restore` | `{ "versionId": "uuid" }` | `201` `{ "artifact": artifact, "version": version }`. Inserts a new latest version copying `versionId` non-destructively (`404` when missing) |
 | `GET /api/artifacts/:id/file` | none | `{ "url": "https://...", "mimeType": "", "expiresIn": 600 }`, a signed link to the artifact's stored file; `404` when it has none or the caller has no such artifact |
 
 ```json
