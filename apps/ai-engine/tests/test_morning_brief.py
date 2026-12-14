@@ -6,24 +6,25 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import app as engine  # noqa: E402
-from dua_engine.chat import brief as brief_mod  # noqa: E402
+import app as engine
+from dua_engine.chat import brief as brief_mod
 
 
 def _authed_client(monkeypatch):
     monkeypatch.setenv("DUA_ALLOWED_EMAIL", "owner@example.com")
     monkeypatch.setenv("DUA_REQUIRE_LOGIN", "0")
     monkeypatch.setattr(engine, "_TOKEN_USAGE", {})
-    monkeypatch.setattr(engine, "verify_owner", lambda req=None: ({"id": "owner-1", "email": "owner@example.com"}, None))
+    monkeypatch.setattr(engine, "verify_owner", lambda _auth="": "owner-1")
     return engine.app.test_client()
 
 
 def test_brief_requires_owner_and_validates_payload(monkeypatch):
     client = _authed_client(monkeypatch)
-    monkeypatch.setattr(
-        engine, "verify_owner",
-        lambda req=None: (None, ({"error": "Dua AI is only for the owner account."}, 403)),
-    )
+
+    def deny(_auth=""):
+        raise engine.OwnerAuthError("Dua AI is only for the owner account.", 403)
+
+    monkeypatch.setattr(engine, "verify_owner", deny)
     denied = client.post("/api/brief", json={"summary": "Open tasks (1):\n- Check logs"})
     assert denied.status_code == 403
 
@@ -60,6 +61,8 @@ def test_brief_makes_one_model_call_and_enforces_daily_token_limit(monkeypatch):
     calls = 0
 
     class _FakeModel:
+        model_name = "gemini-test"
+
         def generate_content(self, prompt, **kwargs):
             nonlocal calls
             calls += 1

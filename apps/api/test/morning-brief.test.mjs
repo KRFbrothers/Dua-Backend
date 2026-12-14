@@ -164,15 +164,20 @@ test('maybeMorningBrief stores "brief failed" and does not retry until next day 
 test('GET /api/brief/latest enforces owner auth and returns 404 when empty or latest brief when present', async () => {
   let rows = [];
   const friendEnv = { ...filesEnv, DUA_AI_OWNER_USER_ID: UID };
-  const fetcher = router([
-    [url => url === SUPA + '/auth/v1/user', (_url, init) => {
-      const tok = new Headers(init.headers).get('authorization');
+  const fetcher = async (url, init = {}) => {
+    url = String(url);
+    const headers = new Headers(init.headers);
+    if (url === SUPA + '/auth/v1/user') {
+      const tok = headers.get('authorization');
       if (tok === 'Bearer owner-token') return Response.json({ id: UID, email: 'owner@example.com' });
       if (tok === 'Bearer other-token') return Response.json({ id: OTHER, email: 'friend@example.com' });
       return new Response(null, { status: 401 });
-    }],
-    [SUPA + '/rest/v1/dua_morning_briefs?select=', () => Response.json(rows)],
-  ]);
+    }
+    if (url.startsWith(SUPA + '/rest/v1/dua_morning_briefs?select=')) {
+      return Response.json(rows);
+    }
+    throw new Error('Unexpected fetch ' + url);
+  };
 
   const unauth = await handleService(new Request('https://dua.test/api/brief/latest'), { env: friendEnv, fetcher });
   assert.equal(unauth.status, 401);
