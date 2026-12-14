@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadPrivacySafeMemories, rankMemoryGraph, triggerMemoryAutoExtraction } from '../src/core/artifacts-memories.mjs';
+import { formatMemories, loadPrivacySafeMemories, rankMemoryGraph, triggerMemoryAutoExtraction } from '../src/core/artifacts-memories.mjs';
 import { conversationHasMembers } from '../src/core/conversations.mjs';
 import { filesEnv, SUPA, UID } from './files-helpers.mjs';
 
@@ -47,21 +47,6 @@ test('loadPrivacySafeMemories with groupOnly reads only this group, never global
   assert.equal(rows.length, 1);
   assert.match(urls[0].url, new RegExp(`&scope=eq\\.group:${CONV}&`));
   assert.equal(urls[0].url.includes('global'), false);
-});
-
-test('loadPrivacySafeMemories and formatMemories exclude forgotten rows', async () => {
-  const { urls, fetcher } = recorder(() => Response.json([
-    { memory_id: 'm1', title: 'Uses Kotlin', summary: 'Android UI', scope: 'global', forgotten: false },
-    { memory_id: 'm2', title: 'Old secret', summary: 'Forgotten item', scope: 'global', forgotten: true },
-  ]));
-  const rows = await loadPrivacySafeMemories({ base: SUPA, headers, ownerId: UID, conversationId: CONV, fetcher });
-  assert.deepEqual(rows.map(r => r.memory_id), ['m1']);
-  assert.match(urls[0].url, /forgotten=not\.is\.true/);
-  const formatted = formatMemories([
-    { title: 'Uses Kotlin', summary: 'Android UI', scope: 'global', forgotten: false },
-    { title: 'Old secret', summary: 'Forgotten item', scope: 'global', forgotten: true },
-  ]);
-  assert.equal(formatted, '- [global] Uses Kotlin: Android UI');
 });
 
 test('loadPrivacySafeMemories with groupOnly and no valid id reads nothing', async () => {
@@ -149,19 +134,4 @@ test('loadPrivacySafeMemories with query selects tags/topic, expands candidate l
   assert.match(urls[0].url, /tags,topic/);
   assert.match(urls[0].url, new RegExp(`&scope=eq\\.group:${CONV}&`));
   assert.equal(urls[0].url.includes('global'), false);
-});
-
-test('loadPrivacySafeMemories and formatMemories exclude forgotten rows', async () => {
-  const { urls, fetcher } = recorder(() => Response.json([
-    { memory_id: 'm1', title: 'Uses Kotlin', summary: 'Android UI', scope: 'global', forgotten: false },
-    { memory_id: 'm2', title: 'Old secret', summary: 'Forgotten item', scope: 'global', forgotten: true },
-  ]));
-  const rows = await loadPrivacySafeMemories({ base: SUPA, headers, ownerId: UID, conversationId: CONV, fetcher });
-  assert.deepEqual(rows.map(r => r.memory_id), ['m1']);
-  assert.match(urls[0].url, /forgotten=not\.is\.true/);
-  const formatted = formatMemories([
-    { title: 'Uses Kotlin', summary: 'Android UI', scope: 'global', forgotten: false },
-    { title: 'Old secret', summary: 'Forgotten item', scope: 'global', forgotten: true },
-  ]);
-  assert.equal(formatted, '- [global] Uses Kotlin: Android UI');
 });

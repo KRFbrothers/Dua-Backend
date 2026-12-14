@@ -202,7 +202,7 @@ const RESOURCES = {
       const memoryText = typeof row.text === 'string' && row.text.trim()
         ? row.text.trim()
         : (rawSummary && rawSummary !== rawTitle ? (rawTitle ? `${rawTitle}: ${rawSummary}` : rawSummary) : rawTitle);
-      const createdAt = row.created_at || (Number(row.created_at_ms) > 0 ? new Date(Number(row.created_at_ms)).toISOString() : null);
+      const createdAt = row.created_at || null;
       const sourceConversationId = row.source_conversation_id || null;
       const sourceType = SOURCE_TYPES.has(row.source_type)
         ? row.source_type
@@ -1124,7 +1124,7 @@ async function unreadCount(db, ownerFilter) {
  * memories without a body per owner, so one page of 1000 rows covers every memory in practice.
  */
 async function memoryTopics(db, ownerId) {
-  const response = await db(`?select=topic,forgotten&owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}${ACTIVE_MEMORY}&limit=1000`, { method: 'GET' });
+  const response = await db(`?select=topic&owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}${ACTIVE_MEMORY}&limit=1000`, { method: 'GET' });
   if (!response.ok) return upstreamFailure(response.status);
   const rows = await response.json().catch(() => null);
   if (!Array.isArray(rows)) return noStore('Memory returned an invalid list.', 502);

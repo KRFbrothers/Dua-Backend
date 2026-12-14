@@ -578,7 +578,6 @@ def save_space_artifact(owner_id, owner_token, conversation_id, title, kind_word
     if os.environ.get("DISABLE_ARTIFACT_AUTOSAVE") == "1" or not _owner_ready(owner_id, owner_token):
         return None
     text = content if isinstance(content, str) else ""
-    clean_title = _clip(title, 200) or label + " from chat"
     if not text.strip() or len(text) > ARTIFACT_MAX_CONTENT:
         return None
     config = supabase_config()
