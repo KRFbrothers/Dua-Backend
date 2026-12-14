@@ -85,7 +85,7 @@ route that reads the owner's files, projects, GitHub, cloud snapshot or workflow
 only, and only the owner reaches `/api/invites` and `/api/members` (`invites.mjs`). **Dua AI is 100%
 owner-only:** `guardChatAccess` (`access-policy.mjs`) and the engine's `owner_access_error` (`app.py`) admit
 only the owner (`isAiOwner` in `account.mjs`, `verify_owner` in `owner_auth.py`: `DUA_ALLOWED_EMAIL` and, when
-set, `DUA_AI_OWNER_USER_ID`). Friends and invited members get `403` on every AI route (chat, tools, MCP, A2A);
+set, `DUA_AI_OWNER_USER_ID`). Friends and invited members get `403` on every AI route (chat, tools, MCP);
 never add a friend, member or gateway path back. `ai_access` in `GET /api/account/session` mirrors that gate.
 **4.9 Status values stay in sync:** the mapping, the migration comment, this rule and the
 `## Task Requirements` list all change in one PR.

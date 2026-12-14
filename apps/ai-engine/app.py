@@ -366,7 +366,7 @@ def unauthorized():
 
 def owner_access_error():
     """Owner only, on every route (owner decision 2026-12-09). Friends and invited members get 403:
-    Dua AI has no friend, member or gateway path (no chat, tools, MCP or A2A)."""
+    Dua AI has no friend, member or gateway path (no chat, tools or MCP)."""
     if not app_token_matches():
         return unauthorized()
     try:

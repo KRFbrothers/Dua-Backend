@@ -28,7 +28,6 @@ MCP_ENV_KEY = "mcp-fake-env-api-key-12345678"
 # ---------------------------------------------------------------- kill switches
 @pytest.mark.parametrize(("name", "function"), [
     ("DUA_DISABLE_MCP", kill_switches.mcp_disabled),
-    ("DUA_DISABLE_A2A", kill_switches.a2a_disabled),
     ("DUA_ENABLE_LEGACY_LOOP", kill_switches.legacy_loop_enabled),
 ])
 def test_new_switches_default_off_and_follow_truthy_values(monkeypatch, name, function):
