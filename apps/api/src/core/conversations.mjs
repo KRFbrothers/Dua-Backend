@@ -171,8 +171,8 @@ export async function handleConversations(request, { env = process.env, fetcher 
   if (parts.length === 5 && !((action === 'agents' && AGENT_ID.test(subId)) || (action === 'members' && UUID.test(subId)) || (action === 'messages' && UUID.test(subId)))) return noStore('Not found.', 404);
   if (parts.length === 6 && !(action === 'messages' && UUID.test(subId) && tailAction === 'pin')) return noStore('Not found.', 404);
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
-    parts.length === 3 ? (dmCreate ? ['POST'] : ['DELETE']) :
-    parts.length === 4 ? (action === 'messages' ? ['GET', 'POST'] : action === 'pin' ? ['PUT'] : action === 'pins' ? ['GET'] : ['GET', 'POST']) :
+    parts.length === 3 ? (dmCreate ? ['POST'] : ['PUT', 'DELETE']) :
+    parts.length === 4 ? (action === 'messages' ? ['GET', 'POST', 'DELETE'] : action === 'pin' ? ['PUT'] : action === 'pins' ? ['GET'] : ['GET', 'POST']) :
     parts.length === 6 ? ['PUT'] :
     ['DELETE'];
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
@@ -438,6 +438,19 @@ export async function handleConversations(request, { env = process.env, fetcher 
       return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
     }
 
+    if (action === 'messages' && parts.length === 4 && request.method === 'DELETE') {
+      const found = await db('dua_conversations', `?select=id&${conversationFilter}&limit=1`, { method: 'GET' });
+      if (!found.ok) return upstreamFailure(found.status);
+      const owned = await rowsOf(found);
+      if (!owned || !owned.length) return noStore('That conversation was not found.', 404);
+      const cleared = await db('dua_messages', `?conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${ownerFilter}`, {
+        method: 'DELETE',
+        headers: { Prefer: 'return=minimal' },
+      });
+      if (!cleared.ok) return upstreamFailure(cleared.status);
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
+    }
+
     if (action === 'messages') {
       const params = url.searchParams;
       const limit = integerParam(params, 'limit', MESSAGES.default, 1, MESSAGES.max);
@@ -547,6 +560,25 @@ export async function handleConversations(request, { env = process.env, fetcher 
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
         body: JSON.stringify({ pinned: data.pinned }),
+      });
+      if (!response.ok) return upstreamFailure(response.status);
+      const rows = await rowsOf(response);
+      if (!rows || !rows.length) return noStore('That conversation was not found.', 404);
+      return ok({ conversation: presentConversation(rows[0], owner.user.id) });
+    }
+
+    if (parts.length === 3 && request.method === 'PUT') {
+      const { data, response: invalid } = await readBody(request);
+      if (invalid) return invalid;
+      if (!isObject(data) || Object.keys(data).some(k => k !== 'title') || typeof data.title !== 'string') {
+        return noStore('Invalid title.', 400);
+      }
+      const title = data.title.trim();
+      if (!title || title.length > 200) return noStore('Invalid title.', 400);
+      const response = await db('dua_conversations', `?select=${CONVERSATION_COLUMNS}&${conversationFilter}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({ title }),
       });
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await rowsOf(response);

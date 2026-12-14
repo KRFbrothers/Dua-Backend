@@ -45,6 +45,8 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const SCOPE_REGEX = /^(global|group:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
 export const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const MAX_BODY = 16 * 1024;
+const ARTIFACT_EDIT_MAX_REQUEST = 256 * 1024;
+const ARTIFACT_EDIT_MAX_CHARS = 200_000;
 // A memory page body is up to MEMORY_BODY_MAX characters, so its request may be larger than MAX_BODY.
 const MEMORY_MAX_REQUEST = 96 * 1024;
 export const MEMORY_BODY_MAX = 20000;
@@ -414,7 +416,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   const id = parts[2] || '';
   const action = parts[3] || '';
   if (parts.length >= 3 && !ID.test(id)) return noStore('Not found.', 404);
-  const subActions = parts[1] === 'artifacts' ? ['versions', 'revise', 'file'] : ['versions', 'restore', 'read'];
+  const subActions = parts[1] === 'artifacts' ? ['versions', 'revise', 'edit', 'restore', 'file'] : ['versions', 'restore', 'read'];
   if (parts.length === 4 && !subActions.includes(action)) return noStore('Not found.', 404);
   // GET /api/memories/topics: the topic chips. PUT and DELETE on that path still reach a memory with that id.
   const topicsRoute = parts.length === 3 && parts[1] === 'memories' && id === 'topics' && request.method === 'GET';
@@ -570,6 +572,108 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         });
       }
 
+      const saveArtifactVersion = async (contentText, promptNoteText) => {
+        const versionUrl = `${base}/rest/v1/dua_artifact_versions?select=version_num&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=1`;
+        const insertNextVersion = async () => {
+          const freshRes = await fetcher(versionUrl, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+          });
+          const freshRows = freshRes.ok ? await freshRes.json().catch(() => []) : [];
+          const freshVersion = Array.isArray(freshRows) && freshRows.length > 0 ? Number(freshRows[0].version_num) || 0 : 0;
+          return fetcher(`${base}/rest/v1/dua_artifact_versions`, {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'Content-Type': 'application/json',
+              Prefer: 'return=representation',
+            },
+            body: JSON.stringify({
+              artifact_id: id,
+              owner_id: owner.user.id,
+              version_num: freshVersion + 1,
+              content: contentText,
+              prompt_note: promptNoteText,
+            }),
+            redirect: 'error',
+            signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+          });
+        };
+        let saveVRes = await insertNextVersion();
+        if (saveVRes.status === 409) saveVRes = await insertNextVersion();
+        if (saveVRes.status === 409) return { errorResponse: noStore('Failed to save artifact version.', 409) };
+        if (!saveVRes.ok) return { errorResponse: upstreamFailure(saveVRes.status) };
+        const savedV = (await saveVRes.json().catch(() => []))?.[0] || null;
+        if (!savedV) return { errorResponse: noStore('Failed to save artifact version.', 502) };
+
+        const patchArtRes = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+          body: JSON.stringify({
+            updated_at_ms: Date.now(),
+            size_bytes: Buffer.byteLength(contentText, 'utf8'),
+            preview: artifactPreview(contentText) || null,
+          }),
+        });
+        const updatedArt = (await patchArtRes.json().catch(() => []))?.[0] || currentArtifact;
+        return {
+          body: {
+            artifact: resource.present(updatedArt),
+            version: {
+              id: savedV.id,
+              artifactId: savedV.artifact_id,
+              versionNum: savedV.version_num,
+              content: savedV.content,
+              promptNote: savedV.prompt_note,
+              createdAt: savedV.created_at,
+            },
+          },
+        };
+      };
+
+      if (action === 'edit' && request.method === 'POST') {
+        let data;
+        try { data = await readJsonLimited(request, ARTIFACT_EDIT_MAX_REQUEST); }
+        catch (error) { return noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400); }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return noStore('Invalid request.', 400);
+        const contentText = typeof data.content === 'string' ? data.content : '';
+        if (!contentText.trim() || contentText.length > ARTIFACT_EDIT_MAX_CHARS) return noStore('Invalid content.', 400);
+        const rawNote = typeof data.promptNote === 'string' ? data.promptNote.trim().slice(0, 200) : '';
+        const saved = await saveArtifactVersion(contentText, rawNote || 'Manual edit');
+        if (saved.errorResponse) return saved.errorResponse;
+        return ok(saved.body, 201);
+      }
+
+      if (action === 'restore' && request.method === 'POST') {
+        let data;
+        try { data = await readJsonLimited(request, MAX_BODY); }
+        catch (error) { return noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400); }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return noStore('Invalid request.', 400);
+        const rawVid = data.versionId;
+        const trimmedVid = typeof rawVid === 'string' ? rawVid.trim() : '';
+        const vidFilter = UUID_REGEX.test(trimmedVid)
+          ? encodeURIComponent(trimmedVid.toLowerCase())
+          : (typeof rawVid === 'number' && Number.isSafeInteger(rawVid) && rawVid >= 1)
+            ? String(rawVid)
+            : (/^[1-9]\d{0,15}$/.test(trimmedVid) ? trimmedVid : '');
+        if (!vidFilter) return noStore('Invalid versionId.', 400);
+        const vRes = await fetcher(`${base}/rest/v1/dua_artifact_versions?select=id,artifact_id,version_num,content&id=eq.${vidFilter}&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&limit=1`, {
+          method: 'GET',
+          headers,
+          redirect: 'error',
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+        });
+        if (!vRes.ok) return upstreamFailure(vRes.status);
+        const vRows = await vRes.json().catch(() => []);
+        if (!Array.isArray(vRows) || vRows.length === 0) return noStore('That version was not found.', 404);
+        const targetVersion = vRows[0];
+        const saved = await saveArtifactVersion(String(targetVersion.content || ''), `Restored v${targetVersion.version_num}`);
+        if (saved.errorResponse) return saved.errorResponse;
+        return ok(saved.body, 201);
+      }
+
       if (action === 'revise' && request.method === 'POST') {
         let data;
         try { data = await readJsonLimited(request, MAX_BODY); }
@@ -617,65 +721,9 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         } catch {}
         if (!revisedContent.trim()) return noStore('Artifact revision failed. Retry.', 502);
 
-        // Save new version. A 409 means another revise took that number: re-read once and retry once.
-        const versionUrl = `${base}/rest/v1/dua_artifact_versions?select=version_num&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=1`;
-        const insertNextVersion = async () => {
-          const freshRes = await fetcher(versionUrl, {
-            method: 'GET',
-            headers,
-            redirect: 'error',
-            signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-          });
-          const freshRows = freshRes.ok ? await freshRes.json().catch(() => []) : [];
-          const freshVersion = Array.isArray(freshRows) && freshRows.length > 0 ? Number(freshRows[0].version_num) || 0 : 0;
-          return fetcher(`${base}/rest/v1/dua_artifact_versions`, {
-            method: 'POST',
-            headers: {
-              ...headers,
-              'Content-Type': 'application/json',
-              Prefer: 'return=representation',
-            },
-            body: JSON.stringify({
-              artifact_id: id,
-              owner_id: owner.user.id,
-              version_num: freshVersion + 1,
-              content: revisedContent,
-              prompt_note: instruction,
-            }),
-            redirect: 'error',
-            signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-          });
-        };
-        let saveVRes = await insertNextVersion();
-        if (saveVRes.status === 409) saveVRes = await insertNextVersion();
-        if (saveVRes.status === 409) return noStore('Failed to save artifact version.', 409);
-        if (!saveVRes.ok) return upstreamFailure(saveVRes.status);
-        const savedV = (await saveVRes.json().catch(() => []))?.[0] || null;
-        if (!savedV) return noStore('Failed to save artifact version.', 502);
-
-        // Update artifact updated_at_ms and size_bytes
-        const patchArtRes = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
-          body: JSON.stringify({
-            updated_at_ms: Date.now(),
-            size_bytes: Buffer.byteLength(revisedContent, 'utf8'),
-            preview: artifactPreview(revisedContent) || null,
-          }),
-        });
-        const updatedArt = (await patchArtRes.json().catch(() => []))?.[0] || currentArtifact;
-
-        const response = ok({
-          artifact: resource.present(updatedArt),
-          version: {
-            id: savedV.id,
-            artifactId: savedV.artifact_id,
-            versionNum: savedV.version_num,
-            content: savedV.content,
-            promptNote: savedV.prompt_note,
-            createdAt: savedV.created_at,
-          },
-        }, 201);
+        const saved = await saveArtifactVersion(revisedContent, instruction);
+        if (saved.errorResponse) return saved.errorResponse;
+        const response = ok(saved.body, 201);
         if (access.headers) {
           for (const [k, v] of access.headers) if (!['set-cookie', 'content-type', 'cache-control'].includes(k)) response.headers.set(k, v);
           for (const cookie of access.headers.getSetCookie?.() || []) response.headers.append('Set-Cookie', cookie);
