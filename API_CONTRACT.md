@@ -697,6 +697,35 @@ Clients subscribe using standard Supabase client channels: `supabase.channel('pu
 
 Push notifications are dispatched via **FCM HTTP v1** (`https://fcm.googleapis.com/v1/projects/${FCM_PROJECT_ID}/messages:send`) using Google OAuth2 credentials. The legacy FCM endpoint (`fcm.googleapis.com/fcm/send`) is strictly prohibited and never used.
 
+### Computers (Phase 1: link and presence)
+
+Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/api/src/core/computers.mjs`. The owner links a Windows, macOS or Linux computer with a one-time code, and the Dua helper on it reports that it is on and the **names** of the folders the owner shared. Phase 1 carries no file contents, no paths and no commands. Owner routes are **owner-only** (`resolveOwner` without friends, then `isAiOwner`; a friend or invited member gets `403`). The table is `service_role` only, so these routes need `SUPABASE_SERVICE_ROLE_KEY` (`503` without it).
+
+| Method and path | Auth | Request | Response |
+|---|---|---|---|
+| `GET /api/computers` | owner session | none | `{ "computers": [ computer ], "checkedAt": "ISO" }`, oldest link first, at most 10. Unused pair codes are not listed |
+| `POST /api/computers/pair-code` | owner session | none | `201` `{ "code": "DUA-7K3P-QX9M", "expiresAt": "ISO" }`, valid 10 minutes and shown once (only its SHA-256 is stored). Drops the owner's earlier unused code. `409` when 10 computers are linked |
+| `DELETE /api/computers/:id` | owner session | none | `{ "removed": true, "id": "uuid" }`; the helper's token stops working at once. `404` for an unknown id |
+| `POST /api/computers/pair` | none (the code) | `{ "code": "DUA-7K3P-QX9M", "name": "Fareed PC", "platform": "windows"\|"macos"\|"linux" }` | `201` `{ "computer": { "id", "name", "platform" }, "token": "duapc_..." }`. The token is shown once and only its SHA-256 is stored. `403` for a used or expired code, `400` for a malformed code, name (1 to 80 characters, no slashes or control characters) or platform |
+| `POST /api/computers/heartbeat` | `Authorization: Bearer duapc_...` | `{ "folders": ["Projects", "Notes"] }` (up to 20 folder names, not paths, 1 to 100 characters each, no slashes) | `{ "computer": computer }`; sets `lastSeenAt`. `401` when the token is unknown or the computer was removed (the helper then stops) |
+
+```json
+{
+  "computer": {
+    "id": "uuid",
+    "name": "Fareed PC",
+    "platform": "windows",
+    "online": true,
+    "folders": ["Projects"],
+    "folderCount": 1,
+    "lastSeenAt": "2026-12-14T07:30:00Z",
+    "pairedAt": "2026-12-14T07:20:00Z"
+  }
+}
+```
+
+`online` is `true` when the last heartbeat is at most 150 seconds old; the helper sends one every 60 seconds.
+
 ### Dua AI tasks
 
 Dua AI tasks live at `/api/tasks*` and in the `dua_tasks` table (renamed from the old task table by migration `202612130001_dua_ai_and_tasks_clean.sql`; there is no alias for the old paths). One running task. Research, then Checker, then Writer. Max 12 steps and 10 minutes.

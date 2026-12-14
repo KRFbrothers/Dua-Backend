@@ -39,14 +39,14 @@ judged against a known baseline instead of a guess.
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 57 |
-| Rollback possible (YES) | 51 |
+| Total migrations | 58 |
+| Rollback possible (YES) | 52 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 32 |
+| Rollback file present | 33 |
 
-Read the counts as: 51 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 32 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+Read the counts as: 52 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 33 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
@@ -134,6 +134,7 @@ into `supabase/rollbacks/`.
 | 55 | `202612240001_dua_space_phase1.sql` | Space Phase 1 on `dua_artifacts` / `dua_memories` (no new table, no workspaces): timestamptz `created_at` / `updated_at` backfilled from the `_ms` columns, `deleted_at` (soft delete), artifact `opened_at` and `tags`, memory `read_at` (existing rows backfilled as read) and `importance`, generated `tags_text`, keyset indexes `(owner_id, created_at desc, <id> desc)` with a `pg_indexes` shape guard, and `space_guard_created_at()` before-update triggers (created_at immutable, SQLSTATE 23514; updated_at upkeep) | YES | `supabase/rollbacks/202612240001_dua_space_phase1.rollback.sql`: hard-deletes soft-deleted rows, then drops the triggers, function, indexes, `tags_text` and its function, both checks and every added column | Lossy: soft-deleted rows are deleted for real (so none comes back), read state, importance, artifact tags and opened times are lost. Roll back the API first, or the Space routes and the list answer `502` |
 | 56 | `202612250001_dua_space_graph.sql` | Space Week 3 Graph View: adds `connection_count` (0 or more) and an owner degree index to `dua_artifacts` and `dua_memories`, creates `space_edges` (owner-only RLS, text ids, kind and weight checks, unique edge key, traversal indexes), the degree trigger `trg_space_edges_degree`, after-delete cleanup and soft-delete recount triggers on both node tables, a backfill, and the read functions `space_graph` and `space_graph_view` (STABLE, security invoker, `statement_timeout` 3000ms) | YES | `supabase/rollbacks/202612250001_dua_space_graph.rollback.sql`: drops both read functions, the four node triggers, `space_edges`, the helper functions, both indexes, both checks and both `connection_count` columns; safe to run twice | Lossy: every link and count is deleted. Artifacts and memories themselves are untouched. Roll back the API first, or `GET /api/graph` answers `500` |
 | 57 | `202612260001_dua_space_graph_timeout_live_prune.sql` | Space audit fixes: replaces `space_graph` with the same body plus `statement_timeout` 3000ms (the direct `/rpc/space_graph` path is bounded like `space_graph_view`) and a last `k.t` tie-breaker in the node order, and replaces `dua_artifacts_prune()` and `dua_memories_prune()` so the newest-200 caps count and remove live rows only (`deleted_at is null`; soft-deleted rows are left alone). Refuses to run before 202612240001 and 202612250001. No table, column or data change | YES | `supabase/rollbacks/202612260001_dua_space_graph_timeout_live_prune.rollback.sql`: restores the 202612250001 `space_graph` body (only if the function still exists) and the 202612070001 / 202612080001 prune bodies; safe to run twice | No data. Soft-deleted rows count toward the caps again. Run it before the file 56 and file 55 rollbacks |
+| 58 | `202612270001_dua_computers.sql` | Computers Phase 1: creates `dua_computers` (owner_id FK to `auth.users` with `on delete cascade`, name, platform, one-time `pair_code_hash` and `pair_expires_at`, `token_hash`, folder names, `paired_at`, `last_seen_at`, checks on every column) and the index `dua_computers_owner_created`. RLS on with zero policies; `service_role` only | YES | `supabase/rollbacks/202612270001_dua_computers.rollback.sql`: drops the table; safe to run twice | Lossy: every linked computer and pending pair code is deleted, and each Dua helper's token stops working. Roll back the API first, or `/api/computers*` answers `502` |
 
 ## The six that cannot be rolled back
 

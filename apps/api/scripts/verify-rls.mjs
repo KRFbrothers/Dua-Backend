@@ -34,6 +34,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_feedback_events',
   // 202612250001: Space Graph View links between the owner's artifacts and memories (owner-only RLS).
   'space_edges',
+  // 202612270001: linked computers (Computers Phase 1). service_role only, anon gets nothing.
+  'dua_computers',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {
