@@ -462,12 +462,20 @@ function unwrapHtmlFence(text) {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
-/** Drop every script tag that loads a file (`src=`), including a tag that never closes. */
+/**
+ * Drop every script tag that loads a file (`src=`), including a tag that never closes.
+ * One pass is not enough: `<scrip<script src="…"></script>t src="…">` becomes a new
+ * script tag after the inner tag is removed, so the strip repeats until it stops changing.
+ */
 export function stripOutsideScripts(html) {
-  const source = String(html || '');
-  const closed = /<script\b[^>]*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)[^>]*>[\s\S]*?<\/script\s*>/gi;
-  const open = /<script\b[^>]*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)[^>]*\/?>/gi;
-  return source.replace(closed, '').replace(open, '');
+  let source = String(html || '');
+  let previous;
+  do {
+    previous = source;
+    source = source.replace(/<script\b[^>]*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)[^>]*>[\s\S]*?<\/script\s*>/gi, '');
+    source = source.replace(/<script\b[^>]*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)[^>]*\/?>/gi, '');
+  } while (source !== previous);
+  return source;
 }
 
 function capUtf8(text, maxBytes) {

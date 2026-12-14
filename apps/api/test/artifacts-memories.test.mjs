@@ -647,6 +647,10 @@ test('website HTML is capped at 60 KB and an outside script is removed before th
   assert.match(saved, /<!DOCTYPE html>/);
   assert.equal(stripOutsideScripts('<script src=\'https://evil.example/a.js\'></script><p>ok</p>'), '<p>ok</p>');
   assert.equal(stripOutsideScripts('<script\n  src="https://evil.example/a.js"></script><p>ok</p>'), '<p>ok</p>');
+  const split = stripOutsideScripts('<scrip<script src="https://evil.example/a.js"></script>t src="https://evil.example/b.js"></script><p>ok</p>');
+  assert.equal(split.includes('evil.example'), false);
+  assert.equal(/<script\b/i.test(split), false);
+  assert.equal(split.includes('<p>ok</p>'), true);
 });
 
 test('an empty website prompt is rejected and makes no model call', async () => {
