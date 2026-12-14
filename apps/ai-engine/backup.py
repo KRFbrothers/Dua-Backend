@@ -90,7 +90,7 @@ class Backup:
     def upload(self, name, data, content_type):
         url = (f"https://storage.googleapis.com/upload/storage/v1/b/{quote(self.bucket, safe='')}/o"
                f"?uploadType=media&name={quote(name, safe='')}")
-        status, _, raw = self._gcs(url, "POST", data, content_type)
+        status, _, _raw = self._gcs(url, "POST", data, content_type)
         if status != 200:
             raise BackupError(f"GCS upload {name} failed: HTTP {status}")
 

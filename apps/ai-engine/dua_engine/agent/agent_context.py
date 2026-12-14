@@ -131,7 +131,7 @@ def _conversation_has_members(url, headers, conversation_id, timeout, opener):
                 return True
             raw = response.read(MAX_MEMORY_BYTES + 1)
         rows = json.loads(raw) if raw and len(raw) <= MAX_MEMORY_BYTES else None
-    except Exception:  # noqa: BLE001 - a failed group check fails closed (treated as shared)
+    except Exception:  # noqa: BLE001
         return True
     return not isinstance(rows, list) or len(rows) > 0
 
@@ -289,7 +289,7 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
         if len(raw) > MAX_MEMORY_BYTES:
             return ""
         rows = json.loads(raw) if raw else []
-    except Exception:  # noqa: BLE001 - memories are optional; any read failure means none
+    except Exception:  # noqa: BLE001
         return ""
     if not isinstance(rows, list):
         return ""
@@ -347,11 +347,11 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
     except HTTPError as error:
         if error.code not in (400, 403) or "trace_id" not in row:
             return False
-    except Exception:  # noqa: BLE001 - a storage problem never breaks chat
+    except Exception:  # noqa: BLE001
         return False
     try:
         return insert({k: v for k, v in row.items() if k != "trace_id"})
-    except Exception:  # noqa: BLE001 - a storage problem never breaks chat
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -513,7 +513,7 @@ def _insert_artifact(url, key, owner_token, row, content, timeout, opener, note=
                 if getattr(response, "status", 201) not in (200, 201, 204):
                     return False
         return True
-    except Exception:  # noqa: BLE001 - the artifact library is best effort
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -652,7 +652,7 @@ def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, bo
         with (opener or auth_opener).open(request, timeout=timeout) as response:
             if getattr(response, "status", 201) not in (200, 201, 204):
                 return None
-    except Exception:  # noqa: BLE001 - Memory is best effort; the tool reports the failure to the model
+    except Exception:  # noqa: BLE001
         return None
     return {"id": memory_id, "title": title, "kind": "memory"}
 

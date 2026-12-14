@@ -1,5 +1,4 @@
 # pyright: reportOptionalMemberAccess=false
-import contextlib
 import json
 import os
 import re

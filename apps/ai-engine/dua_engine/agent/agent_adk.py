@@ -550,11 +550,11 @@ def make_tools(names, call, documents=False, allowed_tools=None):
         """Suggest one short fact (max 200 characters) for the user's Memory; they confirm it in the app."""
         return await call("remember", {"fact": fact})
 
-    async def save_space_artifact(title: str, type: str, content: str, tags: list[str] = []) -> dict:  # noqa: B006 -- ADK reads this signature as the tool schema; never mutated
+    async def save_space_artifact(title: str, type: str, content: str, tags: list[str] = []) -> dict:  # noqa: B006
         """Save one finished piece (type website|document|image|code|data|other) to the owner's Space library. Only when the user asked to save it in this message; never secrets."""
         return await call("save_space_artifact", {"title": title, "type": type, "content": content, "tags": tags})
 
-    async def save_space_memory(topic: str, summary: str, body: str = "", tags: list[str] = [], importance: int = 50) -> dict:  # noqa: B006 -- ADK reads this signature as the tool schema; never mutated
+    async def save_space_memory(topic: str, summary: str, body: str = "", tags: list[str] = [], importance: int = 50) -> dict:  # noqa: B006
         """Save one memory (topic max 40 characters, short summary, optional markdown body, tags, importance 0-100) to the owner's Memory. Only when the user asked to save or remember it in this message."""
         return await call("save_space_memory", {"topic": topic, "summary": summary, "body": body, "tags": tags,
                                                 "importance": importance})
@@ -607,7 +607,7 @@ def make_tools(names, call, documents=False, allowed_tools=None):
         """Discover configured image contracts/limits, not live dependency verification. No command executes."""
         return await call("list_runner_profiles", {})
 
-    async def run_command(argv: list[str], cwd: str = "", timeout_seconds: int = 30, export_paths: list[str] = [], profile: str = "python") -> dict:  # noqa: B006 -- ADK reads this signature as the tool schema; never mutated
+    async def run_command(argv: list[str], cwd: str = "", timeout_seconds: int = 30, export_paths: list[str] = [], profile: str = "python") -> dict:  # noqa: B006
         """Run argv in the configured sandbox. Optional export_paths retains selected text for explicit draft import."""
         return await call("run_command", {"argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds, "export_paths": list(export_paths), "profile": profile})
 
@@ -1048,7 +1048,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                     name=f"{sub['kind']}_agent", model=model_for("helper", flash_model), include_contents="none",
                     generate_content_config=config_for(agent_models.tier_model("helper", flash_model), SUB_TOKENS),
                     output_key=f"{sub['kind']}_result",
-                    instruction=(lambda t: (lambda ctx: t))(text),  # noqa: PLC3002 -- binds this loop's text
+                    instruction=(lambda t: (lambda ctx: t))(text),  # noqa: PLC3002
                     before_model_callback=guard_in(gate(context(attach_task(helper_model_callback(adk, cancelled, SUB_STEPS, on_limit))))),
                     after_model_callback=after_cb, after_tool_callback=tool_guard, tools=tools)
                 helpers.append(agent_node)
@@ -1172,7 +1172,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         elif shared.prflow is not None and shared.prflow.pr:
             answer += f"\n\nA pull request was opened: {shared.prflow.pr['url']}"
         return with_pending(answer, shared), Result(shared)
-    except Exception as error:  # noqa: BLE001 -- any ADK problem: the old loop answers instead
+    except Exception as error:  # noqa: BLE001
         shared.status = "error"
         if shared.steps or pr_text or shared.streamed or env.get("adk_resume") or os.environ.get("ADK_MODELS_JSON"):  # work already ran: do not repeat side effects in the old loop
             log(f"[dua-agent] adk failed mid-run ({type(error).__name__})")

@@ -39,7 +39,7 @@ def register_chat_routes(app):
                 data = {**saved.state["dua_request"], "mode": "agent", "stream": True}
             except (ValueError, TypeError):
                 return engine.no_store(jsonify({"error": "Invalid task ID."}), 400)
-            except Exception:  # noqa: BLE001  # any storage failure is a 503, never details
+            except Exception:  # noqa: BLE001 - any storage failure is a 503, never details
                 return engine.no_store(jsonify({"error": "Task storage is unavailable."}), 503)
         conversation_id = data.get("conversation_id")
         if conversation_id is None:
@@ -140,7 +140,7 @@ def register_chat_routes(app):
                 chat_config.setdefault("generation_config", {})["max_output_tokens"] = engine.CHAT_MAX_OUTPUT_TOKENS
             try:
                 tools = engine.plain_chat_tools(data)
-            except Exception:  # noqa: BLE001  # any tool setup failure is a generic 502
+            except Exception:  # noqa: BLE001 - plain chat tool configuration failure is 502
                 app.logger.warning("plain chat tool configuration unavailable")
                 return jsonify({"error": engine.GENERIC_ERROR}), 502
             if tools:
@@ -286,7 +286,7 @@ def register_chat_routes(app):
                             if iterator is not None and hasattr(iterator, "close"):
                                 try:
                                     iterator.close()
-                                except Exception:  # noqa: BLE001, S110  # best-effort close of an abandoned stream
+                                except Exception:  # noqa: BLE001, S110 - best-effort close of an abandoned stream
                                     pass
                             iterator = None
                     enqueue("done")
@@ -415,7 +415,7 @@ def register_chat_routes(app):
                                    "response_mime_type": "application/json",
                                    "response_schema": {"type": "OBJECT", "properties": {"title": {"type": "STRING"}}, "required": ["title"]}})
             title = engine.clean_title(json.loads(engine.chunk_text(response) or "{}").get("title"))
-        except Exception:  # noqa: BLE001  # any provider failure is a generic 502
+        except Exception:  # noqa: BLE001 - any provider failure is a generic 502
             app.logger.warning("title generation failed")
             return jsonify({"error": engine.GENERIC_ERROR}), 502
         if not title:
@@ -449,7 +449,7 @@ def register_chat_routes(app):
             text = brief_mod.generate_brief(summary, getattr(g, "owner_id", None))
         except brief_mod.BriefTokenLimitError:
             return engine.no_store(jsonify({"error": "Daily agent token limit reached.", "code": "token_limit"}), 429)
-        except Exception:  # noqa: BLE001  # provider failure is masked as a generic 502
+        except Exception:  # noqa: BLE001 - provider failure is masked as a generic 502
             app.logger.warning("morning brief generation failed")
             return engine.no_store(jsonify({"error": engine.GENERIC_ERROR}), 502)
         if not text:

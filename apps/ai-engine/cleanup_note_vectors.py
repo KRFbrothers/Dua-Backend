@@ -6,10 +6,10 @@ import argparse
 import json
 import sys
 
-from sqlalchemy import delete, func, inspect, select
-
 
 def cleanup_note_vectors(dry_run=True, engine_factory=None):
+    from sqlalchemy import delete, func, inspect, select
+
     from dua_engine.agent import agent_documents, agent_store
 
     if not agent_store.database_url() and engine_factory is None:

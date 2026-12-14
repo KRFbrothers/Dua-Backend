@@ -600,7 +600,7 @@ def test_total_deadline_closes_worker_before_merger_can_run(monkeypatch):
                 fn()
             except agent_tools.Cancelled:
                 pass
-            except BaseException as error:  # noqa: BLE001 -- thread reports every failure to the test
+            except BaseException as error:  # noqa: BLE001
                 failures.append(error)
 
         worker = threading.Thread(target=work, daemon=True)
@@ -706,7 +706,7 @@ def test_real_adk_disconnect_cancels_waiting_model_and_closes_runner(monkeypatch
     def invoke():
         try:
             outcome['events'] = agent_adk.run_agent(adk, agent, 'hello', 2, cancelled=gone.is_set)
-        except BaseException as error:  # noqa: BLE001 -- thread reports every failure to the test
+        except BaseException as error:  # noqa: BLE001
             outcome['error'] = error
         finally:
             finished.set()

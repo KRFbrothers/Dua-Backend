@@ -1,12 +1,11 @@
 """Canonical package imports across the shipped engine layout."""
 import importlib
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import textwrap
-from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
@@ -29,13 +28,14 @@ def test_package_import_stays_lazy():
     runtime = Path(__file__).resolve().parents[1]
     result = subprocess.run(
         [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import dua_engine.agent; assert not any(key.startswith('dua_engine.agent.agent_') for key in sys.modules)", str(runtime)],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_approval_store_is_shared_between_agent_modules(monkeypatch):
-    from dua_engine.agent import agent_safety as safety, agent_store as store
+    from dua_engine.agent import agent_safety as safety
+    from dua_engine.agent import agent_store as store
 
     monkeypatch.delenv("ADK_SESSION_DB_URL", raising=False)
     monkeypatch.setattr(safety, "STORE", safety.PendingStore())
@@ -100,7 +100,7 @@ def run_isolated(runtime, probe, *args):
         env["PATH"] = os.environ.get("SystemRoot", r"C:\Windows") + r"\System32" + os.pathsep + os.defpath
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", textwrap.dedent(probe), str(runtime), *args],
-        cwd=runtime, env=env, capture_output=True, text=True, timeout=30,
+        cwd=runtime, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

@@ -16,7 +16,10 @@ def register_agent_routes(app):
         denied = engine.owner_access_error()
         if denied is not None:
             return denied
-        import dua_engine.agent.agent_adk as agent_adk, dua_engine.agent.agent_store as agent_store, dua_engine.agent.agent_documents as agent_documents, dua_engine.agent.agent_models as agent_models, dua_engine.agent.agent_toolkit as agent_toolkit, dua_engine.coding.coding_terminal as coding_terminal, dua_engine.coding.coding_checkpoints as coding_checkpoints, dua_engine.automation.agent_automation as agent_automation, kill_switches
+        import kill_switches
+        from dua_engine.agent import agent_adk, agent_documents, agent_models, agent_store, agent_toolkit
+        from dua_engine.automation import agent_automation
+        from dua_engine.coding import coding_checkpoints, coding_terminal
         try:
             agent_available = not kill_switches.agent_disabled() and kill_switches.maintenance_message() is None
             routes = agent_models.routes()
@@ -26,11 +29,11 @@ def register_agent_routes(app):
             github = None
             if token:
                 try:
-                    import dua_engine.coding.coding_agent as coding_agent
+                    from dua_engine.coding import coding_agent
                     github = coding_agent.GitHubClient(token, coding_agent.repo_name())
-                except Exception:
+                except Exception:  # noqa: BLE001
                     github = None
-            import dua_engine.agent.agent_tools as agent_tools
+            from dua_engine.agent import agent_tools
             documents_enabled = agent_documents.enabled()
             available_tools = agent_tools.declarations(
                 github is not None, github is not None and github.issues_enabled(), documents_enabled)
@@ -42,8 +45,7 @@ def register_agent_routes(app):
                 names.discard("generate_image")
             if not agent_available:
                 names.clear()
-            import dua_engine.coding.coding_agent as coding_agent
-            import dua_engine.coding.pr_flow as pr_flow
+            from dua_engine.coding import coding_agent, pr_flow
             catalog = {item["name"] for item in agent_tools.BASE_TOOLS + agent_automation.TOOLS +
                        agent_tools.ISSUE_TOOLS + coding_agent.TOOLS}
             catalog.add("search_documents")
@@ -61,7 +63,7 @@ def register_agent_routes(app):
                 "codingCheckpoints": {"configured": coding_checkpoints.enabled(), "liveVerified": False},
                 "deviceAutomation": agent_automation.status(),
                 "liveProvidersVerified": False, "build": os.environ.get("DUA_BUILD_SHA","unknown")}))
-        except Exception:
+        except Exception:  # noqa: BLE001
             return engine.no_store(jsonify({"error": "ADK configuration is invalid or an optional adapter is missing."}), 503)
 
     @app.route("/api/agent/connectors", methods=["GET"])
@@ -71,10 +73,10 @@ def register_agent_routes(app):
         denied = engine.owner_access_error()
         if denied is not None:
             return denied
-        import dua_engine.agent.agent_mcp as agent_mcp
+        from dua_engine.agent import agent_mcp
         try:
             servers = agent_mcp.parse_servers(os.environ.get("ADK_MCP_SERVERS", ""))
-        except Exception:
+        except Exception:  # noqa: BLE001
             servers = {}
         return engine.no_store(jsonify({"connectors": [
             {"name": name, "kind": server.get("kind", "research"), "write": bool(server.get("write"))}
@@ -86,12 +88,12 @@ def register_agent_routes(app):
         denied = engine.owner_access_error()
         if denied is not None:
             return denied
-        import dua_engine.coding.coding_checkpoints as coding_checkpoints, dua_engine.coding.coding_agent as coding_agent
+        from dua_engine.coding import coding_agent, coding_checkpoints
         if not coding_checkpoints.enabled():
             return engine.no_store(jsonify({"code": "not_configured", "error": "Workspace checkpoints are not configured."}), 503)
         try:
             return engine.no_store(jsonify(coding_checkpoints.list_owned(g.owner_id, coding_agent.repo_name())))
-        except Exception:
+        except Exception:  # noqa: BLE001
             return engine.no_store(jsonify({"error": "Workspace checkpoints are unavailable."}), 503)
 
     @app.route("/api/agent/documents", methods=["GET", "POST", "DELETE"])
@@ -107,7 +109,7 @@ def register_agent_routes(app):
                 return engine.no_store(jsonify({"error": paused, "maintenance": True}), 503)
             if kill_switches.agent_disabled():
                 return engine.no_store(jsonify({"error": kill_switches.AGENT_PAUSED, "paused": "agent"}), 503)
-        import dua_engine.agent.agent_documents as agent_documents
+        from dua_engine.agent import agent_documents
         if not agent_documents.enabled():
             return engine.no_store(jsonify({"error": "ADK document storage/embeddings are not configured."}), 503)
         try:
@@ -116,7 +118,7 @@ def register_agent_routes(app):
                 return engine.no_store(jsonify({"documents": store.list()}))
             data = request.get_json(silent=True)
             if not isinstance(data, dict):
-                raise ValueError("Invalid document request")
+                raise TypeError("Invalid document request")
             if request.method == "DELETE":
                 return engine.no_store(jsonify(store.delete(data.get("id"))))
             if "query" in data:
@@ -124,15 +126,15 @@ def register_agent_routes(app):
             return engine.no_store(jsonify(store.add(data.get("name"), data.get("text"), data.get("id"))))
         except (ValueError, TypeError):
             return engine.no_store(jsonify({"error": "Invalid document ID, text, name or query."}), 400)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return engine.no_store(jsonify({"error": "Document storage or embeddings are unavailable."}), 503)
 
     @app.route("/api/agent/action", methods=["POST"])
     def agent_action():
         """Owner approves or rejects ONE pending Agent write action by id. Only the stored args are used."""
         import app as engine
-        import dua_engine.agent.agent_safety as agent_safety
         import kill_switches
+        from dua_engine.agent import agent_safety
         denied = engine.owner_access_error()
         if denied is not None:
             return denied
@@ -145,11 +147,11 @@ def register_agent_routes(app):
         if not isinstance(action_id, str) or not engine.APPROVAL_ID.fullmatch(action_id) or decision not in ("approve", "reject"):
             return engine.no_store(jsonify({"error": "Invalid request."}), 400)
         try:
-            import dua_engine.agent.agent_store as agent_store
+            from dua_engine.agent import agent_store
             action = agent_store.approvals().take(action_id, getattr(g, "owner_id", None))
         except agent_safety.ApprovalError as error:
             return engine.no_store(jsonify({"error": error.message}), error.status)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return engine.no_store(jsonify({"error":"Approval storage is unavailable. No action was executed."}),503)
         if decision == "reject":
             app.logger.info("agent action rejected: %s", action["tool"])
@@ -157,7 +159,7 @@ def register_agent_routes(app):
                                      "text": f"You declined: {action['title']}. Nothing was changed."}))
         try:
             ok, text = agent_safety.execute(action, engine.approval_env(getattr(g, "owner_id", None), getattr(g, "owner_token", "")))
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             app.logger.error("agent action failed (%s)",type(error).__name__)
             ok, text = False, f"{action['title']} failed. Nothing more will be retried; ask the agent again if needed."
         app.logger.info("agent action approved: %s (%s)", action["tool"], "done" if ok else "failed")

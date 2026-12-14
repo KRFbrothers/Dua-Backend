@@ -4,12 +4,13 @@ import os
 import socket
 import sys
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_tools as at  # noqa: E402
-import app as engine  # noqa: E402
+import app as engine
+import dua_engine.agent.agent_tools as at
 
 
 def call(name, args=None):
@@ -31,6 +32,7 @@ class Script:
         if tools is None:  # router
             return SimpleNamespace(text=json.dumps({"route": "agent"}))
         if tools != ["TOOLS"]:
+            assert self.sub is not None
             return self.sub(tools)
         return self.steps.pop(0) if self.steps else final("done")
 
@@ -57,7 +59,7 @@ def run(model, **extra):
 
 def tool_results(model):
     """Tool results the model saw, with untrusted-data fences removed (agent_safety.fence is tested separately)."""
-    import dua_engine.agent.agent_safety as agent_safety
+    from dua_engine.agent import agent_safety
     return [[(name, agent_safety.unfence(name, result)) for name, result in c["contents"][-1][1]]
             for c in model.calls if c["tools"] == ["TOOLS"] and c["contents"][-1][0] == "tool"]
 
@@ -72,14 +74,14 @@ def test_calculator_is_safe_and_exact():
 
 
 def test_current_time_is_ist():
-    fixed = lambda: datetime.datetime(2026, 10, 15, 11, 53, tzinfo=datetime.timezone.utc)
+    fixed = lambda: datetime.datetime(2026, 10, 15, 11, 53, tzinfo=datetime.UTC)
     out = at.now_ist(fixed)
     assert out["iso"] == "2026-10-15T17:23:00+05:30" and "05:23 PM IST" in out["readable"]
 
 
 def test_calculator_and_time_through_loop():
-    text, agent, _, progress, model = run(Script([call("calculator", {"expression": "6*7"}), call("current_time"), final("42")]))
-    assert text == "42" and [p[1] for p in progress] == ["Calculating\u2026", "Checking the time\u2026"]
+    _text, _agent, _, progress, model = run(Script([call("calculator", {"expression": "6*7"}), call("current_time"), final("42")]))
+    assert _text == "42" and [p[1] for p in progress] == ["Calculating\u2026", "Checking the time\u2026"]
     results = tool_results(model)
     assert results[0][0][1] == {"result": 42} and "IST" in results[1][0][1]["readable"]
 
@@ -159,7 +161,7 @@ def test_fetch_rechecks_redirects_and_rejects_binary():
 
 
 def test_fetch_tool_adds_https_source_and_progress():
-    text, agent, _, progress, model = run(Script([call("fetch_url", {"url": "https://site.test/a"}), final("read it")]))
+    _text, agent, _, progress, _model = run(Script([call("fetch_url", {"url": "https://site.test/a"}), final("read it")]))
     assert progress == [("fetch", "Opening page\u2026")]
     assert agent.sources == [{"title": "T", "url": "https://site.test/a", "domain": "site.test", "id": 1}]
 
@@ -179,7 +181,7 @@ def test_search_is_grounded_subcall_and_sources_renumber_across_calls():
         return SimpleNamespace(text="notes", sources=[{"id": 1, "title": "A", "url": "https://a.test", "domain": "a.test"},
                                                       {"id": 2, "title": "B", "url": "https://b.test", "domain": "b.test"}])
     model = Script([call("google_search", {"query": "q1"}), call("google_search", {"query": "q2"}), final("ans")], sub=sub)
-    text, agent, *_ = run(model)
+    _text, agent, *_ = run(model)
     assert [s["url"] for s in agent.sources] == ["https://a.test", "https://b.test"]
     results = tool_results(model)
     assert results[1][0][1]["sources"] == [{"id": 1, "title": "A", "url": "https://a.test"}, {"id": 2, "title": "B", "url": "https://b.test"}]
@@ -221,7 +223,7 @@ def test_generate_image_reuses_imagine_emits_media_and_caps_one():
     made = []
     imagine = lambda body: made.append(body) or {"images": [{"path": "u/1.png", "url": "https://signed", "mimeType": "image/png"}], "model": "m"}
     model = Script([call("generate_image", {"prompt": "a cat", "aspect_ratio": "16:9"}), call("generate_image", {"prompt": "dog"}), final("here")])
-    text, agent, events, progress, _ = run(model, imagine=imagine)
+    _text, _agent, events, progress, _ = run(model, imagine=imagine)
     assert made == [{"prompt": "a cat", "aspectRatio": "16:9"}]
     assert events == [{"type": "media", "images": [{"path": "u/1.png", "url": "https://signed", "mimeType": "image/png"}], "model": "m"}]
     assert "limit reached" in tool_results(model)[1][0][1]["error"] and ("image", "Creating image\u2026") in progress
@@ -246,7 +248,7 @@ def test_generate_image_off():
 # ---------------- memory
 def test_remember_emits_memory_event_and_recall_reads_request_memory():
     model = Script([call("remember", {"fact": "  Fareed  likes   cricket " + "x" * 300}), call("recall"), final("ok")])
-    _, agent, events, _, _ = run(model, memory="- Name: Fareed")
+    _, _agent, events, _, _ = run(model, memory="- Name: Fareed")
     assert events[0]["type"] == "memory" and events[0]["fact"].startswith("Fareed likes cricket") and len(events[0]["fact"]) == 200
     assert tool_results(model)[1][0][1] == {"facts": "- Name: Fareed"}
 
@@ -271,7 +273,7 @@ class FakeGitHub:
 
 
 def test_github_read_tools_and_propose_changes_open_pr():
-    import dua_engine.agent.agent_safety as agent_safety
+    from dua_engine.agent import agent_safety
     gh = FakeGitHub()
     store = agent_safety.PendingStore()
     model = Script([call("list_files", {"prefix": "app/"}), call("read_file", {"path": "app/Main.kt"}), call("search_code", {"query": "main"}),
@@ -339,7 +341,7 @@ def test_agent_image_streams_media_event_with_owner_identity(monkeypatch):
     monkeypatch.setattr(im, "enabled", lambda: True)
     monkeypatch.setattr(im, "handle", lambda body, token, user_id, client: seen.update(token=token, user=user_id) or {"images": [{"path": "p.png", "url": "https://s"}], "model": "m"})
     monkeypatch.setattr(at, "default_tools", lambda github, issues=False: ["TOOLS"])
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.coding import coding_agent
     monkeypatch.setattr(coding_agent, "default_tool_response", lambda results: ("tool", results))
     model = Script([call("generate_image", {"prompt": "sunset"}), final("Here is your image.")])
     monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: model)
@@ -366,16 +368,16 @@ def test_hanging_model_step_times_out_with_ticks(monkeypatch):
     release = threading.Event()
 
     class Hang:
-        calls = []
+        calls: ClassVar[list] = []
 
         def generate_content(self, *a, **kw):
             self.calls.append(kw)
             release.wait(5)
     seen = []
-    e, events, progress = env(Hang())
+    e, _events, _progress = env(Hang())
     e["progress"] = lambda step, label, state="active": seen.append((step, label, state))
     started = datetime.datetime.now()
-    text, agent = at.run(e, [], ["TOOLS"], lambda r: ("tool", r))
+    text, _agent = at.run(e, [], ["TOOLS"], lambda r: ("tool", r))
     release.set()
     assert (datetime.datetime.now() - started).total_seconds() < 3
     assert "took longer" in text
@@ -405,8 +407,8 @@ def test_explicit_tool_policy_blocks_execution_and_approval(monkeypatch):
     monkeypatch.setattr(run, "run_tool", lambda *args, **kwargs: called.append(args) or {"ok": True})
     result = run.run_tool_timed("google_search", {"query": "private"})
     approval = run.request_approval("propose_changes", {"title": "blocked"})
-    assert "disabled" in result["error"]
-    assert "disabled" in approval["error"]
+    assert result is not None and "disabled" in result["error"]
+    assert approval is not None and "disabled" in approval["error"]
     assert called == [] and run.pending == []
 
 

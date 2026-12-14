@@ -6,8 +6,11 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app as engine
 from dua_engine.agent.dua_agent_skills import (
-    SKILL_IDENTITY_GUARD, SKILL_INSTRUCTION_END, SKILL_ORDER,
-    compose_dua_agent_instruction, without_skill_instruction,
+    SKILL_IDENTITY_GUARD,
+    SKILL_INSTRUCTION_END,
+    SKILL_ORDER,
+    compose_dua_agent_instruction,
+    without_skill_instruction,
 )
 
 
@@ -106,7 +109,11 @@ from urllib.parse import unquote
 
 import dua_engine.agent.dua_agent_skills as skills_module
 from dua_engine.agent.dua_agent_skills import (
-    CUSTOM_SKILL_LABEL, MAX_COMPOSED_PROMPT_CHARS, SkillSelectionError, SkillStorageError, load_custom_skills,
+    CUSTOM_SKILL_LABEL,
+    MAX_COMPOSED_PROMPT_CHARS,
+    SkillSelectionError,
+    SkillStorageError,
+    load_custom_skills,
 )
 
 TOKEN = "owner-token-abc"
@@ -256,7 +263,6 @@ def test_chat_route_loads_custom_skills_with_owner_token(supabase_env, monkeypat
 
     def allow(**_):
         g.owner_id, g.owner_token = "owner-1", TOKEN
-        return None
 
     def fake_custom(data, token):
         seen["token"] = token
@@ -277,7 +283,7 @@ def test_chat_route_loads_custom_skills_with_owner_token(supabase_env, monkeypat
 
 from urllib.error import HTTPError
 
-import dua_engine.agent.agent_context as agent_context
+from dua_engine.agent import agent_context
 from dua_engine.agent.agent_context import format_memories, load_scoped_memories
 
 OWNER = "11111111-2222-4333-8444-555555555555"
@@ -370,7 +376,9 @@ def test_scoped_memories_are_capped_at_4000_chars_on_a_line_boundary(memory_env)
 
 
 def test_scoped_memories_fail_open_to_empty(memory_env, monkeypatch):
-    error_500 = HTTPError("https://example.supabase.co", 500, "boom", {}, io.BytesIO(b"secret body"))
+    from email.message import Message
+
+    error_500 = HTTPError("https://example.supabase.co", 500, "boom", Message(), io.BytesIO(b"secret body"))
     for opener in (FakeOpener(error=TimeoutError("timed out")), FakeOpener(error=error_500),
                    FakeOpener(error=OSError("boom " + TOKEN)), FakeOpener(raw=b"not json"),
                    FakeOpener(raw=b'{"a":1}'), FakeOpener(raw=b"[" + b" " * (1024 * 1024 + 1) + b"]")):

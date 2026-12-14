@@ -262,12 +262,12 @@ def hidden_tools():
     try:
         if not coding_terminal.status().get("configured"):
             hidden.update(RUNNER_TOOLS)
-    except Exception:  # noqa: BLE001 - optional runner probe: any failure hides runner tools
+    except Exception:  # noqa: BLE001
         hidden.update(RUNNER_TOOLS)
     try:
         if not coding_checkpoints.enabled():
             hidden.update(CHECKPOINT_TOOLS)
-    except Exception:  # noqa: BLE001 - optional checkpoint probe: any failure hides its tools
+    except Exception:  # noqa: BLE001
         hidden.update(CHECKPOINT_TOOLS)
     return hidden
 
@@ -599,7 +599,7 @@ class AgentRun:
                 stored = {**spec.validate(stored), "__dua_tool_revision": revision}
         except (ValueError, coding_agent.CodingError) as error:
             return {"error": str(error)[:600]}
-        except Exception:  # noqa: BLE001 - validation must never crash the loop; the model gets a safe message
+        except Exception:  # noqa: BLE001
             return {"error": "The tool failed."}
         over = self.use_budget(name)
         if over is not None:
@@ -908,7 +908,7 @@ class AgentRun:
                     return self.coding.run_tool(name, args, command_progress=command_progress)
                 return self.coding.run_tool(name, args)
             return {"error": "Unknown tool."}
-        except Exception as error:  # noqa: BLE001 - every tool failure goes back to the model as a safe message
+        except Exception as error:  # noqa: BLE001
             message = str(error) if type(error).__name__ in ("FetchError", "ValueError", "ImagineError", "CodingError",
                                                              "BlockedRequest", "ZeroDivisionError") else "The tool failed."
             if type(error).__name__ == "ImagineError":
@@ -945,7 +945,7 @@ def call_with_deadline(fn, seconds, tick=None, every=TICK_SECONDS, cancel=None):
     def work():
         try:
             box["value"] = fn()
-        except BaseException as error:  # noqa: BLE001 - handed back to the caller
+        except BaseException as error:  # noqa: BLE001
             box["error"] = error
         finally:
             done.set()

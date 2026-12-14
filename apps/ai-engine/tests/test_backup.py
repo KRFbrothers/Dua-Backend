@@ -7,7 +7,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import backup  # noqa: E402
+import backup
 
 ENV = {"SUPABASE_URL": "https://p.supabase.co", "SUPABASE_SERVICE_ROLE_KEY": "srk", "BACKUP_BUCKET": "dua-backups"}
 DAY = datetime.datetime(2026, 10, 17, 3, 0, tzinfo=backup.IST)
@@ -20,7 +20,7 @@ class Fake:
 
     def __call__(self, req, timeout=None):
         self.requests.append(req)
-        url, method = req.full_url, req.get_method()
+        url = req.full_url
         if url.startswith(backup.METADATA_TOKEN):
             assert req.get_header("Metadata-flavor") == "Google"
             return 200, {}, b'{"access_token": "gtok"}'

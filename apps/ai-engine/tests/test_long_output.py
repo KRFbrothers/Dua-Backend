@@ -1,8 +1,8 @@
 """Offline output-cap and truncation contract checks through the real Flask handler."""
-from enum import Enum
 import json
-from pathlib import Path
 import sys
+from enum import Enum
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest

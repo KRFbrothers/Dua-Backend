@@ -15,13 +15,13 @@ CHUNK_SIZE, OVERLAP = 1000, 150
 
 
 def enabled():
-    import dua_engine.agent.agent_store as agent_store
+    from dua_engine.agent import agent_store
     return bool(agent_store.database_url() and os.environ.get('ADK_EMBEDDING_MODEL', '').strip())
 
 
 def tables():
-    from sqlalchemy import MetaData, Table, Column, String, JSON, Integer, ForeignKey
     from pgvector.sqlalchemy import Vector
+    from sqlalchemy import JSON, Column, ForeignKey, Integer, MetaData, String, Table
     metadata = MetaData()
     table = Table('dua_agent_documents', metadata,
         Column('id', String(36), primary_key=True), Column('owner', String(128), index=True, nullable=False),
@@ -36,7 +36,7 @@ def tables():
 
 
 def initialize():
-    import dua_engine.agent.agent_store as agent_store
+    from dua_engine.agent import agent_store
     metadata, _ = tables()
     db = agent_store.engine()
     try:
@@ -111,8 +111,9 @@ class Documents:
         self.owner, self.embed = owner, embed
 
     def add(self, name, text, document_id=None, kind='document'):
-        import dua_engine.agent.agent_store as agent_store
-        from sqlalchemy import select, func, insert, update, delete
+        from sqlalchemy import delete, func, insert, select, update
+
+        from dua_engine.agent import agent_store
         document_id = str(uuid.UUID(document_id)) if document_id else str(uuid.uuid4())
         if not isinstance(name, str) or not name.strip() or len(name) > 200 or kind != 'document':
             raise ValueError('Provide a short document name and supported kind')
@@ -142,7 +143,7 @@ class Documents:
             with db.begin() as con:
                 agent_store.lock_owner(con,self.owner,'documents')
                 existing=preflight(con)
-                fields = dict(name=name.strip(), kind=kind, space=self.embed.space, chunks=len(payload))
+                fields = {"name": name.strip(), "kind": kind, "space": self.embed.space, "chunks": len(payload)}
                 if existing:
                     con.execute(update(table).where(table.c.id==document_id, table.c.owner==self.owner).values(**fields))
                 else:
@@ -155,8 +156,9 @@ class Documents:
             db.dispose()
 
     def search(self, query, kind='document', limit=5):
-        import dua_engine.agent.agent_store as agent_store
         from sqlalchemy import select
+
+        from dua_engine.agent import agent_store
         if not isinstance(query, str) or not query.strip() or len(query)>4000:
             raise ValueError('Provide a short retrieval query')
         query_vector = vectors(self.embed([query], query=True))[0]
@@ -188,8 +190,9 @@ class Documents:
         return sorted(matches,key=lambda x:x['score'],reverse=True)[:limit]
 
     def delete(self, document_id):
-        import dua_engine.agent.agent_store as agent_store
         from sqlalchemy import delete
+
+        from dua_engine.agent import agent_store
         document_id = str(uuid.UUID(document_id))
         metadata, table = tables()
         indexed=metadata.tables['dua_agent_chunks']
@@ -203,8 +206,9 @@ class Documents:
             db.dispose()
 
     def list(self):
-        import dua_engine.agent.agent_store as agent_store
         from sqlalchemy import select
+
+        from dua_engine.agent import agent_store
         _,table=tables()
         db=agent_store.engine()
         try:

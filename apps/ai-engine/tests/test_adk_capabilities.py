@@ -180,7 +180,7 @@ def test_custom_read_and_write_share_validation_and_approval_boundary():
     assert executed==[]
     ok,_=agent_safety.execute(action,{'custom_tools':registry})
     assert ok and executed==['hello']
-    with pytest.raises(Exception):  # noqa: B017 -- any validation error type
+    with pytest.raises(Exception):  # noqa: B017
         spec.validate({'text':5,'extra':'ignored?'})
 
 

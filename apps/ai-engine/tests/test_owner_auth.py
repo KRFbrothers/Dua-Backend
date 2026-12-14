@@ -272,7 +272,7 @@ def test_owner_agent_run_has_no_friend_flag_or_tool_limit(auth, monkeypatch):
 
 
 def test_owner_lists_connector_names_without_secrets(auth, monkeypatch):
-    import dua_engine.agent.agent_mcp  # noqa: F401  # imported first: its module-level discovery must not see the fake server
+    import dua_engine.agent.agent_mcp  # noqa: F401 - imported first: its module-level discovery must not see the fake server
     monkeypatch.setenv("ADK_MCP_SERVERS", '{"docs":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer secret"},"allow":["search"],"kind":"research"}}')
     response = engine.app.test_client().get("/api/agent/connectors", headers={"Authorization": "Bearer owner.token"})
     assert response.status_code == 200

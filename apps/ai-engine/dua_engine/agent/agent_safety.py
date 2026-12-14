@@ -517,9 +517,11 @@ def prepare(name, args):
                                    or not re.fullmatch(r"[0-9a-f]{40}", args["base_sha"])
                                    or not coding_agent.valid_repository(args.get("repository"))):
             raise ValueError("Invalid workspace snapshot. Start a new task.")
-    elif name in ("create_issue", "comment_on_issue"):
-        if not str(args.get("body") or "").strip() or (name == "create_issue" and not str(args.get("title") or "").strip()):
-            raise ValueError("Give a title and text.")
+    elif name in ("create_issue", "comment_on_issue") and (
+        not str(args.get("body") or "").strip()
+        or (name == "create_issue" and not str(args.get("title") or "").strip())
+    ):
+        raise ValueError("Give a title and text.")
     return args
 
 

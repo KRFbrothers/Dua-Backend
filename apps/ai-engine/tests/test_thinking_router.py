@@ -1,7 +1,7 @@
 """Request thinking selection and actual SDK configs; model transport stays offline."""
 import logging
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -120,7 +120,7 @@ def test_api_rollback_keeps_old_level_and_omits_override(monkeypatch, stream):
 
 
 def test_agent_tool_loop_wires_routed_level_to_factory(monkeypatch):
-    import dua_engine.agent.agent_adk as agent_adk, dua_engine.agent.agent_documents as agent_documents, dua_engine.agent.agent_tools as agent_tools
+    from dua_engine.agent import agent_adk, agent_documents, agent_tools
     captured = []
     monkeypatch.delenv('GITHUB_TOKEN', raising=False)
     monkeypatch.delenv('ADK_SESSION_DB_URL', raising=False)
@@ -159,7 +159,7 @@ def test_routed_agent_fallback_retains_cost_ceiling(monkeypatch):
 
 @pytest.mark.parametrize('enabled', ['0', '1'])
 def test_self_check_revision_stays_low_with_routing(monkeypatch, enabled):
-    import dua_engine.agent.agent_verify as agent_verify
+    from dua_engine.agent import agent_verify
     seen = []
     def revise(prompt, generation_config):
         seen.append(generation_config)

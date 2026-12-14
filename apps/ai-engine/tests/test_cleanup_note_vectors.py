@@ -5,13 +5,13 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import cleanup_note_vectors  # noqa: E402
-from dua_engine.agent import agent_documents  # noqa: E402
 
 
 def _seed_db(tmp_path):
     pytest.importorskip("sqlalchemy")
     from sqlalchemy import create_engine
+
+    from dua_engine.agent import agent_documents
 
     url = "sqlite:///" + str(tmp_path / "docs.sqlite")
     metadata, docs = agent_documents.tables()
@@ -35,6 +35,9 @@ def _seed_db(tmp_path):
 def test_cleanup_note_vectors_dry_run_counts_and_apply_keeps_documents(tmp_path):
     pytest.importorskip("sqlalchemy")
     from sqlalchemy import select
+
+    import cleanup_note_vectors
+    from dua_engine.agent import agent_documents
 
     factory = _seed_db(tmp_path)
     dry = cleanup_note_vectors.cleanup_note_vectors(dry_run=True, engine_factory=factory)

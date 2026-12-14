@@ -83,7 +83,7 @@ def load_custom_skills(token, skill_ids, opener=None):
         rows = json.loads(raw) if raw else []
     except SkillSelectionError:
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001
         # Never surface the token, the response body or provider details.
         raise SkillStorageError("Skills are unavailable.") from None
     if not isinstance(rows, list):
@@ -140,7 +140,7 @@ def without_skill_instruction(system):
     if not isinstance(system, str):
         return system
     start = system.find(SKILL_IDENTITY_GUARD)
-    end_at = system.find(SKILL_INSTRUCTION_END, start if start >= 0 else 0)
+    end_at = system.find(SKILL_INSTRUCTION_END, max(start, 0))
     if start < 0 or end_at < 0:
         return system
     end_at += len(SKILL_INSTRUCTION_END)

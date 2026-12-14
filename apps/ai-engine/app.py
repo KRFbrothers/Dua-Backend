@@ -31,7 +31,7 @@ import binascii
 import hmac
 import json
 import os
-import queue  # noqa: F401  # kept: dua_engine/chat/routes.py uses engine.queue and tests patch engine.queue.Queue
+import queue  # noqa: F401 - kept: dua_engine/chat/routes.py uses engine.queue and tests patch engine.queue.Queue
 import random
 import re
 import threading
@@ -59,7 +59,7 @@ def _configure_tracing():
     try:
         from dua_engine.agent.agent_observability import configure_tracing
         return configure_tracing(log=app.logger.warning)
-    except Exception as error:  # noqa: BLE001  # tracing must never stop the engine from starting
+    except Exception as error:  # noqa: BLE001 - tracing must never stop the engine from starting
         app.logger.warning("tracing setup skipped (%s)", type(error).__name__)
         return None
 
@@ -746,7 +746,7 @@ def route_agent(messages, attachments, system, observer=None):
                                                    "required": ["route"]}})
         route = json.loads(chunk_text(response) or "{}").get("route")
         return route if route in ("chat", "agent", "code") else fallback
-    except Exception:  # noqa: BLE001  # any router failure falls back to the default route
+    except Exception:  # noqa: BLE001 - any router failure falls back to the default route
         app.logger.warning("agent router failed; using fallback route")
         return fallback
 
@@ -964,7 +964,7 @@ def tokens_used_today(owner_id):
                                   {"owner": str(owner_id), "day": day}).scalar()
                 if val is not None:
                     return int(val)
-    except Exception:  # noqa: BLE001, S110  # durable counter unavailable: use the in-memory count below
+    except Exception:  # noqa: BLE001, S110 - durable counter unavailable: use the in-memory count below
         pass
     with _TOKEN_LOCK:
         return _TOKEN_USAGE.get((owner_id, day), 0)
@@ -987,7 +987,7 @@ def add_tokens(owner_id, tokens):
                     SET tokens = dua_adk.owner_usage.tokens + EXCLUDED.tokens
                 """), {"owner": str(owner_id), "day": day, "tokens": int(tokens)})
                 return
-    except Exception:  # noqa: BLE001, S110  # durable counter unavailable: keep the in-memory count below
+    except Exception:  # noqa: BLE001, S110 - durable counter unavailable: keep the in-memory count below
         pass
     with _TOKEN_LOCK:
         for key in [k for k in _TOKEN_USAGE if k[1] != day]:

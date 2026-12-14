@@ -5,7 +5,7 @@ import time
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_verify as agent_verify  # noqa: E402
+from dua_engine.agent import agent_verify
 
 
 class Model:
@@ -42,7 +42,7 @@ def test_ok_keeps_draft_and_uses_one_cheap_call():
 def test_issues_trigger_exactly_one_revision():
     critic = Model(json.dumps({"ok": False, "issues": ["Mumbai not answered", "30C vs 31C"]}))
     reviser = Model("Delhi is 31C [1]. Mumbai: no data found.")
-    text, events, logs = run(critic, reviser)
+    text, _events, logs = run(critic, reviser)
     assert text.startswith("Delhi is 31C") and len(reviser.calls) == 1 and "Mumbai not answered" in reviser.calls[0][0]
     assert any("2 issue(s)" in line for line in logs)
 
@@ -64,8 +64,8 @@ def test_revision_that_drops_pr_link_is_rejected():
 
 
 def test_tool_loop_runs_verify_only_when_enabled(monkeypatch):
-    import dua_engine.agent.agent_tools as agent_tools
     import app as engine
+    from dua_engine.agent import agent_tools
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.setenv("AGENT_ENGINE", "loop")
     monkeypatch.setattr(engine, "get_agent_model", lambda system: "ARGON")
@@ -105,7 +105,7 @@ def test_conversation_supports_name_claim_in_critic_prompt():
                {"role": "user", "text": "mera naam kya hai?"}]
     critic = Model(__import__("json").dumps({"ok": True, "issues": []}))
     reviser = Model("never")
-    events, logs = [], []
+    events = []
     text = agent_verify.check("mera naam kya hai?", "Aapka naam Fareed hai.", [], [],
                               critic, reviser, lambda r: r.text, lambda *a: events.append(a),
                               conversation=history)
