@@ -203,6 +203,7 @@ FRIEND_ROUTES = [
     ("POST", "/api/agent/action", {"id": "x", "decision": "approve"}),
     ("POST", "/api/tasks/plan", {"goal": "x"}),
     ("POST", "/api/tasks/step", {"goal": "x"}),
+    ("POST", "/api/page", {"topic": "A small cafe page"}),
 ]
 
 

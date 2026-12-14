@@ -1,0 +1,125 @@
+"""Tests for the single-call website page endpoint (POST /api/page)."""
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import app as engine
+from dua_engine.chat import page as page_mod
+
+
+def _authed_client(monkeypatch):
+    monkeypatch.setenv("DUA_ALLOWED_EMAIL", "owner@example.com")
+    monkeypatch.setenv("DUA_REQUIRE_LOGIN", "0")
+    monkeypatch.setattr(engine, "_TOKEN_USAGE", {})
+    monkeypatch.setattr(engine, "verify_owner", lambda _auth="": "owner-1")
+    return engine.app.test_client()
+
+
+def test_page_requires_owner_and_rejects_an_empty_topic(monkeypatch):
+    client = _authed_client(monkeypatch)
+
+    def deny(_auth=""):
+        raise engine.OwnerAuthError("Dua AI is only for the owner account.", 403)
+
+    monkeypatch.setattr(engine, "verify_owner", deny)
+    denied = client.post("/api/page", json={"topic": "A cafe page"})
+    assert denied.status_code == 403
+
+    client = _authed_client(monkeypatch)
+    empty = client.post("/api/page", json={"topic": "   "})
+    assert empty.status_code == 400
+    missing = client.post("/api/page", json={})
+    assert missing.status_code == 400
+
+
+def test_page_respects_kill_switches_with_zero_model_calls(monkeypatch):
+    client = _authed_client(monkeypatch)
+    calls = 0
+
+    def fail_if_called(_system):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(generate_content=lambda *a, **kw: SimpleNamespace(text="should not run"))
+
+    monkeypatch.setattr(engine, "get_model", fail_if_called)
+    monkeypatch.setenv("DUA_MAINTENANCE", "1")
+    paused = client.post("/api/page", json={"topic": "A cafe page"})
+    assert paused.status_code == 503
+    assert calls == 0
+
+    monkeypatch.delenv("DUA_MAINTENANCE", raising=False)
+    monkeypatch.setenv("DUA_DISABLE_AGENT", "1")
+    stopped = client.post("/api/page", json={"topic": "A cafe page"})
+    assert stopped.status_code == 503
+    assert calls == 0
+
+
+def test_page_makes_one_model_call_and_enforces_daily_token_limit(monkeypatch):
+    client = _authed_client(monkeypatch)
+    monkeypatch.setenv("AGENT_DAILY_TOKEN_LIMIT", "100")
+    calls = 0
+
+    class _FakeModel:
+        model_name = "gemini-test"
+
+        def generate_content(self, prompt, **kwargs):
+            nonlocal calls
+            calls += 1
+            assert "<topic>" in prompt
+            assert "Cafe page" in prompt
+            assert kwargs["generation_config"]["max_output_tokens"] == page_mod.PAGE_MAX_OUTPUT_TOKENS
+            usage = SimpleNamespace(prompt_token_count=40, candidates_token_count=20, total_token_count=60)
+            return SimpleNamespace(
+                text="<!DOCTYPE html><html><body><h1>Cafe</h1></body></html>",
+                usage_metadata=usage,
+                model_version="gemini-test",
+            )
+
+    monkeypatch.setattr(engine, "get_model", lambda _system: _FakeModel())
+
+    ok = client.post("/api/page", json={"topic": "Cafe page"})
+    assert ok.status_code == 200
+    assert ok.headers["Cache-Control"] == "no-store"
+    assert calls == 1
+    assert engine.tokens_used_today("owner-1") == 60
+    assert "<h1>Cafe</h1>" in ok.get_json()["html"]
+
+    engine.add_tokens("owner-1", 40)
+    blocked = client.post("/api/page", json={"topic": "Cafe page"})
+    assert blocked.status_code == 429
+    assert blocked.get_json()["code"] == "token_limit"
+    assert calls == 1
+
+
+def test_page_does_not_call_the_model_again_when_generation_fails(monkeypatch):
+    client = _authed_client(monkeypatch)
+    calls = 0
+
+    class _FailingModel:
+        model_name = "gemini-test"
+
+        def generate_content(self, prompt, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("provider down")
+
+    monkeypatch.setattr(engine, "get_model", lambda _system: _FailingModel())
+    failed = client.post("/api/page", json={"topic": "Cafe page"})
+    assert failed.status_code == 502
+    assert calls == 1
+
+    class _EmptyModel:
+        model_name = "gemini-test"
+
+        def generate_content(self, prompt, **kwargs):
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(text="   ", usage_metadata=None, model_version="gemini-test")
+
+    monkeypatch.setattr(engine, "get_model", lambda _system: _EmptyModel())
+    empty = client.post("/api/page", json={"topic": "Cafe page"})
+    assert empty.status_code == 502
+    assert calls == 2

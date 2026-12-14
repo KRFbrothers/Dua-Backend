@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
-import { triggerMemoryAutoExtraction } from '../src/core/artifacts-memories.mjs';
+import { prepareWebsiteHtml, stripOutsideScripts, triggerMemoryAutoExtraction, WEBSITE_HTML_MAX_BYTES } from '../src/core/artifacts-memories.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 
@@ -602,6 +602,108 @@ test('memory auto-extraction sends the Gemini key only in the x-goog-api-key hea
   assert.equal(call.url, `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent`);
   assert.equal(call.key, env.GEMINI_API_KEY);
   assert.equal(call.url.includes(env.GEMINI_API_KEY), false);
+});
+
+const PAGE_URL = 'https://engine.test/api/page';
+const websiteEnv = { ...env, DUA_ENGINE_URL: 'https://engine.test' };
+const PAGE_HTML = '<!DOCTYPE html><html><head><style>body{margin:0}</style></head><body><h1>Cafe</h1><script src="https://evil.example/track.js"></script></body></html>';
+
+function websiteArtifact(id = 'web_cafe') {
+  return { owner_id: UID, artifact_id: id, title: 'Cafe page', type: 'Website', kind: 'website', timestamp: 'Today', size_bytes: 0, url: null, created_at_ms: 1000, updated_at_ms: 1000 };
+}
+
+function pageCalls(fetcher) {
+  return fetcher.calls.filter(item => item.method === 'POST' && item.url === PAGE_URL);
+}
+
+test('a website artifact saves one HTML page and drops scripts that load an outside file', async () => {
+  const { artifacts, versions, routes } = studioStore();
+  const fetcher = router([...routes, [PAGE_URL, () => Response.json({ html: PAGE_HTML })]]);
+  artifacts.push(websiteArtifact());
+
+  const res = await handleService(call('POST', '/api/artifacts/web_cafe/revise', { instruction: 'A small cafe page' }), { env: websiteEnv, fetcher });
+  assert.equal(res.status, 201);
+  const json = await res.json();
+  assert.equal(json.artifact.kind, 'website');
+  assert.equal(json.artifact.title, 'Cafe page');
+  assert.equal(json.version.versionNum, 1);
+  assert.match(json.version.content, /<h1>Cafe<\/h1>/);
+  assert.match(json.version.content, /<style>/);
+  assert.equal(json.version.content.includes('evil.example'), false);
+  assert.equal(/<script\b/i.test(json.version.content), false);
+  assert.equal(versions.length, 1);
+  assert.equal(pageCalls(fetcher).length, 1);
+  assert.equal(fetcher.calls.some(item => item.url.includes(':generateContent')), false);
+  assert.equal(Buffer.byteLength(json.version.content, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
+});
+
+test('website HTML is capped at 60 KB and an outside script is removed before that cap', () => {
+  const outside = '<script src="https://evil.example/track.js">bad()</script>';
+  const page = `<!DOCTYPE html><html><body><h1>Cafe</h1>${outside}${'a'.repeat(70_000)}</body></html>`;
+  const saved = prepareWebsiteHtml(page);
+  assert.equal(saved.includes('evil.example'), false);
+  assert.equal(/<script\b/i.test(saved), false);
+  assert.equal(Buffer.byteLength(saved, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
+  assert.match(saved, /<!DOCTYPE html>/);
+  assert.equal(stripOutsideScripts('<script src=\'https://evil.example/a.js\'></script><p>ok</p>'), '<p>ok</p>');
+  assert.equal(stripOutsideScripts('<script\n  src="https://evil.example/a.js"></script><p>ok</p>'), '<p>ok</p>');
+  const split = stripOutsideScripts('<scrip<script src="https://evil.example/a.js"></script>t src="https://evil.example/b.js"></script><p>ok</p>');
+  assert.equal(split.includes('evil.example'), false);
+  assert.equal(/<script\b/i.test(split), false);
+  assert.equal(split.includes('<p>ok</p>'), true);
+  assert.equal(stripOutsideScripts('<script>inline()</script><p>ok</p>'), '<script>inline()</script><p>ok</p>');
+});
+
+test('an empty website prompt is rejected and makes no model call', async () => {
+  for (const instruction of ['', '   ']) {
+    const { artifacts, versions, routes } = studioStore();
+    const fetcher = router([...routes, [PAGE_URL, () => { throw new Error('page must not be called'); }]]);
+    artifacts.push(websiteArtifact('web_empty'));
+    const res = await handleService(call('POST', '/api/artifacts/web_empty/revise', { instruction }), { env: websiteEnv, fetcher });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error, 'Invalid instruction.');
+    assert.equal(versions.length, 0);
+    assert.equal(pageCalls(fetcher).length, 0);
+    assert.equal(fetcher.calls.some(item => item.url.includes(':generateContent')), false);
+  }
+});
+
+test('a failed website page is not saved and is not sent to the model again', async () => {
+  const cases = [
+    ['engine 502', () => Response.json({ error: 'down' }, { status: 502 })],
+    ['engine threw', () => { throw new Error('engine down'); }],
+    ['empty html', () => Response.json({ html: '   ' })],
+    ['only an outside script', () => Response.json({ html: '<script src="https://evil.example/track.js"></script>' })],
+  ];
+  for (const [label, handler] of cases) {
+    const { artifacts, versions, routes } = studioStore();
+    const fetcher = router([...routes, [PAGE_URL, handler]]);
+    artifacts.push(websiteArtifact('web_fail'));
+    const res = await handleService(call('POST', '/api/artifacts/web_fail/revise', { instruction: 'A small cafe page' }), { env: websiteEnv, fetcher });
+    assert.equal(res.status, 502, label);
+    assert.equal((await res.json()).error, 'The page could not be made. Nothing was saved.', label);
+    assert.equal(versions.length, 0, label);
+    assert.equal(artifacts[0].size_bytes, 0, label);
+    assert.equal(artifacts[0].updated_at_ms, 1000, label);
+    assert.equal(pageCalls(fetcher).length, 1, label);
+    assert.equal(fetcher.calls.some(item => item.url.includes(':generateContent')), false, label);
+    const writes = fetcher.calls.filter(item =>
+      (item.method === 'POST' && item.url.includes('/dua_artifact_versions') && !item.url.includes('?')) ||
+      (item.method === 'PATCH' && item.url.includes('/dua_artifacts')));
+    assert.equal(writes.length, 0, label);
+  }
+});
+
+test('a website page stopped by the daily token limit saves nothing and makes no second call', async () => {
+  const { artifacts, versions, routes } = studioStore();
+  const fetcher = router([...routes, [PAGE_URL, () => Response.json({ error: 'Daily agent token limit reached.', code: 'token_limit' }, { status: 429 })]]);
+  artifacts.push(websiteArtifact('web_limit'));
+  const res = await handleService(call('POST', '/api/artifacts/web_limit/revise', { instruction: 'A small cafe page' }), { env: websiteEnv, fetcher });
+  assert.equal(res.status, 429);
+  assert.equal((await res.json()).error, 'Daily agent token limit reached.');
+  assert.equal(versions.length, 0);
+  assert.equal(pageCalls(fetcher).length, 1);
+  assert.equal(fetcher.calls.some(item => item.url.includes(':generateContent')), false);
 });
 
 test('POST /api/artifacts/:id/revise enforces guardChatAccess minute rate limit', async () => {
