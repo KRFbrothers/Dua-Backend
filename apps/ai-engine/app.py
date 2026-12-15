@@ -1314,10 +1314,12 @@ def too_large(_error):
 from dua_engine.agent.routes import register_agent_routes
 from dua_engine.chat.routes import register_chat_routes
 from dua_engine.tasks.routes import register_task_routes
+from dua_engine.team.routes import register_team_routes
 
 register_agent_routes(app)
 register_chat_routes(app)
 register_task_routes(app)
+register_team_routes(app)
 
 
 if __name__ == "__main__":
