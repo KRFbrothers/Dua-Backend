@@ -41,7 +41,7 @@ export const SSE_HEADERS = Object.freeze({
   'X-Accel-Buffering': 'no',
   'X-Content-Type-Options': 'nosniff'
 });
-const TYPES = new Set(['thinking', 'text', 'sources', 'notice', 'files', 'context', 'code', 'build', 'proposal', 'progress', 'saved', 'done', 'error', 'agent_done',
+const TYPES = new Set(['thinking', 'text', 'sources', 'notice', 'files', 'context', 'code', 'build', 'proposal', 'progress', 'saved', 'done', 'error', 'agent_done', 'team_plan', 'team_step',
   // Space Week 3: the engine saved an artifact or memory the owner asked for (chips in chat).
   'space_artifact_saved', 'space_memory_saved']);
 
