@@ -1,0 +1,403 @@
+"""POST /api/team/run: a lead plans, up to 3 team agents work, one merged answer. Off by default.
+
+Fake ADK (adk_fakes style, no SDK needed) records every model call. One real-SDK test runs in CI's
+production-dependency leg with a scripted offline model.
+"""
+import json
+import sys
+import threading
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import app as engine
+from dua_engine.agent import agent_adk
+from dua_engine.team import team_run
+
+AGENTS = [
+    {"id": "research", "name": "Research", "systemPrompt": "You are Research. Find facts."},
+    {"id": "writer", "name": "Writer", "systemPrompt": "You are Writer. Write clearly."},
+    {"id": "coder", "name": "Coder", "systemPrompt": "You are Coder. Write code."},
+]
+TEAM_PLAN = {"route": "team", "subtasks": [
+    {"agent_id": "research", "task": "find the prices"},
+    {"agent_id": "writer", "task": "write the intro"},
+    {"agent_id": "coder", "task": "write the script"},
+]}
+TOKENS_PER_CALL = 100
+
+
+def fake_adk(lead_text, merge_text="MERGED ANSWER", fail=()):
+    """Every LlmAgent run is one recorded model call that reports TOKENS_PER_CALL tokens."""
+    calls, lock = [], threading.Lock()
+
+    class Runner:
+        def __init__(self, agent, app_name):
+            self.agent = agent
+            self.session_service = SimpleNamespace(create_session=self.create_session)
+
+        async def create_session(self, **kwargs):
+            return SimpleNamespace(id="s", events=[])
+
+        async def close(self):
+            pass
+
+        async def run_async(self, user_id, session_id, new_message, run_config):
+            agent = self.agent
+            with lock:
+                calls.append({"name": agent.name, "model": agent.model, "message": new_message["parts"][0]["text"],
+                              "instruction": agent.instruction(None), "include_contents": agent.include_contents,
+                              "config": agent.generate_content_config, "max_calls": run_config["max_llm_calls"]})
+            if agent.name in fail:
+                raise RuntimeError("provider down")
+            if agent.name == "team_lead":
+                text = lead_text
+            elif agent.name == "team_merger":
+                text = merge_text
+            else:
+                text = "DONE " + agent.name
+            yield SimpleNamespace(
+                id=uuid.uuid4().hex, author=agent.name, partial=False, model_version="fake",
+                content=SimpleNamespace(role="model", parts=[SimpleNamespace(text=text)]),
+                usage_metadata=SimpleNamespace(prompt_token_count=60, candidates_token_count=40,
+                                               total_token_count=TOKENS_PER_CALL))
+
+    adk = SimpleNamespace(LlmAgent=lambda **kw: SimpleNamespace(**kw), RunConfig=lambda **k: k, InMemoryRunner=Runner,
+                          types=SimpleNamespace(Content=lambda **k: k, Part=lambda **k: k))
+    return adk, calls
+
+
+@pytest.fixture
+def client(monkeypatch):
+    for name in ("TEAM_RUN_MAX_TOKENS", "AGENT_DAILY_TOKEN_LIMIT", "ADK_SESSION_DB_URL", "ADK_MODELS_JSON",
+                 "GEMINI_AUTH", "DUA_MAINTENANCE", "DUA_DISABLE_AGENT", "ADK_LITE_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TEAM_RUN_ENABLED", "1")
+    monkeypatch.setenv("DUA_ALLOWED_EMAIL", "owner@example.com")
+    monkeypatch.setenv("DUA_REQUIRE_LOGIN", "0")
+    monkeypatch.setenv("ADK_GEMINI_RETRY", "0")  # plain model names, no SDK objects
+    monkeypatch.setenv("ADK_FLASH_MODEL", "gemini-flash-tier")
+    monkeypatch.setenv("ADK_PRO_MODEL", "gemini-pro-tier")
+    monkeypatch.setattr(engine, "_TOKEN_USAGE", {})
+    monkeypatch.setattr(engine, "verify_owner", lambda _auth="": "owner-1")
+    monkeypatch.setattr(engine, "adk_config",
+                        lambda name, tokens, json_out=False, thinking_level=None: {"model": name, "tokens": tokens,
+                                                                                  "json": json_out})
+    return engine.app.test_client()
+
+
+def use(monkeypatch, lead_text, **kw):
+    adk, calls = fake_adk(lead_text, **kw)
+    monkeypatch.setattr(agent_adk, "load_adk", lambda: adk)
+    return calls
+
+
+def body(**overrides):
+    data = {"message": "Plan my product launch", "agents": AGENTS, "stream": False}
+    data.update(overrides)
+    return data
+
+
+def sse_events(response):
+    events = []
+    for block in response.get_data(as_text=True).split("\n\n"):
+        for line in block.splitlines():
+            if line.startswith("data: "):
+                events.append(json.loads(line[6:]))
+    return events
+
+
+def test_off_switch_gives_404_before_anything_else(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+
+    def deny(_auth=""):
+        raise engine.OwnerAuthError("Dua AI is only for the owner account.", 403)
+
+    monkeypatch.setattr(engine, "verify_owner", deny)
+    for value in (None, "0", "true", "yes"):
+        if value is None:
+            monkeypatch.delenv("TEAM_RUN_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("TEAM_RUN_ENABLED", value)
+        response = client.post("/api/team/run", json=body())
+        assert response.status_code == 404
+        assert response.get_json() == {"error": "Team run is off."}
+        assert response.headers["Cache-Control"] == "no-store"
+    assert calls == []
+
+
+def test_non_owner_gets_403_and_no_model_call(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+
+    def deny(_auth=""):
+        raise engine.OwnerAuthError("Dua AI is only for the owner account.", 403)
+
+    monkeypatch.setattr(engine, "verify_owner", deny)
+    response = client.post("/api/team/run", json=body())
+    assert response.status_code == 403
+    assert calls == []
+
+
+def test_kill_switches_pause_team_run(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    monkeypatch.setenv("DUA_DISABLE_AGENT", "1")
+    assert client.post("/api/team/run", json=body()).status_code == 503
+    monkeypatch.delenv("DUA_DISABLE_AGENT")
+    monkeypatch.setenv("DUA_MAINTENANCE", "1")
+    assert client.post("/api/team/run", json=body()).status_code == 503
+    assert calls == []
+
+
+def test_four_agents_gives_400(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    four = AGENTS + [{"id": "extra", "name": "Extra", "systemPrompt": "x"}]
+    response = client.post("/api/team/run", json=body(agents=four))
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Pick 1 to 3 agents."}
+    assert calls == []
+
+
+@pytest.mark.parametrize(("payload", "status"), [
+    ([], 400),
+    ({"agents": AGENTS}, 400),
+    ({"message": "   ", "agents": AGENTS}, 400),
+    ({"message": "x" * 4001, "agents": AGENTS}, 413),
+    ({"message": "hi", "agents": []}, 400),
+    ({"message": "hi", "agents": [{"name": "No id", "systemPrompt": "x"}]}, 400),
+    ({"message": "hi", "agents": [{"id": "a"}, {"id": "a"}]}, 400),
+    ({"message": "hi", "agents": [{"id": "a", "systemPrompt": 5}]}, 400),
+    ({"message": "hi", "agents": AGENTS, "history": "nope"}, 400),
+    ({"message": "hi", "agents": AGENTS, "history": [{"role": "system", "text": "x"}]}, 400),
+    ({"message": "hi", "agents": AGENTS, "stream": "yes"}, 400),
+])
+def test_bad_bodies_are_rejected_without_model_calls(client, monkeypatch, payload, status):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    response = client.post("/api/team/run", json=payload)
+    assert response.status_code == status
+    assert "error" in response.get_json()
+    assert calls == []
+
+
+def test_single_route_makes_two_calls_max(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps({"route": "single", "agent_id": "writer"}))
+    response = client.post("/api/team/run", json=body())
+    assert response.status_code == 200
+    data = response.get_json()
+    assert [c["name"] for c in calls] == ["team_lead", "team_agent_1"]
+    assert len(calls) <= 2
+    assert data["route"] == "single"
+    assert data["plan"] == [{"agent_id": "writer", "agent_name": "Writer", "task": "Plan my product launch"}]
+    assert data["answer"] == "DONE team_agent_1"
+    assert data["usage"] == {"total_tokens": 2 * TOKENS_PER_CALL}
+    agent_call = calls[1]
+    assert agent_call["instruction"].startswith("You are Writer. Write clearly.")
+    assert agent_call["message"] == "Plan my product launch"
+    assert all(c["include_contents"] == "none" for c in calls)
+
+
+def test_bad_lead_json_falls_back_to_first_agent(client, monkeypatch):
+    for lead in ("not json at all", json.dumps({"route": "single", "agent_id": "ghost"}),
+                 json.dumps({"route": "team", "subtasks": [{"agent_id": "ghost", "task": "x"}]})):
+        calls = use(monkeypatch, lead)
+        data = client.post("/api/team/run", json=body()).get_json()
+        assert data["route"] == "single"
+        assert data["plan"][0]["agent_id"] == "research"
+        assert [c["name"] for c in calls] == ["team_lead", "team_agent_1"]
+
+
+def test_parse_team_plan_is_strict():
+    agents = [{"id": a["id"]} for a in AGENTS]
+    fenced = "Plan:\n```json\n" + json.dumps(TEAM_PLAN) + "\n```"
+    assert team_run.parse_team_plan(fenced, agents) == TEAM_PLAN
+    dup = {"route": "team", "subtasks": [{"agent_id": "research", "task": "a"}, {"agent_id": "research", "task": "b"},
+                                         {"agent_id": "writer", "task": "  "}]}
+    assert team_run.parse_team_plan(json.dumps(dup), agents) == {"route": "single", "agent_id": "research"}
+    assert team_run.parse_team_plan("[1, 2]", agents) == {"route": "single", "agent_id": "research"}
+    assert team_run.parse_team_plan(json.dumps({"route": "other"}), agents)["route"] == "single"
+
+
+def test_team_route_makes_lead_three_helpers_and_one_merger(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    history = [{"role": "user", "text": f"old turn {i}"} for i in range(8)]
+    response = client.post("/api/team/run", json=body(history=history))
+    assert response.status_code == 200
+    data = response.get_json()
+    names = [c["name"] for c in calls]
+    assert names[0] == "team_lead" and names[-1] == "team_merger"
+    assert sorted(names[1:4]) == ["team_agent_1", "team_agent_2", "team_agent_3"]
+    assert len(calls) == 5
+    assert data["route"] == "team"
+    assert data["plan"] == [
+        {"agent_id": "research", "agent_name": "Research", "task": "find the prices"},
+        {"agent_id": "writer", "agent_name": "Writer", "task": "write the intro"},
+        {"agent_id": "coder", "agent_name": "Coder", "task": "write the script"},
+    ]
+    assert data["answer"] == "MERGED ANSWER"
+    assert data["usage"] == {"total_tokens": 5 * TOKENS_PER_CALL}
+    by_name = {c["name"]: c for c in calls}
+    # Each helper gets ONLY its own subtask plus its systemPrompt: no full message, no history.
+    for index, (agent, task) in enumerate(zip(AGENTS, ["find the prices", "write the intro", "write the script"]),
+                                         start=1):
+        helper = by_name[f"team_agent_{index}"]
+        assert helper["message"] == task
+        assert helper["instruction"].startswith(agent["systemPrompt"])
+        assert "old turn" not in helper["message"] + helper["instruction"]
+        assert "Plan my product launch" not in helper["message"] + helper["instruction"]
+    # History reaches the lead only, trimmed to the last 6 turns.
+    lead = by_name["team_lead"]
+    assert "old turn 7" in lead["message"] and "old turn 2" in lead["message"]
+    assert "old turn 1" not in lead["message"]
+    assert lead["config"]["json"] is True
+    # Lead and helpers on the Flash tier, merger on the merger tier.
+    assert {c["model"] for c in calls if c["name"] != "team_merger"} == {"gemini-flash-tier"}
+    assert by_name["team_merger"]["model"] == "gemini-pro-tier"
+    assert "Who did what" in by_name["team_merger"]["instruction"]
+    assert "Research" in by_name["team_merger"]["instruction"]
+    assert all(c["include_contents"] == "none" and c["max_calls"] == 1 for c in calls)
+
+
+def test_team_helpers_run_in_parallel(client, monkeypatch):
+    adk, calls = fake_adk(json.dumps(TEAM_PLAN))
+    barrier = threading.Barrier(3, timeout=5)
+    original = adk.InMemoryRunner
+
+    class Waiting(original):
+        async def run_async(self, user_id, session_id, new_message, run_config):
+            if self.agent.name.startswith("team_agent_"):
+                barrier.wait()  # only passes when all three helpers are running at the same time
+            async for event in super().run_async(user_id, session_id, new_message, run_config):
+                yield event
+
+    adk.InMemoryRunner = Waiting
+    monkeypatch.setattr(agent_adk, "load_adk", lambda: adk)
+    data = client.post("/api/team/run", json=body()).get_json()
+    assert data["answer"] == "MERGED ANSWER"
+    assert len(calls) == 5
+
+
+def test_daily_limit_reached_makes_zero_model_calls(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    monkeypatch.setenv("AGENT_DAILY_TOKEN_LIMIT", "500")
+    engine.add_tokens("owner-1", 500)
+    response = client.post("/api/team/run", json=body())
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["answer"] == engine.TOKEN_LIMIT_MESSAGE
+    assert data["usage"] == {"total_tokens": 0}
+    streamed = client.post("/api/team/run", json=body(stream=True))
+    events = sse_events(streamed)
+    assert events[0] == {"type": "text", "delta": engine.TOKEN_LIMIT_MESSAGE}
+    assert events[-1]["type"] == "done"
+    assert calls == []
+    assert engine.tokens_used_today("owner-1") == 500
+
+
+def test_tokens_are_added_after_a_run(client, monkeypatch):
+    use(monkeypatch, json.dumps(TEAM_PLAN))
+    monkeypatch.setenv("AGENT_DAILY_TOKEN_LIMIT", "100000")
+    assert engine.tokens_used_today("owner-1") == 0
+    client.post("/api/team/run", json=body())
+    assert engine.tokens_used_today("owner-1") == 5 * TOKENS_PER_CALL  # lead + 3 helpers + merger
+    use(monkeypatch, json.dumps({"route": "single", "agent_id": "coder"}))
+    client.post("/api/team/run", json=body())
+    assert engine.tokens_used_today("owner-1") == 7 * TOKENS_PER_CALL
+
+
+def test_run_token_cap_stops_new_calls_and_merges_what_exists(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    monkeypatch.setenv("TEAM_RUN_MAX_TOKENS", str(4 * TOKENS_PER_CALL))
+    data = client.post("/api/team/run", json=body()).get_json()
+    assert "team_merger" not in [c["name"] for c in calls]  # cap reached after the helpers: no merger call
+    assert len(calls) == 4
+    assert data["answer"].startswith(team_run.CAP_NOTE)
+    assert "DONE team_agent_1" in data["answer"] and "Who did what" in data["answer"]
+    assert data["usage"] == {"total_tokens": 4 * TOKENS_PER_CALL}
+
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    monkeypatch.setenv("TEAM_RUN_MAX_TOKENS", str(TOKENS_PER_CALL))
+    data = client.post("/api/team/run", json=body()).get_json()
+    assert [c["name"] for c in calls] == ["team_lead"]  # cap reached by the lead: no helper starts
+    assert data["answer"].startswith(team_run.CAP_NOTE)
+    assert "skipped" in data["answer"]
+
+
+def test_max_run_tokens_default(monkeypatch):
+    monkeypatch.delenv("TEAM_RUN_MAX_TOKENS", raising=False)
+    assert team_run.max_run_tokens() == 20000
+    for bad in ("0", "-5", "abc"):
+        monkeypatch.setenv("TEAM_RUN_MAX_TOKENS", bad)
+        assert team_run.max_run_tokens() == 20000
+    monkeypatch.setenv("TEAM_RUN_MAX_TOKENS", "5000")
+    assert team_run.max_run_tokens() == 5000
+
+
+def test_failed_helper_is_reported_and_merger_still_runs(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN), fail=("team_agent_2",))
+    data = client.post("/api/team/run", json=body()).get_json()
+    merger = next(c for c in calls if c["name"] == "team_merger")
+    assert "This agent's part failed" in merger["instruction"]
+    assert data["answer"] == "MERGED ANSWER"
+
+
+def test_single_agent_failure_is_a_generic_502(client, monkeypatch):
+    use(monkeypatch, json.dumps({"route": "single", "agent_id": "writer"}), fail=("team_agent_1",))
+    response = client.post("/api/team/run", json=body())
+    assert response.status_code == 502
+    assert response.get_json() == {"error": engine.GENERIC_ERROR}
+
+
+def test_stream_sends_plan_agent_done_text_done(client, monkeypatch):
+    use(monkeypatch, json.dumps(TEAM_PLAN))
+    response = client.post("/api/team/run", json=body(stream=True))
+    assert response.status_code == 200
+    assert response.content_type.startswith("text/event-stream")
+    events = sse_events(response)
+    types = [e["type"] for e in events]
+    assert types[0] == "plan" and types[-1] == "done"
+    assert events[0]["route"] == "team" and len(events[0]["plan"]) == 3
+    assert sorted(e["agent_id"] for e in events if e["type"] == "agent_done") == ["coder", "research", "writer"]
+    assert types.index("text") > max(i for i, t in enumerate(types) if t == "agent_done")
+    assert "".join(e["delta"] for e in events if e["type"] == "text") == "MERGED ANSWER"
+    assert events[-1]["usage"] == {"total_tokens": 5 * TOKENS_PER_CALL}
+
+
+def test_real_adk_team_run_offline(client, monkeypatch):
+    pytest.importorskip("google.adk")
+    from google.adk.models import BaseLlm, LlmResponse
+    from google.genai import types
+
+    seen = []
+
+    class Scripted(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            system = str(llm_request.config.system_instruction or "")
+            user = " ".join(p.text or "" for c in llm_request.contents for p in (c.parts or []))
+            seen.append((system, user))
+            if "lead of the owner's agent team" in system:
+                text = json.dumps(TEAM_PLAN)
+            elif "Helper results" in system:
+                text = "FINAL\nWho did what:\n- Research: prices"
+            else:
+                text = "part done"
+            yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]),
+                              usage_metadata=types.GenerateContentResponseUsageMetadata(
+                                  prompt_token_count=30, candidates_token_count=20, total_token_count=50))
+
+    model = Scripted(model="scripted")
+    monkeypatch.setattr("dua_engine.agent.agent_models.resolve", lambda role, default, tiered=True: model)
+    monkeypatch.setattr(engine, "adk_config",
+                        lambda name, tokens, json_out=False, thinking_level=None: types.GenerateContentConfig(
+                            max_output_tokens=tokens))
+    response = client.post("/api/team/run", json=body())
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["route"] == "team"
+    assert data["answer"].startswith("FINAL")
+    assert data["usage"] == {"total_tokens": 250}
+    assert engine.tokens_used_today("owner-1") == 250
+    helper_users = [user for system, user in seen if system.startswith("You are Research")]
+    assert helper_users == ["find the prices"]
