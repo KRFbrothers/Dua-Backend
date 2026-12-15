@@ -123,3 +123,58 @@ def test_page_does_not_call_the_model_again_when_generation_fails(monkeypatch):
     empty = client.post("/api/page", json={"topic": "Cafe page"})
     assert empty.status_code == 502
     assert calls == 2
+
+
+def test_page_slides_kind_makes_one_slides_call_and_enforces_daily_token_limit(monkeypatch):
+    client = _authed_client(monkeypatch)
+    monkeypatch.setenv("AGENT_DAILY_TOKEN_LIMIT", "100")
+    systems = []
+    prompts = []
+
+    class _FakeModel:
+        model_name = "gemini-test"
+
+        def generate_content(self, prompt, **kwargs):
+            prompts.append(prompt)
+            usage = SimpleNamespace(prompt_token_count=40, candidates_token_count=20, total_token_count=60)
+            return SimpleNamespace(
+                text="<!DOCTYPE html><html><body><section>One</section></body></html>",
+                usage_metadata=usage,
+                model_version="gemini-test",
+            )
+
+    def fake_get_model(system):
+        systems.append(system)
+        return _FakeModel()
+
+    monkeypatch.setattr(engine, "get_model", fake_get_model)
+
+    ok = client.post("/api/page", json={"topic": "Cafe deck", "kind": "slides"})
+    assert ok.status_code == 200
+    assert "<section>" in ok.get_json()["html"]
+    assert len(prompts) == 1 and "slide deck" in prompts[0] and "<topic>" in prompts[0]
+    assert systems == [page_mod.SLIDES_SYSTEM]
+    assert "5 and 10 slides" in page_mod.SLIDES_SYSTEM and "scroll-snap" in page_mod.SLIDES_SYSTEM
+    assert "JavaScript" in page_mod.SLIDES_SYSTEM
+    assert engine.tokens_used_today("owner-1") == 60
+
+    engine.add_tokens("owner-1", 40)
+    blocked = client.post("/api/page", json={"topic": "Cafe deck", "kind": "slides"})
+    assert blocked.status_code == 429
+    assert blocked.get_json()["code"] == "token_limit"
+    assert len(prompts) == 1
+
+
+def test_page_rejects_an_unknown_kind_and_an_empty_slides_topic(monkeypatch):
+    client = _authed_client(monkeypatch)
+    calls = 0
+
+    def fail_if_called(_system):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(generate_content=lambda *a, **kw: SimpleNamespace(text="should not run"))
+
+    monkeypatch.setattr(engine, "get_model", fail_if_called)
+    assert client.post("/api/page", json={"topic": "Cafe", "kind": "spreadsheet"}).status_code == 400
+    assert client.post("/api/page", json={"topic": "   ", "kind": "slides"}).status_code == 400
+    assert calls == 0
