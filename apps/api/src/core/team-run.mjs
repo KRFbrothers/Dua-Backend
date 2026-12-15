@@ -63,7 +63,7 @@ async function relayStream(response, { send, signal, requestSignal, timeout, con
         return true;
       } else if (event.type === 'done') {
         const usage = { totalTokens: totalTokens(event.usage) };
-        const notice = await commitReply(conversationChat, {
+        const notice = event.code === 'token_limit' ? null : await commitReply(conversationChat, {
           text,
           agentId: conversationChat.targetAgents[0].id,
           model: 'team-run',
@@ -126,6 +126,16 @@ export async function tryTeamRun({ request, data, env = process.env, fetcher = f
   };
 
   let response;
+  try { await conversationChat.saveUserMessage(signal); }
+  catch (error) {
+    const message = error.message || 'Conversations storage is temporarily unavailable. Retry.';
+    const status = error.status || 502;
+    if (stream) {
+      send({ type: 'error', message, status });
+      return true;
+    }
+    return json({ error: message }, status);
+  }
   try {
     response = await fetcher(target, {
       method: 'POST',
@@ -159,7 +169,7 @@ export async function tryTeamRun({ request, data, env = process.env, fetcher = f
   const result = await responseJson(response, 1024 * 1024);
   if (typeof result?.answer !== 'string') return json({ error: 'Team run returned an invalid response. Retry.' }, 502);
   const usage = { totalTokens: totalTokens(result.usage) };
-  const notice = await commitReply(conversationChat, {
+  const notice = result.code === 'token_limit' ? null : await commitReply(conversationChat, {
     text: result.answer,
     agentId: conversationChat.targetAgents[0].id,
     model: 'team-run',
