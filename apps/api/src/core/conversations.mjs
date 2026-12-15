@@ -979,6 +979,7 @@ export async function prepareConversationChat(request, data, { env = process.env
     agentId,
     targetAgents,
     isMultiAgent,
+    isGroupMember,
     // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
     labelReplies: mentionedAgents.length > 0,
     saveUserMessage,

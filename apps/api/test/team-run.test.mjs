@@ -1,0 +1,243 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { handleChat } from '../src/core/providers.mjs';
+import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
+import { readEvents, sse, sseResponse } from './helpers.mjs';
+
+const CONVERSATION_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const agents = [
+  { id: 'agent-a', name: 'Agent A', mode: 'auto', system_prompt: 'Prompt A' },
+  { id: 'agent-b', name: 'Agent B', mode: 'auto', system_prompt: 'Prompt B' },
+  { id: 'agent-c', name: 'Agent C', mode: 'auto', system_prompt: 'Prompt C' },
+  { id: 'agent-d', name: 'Agent D', mode: 'auto', system_prompt: 'Prompt D' },
+];
+
+function fixture({ ownerId = UID, assigned = ['dua-ai', 'agent-a'], email = 'owner@example.com', team, provider } = {}) {
+  const messages = [];
+  const engineCalls = [];
+  let providerCalls = 0;
+  const database = [(url, init) => url.startsWith(`${SUPA}/rest/v1/`), (url, init) => {
+    const parsed = new URL(url);
+    const table = parsed.pathname.split('/').at(-1);
+    if ((init.method || 'GET') === 'GET') {
+      if (table === 'dua_conversations') return Response.json([{ id: CONVERSATION_ID, owner_id: ownerId, agent_id: 'dua-ai', kind: 'chat', title: 'Team chat' }]);
+      if (table === 'dua_conversation_agents') return Response.json(assigned.map(agent_id => ({ agent_id })));
+      if (table === 'dua_agents') return Response.json(agents);
+      return Response.json([]);
+    }
+    if (init.method === 'POST' && table === 'dua_messages') {
+      const row = JSON.parse(init.body);
+      messages.push(row);
+      return Response.json([row], { status: 201 });
+    }
+    return Response.json([]);
+  }];
+  const providerRoute = [url => url.includes(':generateContent') || url.includes(':streamGenerateContent'), async url => {
+    providerCalls++;
+    if (provider) return provider(url, providerCalls);
+    if (url.includes(':streamGenerateContent')) return sseResponse([sse({ candidates: [{ content: { parts: [{ text: `Provider ${providerCalls}` }] }, finishReason: 'STOP' }] })]);
+    return Response.json({ candidates: [{ content: { parts: [{ text: `Provider ${providerCalls}` }] }, finishReason: 'STOP' }] });
+  }];
+  const engineRoute = ['https://engine.test/api/team/run', async (url, init) => {
+    engineCalls.push({ url, init, body: JSON.parse(init.body) });
+    if (typeof team === 'function') return team(url, init, engineCalls.at(-1));
+    return team || Response.json({ error: 'Unexpected team-run request.' }, { status: 500 });
+  }];
+  const fetcher = router([engineRoute, providerRoute, database], { email });
+  return { fetcher, messages, engineCalls, providerCalls: () => providerCalls };
+}
+
+function requestBody({ assigned, stream = false, ...overrides } = {}) {
+  const history = Array.from({ length: 8 }, (_, index) => ({
+    role: index % 2 ? 'model' : 'user',
+    text: `Earlier turn ${index + 1}`,
+  }));
+  return {
+    model: 'Dua',
+    messages: [...history, { role: 'user', text: 'Please answer together.' }],
+    conversation_id: CONVERSATION_ID,
+    stream,
+    ...overrides,
+  };
+}
+
+function chat(body) {
+  return new Request('https://dua.test/api/chat', {
+    method: 'POST',
+    headers: { authorization: 'Bearer user-token', 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+const env = overrides => ({ ...filesEnv, DUA_ENGINE_URL: 'https://engine.test', DISABLE_MEMORY_EXTRACTION: '1', ...overrides });
+
+test('switch off keeps the side-by-side provider replies and never calls the engine', async () => {
+  const fx = fixture({ assigned: ['dua-ai', 'agent-a'] });
+  const response = await handleChat(chat(requestBody()), { env: env(), fetcher: fx.fetcher });
+
+  assert.equal(response.status, 200);
+  assert.equal(fx.engineCalls.length, 0);
+  assert.equal(fx.providerCalls(), 2);
+  assert.equal((await response.json()).replies.length, 2);
+  assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 2);
+});
+
+test('enabled owner team run sends at most three agents, mapped last-six history, and saves one answer', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a', 'agent-b', 'agent-c'],
+    team: Response.json({
+      route: 'team',
+      plan: [{ agent_id: 'agent-a', agent_name: 'Agent A', task: 'Research this.' }],
+      answer: 'One merged answer.',
+      usage: { total_tokens: 42 },
+    }),
+  });
+  const body = requestBody();
+  body.messages.at(-1).text = 'x'.repeat(4005);
+  const response = await handleChat(chat(body), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(fx.engineCalls.length, 1);
+  assert.equal(fx.providerCalls(), 0);
+  const sent = fx.engineCalls[0];
+  assert.equal(new URL(sent.url).pathname, '/api/team/run');
+  assert.equal(sent.init.redirect, 'error');
+  assert.equal(sent.init.headers.Accept, 'application/json');
+  assert.equal(sent.body.message.length, 4000);
+  assert.deepEqual(sent.body.agents.map(agent => agent.id), ['dua-ai', 'agent-a', 'agent-b']);
+  assert.equal(sent.body.agents.length, 3);
+  assert.deepEqual(sent.body.history, [
+    { role: 'user', text: 'Earlier turn 3' },
+    { role: 'assistant', text: 'Earlier turn 4' },
+    { role: 'user', text: 'Earlier turn 5' },
+    { role: 'assistant', text: 'Earlier turn 6' },
+    { role: 'user', text: 'Earlier turn 7' },
+    { role: 'assistant', text: 'Earlier turn 8' },
+  ]);
+  assert.equal(data.text, 'One merged answer.');
+  assert.equal(data.teamRun.route, 'team');
+  assert.deepEqual(data.teamRun.plan, [{ agentId: 'agent-a', agentName: 'Agent A', task: 'Research this.' }]);
+  assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 1);
+  const saved = fx.messages.find(row => row.role === 'assistant');
+  assert.equal(saved.content, 'One merged answer.');
+  assert.equal(saved.agent_id, 'dua-ai');
+  assert.equal(saved.model, 'team-run');
+  assert.equal(saved.token_count, 42);
+});
+
+test('friend role and group member both stay on the old provider path', async t => {
+  await t.test('friend role', async () => {
+    const fx = fixture({ assigned: ['dua-ai', 'agent-a'] });
+    const response = await handleChat(chat(requestBody()), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher, role: 'friend' });
+    assert.equal(response.status, 200);
+    assert.equal(fx.engineCalls.length, 0);
+    assert.equal(fx.providerCalls(), 2);
+  });
+  await t.test('group member', async () => {
+    const fx = fixture({ ownerId: OTHER, assigned: ['dua-ai', 'agent-a'] });
+    const response = await handleChat(chat(requestBody()), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+    assert.equal(response.status, 200);
+    assert.equal(fx.engineCalls.length, 0);
+    assert.equal(fx.providerCalls(), 2);
+  });
+});
+
+test('attachments keep the existing provider path', async () => {
+  const fx = fixture({ assigned: ['dua-ai', 'agent-a'] });
+  const response = await handleChat(chat(requestBody({ attachments: [{ name: 'notes.txt', mimeType: 'text/plain', data: Buffer.from('attached').toString('base64') }] })), {
+    env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher,
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(fx.engineCalls.length, 0);
+  assert.equal(fx.providerCalls(), 2);
+});
+
+for (const [label, failure] of [
+  ['404', () => Response.json({ error: 'Team run is off.' }, { status: 404 })],
+  ['502', () => Response.json({ error: 'Unavailable.' }, { status: 502 })],
+  ['network error', () => { throw new Error('network down'); }],
+]) {
+  test(`engine ${label} falls back to the old provider path`, async () => {
+    const fx = fixture({ assigned: ['dua-ai', 'agent-a'], team: failure });
+    const response = await handleChat(chat(requestBody()), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+    assert.equal(response.status, 200);
+    assert.equal(fx.engineCalls.length, 1);
+    assert.equal(fx.providerCalls(), 2);
+    assert.equal((await response.json()).replies.length, 2);
+  });
+}
+
+test('engine token_limit answer is returned without provider fallback', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a'],
+    team: Response.json({ route: null, plan: [], answer: 'Daily team-run limit reached.', usage: { total_tokens: 0 }, code: 'token_limit' }),
+  });
+  const response = await handleChat(chat(requestBody()), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).text, 'Daily team-run limit reached.');
+  assert.equal(fx.engineCalls.length, 1);
+  assert.equal(fx.providerCalls(), 0);
+});
+
+test('maintenance or paused 503 is sent as an error without provider fallback', async () => {
+  const fx = fixture({ assigned: ['dua-ai', 'agent-a'], team: Response.json({ error: 'Team run is paused.', paused: 'agent' }, { status: 503 }) });
+  const response = await handleChat(chat(requestBody({ stream: true })), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+  const events = await readEvents(response);
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(events, [{ type: 'error', message: 'Team run is paused.', status: 503 }]);
+  assert.equal(fx.engineCalls.length, 1);
+  assert.equal(fx.providerCalls(), 0);
+});
+
+test('team stream maps plan and agent steps, saves one merged reply', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a'],
+    team: sseResponse([
+      sse({ type: 'plan', route: 'team', plan: [{ agent_id: 'agent-a', agent_name: 'Agent A', task: 'Research.' }] }),
+      sse({ type: 'agent_done', agent_id: 'agent-a', status: 'done' }),
+      sse({ type: 'text', delta: 'Merged answer.' }),
+      sse({ type: 'done', route: 'team', usage: { total_tokens: 9 } }),
+    ]),
+  });
+  const response = await handleChat(chat(requestBody({ stream: true })), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+  const events = await readEvents(response);
+
+  assert.equal(response.status, 200);
+  assert.equal(fx.engineCalls.length, 1);
+  assert.equal(fx.engineCalls[0].init.headers.Accept, 'text/event-stream');
+  assert.deepEqual(events, [
+    { type: 'team_plan', route: 'team', plan: [{ agentId: 'agent-a', agentName: 'Agent A', task: 'Research.' }] },
+    { type: 'team_step', agentId: 'agent-a', agentName: 'Agent A', status: 'done' },
+    { type: 'text', delta: 'Merged answer.' },
+    { type: 'done', usage: { totalTokens: 9 } },
+  ]);
+  assert.equal(fx.providerCalls(), 0);
+  assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 1);
+  assert.equal(fx.messages.find(row => row.role === 'assistant').content, 'Merged answer.');
+});
+
+test('team stream error after text sends one error and never falls back', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a'],
+    team: sseResponse([
+      sse({ type: 'text', delta: 'Partial answer.' }),
+      sse({ type: 'error', message: 'The merge failed.', status: 502 }),
+    ]),
+  });
+  const response = await handleChat(chat(requestBody({ stream: true })), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+  const events = await readEvents(response);
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(events, [
+    { type: 'text', delta: 'Partial answer.' },
+    { type: 'error', message: 'The merge failed.', status: 502 },
+  ]);
+  assert.equal(events.filter(event => event.type === 'error').length, 1);
+  assert.equal(fx.engineCalls.length, 1);
+  assert.equal(fx.providerCalls(), 0);
+  assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 0);
+});
