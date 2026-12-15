@@ -34,6 +34,7 @@ import { guardChatAccess } from './access-policy.mjs';
 import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
 import { ARTIFACT_KINDS, kindFromType, artifactPreview } from './artifact-autosave.mjs';
+import { prepareSlidesHtml } from './slides-html.mjs';
 import { geminiModel } from './gemini.mjs';
 import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 
@@ -555,10 +556,10 @@ function withAccessHeaders(response, access) {
 }
 
 /**
- * One engine call for the first version of a website artifact. A failure returns an error
- * response and the caller saves nothing. There is no second call and no Gemini fallback.
+ * One engine call for the first version of a website or slides artifact (`kind`, the same POST /api/page).
+ * A failure returns an error response and the caller saves nothing. There is no second call and no Gemini fallback.
  */
-async function generateWebsitePage(topic, ownerToken, { env, fetcher, signal, incoming }) {
+async function generateWebsitePage(topic, ownerToken, { env, fetcher, signal, incoming, kind = 'website' }) {
   const target = engineEndpoint(env, '/api/page');
   if (!target) return { error: noStore('The page engine is not configured on this server.', 503) };
   let headers;
@@ -574,7 +575,7 @@ async function generateWebsitePage(topic, ownerToken, { env, fetcher, signal, in
       method: 'POST',
       redirect: 'error',
       headers,
-      body: JSON.stringify({ topic }),
+      body: JSON.stringify(kind === 'slides' ? { topic, kind } : { topic }),
       signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
     });
   } catch {
@@ -585,7 +586,8 @@ async function generateWebsitePage(topic, ownerToken, { env, fetcher, signal, in
     const message = typeof body.error === 'string' && body.error.trim() ? body.error : 'Daily agent token limit reached.';
     return { error: noStore(message, 429) };
   }
-  const html = response.ok && typeof body?.html === 'string' ? prepareWebsiteHtml(body.html) : '';
+  const prepare = kind === 'slides' ? prepareSlidesHtml : prepareWebsiteHtml;
+  const html = response.ok && typeof body?.html === 'string' ? prepare(body.html) : '';
   if (!response.ok || !html) {
     if (response.status === 503 && typeof body?.error === 'string' && body.error.trim() && body.error.length <= 300) {
       return { error: noStore(body.error, 503) };
@@ -917,13 +919,13 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         const currentContent = latestRow ? latestRow.content : `${currentArtifact.title}\n${currentArtifact.url || ''}`;
         const kind = artifactKind(currentArtifact);
 
-        // A website with no version yet is the page itself: one engine call, then save.
+        // A website or slides artifact with no version yet is the page itself: one engine call, then save.
         // A later edit of that page stays on the document editor below. Neither path retries the model.
-        if (kind === 'website' && !latestRow) {
+        if ((kind === 'website' || kind === 'slides') && !latestRow) {
           const access = await guardChatAccess(request, { env, fetcher });
           if (!access.allowed) return access.response;
           const page = await generateWebsitePage(instruction, owner.token, {
-            env, fetcher, signal: request.signal, incoming: request.headers,
+            env, fetcher, signal: request.signal, incoming: request.headers, kind,
           });
           if (page.error) return page.error;
           const saved = await saveArtifactVersion(page.html, instruction);
@@ -958,6 +960,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
           }
         } catch {}
         if (kind === 'website') revisedContent = prepareWebsiteHtml(revisedContent);
+        if (kind === 'slides') revisedContent = prepareSlidesHtml(revisedContent);
         if (!revisedContent.trim()) return noStore('Artifact revision failed. Retry.', 502);
 
         const saved = await saveArtifactVersion(revisedContent, instruction);

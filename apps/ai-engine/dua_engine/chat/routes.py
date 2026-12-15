@@ -458,7 +458,7 @@ def register_chat_routes(app):
 
     @app.route("/api/page", methods=["POST"])
     def api_page():
-        """One HTML page for a website artifact, owner-only, with AGENT_DAILY_TOKEN_LIMIT. No retry."""
+        """One HTML page (or, with kind "slides", one slide deck) for an artifact, owner-only, with AGENT_DAILY_TOKEN_LIMIT. No retry."""
         import app as engine
         import kill_switches
         from dua_engine.chat import page as page_mod
@@ -479,8 +479,11 @@ def register_chat_routes(app):
             return engine.no_store(jsonify({"error": "Page topic is required."}), 400)
         if len(topic) > page_mod.PAGE_MAX_INPUT_CHARS:
             return engine.no_store(jsonify({"error": "Page topic is too long."}), 413)
+        kind = data.get("kind", "website")
+        if kind not in page_mod.PAGE_KINDS:
+            return engine.no_store(jsonify({"error": "Invalid request."}), 400)
         try:
-            html = page_mod.generate_page(topic, getattr(g, "owner_id", None))
+            html = page_mod.generate_page(topic, getattr(g, "owner_id", None), kind)
         except page_mod.PageTokenLimitError:
             return engine.no_store(jsonify({"error": "Daily agent token limit reached.", "code": "token_limit"}), 429)
         except Exception:  # noqa: BLE001 - provider failure is one 502, never a second model call

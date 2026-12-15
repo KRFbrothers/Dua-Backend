@@ -153,12 +153,15 @@ test('v2: an artifact row from before the migration still reads, with kind from 
 
 test('kindFromType follows the migration backfill rules', () => {
   assert.equal(kindFromType('Webpage'), 'website');
+  // 202612310001: a new deck or slide type is 'slides' (old rows are not backfilled).
+  assert.equal(kindFromType('Slides'), 'slides');
+  assert.equal(kindFromType('Pitch deck'), 'slides');
   assert.equal(kindFromType('PNG'), 'image');
   assert.equal(kindFromType('Kotlin'), 'code');
   assert.equal(kindFromType('CSV'), 'data');
   assert.equal(kindFromType('PDF'), 'document');
   assert.equal(kindFromType('zip'), 'other');
-  assert.deepEqual(ARTIFACT_KINDS, ['website', 'document', 'image', 'code', 'data', 'other']);
+  assert.deepEqual(ARTIFACT_KINDS, ['website', 'slides', 'document', 'image', 'code', 'data', 'other']);
 });
 
 const page = `<!doctype html>\n<html><head><title>Bakery Landing</title></head><body><h1>Fresh bread</h1>${'<p>Daily loaves.</p>'.repeat(20)}</body></html>`;

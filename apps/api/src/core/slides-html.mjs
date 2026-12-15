@@ -1,0 +1,168 @@
+// Slides artifact: clean the model's HTML before it is saved (kind "slides", Make sheet "Slides" tile).
+//
+// The engine asks for one self-contained page: 5 to 10 <section> slides, CSS scroll-snap, no JavaScript and no
+// outside file. The model output is untrusted, so this file removes what the prompt only asked it not to do:
+//   - every <script> element (inline or not) and every inline event handler (onclick, onerror, ...);
+//   - <iframe>, <object>, <embed>, <link>, <base>, <form> and <meta http-equiv>;
+//   - every URL attribute that is not an in-page "#anchor" or an inline "data:image/" value;
+//   - in CSS (<style> and style=""): @import, backslash escapes and url(...) that is not "#id" or "data:image/";
+//   - any remaining http(s):// address, anywhere in the text.
+// It rebuilds each tag from parsed attributes, repeats until the text stops changing, and returns '' (nothing is
+// saved) when it cannot settle or when the result is not a 5 to 10 section HTML page. Pure function, no I/O.
+
+export const SLIDES_HTML_MAX_BYTES = 100 * 1024;
+export const SLIDES_MIN = 5;
+export const SLIDES_MAX = 10;
+
+const DROP_WITH_CONTENT = new Set(['script']);
+const DROP_TAG = new Set(['iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'link', 'base', 'form', 'noscript']);
+const URL_ATTRS = new Set(['src', 'href', 'action', 'formaction', 'poster', 'srcset', 'data', 'xlink:href', 'background', 'ping', 'cite', 'longdesc', 'manifest', 'codebase']);
+const SAFE_URL = /^(#[\w-]*|data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,])/i;
+
+function cleanCss(css) {
+  let out = String(css || '').replace(/\\/g, '');
+  out = out.replace(/@import\b[^;]*;?/gi, '');
+  out = out.replace(/url\s*\(\s*(["']?)([^)"']*)\1\s*\)/gi, (match, _q, value) => (SAFE_URL.test(value.trim()) ? match : 'none'));
+  out = out.replace(/(?:image-set|src|expression|-moz-binding|behavior)\s*\(/gi, 'none(');
+  return out;
+}
+
+function parseTag(raw) {
+  // raw is "<name ...>" or "<name .../>". Returns { name, attrs, closing }.
+  const closing = raw.startsWith('</');
+  let i = closing ? 2 : 1;
+  let name = '';
+  while (i < raw.length && /[A-Za-z0-9:-]/.test(raw[i])) name += raw[i++];
+  const attrs = [];
+  while (i < raw.length) {
+    while (i < raw.length && /[\s/]/.test(raw[i])) i += 1;
+    if (i >= raw.length || raw[i] === '>') break;
+    let attr = '';
+    while (i < raw.length && !/[\s/=>]/.test(raw[i])) attr += raw[i++];
+    if (!attr) { i += 1; continue; }
+    while (i < raw.length && /\s/.test(raw[i])) i += 1;
+    let value = '';
+    if (raw[i] === '=') {
+      i += 1;
+      while (i < raw.length && /\s/.test(raw[i])) i += 1;
+      const quote = raw[i];
+      if (quote === '"' || quote === "'") {
+        const end = raw.indexOf(quote, i + 1);
+        value = raw.slice(i + 1, end < 0 ? raw.length : end);
+        i = end < 0 ? raw.length : end + 1;
+      } else {
+        while (i < raw.length && !/[\s>]/.test(raw[i])) value += raw[i++];
+      }
+    }
+    attrs.push([attr, value]);
+  }
+  return { name: name.toLowerCase(), attrs, closing };
+}
+
+function rebuildTag(tag) {
+  const kept = [];
+  for (const [attrName, value] of tag.attrs) {
+    const lower = attrName.toLowerCase();
+    if (!/^[a-z_:][a-z0-9_:.-]*$/.test(lower)) continue;
+    if (lower.startsWith('on') || lower === 'srcdoc' || lower === 'xmlns' || lower.startsWith('xmlns:')) continue;
+    if (URL_ATTRS.has(lower) && !SAFE_URL.test(value.trim())) continue;
+    if (lower === 'style') kept.push([lower, cleanCss(value)]);
+    else kept.push([lower, value]);
+  }
+  const text = kept.map(([n, v]) => ` ${n}="${v.replace(/"/g, '&quot;')}"`).join('');
+  return `<${tag.name}${text}>`;
+}
+
+/** Closing index (just after '>') of the tag that starts at `start`, honouring quotes. -1 when it never closes. */
+function tagEnd(source, start) {
+  let quote = '';
+  for (let i = start + 1; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote) { if (ch === quote) quote = ''; continue; }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '>') return i + 1;
+  }
+  return -1;
+}
+
+function sanitizeOnce(source) {
+  const lower = source.toLowerCase();
+  let out = '';
+  let i = 0;
+  while (i < source.length) {
+    const lt = source.indexOf('<', i);
+    if (lt < 0) { out += source.slice(i); break; }
+    out += source.slice(i, lt);
+    const next = source[lt + 1] || '';
+    if (source.startsWith('<!--', lt)) {
+      const end = source.indexOf('-->', lt + 4);
+      i = end < 0 ? source.length : end + 3;
+      continue;
+    }
+    if (next === '!' || next === '?') {
+      // <!doctype html> is kept in one fixed form; any other declaration is dropped.
+      const end = tagEnd(source, lt);
+      if (end < 0) break;
+      if (/^<!doctype\s+html\s*>$/i.test(source.slice(lt, end))) out += '<!DOCTYPE html>';
+      i = end;
+      continue;
+    }
+    if (!/[A-Za-z/]/.test(next) || (next === '/' && !/[A-Za-z]/.test(source[lt + 2] || ''))) {
+      out += '&lt;';
+      i = lt + 1;
+      continue;
+    }
+    const end = tagEnd(source, lt);
+    if (end < 0) break; // a tag that never closes is dropped with the rest of the text
+    const tag = parseTag(source.slice(lt, end));
+    i = end;
+    if (!tag.name) continue;
+    if (tag.closing) {
+      if (!DROP_WITH_CONTENT.has(tag.name) && !DROP_TAG.has(tag.name)) out += `</${tag.name}>`;
+      continue;
+    }
+    if (DROP_WITH_CONTENT.has(tag.name)) {
+      const close = lower.indexOf(`</${tag.name}`, i);
+      if (close < 0) { i = source.length; break; }
+      const closeEnd = source.indexOf('>', close);
+      i = closeEnd < 0 ? source.length : closeEnd + 1;
+      continue;
+    }
+    if (DROP_TAG.has(tag.name)) continue;
+    if (tag.name === 'meta' && tag.attrs.some(([n]) => n.toLowerCase() === 'http-equiv')) continue;
+    out += rebuildTag(tag);
+    if (tag.name === 'style') {
+      const close = lower.indexOf('</style', i);
+      const cssEnd = close < 0 ? source.length : close;
+      out += cleanCss(source.slice(i, cssEnd));
+      i = cssEnd;
+    }
+  }
+  return out;
+}
+
+/** Sanitizer only: the cleaned text, repeated until stable. '' when it never settles. */
+export function sanitizeSlidesHtml(html) {
+  let source = String(html || '');
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = sanitizeOnce(source).replace(/https?:\/\/[^\s"'<>)]*/gi, '');
+    if (next === source) return /<script|https?:\/\//i.test(next) ? '' : next;
+    source = next;
+  }
+  return '';
+}
+
+function unwrapHtmlFence(text) {
+  const trimmed = String(text || '').trim();
+  const fenced = trimmed.match(/^```(?:html)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+/** Fence off, cleaned, 5 to 10 slides, at most SLIDES_HTML_MAX_BYTES. '' means nothing may be saved. */
+export function prepareSlidesHtml(raw) {
+  const cleaned = sanitizeSlidesHtml(unwrapHtmlFence(raw)).trim();
+  if (!/<html[\s>]|<body[\s>]/i.test(cleaned)) return '';
+  if (Buffer.byteLength(cleaned, 'utf8') > SLIDES_HTML_MAX_BYTES) return '';
+  const slides = (cleaned.match(/<section[\s>]/gi) || []).length;
+  return slides >= SLIDES_MIN && slides <= SLIDES_MAX ? cleaned : '';
+}

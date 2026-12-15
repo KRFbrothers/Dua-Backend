@@ -10,9 +10,9 @@
 // The Python engine mirrors these rules in dua_engine/agent/agent_context.py (detect_chat_artifact),
 // so personal chat and agent chat save the same things. Change both together.
 
-export const ARTIFACT_KINDS = ['website', 'document', 'image', 'code', 'data', 'other'];
+export const ARTIFACT_KINDS = ['website', 'slides', 'document', 'image', 'code', 'data', 'other'];
 export const ARTIFACT_KIND_LABELS = {
-  website: 'Website', document: 'Document', image: 'Image', code: 'Code', data: 'Data', other: 'File',
+  website: 'Website', slides: 'Slides', document: 'Document', image: 'Image', code: 'Code', data: 'Data', other: 'File',
 };
 
 const MAX_CONTENT = 200_000;
@@ -23,10 +23,14 @@ const MIN_HEADINGS = 3;
 const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
-/** Maps an old free-text `type` to a fixed kind. Same rules as the migration backfill. */
+/**
+ * Maps an old free-text `type` to a fixed kind. Same rules as the migration backfill, except that a new save
+ * of a deck or slide type is 'slides' (202612310001); old rows are not backfilled.
+ */
 export function kindFromType(type) {
   const t = String(type || '').toLowerCase();
-  if (/(web|site|page|html|deck|slide)/.test(t)) return 'website';
+  if (/(deck|slide|presentation)/.test(t)) return 'slides';
+  if (/(web|site|page|html)/.test(t)) return 'website';
   if (/(image|photo|png|jpe?g|svg|picture|media|video)/.test(t)) return 'image';
   if (/(code|script|kotlin|python|javascript|typescript|repo)/.test(t)) return 'code';
   if (/(csv|sheet|table|data|json|xlsx)/.test(t)) return 'data';
