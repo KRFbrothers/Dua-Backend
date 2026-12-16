@@ -733,24 +733,29 @@ test('Phase 2C: POST /api/artifacts/:id/edit saves manual edit and POST /api/art
   const { artifacts, versions, routes } = studioStore();
   artifacts.push({ owner_id: UID, artifact_id: 'art_edit_1', title: 'Landing Page', type: 'Webpage', timestamp: 'Today', size_bytes: 10, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
   const v1Id = '11111111-0000-4000-8000-000000000101';
-  versions.push({ id: v1Id, artifact_id: 'art_edit_1', owner_id: UID, version_num: 1, content: '<h1>V1</h1>', prompt_note: 'Initial', created_at: '2026-12-14T00:00:00Z' });
+  versions.push({ id: v1Id, artifact_id: 'art_edit_1', owner_id: UID, version_num: 1, content: '<!DOCTYPE html><html><body><h1>V1</h1></body></html>', prompt_note: 'Initial', created_at: '2026-12-14T00:00:00Z' });
   const fetcher = router(routes);
 
-  const editRes = await handleService(call('POST', '/api/artifacts/art_edit_1/edit', { content: '<h1>V2 Edited</h1>' }), { env, fetcher });
+  const editedPage = '<!doctype html><html><body><h1>V2 Edited</h1><script>alert(1)</script></body></html>';
+  const editRes = await handleService(call('POST', '/api/artifacts/art_edit_1/edit', { content: editedPage }), { env, fetcher });
   assert.equal(editRes.status, 201);
   const editBody = await editRes.json();
   assert.equal(editBody.version.versionNum, 2);
-  assert.equal(editBody.version.content, '<h1>V2 Edited</h1>');
+  assert.doesNotMatch(editBody.version.content, /<script\b|alert\(1\)/i);
+  assert.match(editBody.version.content, /<h1>V2 Edited<\/h1>/);
   assert.equal(editBody.version.promptNote, 'Manual edit');
 
   const badEdit = await handleService(call('POST', '/api/artifacts/art_edit_1/edit', { content: '   ' }), { env, fetcher });
   assert.equal(badEdit.status, 400);
+  const emptyPage = await handleService(call('POST', '/api/artifacts/art_edit_1/edit', { content: '<script>alert(1)</script>' }), { env, fetcher });
+  assert.equal(emptyPage.status, 400);
+  assert.equal((await emptyPage.json()).error, 'This page could not be saved.');
 
   const restoreRes = await handleService(call('POST', '/api/artifacts/art_edit_1/restore', { versionId: v1Id }), { env, fetcher });
   assert.equal(restoreRes.status, 201);
   const restoreBody = await restoreRes.json();
   assert.equal(restoreBody.version.versionNum, 3);
-  assert.equal(restoreBody.version.content, '<h1>V1</h1>');
+  assert.equal(restoreBody.version.content, '<!DOCTYPE html><html><body><h1>V1</h1></body></html>');
   assert.equal(restoreBody.version.promptNote, 'Restored v1');
 
   const badRestore = await handleService(call('POST', '/api/artifacts/art_edit_1/restore', { versionId: '99999999-0000-4000-8000-000000000999' }), { env, fetcher });
