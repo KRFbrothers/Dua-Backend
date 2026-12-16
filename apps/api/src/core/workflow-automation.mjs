@@ -5,6 +5,9 @@ import { agentTriggerDefinition, enqueueExecution, executionConfig, executionDb,
 import { createWorkflowIdentity } from './workflow-identity.mjs';
 import { browserOriginAllowed } from './cors.mjs';
 import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
+import { latestCronSlot, MIN_SCHEDULE_GAP_MINUTES, parseCron } from './cron-ist.mjs';
+
+export { latestCronSlot, parseCron } from './cron-ist.mjs';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const reply = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -103,68 +106,8 @@ export async function handleWorkflowAutomation(request, { env = process.env, fet
   }
 }
 
-// ---------------------------------------------------------------------------
-// K6: PR H schedule triggers (dua_agent_triggers.trigger_type = 'schedule').
-// cron_expr is a 5-field cron (minute hour day-of-month month day-of-week), always read in
-// Asia/Kolkata (IST, UTC+05:30, no DST). Supported: *, numbers, lists (a,b), ranges (a-b),
-// steps (*/n, a-b/n); day-of-week 0-7 (0 and 7 = Sunday). Names (MON, JAN) and macros are not
-// supported: such triggers are skipped and logged by the worker, the API still accepts them.
-// ---------------------------------------------------------------------------
-const IST_OFFSET_MS = 330 * 60 * 1000;
-const CRON_FIELDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
-const CRON_LOOKBACK_DAYS = 366;
-
-function cronField(text, [min, max]) {
-  const values = new Set();
-  for (const part of text.split(',')) {
-    const m = /^(\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part);
-    if (!m) return null;
-    let lo = min, hi = max;
-    if (m[1] !== '*') { lo = Number(m[2]); hi = m[3] === undefined ? (m[4] ? max : lo) : Number(m[3]); }
-    const step = m[4] === undefined ? 1 : Number(m[4]);
-    if (lo < min || hi > max || lo > hi || step < 1) return null;
-    for (let v = lo; v <= hi; v += step) values.add(v);
-  }
-  return values;
-}
-
-/** Parses a 5-field IST cron expression; returns null when it is not supported. */
-export function parseCron(expr) {
-  if (typeof expr !== 'string' || expr.length > 120) return null;
-  const parts = expr.trim().split(/\s+/);
-  if (parts.length !== 5) return null;
-  const fields = parts.map((part, i) => cronField(part, CRON_FIELDS[i]));
-  if (fields.some(f => !f || !f.size)) return null;
-  const [minutes, hours, dom, months, dowRaw] = fields;
-  const dow = new Set([...dowRaw].map(d => d % 7));
-  return { minutes, hours, dom, months, dow, domAny: parts[2] === '*', dowAny: parts[4] === '*' };
-}
-
-function cronDayMatches(cron, date) {
-  if (!cron.months.has(date.getUTCMonth() + 1)) return false;
-  const domOk = cron.dom.has(date.getUTCDate()), dowOk = cron.dow.has(date.getUTCDay());
-  // Standard cron: when both day fields are restricted, either one may match.
-  if (cron.domAny || cron.dowAny) return (cron.domAny || domOk) && (cron.dowAny || dowOk);
-  return domOk || dowOk;
-}
-
-/** Latest IST cron slot at or before `now` (UTC Date), or null if none in the last year. */
-export function latestCronSlot(cron, now = new Date()) {
-  const local = new Date(Math.floor((now.getTime() + IST_OFFSET_MS) / 60000) * 60000);
-  const hours = [...cron.hours].sort((a, b) => b - a), minutes = [...cron.minutes].sort((a, b) => b - a);
-  for (let day = 0; day <= CRON_LOOKBACK_DAYS; day++) {
-    const date = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() - day));
-    if (!cronDayMatches(cron, date)) continue;
-    for (const h of hours) {
-      if (day === 0 && h > local.getUTCHours()) continue;
-      for (const m of minutes) {
-        if (day === 0 && h === local.getUTCHours() && m > local.getUTCMinutes()) continue;
-        return new Date(date.getTime() + (h * 60 + m) * 60000 - IST_OFFSET_MS);
-      }
-    }
-  }
-  return null;
-}
+// Schedule cron parsing and IST slot calculation live in cron-ist.mjs to avoid a dependency cycle
+// with agents-skills.mjs, which validates schedule triggers.
 
 /** True when `trigger` is Dua AI's Morning brief schedule trigger (handled by morning-brief.mjs). */
 export function isMorningBriefTrigger(trigger) {
@@ -200,6 +143,11 @@ export async function tickAgentTriggers({ owner, env, fetcher = fetch, signal, n
     const slot = latestCronSlot(cron, now);
     const since = Date.parse(trigger.last_run_at || trigger.created_at || '');
     if (!slot || (Number.isFinite(since) && slot.getTime() <= since)) continue;
+    const lastRun = Date.parse(trigger.last_run_at || '');
+    if (trigger.last_run_at && Number.isFinite(lastRun) && slot.getTime() - lastRun < MIN_SCHEDULE_GAP_MINUTES * 60000) {
+      log('trigger_too_frequent', { triggerId: trigger.id });
+      continue;
+    }
     if (agents === null) {
       const res = await fetcher(`${base}/rest/v1/dua_agents?select=id,name&owner_id=eq.${ownerId}&limit=200`, { headers, redirect: 'error', signal: sig() });
       agents = new Map((res.ok ? await res.json() : []).map(a => [a.id, a.name]));

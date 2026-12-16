@@ -506,6 +506,39 @@ test('Phase 4C: Proactive Agents — Triggers CRUD & Run (GET, POST, PUT, DELETE
   assert.equal((await emptyList.json()).triggers.length, 0);
 });
 
+test('schedule triggers require supported cron with at least 15 minutes between runs', async () => {
+  const db = database();
+  const fetcher = router(db.routes);
+  const schedule = cronExpr => handleService(call('POST', '/api/agents/dua-ai/triggers', {
+    triggerType: 'schedule', cronExpr, prompt: 'Check the cafe schedule',
+  }), { env, fetcher });
+
+  for (const cronExpr of ['* * * * *', '*/10 * * * *']) {
+    const response = await schedule(cronExpr);
+    assert.equal(response.status, 400, cronExpr);
+    assert.equal((await response.json()).error, 'Schedules can run at most every 15 minutes.');
+  }
+  for (const cronExpr of ['*/15 * * * *', '0 * * * *']) {
+    assert.equal((await schedule(cronExpr)).status, 201, cronExpr);
+  }
+  const unsupported = await schedule('0 9 * * MON');
+  assert.equal(unsupported.status, 400);
+  assert.equal((await unsupported.json()).error, 'This schedule is not supported. Use 5 fields: minute hour day month weekday.');
+
+  const created = await schedule('0 8 * * *');
+  const trigger = (await created.json()).trigger;
+  const invalidUpdate = await handleService(call('PUT', `/api/agents/dua-ai/triggers/${trigger.id}`, {
+    cronExpr: '* * * * *',
+  }), { env, fetcher });
+  assert.equal(invalidUpdate.status, 400);
+  assert.equal((await invalidUpdate.json()).error, 'Schedules can run at most every 15 minutes.');
+
+  const webhook = await handleService(call('POST', '/api/agents/dua-ai/triggers', {
+    triggerType: 'webhook', prompt: 'Check the cafe webhook',
+  }), { env, fetcher });
+  assert.equal(webhook.status, 201);
+});
+
 test('K6: trigger run queues a real agent run for the worker and sends no push at request time', async () => {
   const db = database();
   db.agents.push({ id: 'research-bot', owner_id: UID, name: 'Research Bot', system_prompt: 'You are Research Bot.' });
