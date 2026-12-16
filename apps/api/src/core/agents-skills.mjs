@@ -27,6 +27,7 @@ import { geminiModel } from './gemini.mjs';
 import { agentTriggerDefinition, enqueueExecution, requireEnabled, WorkflowError } from './workflow-execution.mjs';
 import { memberStore, storeCall } from './members.mjs';
 import { isAiOwner } from './account.mjs';
+import { MIN_SCHEDULE_GAP_MINUTES, minCronGapMinutes, parseCron } from './cron-ist.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -556,6 +557,11 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
             if (triggerType === 'schedule' && !cronExpr) {
               return noStore('cronExpr is required for schedule triggers.', 400);
             }
+            if (triggerType === 'schedule') {
+              const cron = parseCron(cronExpr);
+              if (!cron) return noStore('This schedule is not supported. Use 5 fields: minute hour day month weekday.', 400);
+              if (minCronGapMinutes(cron) < MIN_SCHEDULE_GAP_MINUTES) return noStore('Schedules can run at most every 15 minutes.', 400);
+            }
 
             let conversationId = null;
             if (data.conversationId !== undefined && data.conversationId !== null) {
@@ -642,6 +648,20 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
                 patch.enabled = data.enabled;
               }
               if (Object.keys(patch).length === 0) return noStore('No fields to update.', 400);
+
+              if (patch.cron_expr !== undefined || patch.trigger_type !== undefined) {
+                const currentRes = await db('dua_agent_triggers', `?select=trigger_type,cron_expr&id=eq.${encodeURIComponent(triggerId)}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&limit=1`, { method: 'GET' });
+                if (!currentRes.ok) return upstreamFailure(currentRes.status, 'Triggers');
+                const current = (await rowsOf(currentRes))?.[0];
+                if (!current) return noStore('That trigger was not found.', 404);
+                const triggerType = patch.trigger_type ?? current.trigger_type;
+                const cronExpr = patch.cron_expr === undefined ? current.cron_expr : patch.cron_expr;
+                if (triggerType === 'schedule' && cronExpr) {
+                  const cron = parseCron(cronExpr);
+                  if (!cron) return noStore('This schedule is not supported. Use 5 fields: minute hour day month weekday.', 400);
+                  if (minCronGapMinutes(cron) < MIN_SCHEDULE_GAP_MINUTES) return noStore('Schedules can run at most every 15 minutes.', 400);
+                }
+              }
 
               const response = await db('dua_agent_triggers', `?select=*&id=eq.${encodeURIComponent(triggerId)}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}`, {
                 method: 'PATCH',

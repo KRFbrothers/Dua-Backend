@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { handleWorkflowAutomation, latestCronSlot, parseCron, tickAgentTriggers } from '../src/core/workflow-automation.mjs';
+import { minCronGapMinutes } from '../src/core/cron-ist.mjs';
 import { runWorkerOnce } from '../src/core/workflow-worker.mjs';
 import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
 import { sealSession } from '../src/core/workflow-identity.mjs';
@@ -87,6 +88,17 @@ test('K6 cron: IST slots, lists/ranges/steps, day-of-week 7 = Sunday, unsupporte
     assert.equal(parseCron(bad), null, bad);
 });
 
+test('cron minimum gap includes neighbouring slots and the daily wrap', () => {
+  for (const [expr, expected] of [
+    ['0 8 * * *', 1440],
+    ['0 * * * *', 60],
+    ['*/15 * * * *', 15],
+    ['*/5 * * * *', 5],
+    ['* * * * *', 1],
+    ['0,59 0,23 * * *', 1],
+  ]) assert.equal(minCronGapMinutes(parseCron(expr)), expected, expr);
+});
+
 function triggerTickRoutes(triggers, { activeFor = null } = {}) {
   const enqueued = [], patched = [];
   const routes = [
@@ -140,6 +152,25 @@ test('K6 tick: an active run for the trigger skips the slot without a duplicate'
   assert.equal(queued, 0);
   assert.deepEqual(logs, ['trigger_run_active']);
   assert.equal(h.patched.length, 1);
+});
+
+test('K6 tick: overly frequent legacy schedules skip recent slots without marking them', async () => {
+  const now = new Date('2026-11-26T05:10:00Z');
+  for (const [triggerId, minutesAgo, expectedQueued, expectedPatches] of [
+    ['aaaaaaaa-0000-4000-8000-000000000001', 1, 0, 0],
+    ['aaaaaaaa-0000-4000-8000-000000000002', 20, 1, 1],
+  ]) {
+    const h = triggerTickRoutes([trig(triggerId, {
+      cron_expr: '* * * * *',
+      last_run_at: new Date(now.getTime() - minutesAgo * 60000).toISOString(),
+    })]);
+    const logs = [];
+    const queued = await tickAgentTriggers({ owner: tickOwner, env: filesEnv, fetcher: router(h.routes), now, log: (event, detail) => logs.push({ event, ...detail }) });
+    assert.equal(queued, expectedQueued, `${minutesAgo} minutes ago`);
+    assert.equal(h.enqueued.length, expectedQueued, `${minutesAgo} minutes ago`);
+    assert.equal(h.patched.length, expectedPatches, `${minutesAgo} minutes ago`);
+    assert.deepEqual(logs, expectedQueued ? [] : [{ event: 'trigger_too_frequent', triggerId }]);
+  }
 });
 
 test('K6 tick runs from the worker only when DUA_WORKFLOW_AUTOMATION_ENABLED=1', async () => {
