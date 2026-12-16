@@ -10,8 +10,8 @@ const fallback = status => {
 
 export function canUseTeamRun(data, { env = process.env, conversationChat, role } = {}) {
   const last = data?.messages?.at(-1);
-  return env.DUA_TEAM_RUN === '1' && conversationChat?.isMultiAgent === true && role !== 'friend' &&
-    conversationChat.isGroupMember !== true && !data.attachments?.length && !last?.files?.length &&
+  return env.DUA_TEAM_RUN === '1' && conversationChat?.isMultiAgent === true &&
+    !data.attachments?.length && !last?.files?.length &&
     data.web === undefined && data.xSearch !== true && data.code !== true && !['reasoning', 'build'].includes(data.mode);
 }
 
