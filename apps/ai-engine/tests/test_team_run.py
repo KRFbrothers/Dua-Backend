@@ -4,6 +4,7 @@ Fake ADK (adk_fakes style, no SDK needed) records every model call. One real-SDK
 production-dependency leg with a scripted offline model.
 """
 import json
+import os
 import sys
 import threading
 import uuid
@@ -407,13 +408,11 @@ GENAI_ENV = ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE
 
 
 def clear_genai_env(monkeypatch):
-    import os
     for name in GENAI_ENV + ("GOOGLE_API_KEY",):
         monkeypatch.delenv(name, raising=False)
 
 
 def genai_env_snapshot():
-    import os
     return {name: os.environ.get(name) for name in GENAI_ENV}
 
 
