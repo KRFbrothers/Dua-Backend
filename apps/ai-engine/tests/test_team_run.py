@@ -401,3 +401,79 @@ def test_real_adk_team_run_offline(client, monkeypatch):
     assert engine.tokens_used_today("owner-1") == 250
     helper_users = [user for system, user in seen if system.startswith("You are Research")]
     assert helper_users == ["find the prices"]
+
+
+GENAI_ENV = ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_CLOUD_LOCATION")
+
+
+def clear_genai_env(monkeypatch):
+    import os
+    for name in GENAI_ENV + ("GOOGLE_API_KEY",):
+        monkeypatch.delenv(name, raising=False)
+
+
+def genai_env_snapshot():
+    import os
+    return {name: os.environ.get(name) for name in GENAI_ENV}
+
+
+def test_team_route_sets_vertex_env_before_run_team(client, monkeypatch):
+    clear_genai_env(monkeypatch)
+    use(monkeypatch, json.dumps(TEAM_PLAN))
+    seen = {}
+
+    def fake_run_team(payload, owner_id, trace, adk, log=None):
+        seen.update(genai_env_snapshot())
+        return {"route": "team", "plan": [], "answer": "ok", "usage": {"total_tokens": 0}}
+
+    monkeypatch.setattr(team_run, "run_team", fake_run_team)
+    response = client.post("/api/team/run", json=body())
+    assert response.status_code == 200
+    assert seen["GOOGLE_GENAI_USE_VERTEXAI"] == "TRUE"
+    assert seen["GOOGLE_GENAI_USE_ENTERPRISE"] == "TRUE"
+    assert seen["GOOGLE_CLOUD_LOCATION"] == engine.LOCATION
+
+
+def test_team_stream_sets_vertex_env_before_worker(client, monkeypatch):
+    clear_genai_env(monkeypatch)
+    use(monkeypatch, json.dumps(TEAM_PLAN))
+    seen = {}
+    real_start = team_run.start_stream_worker
+
+    def spy_start(*args, **kwargs):
+        seen.update(genai_env_snapshot())
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(team_run, "start_stream_worker", spy_start)
+    response = client.post("/api/team/run", json=body(stream=True))
+    assert response.status_code == 200
+    response.get_data()
+    assert seen["GOOGLE_GENAI_USE_VERTEXAI"] == "TRUE"
+    assert seen["GOOGLE_GENAI_USE_ENTERPRISE"] == "TRUE"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_team_route_key_mode_does_not_set_enterprise_env(client, monkeypatch, stream):
+    clear_genai_env(monkeypatch)
+    monkeypatch.setenv("GEMINI_AUTH", "apikey")
+    monkeypatch.setenv("GOOGLE_API_KEY", "dummy-key-not-real")
+    use(monkeypatch, json.dumps(TEAM_PLAN))
+    seen = {}
+    real_start = team_run.start_stream_worker
+
+    def fake_run_team(payload, owner_id, trace, adk, log=None):
+        seen.update(genai_env_snapshot())
+        return {"route": "team", "plan": [], "answer": "ok", "usage": {"total_tokens": 0}}
+
+    def spy_start(*args, **kwargs):
+        seen.update(genai_env_snapshot())
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(team_run, "run_team", fake_run_team)
+    monkeypatch.setattr(team_run, "start_stream_worker", spy_start)
+    response = client.post("/api/team/run", json=body(stream=stream))
+    assert response.status_code == 200
+    response.get_data()
+    assert seen["GOOGLE_GENAI_USE_VERTEXAI"] == "TRUE"
+    assert seen["GOOGLE_GENAI_USE_ENTERPRISE"] is None
+    assert seen["GOOGLE_CLOUD_LOCATION"] is None

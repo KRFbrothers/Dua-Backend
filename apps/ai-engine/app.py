@@ -65,6 +65,15 @@ def _configure_tracing():
 
 TRACER_PROVIDER = _configure_tracing()
 
+
+def prepare_adk_env():
+    """Vertex env for ADK (normal agent path and team run). setdefault only; never logs a key."""
+    os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
+    if not agent_models.key_mode():  # key mode: ADK Gemini models get the key client explicitly
+        os.environ.setdefault("GOOGLE_GENAI_USE_ENTERPRISE", "TRUE")
+        os.environ.setdefault("GOOGLE_CLOUD_LOCATION", LOCATION)
+
+
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "")
 LOCATION = os.environ.get("VERTEX_LOCATION", "global")
 MODEL_NAME = os.environ.get("VERTEX_MODEL", agent_models.DEFAULT_FAST_MODEL)
@@ -869,10 +878,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
                 agent_documents.VertexEmbeddings(get_adc_client(), env["trace"]))
         env["adk_contents"] = build_contents(messages, attachments)
         env["stream_text"] = (lambda delta: enqueue("event", {"type": "text", "delta": delta}))
-        os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
-        if not agent_models.key_mode():  # key mode: ADK Gemini models get the key client explicitly
-            os.environ.setdefault("GOOGLE_GENAI_USE_ENTERPRISE", "TRUE")
-            os.environ.setdefault("GOOGLE_CLOUD_LOCATION", LOCATION)
+        prepare_adk_env()
         adk_result = agent_adk.run(env, last, MODEL_NAME, AGENT_MODEL,
             lambda name, tokens, json_out=False: adk_config(name, tokens, json_out, thinking_level=level))
         import kill_switches
