@@ -911,7 +911,7 @@ class AgentRun:
                 return self.coding.run_tool(name, args)
             return {"error": "Unknown tool."}
         except Exception as error:  # noqa: BLE001
-            if isinstance(error, (FetchError, coding_agent.CodingError)) or type(error).__name__ in ("ImagineError", "AutomationError"):
+            if isinstance(error, FetchError) or type(error).__name__ in ("ImagineError", "CodingError", "BlockedRequest", "AutomationError"):
                 message = getattr(error, "message", "The tool failed.")
             elif isinstance(error, ZeroDivisionError):
                 message = "Division by zero."
