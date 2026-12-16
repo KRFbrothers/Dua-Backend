@@ -343,7 +343,7 @@ test('messages: owner-checked, oldest-first pages with a before cursor and hasMo
   assert.equal(query.get('order'), 'created_at.desc,id.desc');
   // before-only requests are byte-identical to the pre-beforeId shape.
   assert.equal(fetcher.find(SUPA + '/rest/v1/dua_messages').at(-1).url,
-    `${SUPA}/rest/v1/dua_messages?select=id,conversation_id,agent_id,role,content,model,token_count,usage,created_at,sender_id&conversation_id=eq.${C1}&owner_id=eq.${UID}&created_at=lt.${encodeURIComponent(rows[1].created_at)}&order=created_at.desc,id.desc&limit=3`);
+    `${SUPA}/rest/v1/dua_messages?select=id,conversation_id,agent_id,role,content,model,token_count,usage,created_at&conversation_id=eq.${C1}&owner_id=eq.${UID}&created_at=lt.${encodeURIComponent(rows[1].created_at)}&order=created_at.desc,id.desc&limit=3`);
 
   const other = await handleService(call('GET', `/api/conversations/${C2}/messages`), { env, fetcher });
   assert.equal(other.status, 404);
@@ -361,11 +361,16 @@ test('non-UUID ids and unknown paths are 404; wrong methods are 405', async () =
     assert.equal((await handleService(call(method, path), { env, fetcher })).status, 404, path);
   }
   const wrong = [['PUT', '/api/conversations'], ['DELETE', '/api/conversations'], ['GET', `/api/conversations/${C1}`],
-    ['PUT', `/api/conversations/${C1}/messages`], ['GET', `/api/conversations/${C1}/pin`], ['POST', `/api/conversations/${C1}/pin`],
-    ['PUT', `/api/conversations/${C1}/members`], ['GET', `/api/conversations/${C1}/members/${C2}`]];
+    ['PUT', `/api/conversations/${C1}/messages`], ['GET', `/api/conversations/${C1}/pin`], ['POST', `/api/conversations/${C1}/pin`]];
   for (const [method, path] of wrong) {
     const response = await handleService(call(method, path, method === 'GET' ? undefined : {}), { env, fetcher });
     assert.equal(response.status, 405, `${method} ${path}`);
+  }
+  // The members and DM routes were removed with the friends part: they are unknown paths now.
+  const removed = [['PUT', `/api/conversations/${C1}/members`], ['GET', `/api/conversations/${C1}/members/${C2}`]];
+  for (const [method, path] of removed) {
+    const response = await handleService(call(method, path, method === 'GET' ? undefined : {}), { env, fetcher });
+    assert.equal(response.status, 404, `${method} ${path}`);
   }
   assert.equal(fetcher.calls.length, 0, 'routing errors never verify the session or reach the database');
 });
@@ -402,8 +407,8 @@ test('Android Bearer + X-Dua-Native requests work; missing, foreign or expired s
   assert.equal((await handleService(call('GET', '/api/conversations', undefined, { token: '' }), { env, fetcher })).status, 401);
   const foreign = router(db.routes, { email: 'someone@else.com' });
   assert.equal((await handleService(call('GET', '/api/conversations'), { env, fetcher: foreign })).status, 403);
-  // The only database call allowed is the friend-circle membership lookup (dua_members); no data table is read.
-  assert.deepEqual(foreign.find(SUPA + '/rest/v1/').map(call => call.url.split('?')[0]), [SUPA + '/rest/v1/dua_members']);
+  // No database call at all: the friend-circle lookup (dua_members) was removed with the friends part.
+  assert.deepEqual(foreign.find(SUPA + '/rest/v1/').map(call => call.url.split('?')[0]), []);
   assert.equal((await handleService(call('GET', '/api/conversations'), { env: { ...env, DUA_ALLOWED_EMAIL: '' }, fetcher })).status, 503);
 });
 
@@ -1015,7 +1020,8 @@ test('Phase 2B: owner can pin, list pins, unpin, and delete messages; strangers/
   assert.equal(pinsList.messages.length, 1);
   assert.equal(pinsList.messages[0].id, m1.id);
 
-  // Another user's token cannot pin or delete owner's message (owner_id filter returns 404).
+  // Another account cannot pin or delete the owner's message. A DUA_FRIEND_EMAILS address can no
+  // longer sign in (friends part removed), so it is refused (403) before any read.
   const strangerConvRes = await handleService(
     new Request(`https://dua.example/api/conversations/${C1}/messages/${m1.id}/pin`, {
       method: 'PUT',
@@ -1024,7 +1030,8 @@ test('Phase 2B: owner can pin, list pins, unpin, and delete messages; strangers/
     }),
     { env: { ...env, DUA_FRIEND_EMAILS: 'friend@example.com' }, fetcher: router(db.routes, { id: '99999999-0000-4000-8000-000000000099', email: 'friend@example.com' }) },
   );
-  assert.equal(strangerConvRes.status, 404);
+  assert.equal(strangerConvRes.status, 403);
+  assert.equal(db.messages.find(m => m.id === m1.id).pinned, true, 'the refused request changed nothing');
 
   const delRes = await handleService(call('DELETE', `/api/conversations/${C1}/messages/${m2.id}`), { env, fetcher });
   assert.equal(delRes.status, 204);
@@ -1049,7 +1056,7 @@ test('Phase 2C: owner can rename a conversation and persistently clear all messa
   const badRename = await handleService(call('PUT', `/api/conversations/${C1}`, { title: '   ' }), { env, fetcher });
   assert.equal(badRename.status, 400);
 
-  // Stranger cannot rename or clear
+  // Stranger cannot rename or clear. A DUA_FRIEND_EMAILS address can no longer sign in (403).
   const friendFetcher = router(db.routes, { id: '99999999-0000-4000-8000-000000000099', email: 'friend@example.com' });
   const strangerRename = await handleService(
     new Request(`https://dua.example/api/conversations/${C1}`, {
@@ -1059,7 +1066,8 @@ test('Phase 2C: owner can rename a conversation and persistently clear all messa
     }),
     { env: { ...env, DUA_FRIEND_EMAILS: 'friend@example.com' }, fetcher: friendFetcher },
   );
-  assert.equal(strangerRename.status, 404);
+  assert.equal(strangerRename.status, 403);
+  assert.equal(db.conversations.find(c => c.id === C1).title, 'Renamed Squad', 'the refused rename changed nothing');
 
   const clearRes = await handleService(call('DELETE', `/api/conversations/${C1}/messages`), { env, fetcher });
   assert.equal(clearRes.status, 204);

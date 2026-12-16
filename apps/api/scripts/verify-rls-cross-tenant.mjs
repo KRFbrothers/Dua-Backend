@@ -27,9 +27,6 @@ export const OWNED_TABLES = Object.freeze([
   'dua_agent_skills', 'dua_agent_instructions', 'dua_agent_triggers', 'dua_conversation_agents',
   'dua_artifact_versions', 'dua_device_tokens', 'dua_notifications', 'dua_task_events',
   'dua_tasks', 'dua_workflow_runs', 'agent_notes',
-  // 202612100001: shares and comments are readable by group members too, but A and B share no group
-  // in this run, so B must see, change and forge none of A's rows.
-  'dua_artifact_shares', 'dua_artifact_comments',
   // 202612220001: feedback rows point at A's own message (composite FK on message_id, owner_id).
   'dua_feedback_events',
   // 202612250001: a link between two of A's nodes (one artifact, one memory). B's own row that points at
@@ -66,10 +63,8 @@ export const SELECT_ONLY_TABLES = Object.freeze([
 
 // Tables with no owner_id at all. Listed so the report can say they were considered and skipped.
 // dua_function_history is infrastructure: service_role only, no owner column.
-// dua_invites and dua_members are the friend circle: service_role only, keyed by user_id, not owner_id.
 export const UNOWNED_TABLES = Object.freeze([
-  'dua_workers', 'dua_workflow_deliveries', 'dua_function_history', 'dua_invites', 'dua_members',
-  'dua_conversation_members',
+  'dua_workers', 'dua_workflow_deliveries', 'dua_function_history',
 ]);
 
 // Tables with no owner_id that every signed-in user may read but nobody may write with a token.
@@ -95,9 +90,6 @@ const NEEDS_PARENT = Object.freeze({
   dua_team_runs: 'dua_conversations',
   dua_conversation_agents: 'dua_conversations',
   dua_artifact_versions: 'dua_artifacts',
-  dua_artifact_comments: 'dua_artifacts',
-  // Two parents: the shared artifact and the conversation it is shared into. Both are A's.
-  dua_artifact_shares: ['dua_artifacts', 'dua_conversations'],
   // A chain: each parent gets the previous parent's id, so the message lands in A's conversation.
   dua_feedback_events: ['dua_conversations', 'dua_messages'],
   // Two independent parents (the link's two ends), both A's.
@@ -132,8 +124,6 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_workflow_runs': return { run_id: `rls-${randomUUID().slice(0, 12)}`, workflow_id: 'rls', workflow_title: 'rls-cross-tenant', chat_title: 'rls-cross-tenant', agent_name: 'rls', status: 'queued', started_at_ms: stamp };
     case 'agent_notes': return { note: 'rls-cross-tenant' };
     case 'dua_memory_versions': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant' };
-    case 'dua_artifact_comments': return { owner_id: ownerId, artifact_id: parentId, body: 'rls-cross-tenant' };
-    case 'dua_artifact_shares': return { artifact_id: parentId.dua_artifacts, conversation_id: parentId.dua_conversations };
     case 'dua_feedback_events': return { message_id: parentId.dua_messages, kind: 'thumbs_up' };
     case 'space_edges': return { from_type: 'artifact', from_id: parentId.dua_artifacts, to_type: 'memory', to_id: parentId.dua_memories, kind: 'related' };
     case 'dua_morning_briefs': return { text: 'rls-cross-tenant', status: 'ok', slot_day: '2026-12-14' };
@@ -154,7 +144,6 @@ function rowFilter(table, row) {
     case 'dua_task_events': return `task_id=eq.${encodeURIComponent(row.task_id)}`;
     case 'dua_conversation_agents': return `conversation_id=eq.${encodeURIComponent(row.conversation_id)}`;
     case 'dua_artifact_versions': return `artifact_id=eq.${encodeURIComponent(row.artifact_id)}`;
-    case 'dua_artifact_shares': return `artifact_id=eq.${encodeURIComponent(row.artifact_id)}`;
     case 'space_edges': return `from_id=eq.${encodeURIComponent(row.from_id)}`;
     case 'dua_cloud_snapshots': return `owner_id=eq.${encodeURIComponent(row.owner_id)}`;
     case 'dua_workflow_executions': return `id=eq.${encodeURIComponent(row.id)}`;

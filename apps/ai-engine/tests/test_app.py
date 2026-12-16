@@ -291,19 +291,12 @@ MEMORY_TEXT = "- [global (fact)] Name: Fareed\n- [thread (project)] Repo: dua-ba
 
 
 class MemoryOpener:
-    """Answers dua_memories reads with rows. The shared-group check (dua_conversation_members) is
-    answered with members (default none: a private chat) and kept apart in member_requests."""
+    """Answers dua_memories reads with rows. Every request is recorded in requests."""
 
-    def __init__(self, rows=None, error=None, members=None):
+    def __init__(self, rows=None, error=None):
         self.rows, self.error, self.requests = rows or [], error, []
-        self.members, self.member_requests = members or [], []
 
     def open(self, request, timeout=None):
-        if "/rest/v1/dua_conversation_members?" in request.full_url:
-            self.member_requests.append(request)
-            if self.error:
-                raise self.error
-            return _io.BytesIO(json.dumps(self.members).encode())
         self.requests.append(request)
         if self.error:
             raise self.error

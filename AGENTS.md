@@ -8,7 +8,7 @@ lines, so a stale number opened the wrong paragraph. A name survives that. Label
 `FACT` (verified in the file), `ASSUMPTION` (your guess) or `Not found in code`. Never present an
 assumption as a fact.
 
-**Goal.** Dua Gen AI is a private app for the owner and a friend circle of at most 20 people. It is not on
+**Goal.** Dua Gen AI is a private app for the owner only (the friend circle was removed on 2026-12-15). It is not on
 the Play Store, has no billing and no public sign-up. Build for that size: no payments,
 multi-region or 1000-user scale work unless the owner asks for it. No workspaces either: they were
 added on 2026-12-06 and removed on 2026-12-07 by owner decision (`docs/MASTER_PLAN.md`, section 6).
@@ -77,15 +77,13 @@ skills per agent, with no fixed catalogue size. `FACT:` the code lags.
 truth; `deploy-cloudrun.sh` materializes it into the container at build time, so no committed copy
 exists under `apps/api/src/core/`. Do not copy that list into new code.
 **4.8 Owner lock fails closed.** Production refuses to start without a valid `DUA_ALLOWED_EMAIL` and
-returns 503. Never make that check optional to pass a test. `DUA_FRIEND_EMAILS` (at most `MAX_FRIENDS`
-in `account.mjs`) admits friends only where `resolveOwner` is called with `allowFriends: true`, which covers sign-in, DMs,
-groups and their own data only; every other route stays owner-only. Never add `allowFriends` to a
-route that reads the owner's files, projects, GitHub, cloud snapshot or workflows. Invited friends
-(`dua_members`, `members.mjs`) pass the same gate; `dua_invites` and `dua_members` stay service_role
-only, and only the owner reaches `/api/invites` and `/api/members` (`invites.mjs`). **Dua AI is 100%
+returns 503. Never make that check optional to pass a test. **Only the owner signs in:** friend sign-in
+(`DUA_FRIEND_EMAILS`), invite codes, people in group chats, DMs and Space shares were removed by owner
+decision on 2026-12-15 (migration `202701010001_dua_remove_friends.sql`). `resolveOwner` admits the owner
+only; never add a friend, invite or member path back without an owner decision. **Dua AI is 100%
 owner-only:** `guardChatAccess` (`access-policy.mjs`) and the engine's `owner_access_error` (`app.py`) admit
 only the owner (`isAiOwner` in `account.mjs`, `verify_owner` in `owner_auth.py`: `DUA_ALLOWED_EMAIL` and, when
-set, `DUA_AI_OWNER_USER_ID`). Friends and invited members get `403` on every AI route (chat, tools, MCP);
+set, `DUA_AI_OWNER_USER_ID`). Every other account gets `403` on every AI route (chat, tools, MCP);
 never add a friend, member or gateway path back. `ai_access` in `GET /api/account/session` mirrors that gate.
 **4.9 Status values stay in sync:** the mapping, the migration comment, this rule and the
 `## Task Requirements` list all change in one PR.
@@ -111,8 +109,8 @@ it only after the owner's yes in chat for that exact service and action (CONTRIB
 what you could not run and the risk, so the owner can decide without the diff.
 **4.15 Every claim carries a file path** plus a function or heading. No bare assertion, no invented
 behaviour, no invented test result.
-**4.16 Privacy across accounts.** Any change that lets one account reach another's rows (friend circle,
-groups, sharing) ships a test where a non-member gets nothing: a fake-RLS case under `apps/api/test`,
+**4.16 Privacy across accounts.** Any change that lets one account reach another's rows (for example a
+future sharing feature) ships a test where a non-member gets nothing: a fake-RLS case under `apps/api/test`,
 and for a migration a local Postgres run with an owner, a member and a stranger.
 **4.17 The test suite runs only on GitHub Actions.** DO NOT run the full test suite (`npm test`, `npm run test:ci`, or `python -m pytest` over `apps/ai-engine/tests`)
 locally on the owner's machine (low-RAM laptop hangs).

@@ -7,7 +7,7 @@
 // the newest thumbs_* row is the current rating.
 //
 // AUTH and PRIVACY: Dua AI is owner-only (AGENTS.md rule 4.8), so only the AI owner reaches this route:
-// resolveOwner without allowFriends, then isAiOwner. Every read and write uses the owner's own token and
+// resolveOwner (owner only), then isAiOwner. Every read and write uses the owner's own token and
 // the anon key, so RLS (dua_feedback_events_*_own, dua_messages_select_own) and the composite foreign key
 // keep a row on the owner's own message. Only ids and statuses are logged, never message text.
 import { readJsonLimited } from './limited-json.mjs';

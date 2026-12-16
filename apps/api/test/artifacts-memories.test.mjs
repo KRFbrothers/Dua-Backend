@@ -216,7 +216,7 @@ test('a different account is refused with 403', async () => {
   const fetcher = router([], { email: 'someone-else@example.com' });
   const response = await handleService(call('GET', '/api/memories'), { env, fetcher });
   assert.equal(response.status, 403);
-  // Space Phase 1: owner-only, so not even the friend-circle lookup (dua_members) runs; no table is read.
+  // Space Phase 1: owner-only, so no table is read at all.
   assert.deepEqual(fetcher.find(SUPA + '/rest/v1/').map(call => call.url.split('?')[0]), []);
 });
 

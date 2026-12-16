@@ -120,19 +120,12 @@ TOKEN = "owner-token-abc"
 
 
 class FakeOpener:
-    """The shared-group check (dua_conversation_members) is answered with members (default none: a
-    private chat) and kept apart in member_requests, so requests holds only the main reads."""
+    """Records every request in requests and answers with rows (or raw bytes)."""
 
-    def __init__(self, rows=None, raw=None, error=None, members=None):
+    def __init__(self, rows=None, raw=None, error=None):
         self.rows, self.raw, self.error, self.requests = rows or [], raw, error, []
-        self.members, self.member_requests = members or [], []
 
     def open(self, request, timeout=None):
-        if "/rest/v1/dua_conversation_members?" in request.full_url:
-            self.member_requests.append(request)
-            if self.error:
-                raise self.error
-            return io.BytesIO(json.dumps(self.members).encode())
         self.requests.append(request)
         if self.error:
             raise self.error
@@ -322,30 +315,14 @@ def test_scoped_memories_and_format_memories_skip_forgotten_rows(memory_env):
     assert "Old theme" not in format_memories([active, forgotten])
 
 
-def test_scoped_memories_in_a_shared_group_read_only_that_group(memory_env):
-    opener = FakeOpener([memory_row("Repo", "dua-backend", "project", "group:" + CONV)], members=[{"user_id": "friend"}])
-    text = load_scoped_memories(OWNER, TOKEN, CONV, opener=opener)
-    assert text == "- [thread (project)] Repo: dua-backend"
-    url = unquote(opener.requests[0].full_url)
-    assert f"&scope=eq.group:{CONV}&" in url and "global" not in url
-    member_url = unquote(opener.member_requests[0].full_url)
-    assert member_url == ("https://example.supabase.co/rest/v1/dua_conversation_members?select=user_id"
-                          f"&conversation_id=eq.{CONV}&limit=1")
-    assert opener.member_requests[0].get_header("Authorization") == "Bearer " + TOKEN
-
-
-def test_scoped_memories_fail_closed_when_the_member_check_fails(memory_env):
-    class MembersDown(FakeOpener):
-        def open(self, request, timeout=None):
-            if "/rest/v1/dua_conversation_members?" in request.full_url:
-                self.member_requests.append(request)
-                raise TimeoutError("timed out")
-            return super().open(request, timeout)
-
-    opener = MembersDown([memory_row()])
+def test_scoped_memories_always_load_global_and_this_chat_with_one_read(memory_env):
+    # The friends part (and shared group chats) was removed: no dua_conversation_members read.
+    opener = FakeOpener([memory_row(), memory_row("Repo", "dua-backend", "project", "group:" + CONV)])
     load_scoped_memories(OWNER, TOKEN, CONV, opener=opener)
+    assert len(opener.requests) == 1
     url = unquote(opener.requests[0].full_url)
-    assert f"&scope=eq.group:{CONV}&" in url and "global" not in url
+    assert "/rest/v1/dua_memories?" in url and f"&scope=in.(global,group:{CONV})&" in url
+    assert "dua_conversation_members" not in url
 
 
 def test_scoped_memories_without_valid_conversation_query_global_only(memory_env):

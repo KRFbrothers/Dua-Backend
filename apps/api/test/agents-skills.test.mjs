@@ -600,19 +600,20 @@ test('agent triggers are owner-only: a friend or any non-owner gets 403 on every
     ['GET', '/api/agents/my-bot/triggers'],
     ['POST', '/api/agents/my-bot/triggers', { triggerType: 'webhook', prompt: 'x' }],
   ];
-  // A friend from DUA_FRIEND_EMAILS, and the allowed email when DUA_AI_OWNER_USER_ID names someone else.
+  // A DUA_FRIEND_EMAILS address (no longer signs in: refused by the owner lock), and the allowed email
+  // when DUA_AI_OWNER_USER_ID names someone else.
   const cases = [
-    { email: 'friend@example.com', env: { ...workflowEnv, DUA_FRIEND_EMAILS: 'friend@example.com' } },
-    { email: 'owner@example.com', env: { ...workflowEnv, DUA_AI_OWNER_USER_ID: OTHER } },
+    { email: 'friend@example.com', env: { ...workflowEnv, DUA_FRIEND_EMAILS: 'friend@example.com' }, error: 'Only the configured personal account can use Agents.' },
+    { email: 'owner@example.com', env: { ...workflowEnv, DUA_AI_OWNER_USER_ID: OTHER }, error: 'Only the Dua AI owner can use agent triggers.' },
   ];
-  for (const { email, env: caseEnv } of cases) {
+  for (const { email, env: caseEnv, error } of cases) {
     const db = database();
     db.triggers.push({ id: TID, owner_id: UID, agent_id: 'dua-ai', trigger_type: 'schedule', cron_expr: '0 8 * * *', prompt: 'p', enabled: true });
     const fetcher = router(db.routes, { email });
     for (const [method, path, body] of routes) {
       const res = await handleService(call(method, path, body), { env: caseEnv, fetcher });
       assert.equal(res.status, 403, `${email} ${method} ${path}`);
-      assert.equal((await res.json()).error, 'Only the Dua AI owner can use agent triggers.');
+      assert.equal((await res.json()).error, error);
     }
     assert.equal(fetcher.find(`${SUPA}/rest/v1/dua_agent_triggers`).length, 0, 'no trigger row is read or written');
     assert.equal(fetcher.find(`${SUPA}/rest/v1/dua_agents`).length, 0, 'no agent row is read');
@@ -630,17 +631,18 @@ test('Dua AI instructions are owner-only: a friend or any non-owner gets 403, wi
     ['PUT', `/api/agents/dua-ai/instructions/${IID}`, { isActive: false }],
     ['DELETE', `/api/agents/dua-ai/instructions/${IID}`],
   ];
+  // A DUA_FRIEND_EMAILS address no longer signs in, so the owner lock refuses it first.
   const cases = [
-    { email: 'friend@example.com', env: { ...env, DUA_FRIEND_EMAILS: 'friend@example.com' } },
-    { email: 'owner@example.com', env: { ...env, DUA_AI_OWNER_USER_ID: OTHER } },
+    { email: 'friend@example.com', env: { ...env, DUA_FRIEND_EMAILS: 'friend@example.com' }, error: 'Only the configured personal account can use Agents.' },
+    { email: 'owner@example.com', env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, error: 'Only the Dua AI owner can change Dua AI instructions.' },
   ];
-  for (const { email, env: caseEnv } of cases) {
+  for (const { email, env: caseEnv, error } of cases) {
     const db = database();
     const fetcher = router(db.routes, { email });
     for (const [method, path, body] of routes) {
       const res = await handleService(call(method, path, body), { env: caseEnv, fetcher });
       assert.equal(res.status, 403, `${email} ${method} ${path}`);
-      assert.equal((await res.json()).error, 'Only the Dua AI owner can change Dua AI instructions.');
+      assert.equal((await res.json()).error, error);
     }
     assert.equal(fetcher.find(`${SUPA}/rest/v1/dua_agent_instructions`).length, 0, 'no instruction row is read or written');
     assert.equal(db.instructions.length, 0);
@@ -991,26 +993,21 @@ function teamSetup({ aiOwner = OTHER, teamRows = null } = {}) {
   return { db, fetcher, serviceReads, teamEnv: { ...env, DUA_AI_OWNER_USER_ID: aiOwner } };
 }
 
-test('team agents: a friend sees the owner\'s team agents read only, never their prompt, model or personal agents', async () => {
-  const { db, fetcher, teamEnv } = teamSetup();
+test('team agents: the read-only friend view is gone, so GET /api/agents lists only the caller\'s own agents', async () => {
+  // The friends part was removed (2026-12-15): someone who is not the Dua AI owner no longer gets the
+  // owner's team agents in the list or by id, and never anyone else's personal agent.
+  const { db, fetcher, serviceReads, teamEnv } = teamSetup();
   db.agents.push({ id: 'mine', owner_id: UID, name: 'Mine', mode: 'auto', system_prompt: 'p', pinned: false, is_official: false, created_at: 't', updated_at: 't' });
   const list = await (await handleService(call('GET', '/api/agents'), { env: teamEnv, fetcher })).json();
   const ids = list.agents.map(a => a.id);
-  assert.deepEqual(ids, ['dua-ai', 'mine', 'research']);
-  const team = list.agents.find(a => a.id === 'research');
-  assert.equal(team.kind, 'team');
-  assert.equal(team.editable, false);
-  assert.equal(team.systemPrompt, '');
-  assert.equal(team.model, null);
+  assert.deepEqual(ids, ['dua-ai', 'mine']);
   const mine = list.agents.find(a => a.id === 'mine');
   assert.equal(mine.kind, 'personal');
   assert.equal(mine.editable, true);
-  assert.ok(!ids.includes('diary'), 'another user\'s personal agent is never listed');
 
-  const detail = await handleService(call('GET', '/api/agents/research'), { env: teamEnv, fetcher });
-  assert.equal(detail.status, 200);
-  assert.equal((await detail.json()).agent.systemPrompt, '');
+  assert.equal((await handleService(call('GET', '/api/agents/research'), { env: teamEnv, fetcher })).status, 404);
   assert.equal((await handleService(call('GET', '/api/agents/diary'), { env: teamEnv, fetcher })).status, 404);
+  assert.equal(serviceReads.length, 0, 'no service-role read of team agents for the agent list');
 });
 
 test('team agents: a friend cannot edit, delete, share or touch instructions and triggers of a team agent', async () => {
@@ -1147,8 +1144,6 @@ test('agent avatars: presets and small pictures are saved, changed and cleared; 
 
 test('agent avatars: Dua AI avatar is the Dua AI owner\'s only, and a friend cannot change a team agent\'s avatar', async () => {
   const friend = teamSetup();
-  const seen = await (await handleService(call('GET', '/api/agents'), { env: friend.teamEnv, fetcher: friend.fetcher })).json();
-  assert.equal(seen.agents.find(a => a.id === 'research').avatar, null, 'a team agent without an avatar shows none');
   assert.equal((await handleService(call('PUT', '/api/agents/research', { avatar: 'look:developer.calm.mint.headset.none.laptop' }), { env: friend.teamEnv, fetcher: friend.fetcher })).status, 403);
   assert.equal((await handleService(call('PUT', '/api/agents/dua-ai', { avatar: 'look:developer.calm.mint.headset.none.laptop' }), { env: friend.teamEnv, fetcher: friend.fetcher })).status, 403);
 

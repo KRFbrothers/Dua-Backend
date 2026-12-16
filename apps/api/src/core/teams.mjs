@@ -1,28 +1,24 @@
-// Agent teams (migration 202612090001_dua_team_templates.sql). A team is an ordinary group chat with up
-// to three catalog agents in it and, optionally, friends from the circle as members.
+// Agent teams (migration 202612090001_dua_team_templates.sql). A team is an ordinary group chat with
+// catalog agents in it.
 //
 //   GET  /api/teams/templates?category=   -> { templates: [template], categories }
-//   POST /api/teams { templateSlug?, title?, agentSlugs?, memberIds? } -> 201 { conversation, agents, members }
+//   POST /api/teams { templateSlug?, title?, agentSlugs?, memberIds? } -> 201 { conversation, agents, members: [] }
 //
 // POST creates the whole team in one call: it installs each catalog agent into the caller's own
-// dua_agents (the same upsert as POST /api/agents/install), creates the conversation, assigns the agents
-// to it and adds the members. If a step after the conversation exists fails, the conversation is
-// deleted again (its agent and member rows go with it by cascade), so a half-made team is not left
-// behind; installed agent copies stay, as after a normal install.
+// dua_agents (the same upsert as POST /api/agents/install), creates the conversation and assigns the
+// agents to it. If a step after the conversation exists fails, the conversation is deleted again (its
+// agent rows go with it by cascade), so a half-made team is not left behind; installed agent copies
+// stay, as after a normal install.
 //
-// Who pays: the group owner, as for every group (owner decision, 2026-12-02). Only the owner's turns
-// get AI replies until Phase 5, so a team has no billing field.
+// People in teams were removed with the friends part (owner decision, 2026-12-15): a non-empty
+// memberIds is 400, and the response keeps "members": [] for old apps.
 //
-// Reads and the owner's own writes use the caller's token plus the anon key, never a service key.
-// Members are added with the service-role store (dua_conversation_members has no token write policy),
-// after the same friend-circle check as POST /api/conversations/:id/members.
+// Reads and writes use the caller's token plus the anon key, never a service key.
 
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { AGENT_CATALOG_CATEGORIES, catalogAgentRow, isReservedAgentSlug } from './agents-skills.mjs';
-import { CONVERSATION_COLUMNS, MAX_GROUP_MEMBERS, presentConversation, upstreamFailure, UUID } from './conversations.mjs';
-import { memberStore, storeCall } from './members.mjs';
-import { loadCircleProfiles } from './invites.mjs';
+import { CONVERSATION_COLUMNS, presentConversation, upstreamFailure } from './conversations.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -30,7 +26,10 @@ const isObject = value => Boolean(value) && typeof value === 'object' && !Array.
 
 // Owner decision 2026-12-07: a group takes any number of agents. The request body limit bounds the list.
 // Without an @mention only the first three still reply (prepareConversationChat); @mention reaches any.
-export const TEAM_MAX_MEMBERS = MAX_GROUP_MEMBERS; // same cap as adding people to a group later
+// Kept at its old value (it was MAX_GROUP_MEMBERS, 19) for anything that still reads it; people can no
+// longer be added to a team, so it caps nothing today.
+export const TEAM_MAX_MEMBERS = 19;
+export const TEAM_MEMBERS_ERROR = 'Adding people to a team is no longer supported.';
 const TEAM_TITLE_MAX = 100;
 const MAX_BODY = 16 * 1024;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -62,7 +61,7 @@ const presentTemplate = (row, catalog) => ({
 });
 
 /** Validates the POST body; returns { request } or { error }. */
-export function parseTeamRequest(data, ownerId) {
+export function parseTeamRequest(data) {
   if (!isObject(data)) return { error: 'Invalid request.' };
   const known = new Set(['templateSlug', 'title', 'agentSlugs', 'memberIds']);
   if (Object.keys(data).some(key => !known.has(key))) return { error: 'Invalid request.' };
@@ -89,20 +88,15 @@ export function parseTeamRequest(data, ownerId) {
     agentSlugs = [...data.agentSlugs];
   }
 
-  let memberIds = [];
+  // Old apps may still send memberIds: missing, null or [] works as before; anything else is 400.
   if (data.memberIds !== undefined && data.memberIds !== null) {
-    if (!Array.isArray(data.memberIds) || data.memberIds.length > TEAM_MAX_MEMBERS) {
-      return { error: `Add at most ${TEAM_MAX_MEMBERS} people.` };
-    }
-    if (data.memberIds.some(id => typeof id !== 'string' || !UUID.test(id))) return { error: 'Invalid memberIds.' };
-    memberIds = data.memberIds.map(id => id.toLowerCase());
-    if (new Set(memberIds).size !== memberIds.length) return { error: 'Invalid memberIds.' };
-    if (memberIds.includes(String(ownerId).toLowerCase())) return { error: 'You are already in this team.' };
+    if (!Array.isArray(data.memberIds)) return { error: 'Invalid memberIds.' };
+    if (data.memberIds.length) return { error: TEAM_MEMBERS_ERROR };
   }
 
   if (!templateSlug && !agentSlugs) return { error: 'Choose a template or agents.' };
   if (!templateSlug && !title) return { error: 'Invalid title.' };
-  return { request: { templateSlug, title, agentSlugs, memberIds } };
+  return { request: { templateSlug, title, agentSlugs } };
 }
 
 export async function handleTeams(request, { env = process.env, fetcher = fetch } = {}) {
@@ -115,7 +109,7 @@ export async function handleTeams(request, { env = process.env, fetcher = fetch 
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE, allowFriends: true });
+    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }
@@ -162,7 +156,7 @@ export async function handleTeams(request, { env = process.env, fetcher = fetch 
     try { data = await readJsonLimited(request, MAX_BODY); } catch (error) {
       return error?.status === 413 ? noStore('Request body is too large.', 413) : noStore('Invalid request.', 400);
     }
-    const { request: team, error } = parseTeamRequest(data, owner.user.id);
+    const { request: team, error } = parseTeamRequest(data);
     if (error) return noStore(error, 400);
 
     let title = team.title;
@@ -181,17 +175,6 @@ export async function handleTeams(request, { env = process.env, fetcher = fetch 
     // Every check that can refuse the request runs before anything is written.
     const catalog = await catalogEntries(agentSlugs);
     if (agentSlugs.some(slug => !catalog.has(slug))) return noStore('An agent of this team is not in the catalog.', 409);
-
-    let admin = null;
-    if (team.memberIds.length) {
-      const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
-      if (!store) return noStore('Adding people needs SUPABASE_SERVICE_ROLE_KEY on the server.', 503);
-      admin = (path, init = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...init });
-      const circle = await loadCircleProfiles(store, env, { fetcher, signal: request.signal });
-      if (!circle) return noStore('The friend circle is temporarily unavailable. Retry.', 502);
-      const inCircle = new Set(circle.map(person => String(person.userId).toLowerCase()));
-      if (team.memberIds.some(id => !inCircle.has(id))) return noStore('Only people in your friend circle can be added.', 403);
-    }
 
     // 1. Install the agents into the caller's own dua_agents (idempotent upsert).
     const installed = await db('dua_agents', '?select=id,name&on_conflict=id,owner_id', {
@@ -236,15 +219,6 @@ export async function handleTeams(request, { env = process.env, fetcher = fetch 
       if (!assigned.ok) throw upstreamFailure(assigned.status);
       const assignedRows = await rowsOf(assigned);
       if (!assignedRows || assignedRows.length !== agentSlugs.length) throw noStore(`${FEATURE} did not confirm the agents.`, 502);
-
-      // 4. Add the members.
-      if (admin) {
-        const added = await admin('/rest/v1/dua_conversation_members?on_conflict=conversation_id,user_id', {
-          method: 'POST', prefer: 'resolution=ignore-duplicates,return=minimal',
-          body: team.memberIds.map(userId => ({ conversation_id: conversationId, user_id: userId })),
-        });
-        if (!added.response.ok) throw noStore(`${FEATURE} are temporarily unavailable. Retry.`, 502);
-      }
     } catch (error) {
       await undo();
       throw error;
@@ -254,7 +228,8 @@ export async function handleTeams(request, { env = process.env, fetcher = fetch 
       conversation: presentConversation(conversation, owner.user.id),
       templateSlug: team.templateSlug,
       agents: agentSlugs.map(slug => ({ slug, name: agentNames.get(slug) || catalog.get(slug).name })),
-      members: team.memberIds,
+      // Constant for old apps: people can no longer be added to a team.
+      members: [],
     }, 201);
   } catch (error) {
     if (error instanceof Response) return error;

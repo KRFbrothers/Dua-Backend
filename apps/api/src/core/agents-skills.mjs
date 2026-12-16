@@ -13,9 +13,10 @@
 // everyone else reads and uses the default, and any dua-ai row of theirs is ignored. Unset: nobody can.
 //
 // Team agents (owner decisions A3, A5, A6/A7, 2026-12-07): `dua_agents.kind` is 'personal' (default)
-// or 'team'. Only the Dua AI owner creates team agents, as rows of their own. Every friend sees and
-// uses them read only (no prompt, no model, no edit/delete, no instructions/triggers); they are read
-// with the service role and only where owner_id is the Dua AI owner, so no other row is ever shared.
+// or 'team'. Only the Dua AI owner creates team agents, as rows of their own. Nobody else can edit,
+// delete or touch instructions/triggers of one. Chats read them with the service role (loadTeamAgents)
+// and only where owner_id is the Dua AI owner, so no other row is ever shared. The read-only friend
+// view in GET /api/agents and GET /api/agents/:id was removed with the friends part (2026-12-15).
 // Personal agents stay private to their owner.
 import { readFileSync } from 'node:fs';
 import { readJsonLimited } from './limited-json.mjs';
@@ -128,9 +129,6 @@ export function parseAgentAvatar(raw) {
 }
 export const TEAM_AGENT_EDIT_ERROR = 'Only the owner can change a team agent.';
 
-/** A team agent as a friend sees it: usable, read only, without its prompt or model. */
-export const presentTeamAgentReadOnly = row => ({ ...presentAgent(row), kind: 'team', editable: false, systemPrompt: '', model: null });
-
 /**
  * The Dua AI owner's team agents, read with the service role. Only rows with kind = 'team' AND
  * owner_id = DUA_AI_OWNER_USER_ID, so nobody else's agent is ever shared. [] when the owner id,
@@ -141,7 +139,7 @@ export async function loadTeamAgents({ env = process.env, fetcher = fetch, signa
   if (!aiOwnerId) return [];
   const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
   if (!store) {
-    // Config, not an outage: friends see no team agents until the key is set. Logged, never thrown.
+    // Config, not an outage: chats get no team agents until the key is set. Logged, never thrown.
     console.warn('[dua-agents] team agents unavailable: SUPABASE_SERVICE_ROLE_KEY is not set.');
     return [];
   }
@@ -278,7 +276,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'agents' ? 'Agents' : 'Skills', allowFriends: true });
+    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'agents' ? 'Agents' : 'Skills' });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }
@@ -334,12 +332,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         });
 
         const customAgents = rows.filter(r => !OFFICIAL_AGENTS.some(o => o.id === r.id)).map(presentAgent);
-        // Team agents of the Dua AI owner, read only. The owner already has them in their own rows;
-        // a friend's own agent with the same id wins.
-        const teamAgents = editable ? [] : (await loadTeamAgents({ env, fetcher, signal: request.signal }))
-          .filter(r => !customMap.has(r.id) && !OFFICIAL_AGENTS.some(o => o.id === r.id))
-          .map(presentTeamAgentReadOnly);
-        return ok({ agents: [...mergedOfficial, ...customAgents, ...teamAgents] });
+        return ok({ agents: [...mergedOfficial, ...customAgents] });
       }
 
       // POST /api/agents
@@ -410,9 +403,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
       }
 
       if (parts.length >= 4) {
-        // Triggers queue workflow runs, and workflows are owner-only (AGENTS.md rule 4.8; friendEmails in
-        // account.mjs). Only the Dua AI owner (isAiOwner) reaches any /api/agents/:id/triggers* route, on
-        // any agent, before any database read, so a friend can neither list nor create nor run one.
+        // Triggers queue workflow runs, and workflows are owner-only (AGENTS.md rule 4.8). Only the Dua AI
+        // owner (isAiOwner) reaches any /api/agents/:id/triggers* route, on any agent, before any database
+        // read, so no other account can list, create or run one.
         if (parts[3] === 'triggers' && !isAiOwner(owner.user, env)) return noStore(TRIGGERS_OWNER_ONLY_ERROR, 403);
         const agentId = sub.toLowerCase();
         if (!SLUG_REGEX.test(agentId)) return noStore('Not found.', 404);
@@ -741,8 +734,6 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
             const official = OFFICIAL_AGENTS.find(o => o.id === id);
             return ok({ agent: { ...official, editable: true, createdAt: null, updatedAt: null } });
           }
-          const [team] = await loadTeamAgents({ env, fetcher, signal: request.signal, id });
-          if (team) return ok({ agent: presentTeamAgentReadOnly(team) });
           return noStore('That agent was not found.', 404);
         }
         return ok({ agent: isOfficial ? { ...presentAgent(stored), editable: true } : presentAgent(stored) });

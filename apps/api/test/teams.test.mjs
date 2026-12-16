@@ -1,6 +1,7 @@
 // Agent teams (migration 202612090001): templates are a shared read-only list; POST /api/teams makes a
-// group with up to three catalog agents and friends from the circle in one call, and leaves nothing
-// half made when a later step fails. A fake Supabase applies the same row rules as the policies.
+// group with catalog agents in one call, and leaves nothing half made when a later step fails. People in
+// teams were removed with the friends part (2026-12-15): a non-empty memberIds is 400. A fake Supabase
+// applies the same row rules as the policies.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
@@ -24,12 +25,10 @@ const TEMPLATES = [
   { slug: 'broken-team', name: 'Broken team', description: 'Has a removed agent.', category: 'productivity', tags: [], agent_slugs: ['launch-planner', 'gone-agent'], sort_order: 20 },
 ];
 
-function supabase({ failAgents = false, failMembers = false, failUndo = false } = {}) {
+function supabase({ failAgents = false, failAssign = false, failUndo = false } = {}) {
   const agents = [];
   const conversations = [];
   const assigned = [];
-  const groupMembers = [];
-  const circle = [{ user_id: FRIEND.id }];
   const calls = [];
   const json = (value, status = 200) => Response.json(value, { status });
   const eq = (query, name) => query.get(name)?.replace(/^eq\./, '');
@@ -49,10 +48,6 @@ function supabase({ failAgents = false, failMembers = false, failUndo = false } 
     const q = url.searchParams;
     const service = bearer === SERVICE;
     const me = service ? null : TOKENS[bearer]?.id;
-    if (table === 'dua_members') {
-      assert.ok(service, 'the circle is read with the service key');
-      return json(circle.filter(row => !q.has('user_id') || row.user_id === eq(q, 'user_id')));
-    }
     if (table === 'dua_team_templates') {
       assert.ok(me && !service, 'templates are read with the caller token');
       let rows = TEMPLATES;
@@ -79,7 +74,7 @@ function supabase({ failAgents = false, failMembers = false, failUndo = false } 
     if (table === 'dua_conversations') {
       if (method === 'POST') {
         if (body.owner_id !== me) return json({ message: 'rls' }, 403);
-        const row = { id: crypto.randomUUID(), pinned: false, last_message_preview: '', last_message_at: '2026-12-02T00:00:00Z', created_at: '2026-12-02T00:00:00Z', kind: 'chat', dm_user_a: null, dm_user_b: null, ...body };
+        const row = { id: crypto.randomUUID(), pinned: false, last_message_preview: '', last_message_at: '2026-12-02T00:00:00Z', created_at: '2026-12-02T00:00:00Z', ...body };
         conversations.push(row);
         return json([row], 201);
       }
@@ -88,12 +83,13 @@ function supabase({ failAgents = false, failMembers = false, failUndo = false } 
         const doomed = conversations.filter(row => row.id === eq(q, 'id') && row.owner_id === me && eq(q, 'owner_id') === me);
         for (const row of doomed) {
           conversations.splice(conversations.indexOf(row), 1);
-          for (const list of [assigned, groupMembers]) for (let i = list.length - 1; i >= 0; i--) if (list[i].conversation_id === row.id) list.splice(i, 1);
+          for (let i = assigned.length - 1; i >= 0; i--) if (assigned[i].conversation_id === row.id) assigned.splice(i, 1);
         }
         return json([]);
       }
     }
     if (table === 'dua_conversation_agents') {
+      if (failAssign) return json({ message: 'down' }, 500);
       const rows = body.map(row => {
         const conversation = conversations.find(c => c.id === row.conversation_id);
         if (!conversation || conversation.owner_id !== me || row.owner_id !== me) throw new Error('rls');
@@ -102,15 +98,9 @@ function supabase({ failAgents = false, failMembers = false, failUndo = false } 
       });
       return json(rows, 201);
     }
-    if (table === 'dua_conversation_members') {
-      assert.ok(service, 'members are written with the service key');
-      if (failMembers) return json({ message: 'down' }, 500);
-      groupMembers.push(...body);
-      return new Response(null, { status: 201 });
-    }
     throw new Error('Unexpected ' + method + ' ' + url.href);
   };
-  return { fetcher, agents, conversations, assigned, groupMembers, calls };
+  return { fetcher, agents, conversations, assigned, calls };
 }
 
 function call(method, path, body, token = 'owner-token') {
@@ -148,16 +138,16 @@ test('templates: a bad category is 400, a signed-out call 401, a stranger 403, a
   assert.equal((await handleService(call('GET', '/api/teams/other'), { env, fetcher: db.fetcher })).status, 404);
 });
 
-test('POST /api/teams from a template installs the agents, makes the group and adds the friend', async () => {
+test('POST /api/teams from a template installs the agents and makes the group', async () => {
   const db = supabase();
-  const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew', memberIds: [FRIEND.id] }), { env, fetcher: db.fetcher });
+  const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew' }), { env, fetcher: db.fetcher });
   assert.equal(response.status, 201);
   const body = await response.json();
   assert.equal(body.conversation.title, 'Launch crew');
   assert.equal(body.conversation.agentId, 'launch-planner');
   assert.equal(body.templateSlug, 'launch-crew');
   assert.deepEqual(body.agents.map(agent => agent.slug), ['launch-planner', 'post-writer', 'ui-critic']);
-  assert.deepEqual(body.members, [FRIEND.id]);
+  assert.deepEqual(body.members, [], 'members stays in the response for old apps, always empty');
 
   assert.deepEqual(db.agents.map(agent => [agent.id, agent.owner_id, agent.system_prompt]), [
     ['launch-planner', OWNER.id, 'Plan.'], ['post-writer', OWNER.id, 'Write.'], ['ui-critic', OWNER.id, 'Critique.'],
@@ -165,10 +155,28 @@ test('POST /api/teams from a template installs the agents, makes the group and a
   const conversationId = db.conversations[0].id;
   assert.deepEqual(db.assigned.map(row => row.agent_id), ['launch-planner', 'post-writer', 'ui-critic']);
   assert.ok(db.assigned.every(row => row.conversation_id === conversationId && row.owner_id === OWNER.id));
-  assert.deepEqual(db.groupMembers, [{ conversation_id: conversationId, user_id: FRIEND.id }]);
-  // The owner's writes use the owner's token; only the member rows use the service key.
+  // Every write uses the owner's token; nothing uses the service key.
   const serviceWrites = db.calls.filter(c => c.bearer === SERVICE && c.method === 'POST').map(c => c.path);
-  assert.deepEqual(serviceWrites, ['/rest/v1/dua_conversation_members']);
+  assert.deepEqual(serviceWrites, []);
+});
+
+test('POST /api/teams with memberIds is 400 and writes nothing; empty or null memberIds still works', async () => {
+  for (const memberIds of [[FRIEND.id], [STRANGER.id, FRIEND.id]]) {
+    const db = supabase();
+    const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew', memberIds }), { env, fetcher: db.fetcher });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, 'Adding people to a team is no longer supported.');
+    assert.equal(db.calls.some(c => c.method === 'POST'), false);
+    assert.equal(db.conversations.length, 0);
+  }
+  for (const memberIds of [[], null, undefined]) {
+    const db = supabase();
+    const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew', ...(memberIds === undefined ? {} : { memberIds }) }), { env, fetcher: db.fetcher });
+    assert.equal(response.status, 201, JSON.stringify(memberIds));
+    assert.deepEqual((await response.json()).members, []);
+    assert.equal(db.conversations.length, 1);
+    assert.deepEqual(db.assigned.map(row => row.agent_id), ['launch-planner', 'post-writer', 'ui-critic']);
+  }
 });
 
 test('POST /api/teams with own agents and a title, no members, never needs the service key', async () => {
@@ -179,22 +187,22 @@ test('POST /api/teams with own agents and a title, no members, never needs the s
   assert.equal(body.conversation.title, 'Weekend build');
   assert.deepEqual(db.assigned.map(row => row.agent_id), ['ui-critic', 'post-writer']);
   assert.deepEqual(body.members, []);
-  assert.equal(db.calls.some(c => c.path === '/rest/v1/dua_conversation_members'), false);
+  assert.equal(db.calls.some(c => c.bearer === SERVICE), false);
 });
 
-test('a friend can make a team too: the group is theirs', async () => {
+test('a former friend can no longer make a team: 403, nothing written', async () => {
   const db = supabase();
-  const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew' }, 'friend-token'), { env, fetcher: db.fetcher });
-  assert.equal(response.status, 201);
-  assert.equal(db.conversations[0].owner_id, FRIEND.id);
-  assert.ok(db.agents.every(agent => agent.owner_id === FRIEND.id));
+  const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew' }, 'friend-token'), { env: { ...env, DUA_FRIEND_EMAILS: FRIEND.email }, fetcher: db.fetcher });
+  assert.equal(response.status, 403);
+  assert.equal(db.calls.some(c => c.method === 'POST'), false);
+  assert.equal(db.conversations.length, 0);
 });
 
 test('refusals happen before anything is written', async () => {
   const cases = [
     [{ templateSlug: 'missing' }, 404],
     [{ templateSlug: 'broken-team' }, 409],
-    [{ templateSlug: 'launch-crew', memberIds: [STRANGER.id] }, 403],
+    [{ templateSlug: 'launch-crew', memberIds: [STRANGER.id] }, 400],
     [{ title: 'x', agentSlugs: ['dua-ai'] }, 400],
     [{ title: 'x', agentSlugs: ['catalog'] }, 400],
     [{ title: 'x', agentSlugs: ['not-in-catalog'] }, 409],
@@ -207,16 +215,9 @@ test('refusals happen before anything is written', async () => {
   }
 });
 
-test('members need the service key on the server', async () => {
-  const db = supabase();
-  const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew', memberIds: [FRIEND.id] }), { env: { ...env, SUPABASE_SERVICE_ROLE_KEY: '' }, fetcher: db.fetcher });
-  assert.equal(response.status, 503);
-  assert.equal(db.conversations.length, 0);
-});
-
-test('a failed member step deletes the new group again, agents and all', async () => {
-  const db = supabase({ failMembers: true });
-  const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew', memberIds: [FRIEND.id] }), { env, fetcher: db.fetcher });
+test('a failed agent assignment deletes the new group again', async () => {
+  const db = supabase({ failAssign: true });
+  const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew' }), { env, fetcher: db.fetcher });
   assert.equal(response.status, 502);
   assert.equal(db.conversations.length, 0);
   assert.equal(db.assigned.length, 0);
@@ -242,22 +243,26 @@ test('parseTeamRequest refuses bad bodies', () => {
     { title: 'x', agentSlugs: ['a'], memberIds: [FRIEND.id, FRIEND.id.toUpperCase()] },
     { title: 'x', agentSlugs: ['a'], memberIds: [OWNER.id] },
     { title: 'x', agentSlugs: ['a'], memberIds: Array.from({ length: 20 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`) },
+    { title: 'x', agentSlugs: ['a'], memberIds: [FRIEND.id] },
+    { title: 'x', agentSlugs: ['a'], memberIds: 'nope' },
   ];
   for (const data of bad) assert.ok(parseTeamRequest(data, OWNER.id).error, JSON.stringify(data));
   assert.deepEqual(parseTeamRequest({ templateSlug: 'launch-crew' }, OWNER.id).request,
-    { templateSlug: 'launch-crew', title: null, agentSlugs: null, memberIds: [] });
+    { templateSlug: 'launch-crew', title: null, agentSlugs: null });
+  assert.deepEqual(parseTeamRequest({ templateSlug: 'launch-crew', memberIds: [] }, OWNER.id).request,
+    { templateSlug: 'launch-crew', title: null, agentSlugs: null });
   // Owner decision 2026-12-07: no upper limit on agents in a team.
   const many = Array.from({ length: 12 }, (_, i) => `agent-${i}`);
   assert.deepEqual(parseTeamRequest({ title: 'x', agentSlugs: many }, OWNER.id).request.agentSlugs, many);
 });
 
 test('a failed undo is logged as a partial write, and the caller still gets the original error (audit H-4)', async () => {
-  const db = supabase({ failMembers: true, failUndo: true });
+  const db = supabase({ failAssign: true, failUndo: true });
   const errors = [];
   const original = console.error;
   console.error = message => errors.push(String(message));
   try {
-    const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew', memberIds: [FRIEND.id] }), { env, fetcher: db.fetcher });
+    const response = await handleService(call('POST', '/api/teams', { templateSlug: 'launch-crew' }), { env, fetcher: db.fetcher });
     assert.equal(response.status, 502);
   } finally {
     console.error = original;

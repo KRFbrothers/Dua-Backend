@@ -131,7 +131,7 @@ The reviewer and reviser are added only when `DUA_AGENT_REVIEW=1`.
 37 tables, all in `public`, all created by numbered files in `supabase/migrations/`. 28 of the 37
 carry `owner_id`; the 9 without `owner_id` are shared read-only catalogs (`dua_agent_catalog`,
 `dua_skill_catalog`, `dua_team_templates`), circle/group tables (`dua_invites`, `dua_members`,
-`dua_conversation_members`), and server/worker tables (`dua_function_history`, `dua_workers`,
+`dua_conversation_members`; dropped by `202701010001` once it is applied), and server/worker tables (`dua_function_history`, `dua_workers`,
 `dua_workflow_deliveries`). The 79 `create policy` statements across migrations cover 76 policies
 on `public` tables plus 3 policies on `storage.objects` (`dua-files` bucket).
 
@@ -201,13 +201,10 @@ One owner per deployment, set by `DUA_ALLOWED_EMAIL`. In production `dua-api` re
 without a valid owner email, and `access-policy.mjs` fails closed with 503 rather than allowing open
 access. Every other account gets 403.
 
-The owner can admit a friend circle of at most 20 accounts: `DUA_FRIEND_EMAILS` or one-time invite codes
-(`dua_invites`, `dua_members`, migration `202612010001`). Friends reach chat and their own data only;
-owner features stay owner-only (`AGENTS.md` 4.8). Shared groups (`dua_conversation_members`, migration
-`202612020001`) are the one cross-account read: a member sees a group's conversation, messages and member
-list through additive RLS policies. DMs (migration `202612030001`) are two-person groups on the same
-tables, marked `kind = 'dm'`, one per pair of people. This is still not a workspace model: no organisation, no team and no
-billing.
+The friend circle (friend sign-in, invite codes, people in group chats, DMs and Space shares) was
+removed by owner decision on 2026-12-15; migration `202701010001_dua_remove_friends.sql` (run by hand
+after deploy) drops its tables. There is no cross-account read: group chats hold the owner and agents only
+(agent teams). This is still not a workspace model: no organisation, no team and no billing.
 
 ---
 
