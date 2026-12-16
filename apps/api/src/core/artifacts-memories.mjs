@@ -260,7 +260,7 @@ const presentMemoryVersion = row => ({
   recordedAt: row.recorded_at || null,
 });
 
-/** The app's shape of one dua_artifacts row, shared with artifact sharing (artifact-shares.mjs). */
+/** The app's shape of one dua_artifacts row. */
 export const presentArtifact = row => RESOURCES.artifacts.present(row);
 
 /** The app's shape of one dua_memories row, shared with the reorganize job. */

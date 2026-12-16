@@ -72,13 +72,7 @@ Apply `supabase/migrations/202610080001_dua_files_storage.sql` once, using the [
 
 The backend talks to Storage with **your own access token** plus the public anon key, so RLS decides every access. No service-role key is used for files. The app uploads straight to Storage with a signed upload URL (valid 2 hours), which avoids the Node API's 4.5 MB request body limit.
 
-Keep new sign-ups off (Authentication → Sign In / Providers → "Allow new users to sign up" off; on older dashboards it sits under each provider, Google and Email). With sign-ups on, anyone could create a Supabase account and upload to their own folder directly through Storage with the public key, even though the backend refuses them every Dua route. Friends join this way instead (owner decision, 2026-12-08):
-
-1. Before turning sign-ups off, check that every current friend is listed under Authentication → Users. Anyone missing should sign in once first.
-2. To add a friend: Authentication → Users → **Invite user** with their email, then add the same email to `DUA_FRIEND_EMAILS` on dua-api (at most 20 friends).
-3. The friend signs in with Google using that email. Supabase links the Google sign-in to the invited account, which works with sign-ups off.
-
-With sign-ups off, the app's email sign-up and invite codes can no longer create an account for someone you have not invited in Supabase first. To remove a friend, take their email out of `DUA_FRIEND_EMAILS`, and delete their user in Authentication → Users only if their saved data should go too.
+Keep new sign-ups off (Authentication → Sign In / Providers → "Allow new users to sign up" off; on older dashboards it sits under each provider, Google and Email). With sign-ups on, anyone could create a Supabase account and upload to their own folder directly through Storage with the public key, even though the backend refuses them every Dua route. Since 2026-12-15 only the owner (`DUA_ALLOWED_EMAIL`) can sign in: friend sign-in (`DUA_FRIEND_EMAILS`) and invite codes were removed (section 1y). Old friend users under Authentication → Users can no longer use Dua; delete one there only if their saved data should go too.
 
 Stored-file variables (dua-api, Secret Manager):
 
@@ -265,6 +259,8 @@ Rollback: `supabase/rollbacks/202612090001_dua_team_templates.rollback.sql` drop
 
 ## 1n. Artifact sharing and comments (`dua_artifact_shares`, `dua_artifact_comments`)
 
+> Removed on 2026-12-15 with the friends part: `202701010001_dua_remove_friends.sql` (section 1y) drops these tables. Kept below as history.
+
 Apply `supabase/migrations/202612100001_dua_artifact_shares.sql` once, pasted into the Supabase SQL Editor (do not use `supabase db push`). It is not safe to run twice: a second run fails on `create table` and changes nothing. It:
 
 - creates `public.dua_artifact_shares` (`owner_id`, `artifact_id`, `conversation_id`, `shared_at`): the artifact's owner shares it into a group they own or are a member of. Only that owner inserts or deletes the row; the group can read it;
@@ -371,7 +367,7 @@ Rollback: apply 1r, 1s and 1t again (`supabase/rollbacks/202612160001_dua_worksp
 Apply `supabase/migrations/202612170001_dua_agents_kind.sql` once, after 1u, pasted into the Supabase SQL Editor. It is safe to run again. Owner decisions 2026-12-07 (A3, A5, A6/A7).
 
 - Adds `dua_agents.kind`: `personal` (default, every existing row) or `team`, with `dua_agents_kind_check`, `dua_agents_official_personal_check` (Dua AI is never a team row) and the partial index `dua_agents_team_idx`.
-- No RLS change. Only the Dua AI owner (`DUA_AI_OWNER_USER_ID`) creates team agents, as their own rows. The API reads them for friends with the service role, only where `kind = 'team'` and `owner_id` is the Dua AI owner, and shows them read only (no prompt, no model, no edit, no instructions or triggers).
+- No RLS change. Only the Dua AI owner (`DUA_AI_OWNER_USER_ID`) creates team agents, as their own rows. The API reads them with the service role, only where `kind = 'team'` and `owner_id` is the Dua AI owner, for chats when `DUA_AI_OWNER_USER_ID` is another account; the read-only friend view in `GET /api/agents` was removed on 2026-12-15.
 
 **Deploy order:** migration first, then the API. An API deployed first shows no team agents and saves personal agents as before; it never breaks.
 
@@ -398,6 +394,14 @@ Apply `supabase/migrations/202612190001_dua_agents_avatar.sql` once, after 1w, p
 **Deploy order:** migration first, then the API. An API deployed first lists agents without avatars and rejects nothing it already accepted; only saving an avatar fails until the migration is in.
 
 Rollback: `supabase/rollbacks/202612190001_dua_agents_avatar.rollback.sql`.
+
+## 1y. Remove the friends part (`202701010001`)
+
+Owner decision 2026-12-15: only the owner signs in. `supabase/migrations/202701010001_dua_remove_friends.sql` removes friend invites and the circle (`dua_invites`, `dua_members`, `dua_redeem_invite`), people in group chats (`dua_conversation_members`, `dua_messages.sender_id`, `dua_is_conversation_member`), DMs (`dua_conversations.kind`, `dm_user_a`, `dm_user_b`) and Space shares and comments (`dua_artifact_shares`, `dua_artifact_comments`, `dua_can_read_artifact`). Before dropping `kind` it deletes DM conversations and friend groups (`agent_id = 'friend-group'`) with their messages. Agent group chats, agent teams, `dua_conversation_agents` and `dua_team_runs` are untouched.
+
+- **Order:** deploy `dua-api` and the engine (then promote the engine to 100%) and test first. Older code still reads these tables and fails once they are gone.
+- **Run by hand** in the Supabase SQL Editor, after a backup. One transaction, safe to run twice. Never `supabase db push`.
+- Rollback: `supabase/rollbacks/202701010001_dua_remove_friends.rollback.sql` re-creates the empty tables, columns, functions and policies only. Deleted rows do not come back, and the old friend code must be redeployed for them to be useful.
 
 ## 2. Configure the shared backend
 

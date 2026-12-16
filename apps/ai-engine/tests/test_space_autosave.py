@@ -37,17 +37,17 @@ class Reply:
 
 
 class Opener:
-    """Records PostgREST calls; the shared-chat check (dua_conversation_members) answers with members."""
+    """Records PostgREST calls; every GET answers with an empty list."""
 
-    def __init__(self, members=()):
-        self.members, self.calls = list(members), []
+    def __init__(self):
+        self.calls = []
 
     def open(self, request, timeout=None):
         self.calls.append({"url": request.full_url, "method": request.get_method(),
                            "body": json.loads(request.data) if request.data else None,
                            "auth": request.get_header("Authorization")})
         if request.get_method() == "GET":
-            return Reply(json.dumps(self.members).encode(), 200)
+            return Reply(b"[]", 200)
         return Reply()
 
     def posts(self, table):
@@ -112,12 +112,14 @@ def test_memory_save_is_new_and_unread_with_topic_summary_body_and_clamped_impor
     assert event == {"type": "space_memory_saved", "id": row["memory_id"], "title_or_topic": "Travel prefs", "kind": "memory"}
 
 
-def test_memory_from_a_shared_chat_stays_in_that_group(store):
-    store.members = [{"user_id": "someone-else"}]
+def test_memory_from_a_chat_always_saves_global_without_a_member_check(store):
+    # The friends part (and shared group chats) was removed: no dua_conversation_members read, scope "global".
     model = Script([call("save_space_memory", {"topic": "Team", "summary": "Standup at ten"}), final("ok")])
     run(model, **owner("save this for the group"))
     [row] = store.posts("dua_memories")
-    assert row["scope"] == "group:" + CHAT
+    assert row["scope"] == "global" and row["source_conversation_id"] == CHAT
+    assert not [c for c in store.calls if "dua_conversation_members" in c["url"]]
+    assert not [c for c in store.calls if c["method"] == "GET"]
 
 
 @pytest.mark.parametrize("extra, why", [

@@ -1,17 +1,17 @@
 # Dua Gen AI backend: master plan
 
-This is the roadmap for the Dua Gen AI backend, a private app for the owner and a friend circle of at
-most 20 people (`dua-api` in `apps/api`,
+This is the roadmap for the Dua Gen AI backend, a private app for the owner (the friend circle was removed on 2026-12-15; before that
+also up to 20 friends) (`dua-api` in `apps/api`,
 `dua-ai-engine` in `apps/ai-engine`, Supabase in `supabase/`). It records owner-approved decisions so
 later PRs do not re-open them. `API_CONTRACT.md` and `SUPABASE.md` stay the source of truth for
 shipped behaviour; this file describes the target and the order of work.
 
 ## 1. Product principles
 
-- **Owner plus a friend circle, nothing public.** One owner, set by `DUA_ALLOWED_EMAIL`. In
+- **Owner only, nothing public.** One owner, set by `DUA_ALLOWED_EMAIL`. In
   production (`NODE_ENV=production`) `dua-api` refuses to start without one valid owner email, and the
-  access policy fails closed (503). Up to 20 friends join through `DUA_FRIEND_EMAILS` or one-time invite
-  codes; every other account gets 403. No Play Store, no billing, no public sign-up.
+  access policy fails closed (503). The friend circle (`DUA_FRIEND_EMAILS`, invite codes) was removed
+  on 2026-12-15; every other account gets 403. No Play Store, no billing, no public sign-up.
 - **One official pinned agent only:**
   - `dua-ai`: "Dua AI", mode `agent` (fast everyday chat, tools, skills, and multi-step execution).
 
@@ -224,6 +224,10 @@ shipped behaviour; this file describes the target and the order of work.
 - Billing, payments, multi-region or 1000-user scale work. Workspaces were added and removed again (section 6).
 
 ## 5. Social plan (friend circle, 6 phases)
+
+> Removed by owner decision on 2026-12-15: only the owner signs in. Friend sign-in, invites, people in
+> group chats, DMs and Space shares were deleted (migration `202701010001_dua_remove_friends.sql`).
+> Agent group chats and agent teams stay. Kept below as history.
 
 The plan the owner chose on 2026-12-01: a friend circle of up to 20 people where friends and AI agents
 chat in groups and DMs, and each friend keeps private AI chat. It replaces the earlier 7-phase

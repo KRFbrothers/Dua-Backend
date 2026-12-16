@@ -1,32 +1,23 @@
 // Conversations and messages: the owner's relational chat history (dua_conversations, dua_messages).
 //
 // AUTH: every request goes through resolveOwner, which verifies the Supabase access token and
-// admits the owner and friend circle members. Reads and message writes use the USER's token with
-// the anon key, so row level security decides every row (docs/MASTER_PLAN.md, owner decision 1).
-// Shared groups (migration 202612020001): RLS lets a member read a conversation and its messages and
-// post a 'user' message. Adding and removing members is the one write that uses the service key,
-// and only after this handler checked the caller owns the group (or is leaving it) and the person is
-// in the friend circle. Owner-only actions (pin, delete, agents) keep the explicit owner filter.
-//
-// DMs (migration 202612030001) are two-person groups on the same tables: kind 'dm', the pair in
-// dm_user_a/dm_user_b, the starter as owner and the other person as the one member. A token cannot
-// create a DM row (restrictive insert policy), so POST /dms creates it with the service key after
-// checking the other person is in the friend circle. One DM per pair; asking again returns it.
+// admits only the owner (DUA_ALLOWED_EMAIL). Reads and writes use the USER's token with the anon key,
+// so row level security decides every row (docs/MASTER_PLAN.md, owner decision 1), and every query
+// also carries an explicit owner filter: a conversation the caller does not own is simply 404.
+// The friends part (shared groups with people, DMs, group message alerts) was removed by owner
+// decision on 2026-12-15. Old apps still read kind, peerId, mine and senderId, so they are returned
+// as constants ('chat', null, true, null); the database columns behind them are no longer read.
 //
 // Messages are only read here. PR D saves them from /api/chat; an insert trigger keeps each
 // conversation's last_message_at and last_message_preview current.
 //
 //   GET    /api/conversations?q=&kind=&limit=&offset=   -> { conversations, limit, offset, hasMore }
 //   POST   /api/conversations  { id?, title?, agentId? } -> 201 { conversation }
-//   POST   /api/conversations/dms  { userId }            -> 201 or 200 { conversation }  (friend circle)
 //   GET    /api/conversations/:id/messages?limit=&before= -> { messages, hasMore }
-//   POST   /api/conversations/:id/messages  { content }  -> 201 { message }    (owner and members)
-//   DELETE /api/conversations/:id/messages/:msgId        -> 204                (owner only)
-//   PUT    /api/conversations/:id/messages/:msgId/pin { pinned } -> { message }  (owner only)
-//   GET    /api/conversations/:id/pins                   -> { messages }         (owner and members)
-//   GET    /api/conversations/:id/members                 -> { ownerId, members } (owner and members)
-//   POST   /api/conversations/:id/members  { userId }     -> 201 { member }     (group owner only)
-//   DELETE /api/conversations/:id/members/:userId         -> 204 (owner removes, a member leaves)
+//   POST   /api/conversations/:id/messages  { content }  -> 201 { message }
+//   DELETE /api/conversations/:id/messages/:msgId        -> 204
+//   PUT    /api/conversations/:id/messages/:msgId/pin { pinned } -> { message }
+//   GET    /api/conversations/:id/pins                   -> { messages }
 //   PUT    /api/conversations/:id/pin  { pinned }        -> { conversation }
 //   DELETE /api/conversations/:id                        -> 204
 import { readJsonLimited } from './limited-json.mjs';
@@ -34,9 +25,6 @@ import { resolveOwner, StorageError } from './storage.mjs';
 import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } from './artifacts-memories.mjs';
 import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
 import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId, isTeamAgentId, loadTeamAgents } from './agents-skills.mjs';
-import { memberStore, storeCall } from './members.mjs';
-import { loadCircleProfiles } from './invites.mjs';
-import { notifyCircleRecipients } from './notifications.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -48,31 +36,21 @@ const MAX_BODY = 16 * 1024;
 const MAX_QUERY = 100;
 const LIST = { default: 50, max: 100, maxOffset: 10000 };
 const MESSAGES = { default: 200, max: 500 };
-export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at,kind,dm_user_a,dm_user_b';
-const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at,sender_id';
+export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at';
+export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at';
 const MAX_GROUP_MESSAGE = 4000;
-/** Members a group can have besides its owner: 20 people in a group, the owner included. */
-export const MAX_GROUP_MEMBERS = 19;
-const DM_TITLE = 'Direct message';
+// Old apps may still send ?kind=chat or ?kind=dm; DMs no longer exist, so kind=dm lists nothing.
 const KINDS = ['chat', 'dm'];
 const FEATURE = 'Conversations';
 
-/** For a DM, the other person of the pair; null for every other conversation. */
-const dmPeer = (row, me) => {
-  if (row.kind !== 'dm') return null;
-  const self = String(me).toLowerCase();
-  const a = String(row.dm_user_a || '').toLowerCase();
-  const b = String(row.dm_user_b || '').toLowerCase();
-  return self === a ? b || null : self === b ? a || null : null;
-};
-export const presentConversation = (row, me) => ({
+// The second argument (the caller's id) is kept for callers; every row read here is the caller's own.
+export const presentConversation = (row, _me) => ({
   id: row.id,
-  // 'dm' for a two-person DM, 'chat' for private chats and groups.
-  kind: row.kind === 'dm' ? 'dm' : 'chat',
-  peerId: dmPeer(row, me),
+  // Constants for old apps: DMs and shared groups were removed (2026-12-15).
+  kind: 'chat',
+  peerId: null,
   ownerId: row.owner_id ?? null,
-  // false for a group someone else shared with this account.
-  mine: !row.owner_id || String(row.owner_id).toLowerCase() === String(me).toLowerCase(),
+  mine: true,
   agentId: row.agent_id,
   title: row.title,
   pinned: row.pinned === true,
@@ -90,8 +68,8 @@ const presentMessage = row => ({
   tokenCount: row.token_count ?? null,
   usage: row.usage ?? null,
   createdAt: row.created_at,
-  // Who wrote it; null on messages saved before shared groups (shown as the conversation owner).
-  senderId: row.sender_id ?? null,
+  // Constant for old apps: every message is the owner's or an agent's (shared groups were removed).
+  senderId: null,
 });
 const presentPinnedMessage = row => ({
   ...presentMessage(row),
@@ -165,13 +143,12 @@ export async function handleConversations(request, { env = process.env, fetcher 
   const action = parts[3] || '';
   const subId = parts[4] || '';
   const tailAction = parts[5] || '';
-  const dmCreate = parts.length === 3 && id === 'dms';
-  if (parts.length >= 3 && !dmCreate && !UUID.test(id)) return noStore('Not found.', 404);
-  if (parts.length === 4 && !['messages', 'pin', 'pins', 'agents', 'members'].includes(action)) return noStore('Not found.', 404);
-  if (parts.length === 5 && !((action === 'agents' && AGENT_ID.test(subId)) || (action === 'members' && UUID.test(subId)) || (action === 'messages' && UUID.test(subId)))) return noStore('Not found.', 404);
+  if (parts.length >= 3 && !UUID.test(id)) return noStore('Not found.', 404);
+  if (parts.length === 4 && !['messages', 'pin', 'pins', 'agents'].includes(action)) return noStore('Not found.', 404);
+  if (parts.length === 5 && !((action === 'agents' && AGENT_ID.test(subId)) || (action === 'messages' && UUID.test(subId)))) return noStore('Not found.', 404);
   if (parts.length === 6 && !(action === 'messages' && UUID.test(subId) && tailAction === 'pin')) return noStore('Not found.', 404);
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
-    parts.length === 3 ? (dmCreate ? ['POST'] : ['PUT', 'DELETE']) :
+    parts.length === 3 ? ['PUT', 'DELETE'] :
     parts.length === 4 ? (action === 'messages' ? ['GET', 'POST', 'DELETE'] : action === 'pin' ? ['PUT'] : action === 'pins' ? ['GET'] : ['GET', 'POST']) :
     parts.length === 6 ? ['PUT'] :
     ['DELETE'];
@@ -179,7 +156,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE , allowFriends: true });
+    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }
@@ -213,19 +190,11 @@ export async function handleConversations(request, { env = process.env, fetcher 
       if (offset === null) return noStore('Invalid offset.', 400);
       const kind = params.get('kind');
       if (kind !== null && !KINDS.includes(kind)) return noStore('Invalid kind.', 400);
-      const search = (pattern ? `&title=ilike.${encodeURIComponent(pattern)}` : '') + (kind ? `&kind=eq.${kind}` : '');
-      // Groups this account was added to (RLS shows only its own membership rows here). The filter
-      // stays explicit: its own conversations, or exactly those groups. RLS still decides every row.
-      const memberships = await db('dua_conversation_members',
-        `?select=conversation_id&user_id=eq.${encodeURIComponent(owner.user.id)}&limit=${LIST.maxOffset}`, { method: 'GET' });
-      if (!memberships.ok) return upstreamFailure(memberships.status);
-      const groupIds = ((await rowsOf(memberships)) || [])
-        .map(row => String(row.conversation_id).toLowerCase()).filter(value => UUID.test(value));
-      const visible = groupIds.length
-        ? `or=${encodeURIComponent(`(owner_id.eq.${owner.user.id},id.in.(${groupIds.join(',')}))`)}`
-        : ownerFilter;
+      // DMs were removed with the friends part (2026-12-15): kind=dm lists nothing, kind=chat lists everything.
+      if (kind === 'dm') return ok({ conversations: [], limit, offset, hasMore: false });
+      const search = pattern ? `&title=ilike.${encodeURIComponent(pattern)}` : '';
       const response = await db('dua_conversations',
-        `?select=${CONVERSATION_COLUMNS}&${visible}${search}&order=pinned.desc,last_message_at.desc,id.desc&limit=${limit + 1}&offset=${offset}`,
+        `?select=${CONVERSATION_COLUMNS}&${ownerFilter}${search}&order=pinned.desc,last_message_at.desc,id.desc&limit=${limit + 1}&offset=${offset}`,
         { method: 'GET' });
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await rowsOf(response);
@@ -257,53 +226,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
       return ok({ conversation: presentConversation(stored, owner.user.id) }, 201);
     }
 
-    if (dmCreate) {
-      const { data, response: invalid } = await readBody(request);
-      if (invalid) return invalid;
-      const peer = isObject(data) && typeof data.userId === 'string' && UUID.test(data.userId) ? data.userId.toLowerCase() : '';
-      if (!peer) return noStore('Invalid userId.', 400);
-      const me = owner.user.id.toLowerCase();
-      if (peer === me) return noStore('You cannot start a DM with yourself.', 400);
-      const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
-      if (!store) return noStore('DMs need SUPABASE_SERVICE_ROLE_KEY on the server.', 503);
-      const admin = (path, init = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...init });
-      const circle = await loadCircleProfiles(store, env, { fetcher, signal: request.signal });
-      if (!circle) return noStore('The friend circle is temporarily unavailable. Retry.', 502);
-      if (!circle.some(person => person.userId === peer)) return noStore('You can only message people in your friend circle.', 403);
-      const [a, b] = [me, peer].sort();
-      const findPair = async () => {
-        const found = await admin(`/rest/v1/dua_conversations?select=${CONVERSATION_COLUMNS}&kind=eq.dm&dm_user_a=eq.${a}&dm_user_b=eq.${b}&limit=1`);
-        if (!found.response.ok || !Array.isArray(found.data)) throw noStore('DMs are temporarily unavailable. Retry.', 502);
-        return found.data[0] || null;
-      };
-      let row = await findPair();
-      let created = false;
-      if (!row) {
-        // The pair is unique in the database, so two people starting the same DM at once get one row.
-        const inserted = await admin(`/rest/v1/dua_conversations?select=${CONVERSATION_COLUMNS}&on_conflict=dm_user_a,dm_user_b`, {
-          method: 'POST', prefer: 'resolution=ignore-duplicates,return=representation',
-          body: { owner_id: me, kind: 'dm', dm_user_a: a, dm_user_b: b, title: DM_TITLE },
-        });
-        if (!inserted.response.ok) return noStore('DMs are temporarily unavailable. Retry.', 502);
-        row = Array.isArray(inserted.data) ? inserted.data[0] || null : null;
-        created = Boolean(row);
-        row ??= await findPair();
-        if (!row) return noStore('DMs did not confirm the save.', 502);
-      }
-      // The member is whoever of the pair is not the owner. Upserting it every time also restores a
-      // member row that was removed (for example when that person left the circle and came back).
-      const memberId = String(row.owner_id).toLowerCase() === a ? b : a;
-      const added = await admin('/rest/v1/dua_conversation_members?on_conflict=conversation_id,user_id', {
-        method: 'POST', prefer: 'resolution=ignore-duplicates,return=minimal',
-        body: { conversation_id: String(row.id).toLowerCase(), user_id: memberId },
-      });
-      if (!added.response.ok) return noStore('DMs are temporarily unavailable. Retry.', 502);
-      return ok({ conversation: presentConversation(row, me) }, created ? 201 : 200);
-    }
-
-    // A conversation this account can see: its own, or a group it is a member of (RLS).
+    // A conversation this account owns; anything else is 404.
     const visibleConversation = async () => {
-      const found = await db('dua_conversations', `?select=id,owner_id,kind,title&id=eq.${encodeURIComponent(id.toLowerCase())}&limit=1`, { method: 'GET' });
+      const found = await db('dua_conversations', `?select=id,owner_id,title&${conversationFilter}&limit=1`, { method: 'GET' });
       if (!found.ok) throw upstreamFailure(found.status);
       const rows = await rowsOf(found);
       if (!rows) throw noStore(`${FEATURE} returned an invalid list.`, 502);
@@ -370,72 +295,12 @@ export async function handleConversations(request, { env = process.env, fetcher 
       const response = await db('dua_messages', `?select=${MESSAGE_COLUMNS}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
-        body: JSON.stringify({ conversation_id: id.toLowerCase(), owner_id: conversation.owner_id, role: 'user', content, sender_id: owner.user.id }),
+        body: JSON.stringify({ conversation_id: id.toLowerCase(), owner_id: conversation.owner_id, role: 'user', content }),
       });
       if (!response.ok) return upstreamFailure(response.status);
       const stored = (await rowsOf(response))?.[0];
       if (!stored) return noStore(`${FEATURE} did not confirm the save.`, 502);
-      await notifyConversationMessage({
-        readMembers: () => db('dua_conversation_members',
-          `?select=user_id&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&limit=100`, { method: 'GET' }),
-        conversation,
-        conversationId: id.toLowerCase(),
-        owner,
-        content: stored.content || content,
-        messageId: stored.id,
-        env,
-        fetcher,
-        signal: request.signal,
-      });
       return ok({ message: presentMessage(stored) }, 201);
-    }
-
-    if (action === 'members') {
-      const conversation = await visibleConversation();
-      const isOwner = String(conversation.owner_id).toLowerCase() === owner.user.id.toLowerCase();
-      if (request.method === 'GET') {
-        const response = await db('dua_conversation_members',
-          `?select=user_id,added_at&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&order=added_at.asc`, { method: 'GET' });
-        if (!response.ok) return upstreamFailure(response.status);
-        const rows = await rowsOf(response);
-        if (!rows) return noStore(`${FEATURE} returned an invalid list.`, 502);
-        return ok({ ownerId: conversation.owner_id, members: rows.map(row => ({ userId: row.user_id, addedAt: row.added_at })) });
-      }
-      // A DM always has exactly its two people: nobody is added, removed or leaves.
-      if (conversation.kind === 'dm') return noStore('A DM always has exactly two people.', 409);
-      const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
-      if (!store) return noStore('Groups need SUPABASE_SERVICE_ROLE_KEY on the server.', 503);
-      const admin = (path, init = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...init });
-      if (request.method === 'POST') {
-        if (!isOwner) return noStore('Only the group owner can add people.', 403);
-        const { data, response: invalid } = await readBody(request);
-        if (invalid) return invalid;
-        const userId = isObject(data) && typeof data.userId === 'string' && UUID.test(data.userId) ? data.userId.toLowerCase() : '';
-        if (!userId) return noStore('Invalid userId.', 400);
-        if (userId === owner.user.id.toLowerCase()) return noStore('You are already in this group.', 400);
-        const circle = await loadCircleProfiles(store, env, { fetcher, signal: request.signal });
-        if (!circle) return noStore('The friend circle is temporarily unavailable. Retry.', 502);
-        if (!circle.some(person => person.userId === userId)) return noStore('Only people in your friend circle can be added.', 403);
-        const count = await admin(`/rest/v1/dua_conversation_members?select=user_id&conversation_id=eq.${id.toLowerCase()}`);
-        if (!count.response.ok || !Array.isArray(count.data)) return noStore(`${FEATURE} are temporarily unavailable. Retry.`, 502);
-        if (!count.data.some(row => row.user_id === userId) && count.data.length >= MAX_GROUP_MEMBERS) {
-          return noStore(`A group can have ${MAX_GROUP_MEMBERS + 1} people, the owner included.`, 409);
-        }
-        const added = await admin('/rest/v1/dua_conversation_members?on_conflict=conversation_id,user_id', {
-          method: 'POST', prefer: 'resolution=ignore-duplicates,return=representation',
-          body: { conversation_id: id.toLowerCase(), user_id: userId },
-        });
-        if (!added.response.ok) return noStore(`${FEATURE} are temporarily unavailable. Retry.`, 502);
-        return ok({ member: { userId, addedAt: added.data?.[0]?.added_at ?? null } }, 201);
-      }
-      // DELETE: the owner removes anyone; a member may only remove themselves (leave the group).
-      const target = subId.toLowerCase();
-      if (!isOwner && target !== owner.user.id.toLowerCase()) return noStore('Only the group owner can remove other people.', 403);
-      const removed = await admin(`/rest/v1/dua_conversation_members?conversation_id=eq.${id.toLowerCase()}&user_id=eq.${target}`,
-        { method: 'DELETE', prefer: 'return=representation' });
-      if (!removed.response.ok) return noStore(`${FEATURE} are temporarily unavailable. Retry.`, 502);
-      if (!Array.isArray(removed.data) || !removed.data.length) return noStore('That person is not in this group.', 404);
-      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
     }
 
     if (action === 'messages' && parts.length === 4 && request.method === 'DELETE') {
@@ -462,8 +327,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
       if (beforeId !== null && before === null) return noStore('beforeId needs before.', 400);
       if (beforeId !== null && !UUID.test(beforeId)) return noStore('Invalid beforeId.', 400);
       const conversation = await visibleConversation();
-      // Every message of a conversation carries its owner's id (composite foreign key), so the explicit
-      // owner filter is the conversation owner's, which for a group is not the caller.
+      // Every message of a conversation carries its owner's id (composite foreign key): the caller's.
       const messageOwnerFilter = `owner_id=eq.${encodeURIComponent(conversation.owner_id)}`;
       const cursor = before === null ? ''
         : beforeId === null ? `&created_at=lt.${encodeURIComponent(before)}`
@@ -480,12 +344,11 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (action === 'agents') {
-      const found = await db('dua_conversations', `?select=id,kind&${conversationFilter}&limit=1`, { method: 'GET' });
+      const found = await db('dua_conversations', `?select=id&${conversationFilter}&limit=1`, { method: 'GET' });
       if (!found.ok) return upstreamFailure(found.status);
       const conversation = await rowsOf(found);
       if (!conversation) return noStore(`${FEATURE} returned an invalid list.`, 502);
       if (!conversation.length) return noStore('That conversation was not found.', 404);
-      if (conversation[0].kind === 'dm' && request.method === 'POST') return noStore('Agents cannot be added to a DM.', 409);
 
       if (parts.length === 4 && request.method === 'GET') {
         const response = await db('dua_conversation_agents',
@@ -726,80 +589,6 @@ export function usageTokenCount(usage) {
   return input + output || null;
 }
 
-/** Best-effort alert for other members of a shared group or DM (never notifies the sender or private chats). */
-async function notifyConversationMessage({
-  readMembers,
-  conversation,
-  conversationId,
-  owner,
-  content,
-  messageId = null,
-  agentId = null,
-  agentName = '',
-  env,
-  fetcher,
-  signal,
-}) {
-  try {
-    const res = await readMembers();
-    if (!res?.ok) return 0;
-    const rows = await res.json().catch(() => null);
-    if (!Array.isArray(rows)) return 0;
-    const memberIds = rows.map(r => r?.user_id).filter(Boolean);
-    if (!memberIds.length && conversation.kind !== 'dm') return 0;
-    const recipients = [conversation.owner_id, ...memberIds];
-    const isDm = conversation.kind === 'dm';
-    const convTitle = typeof conversation.title === 'string' && conversation.title.trim()
-      ? conversation.title.trim().slice(0, 80)
-      : 'Group chat';
-    const senderName = agentId
-      ? (agentName || agentId)
-      : (owner.user.displayName || 'Someone');
-    const title = isDm ? senderName : `${senderName} in ${convTitle}`;
-    const type = agentId ? 'group_agent_reply' : isDm ? 'dm_message' : 'group_message';
-    return await notifyCircleRecipients({
-      env,
-      fetcher,
-      recipients,
-      me: owner.user.id,
-      title,
-      body: String(content || '').slice(0, 300),
-      data: {
-        type,
-        conversationId,
-        ...(messageId ? { messageId: String(messageId) } : {}),
-        ...(agentId ? { agentId } : { senderId: owner.user.id.toLowerCase() }),
-      },
-      conversationId,
-      agentId,
-      signal,
-    });
-  } catch {
-    return 0;
-  }
-}
-
-/**
- * True when the conversation has at least one member besides its owner (a shared group), so other
- * people read its AI replies. Read with the caller's token: the owner policy lets the owner see the
- * member rows. Fails closed: an unreadable answer counts as shared, so private memories stay out.
- */
-export async function conversationHasMembers({ base, headers, conversationId, fetcher = fetch, signal = null }) {
-  try {
-    const res = await fetcher(`${base}/rest/v1/dua_conversation_members?select=user_id&conversation_id=eq.${encodeURIComponent(conversationId)}&limit=1`, {
-      method: 'GET',
-      headers,
-      redirect: 'error',
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return true;
-    const rows = await res.json().catch(() => null);
-    return !Array.isArray(rows) || rows.length > 0;
-  } catch {
-    return true;
-  }
-}
-
 /**
  * PR D + PR G: Chat persistence and multi-agent group chat orchestration for relational conversations.
  * Verifies the owner session, conversation ownership and agent_id, and resolves target agents
@@ -814,7 +603,7 @@ export async function prepareConversationChat(request, data, { env = process.env
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE , allowFriends: true });
+    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
   } catch (error) {
     throw Object.assign(
       new Error(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.'),
@@ -830,7 +619,9 @@ export async function prepareConversationChat(request, data, { env = process.env
 
   const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
 
-  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,owner_id,agent_id,kind,title&id=eq.${encodeURIComponent(conversationId)}&limit=1`, {
+  const me = owner.user.id.toLowerCase();
+  // Only the caller's own conversation: anything else is 404 (shared groups were removed on 2026-12-15).
+  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
     method: 'GET',
     headers,
     redirect: 'error',
@@ -846,32 +637,25 @@ export async function prepareConversationChat(request, data, { env = process.env
     throw Object.assign(new Error('That conversation was not found.'), { status: 404 });
   }
   const conv = convRows[0];
-  // A DM is between two people only; AI replies there wait for the Phase 5 quota decision.
-  if (conv.kind === 'dm') throw Object.assign(new Error('AI replies are not available in a DM.'), { status: 409 });
-  const convOwnerId = String(conv.owner_id || owner.user.id).toLowerCase();
-  const isGroupMember = convOwnerId !== owner.user.id.toLowerCase();
-  const adminStore = isGroupMember ? memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher }) : null;
-  if (isGroupMember && !adminStore) {
-    throw Object.assign(new Error('Group AI replies need SUPABASE_SERVICE_ROLE_KEY on the server.'), { status: 503 });
-  }
+  // Every read and write below is the caller's own (owner filter, caller's token).
+  const convOwnerId = me;
+  // Defensive only: with the owner filter above Supabase never returns another account's row, so this
+  // is always false in production. It is still returned because team-run.mjs canUseTeamRun reads
+  // `isGroupMember` and the team-run tests must stay unchanged (see the PR body).
+  const notOwnRow = String(conv.owner_id || me).toLowerCase() !== me;
   const ownerFilter = `owner_id=eq.${encodeURIComponent(convOwnerId)}`;
   const requestedAgentId = data.agent_id || data.agentId || null;
   const primaryFallbackAgentId = requestedAgentId || conv.agent_id || OFFICIAL_AGENT_ID;
-
-  // A group with members (people read every reply) gets only its own group memories: the owner's
-  // global memories are private and stay out of a reply friends can read.
-  const sharedGroup = isGroupMember || await conversationHasMembers({ base, headers, conversationId, fetcher, signal: request.signal });
 
   const lastUserTurn = data.messages?.at(-1);
   const userContent = lastUserTurn?.text || '';
 
   // Phase 3: inject privacy-safe memories into data.memory for context using topic/tag graph relevance.
-  // Loads 'global' + 'group:<conversationId>' memories (only the group's in a shared group); never leaks other threads.
-  // Group members never read the group owner's private/group memory store.
-  if (base && key && !isGroupMember) {
+  // Every conversation loads 'global' + 'group:<conversationId>' memories; never leaks other threads.
+  if (base && key) {
     const memRows = await loadPrivacySafeMemories({
       base, headers, ownerId: convOwnerId, conversationId, fetcher,
-      signal: request.signal, limit: 10, groupOnly: sharedGroup, query: userContent,
+      signal: request.signal, limit: 10, query: userContent,
     });
     const memText = formatMemories(memRows);
     if (memText) {
@@ -885,32 +669,20 @@ export async function prepareConversationChat(request, data, { env = process.env
     const membershipFilter = `conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
     const agentPath = `/rest/v1/dua_conversation_agents?select=agent_id&${membershipFilter}&order=added_at.asc`;
     let gRows = null;
-    if (adminStore) {
-      const { response, data: rows } = await storeCall(adminStore, agentPath, { fetcher, signal: request.signal });
-      if (response.ok) gRows = rows;
-    } else {
-      const groupRes = await fetcher(`${base}${agentPath}`, {
-        method: 'GET',
-        headers,
-        redirect: 'error',
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
-      });
-      if (groupRes.ok) gRows = await groupRes.json().catch(() => []);
-    }
+    const groupRes = await fetcher(`${base}${agentPath}`, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
+    });
+    if (groupRes.ok) gRows = await groupRes.json().catch(() => []);
     if (Array.isArray(gRows)) assignedAgentIds = gRows.map(r => r.agent_id);
   } catch {}
 
-  const agentHeaders = adminStore ? { apikey: adminStore.key, Authorization: `Bearer ${adminStore.key}`, Accept: 'application/json' } : headers;
-  // Team agents (A3): every member may use and @mention them. Only the Dua AI owner in their own chat
-  // skips the read: their own rows already hold them, and nothing filters their list.
+  // Team agents (A3): only the Dua AI owner skips the read: their own rows already hold them.
   const aiOwnerId = duaAiOwnerId(env);
-  const teamAgents = aiOwnerId && (isGroupMember || aiOwnerId !== convOwnerId) ? await loadTeamAgents({ env, fetcher, signal: request.signal }) : [];
-  const loadedAgents = await loadAvailableAgents({ base, headers: agentHeaders, ownerId: convOwnerId, aiOwnerId, teamAgents, fetcher, signal: request.signal });
-  // A non-owner group member can only invoke the official agent, team agents, or agents explicitly assigned to this group.
-  const allowedGroupAgentIds = new Set([...OFFICIAL_AGENTS.map(a => a.id), ...teamAgents.map(a => a.id), ...assignedAgentIds]);
-  const availableAgents = isGroupMember
-    ? Object.assign(loadedAgents.filter(a => allowedGroupAgentIds.has(a.id)), loadedAgents.customUnavailable ? { customUnavailable: true } : {})
-    : loadedAgents;
+  const teamAgents = aiOwnerId && aiOwnerId !== convOwnerId ? await loadTeamAgents({ env, fetcher, signal: request.signal }) : [];
+  const availableAgents = await loadAvailableAgents({ base, headers, ownerId: convOwnerId, aiOwnerId, teamAgents, fetcher, signal: request.signal });
   if (requestedAgentId && !availableAgents.some(agent => agent.id === requestedAgentId)) {
     // A custom agent cannot be confirmed while dua_agents is unreadable: retryable, not the caller's fault.
     if (availableAgents.customUnavailable) {
@@ -947,7 +719,6 @@ export async function prepareConversationChat(request, data, { env = process.env
     agent_id: null,
     role: 'user',
     content: userContent,
-    ...(isGroupMember ? { sender_id: owner.user.id } : {}),
   };
   let userSaved = null;
   // Writes the user's turn once; later calls reuse the same result.
@@ -979,7 +750,7 @@ export async function prepareConversationChat(request, data, { env = process.env
     agentId,
     targetAgents,
     isMultiAgent,
-    isGroupMember,
+    isGroupMember: notOwnRow,
     // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
     labelReplies: mentionedAgents.length > 0,
     saveUserMessage,
@@ -997,85 +768,45 @@ export async function prepareConversationChat(request, data, { env = process.env
         token_count: tokenCount,
         usage: usage && typeof usage === 'object' ? usage : null,
       };
-      let saved = null;
-      if (adminStore) {
-        const { response, data: stored } = await storeCall(adminStore, '/rest/v1/dua_messages', {
-          method: 'POST',
-          body: assistantRow,
-          prefer: 'return=representation',
-          fetcher,
-          signal,
-        });
-        if (!response.ok) {
-          const failure = upstreamFailure(response.status);
-          const body = await failure.json().catch(() => ({}));
-          throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
-        }
-        saved = stored;
-      } else {
-        const saveRes = await fetcher(`${base}/rest/v1/dua_messages`, {
-          method: 'POST',
-          headers: {
-            ...headers,
-            'Content-Type': 'application/json',
-            Prefer: 'return=representation',
-          },
-          body: JSON.stringify(assistantRow),
-          redirect: 'error',
-          signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
-        });
-        if (!saveRes.ok) {
-          const failure = upstreamFailure(saveRes.status);
-          const body = await failure.json().catch(() => ({}));
-          throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
-        }
-        saved = await saveRes.json().catch(() => null);
+      const saveRes = await fetcher(`${base}/rest/v1/dua_messages`, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify(assistantRow),
+        redirect: 'error',
+        signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
+      });
+      if (!saveRes.ok) {
+        const failure = upstreamFailure(saveRes.status);
+        const body = await failure.json().catch(() => ({}));
+        throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
       }
-      if (!isGroupMember) {
-        // Phase 3: trigger background auto-extraction of durable facts from this turn.
-        triggerMemoryAutoExtraction({
-          userText: userContent,
-          assistantText: text,
-          conversationId,
-          groupOnly: sharedGroup,
-          sourceType: 'chat',
-          sourceLabel: typeof conv.title === 'string' ? conv.title : '',
-          owner,
-          env,
-          fetcher,
-        });
-        // Artifacts v2: a page, image or long document in this reply goes into the owner's library.
-        triggerArtifactAutoSave({
-          assistantText: text,
-          userText: userContent,
-          conversationId,
-          agentId: rowAgentId,
-          owner,
-          env,
-          fetcher,
-        });
-      }
-      if (sharedGroup) {
-        const agentName = availableAgents.find(a => a.id === rowAgentId)?.name || rowAgentId;
-        await notifyConversationMessage({
-          readMembers: () => fetcher(`${base}/rest/v1/dua_conversation_members?select=user_id&conversation_id=eq.${encodeURIComponent(conversationId)}&limit=100`, {
-            method: 'GET',
-            headers,
-            redirect: 'error',
-            signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(5000)]),
-          }),
-          conversation: { ...conv, owner_id: convOwnerId },
-          conversationId,
-          owner,
-          content: text,
-          messageId: Array.isArray(saved) ? saved[0]?.id : null,
-          agentId: rowAgentId,
-          agentName,
-          env,
-          fetcher,
-          signal,
-        });
-      }
+      const saved = await saveRes.json().catch(() => null);
+      // Phase 3: trigger background auto-extraction of durable facts from this turn. New memories
+      // default to scope 'global' (no shared groups any more, 2026-12-15).
+      triggerMemoryAutoExtraction({
+        userText: userContent,
+        assistantText: text,
+        conversationId,
+        sourceType: 'chat',
+        sourceLabel: typeof conv.title === 'string' ? conv.title : '',
+        owner,
+        env,
+        fetcher,
+      });
+      // Artifacts v2: a page, image or long document in this reply goes into the owner's library.
+      triggerArtifactAutoSave({
+        assistantText: text,
+        userText: userContent,
+        conversationId,
+        agentId: rowAgentId,
+        owner,
+        env,
+        fetcher,
+      });
       return Array.isArray(saved) ? saved[0] : null;
     },
   };

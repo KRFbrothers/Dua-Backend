@@ -2,7 +2,6 @@ import { ownsPath } from './file-types.mjs';
 import { validateCloudSnapshot } from './cloud-snapshot.mjs';
 import { requestOriginAllowed, allowedWebOrigins } from './cors.mjs';
 import { authRateLimiter } from './request-rate-limit.mjs';
-import { REDEEM_ERRORS, inviteUsable, isInvitedMember, isMemberEmail, memberStore, normalizeInviteCode, redeemInvite } from './members.mjs';
 const cookieNames={access:'dua_access',refresh:'dua_refresh'};
 function configuration(env){
  const url=String(env.url||'').replace(/\/$/,'');const key=env.key;
@@ -38,7 +37,7 @@ export function aiOwnerProblem(env={}){return aiOwnerSettings(env).id===null?'DU
 /**
  * True only when `user` is the configured Dua AI owner: every configured identifier must match
  * (DUA_ALLOWED_EMAIL case-insensitively, DUA_AI_OWNER_USER_ID exactly). False when neither is set or
- * either is malformed (fail closed). Dua AI is owner-only; friends and invited members are never owners.
+ * either is malformed (fail closed). Dua AI is owner-only.
  */
 export function isAiOwner(user,env={}){
  const {email,id}=aiOwnerSettings(env);
@@ -46,24 +45,6 @@ export function isAiOwner(user,env={}){
  if(!user||typeof user.id!=='string'||typeof user.email!=='string')return false;
  if(email&&user.email.trim().toLowerCase()!==email)return false;
  return !id||user.id.trim().toLowerCase()===id;
-}
-/** Most friends DUA_FRIEND_EMAILS may name (a friend circle, not a public service). */
-export const MAX_FRIENDS=20;
-/**
- * DUA_FRIEND_EMAILS: the friend circle allowed besides the owner, as a Set of normalized emails.
- * Comma, semicolon, space or newline separated. Malformed entries and the owner are ignored, and
- * only the first MAX_FRIENDS are kept, so a typo can never widen access. Friends may sign in and
- * use their own chats, agents, skills and notifications (their rows, RLS); owner-only features (files,
- * voice, imagine, projects, build, workflows, tasks, cloud, and since Space Phase 1 the Artifacts and
- * Memory lists in artifacts-memories.mjs) stay owner-only.
- */
-export function friendEmails(value,owner=''){
- const out=new Set();
- for(const part of String(value||'').split(/[\s,;]+/)){
-  const email=ownerEmail(part);
-  if(email&&email!==owner&&out.size<MAX_FRIENDS)out.add(email);
- }
- return out;
 }
 /** Cookie values are everything after the first `=`, so padding in a token is kept. */
 export function readCookies(header){
@@ -140,13 +121,11 @@ export async function handleAccount(req,env={}){
   extraCookies=sessionCookies(session);return {configured:true,user};}
  // DUA_ALLOWED_EMAIL: only the owner may sign in, refresh, use cloud snapshots or delete. Session, features and logout stay open.
  const owner=ownerEmail(env.allowedEmail);const ownerAllowed=user=>!owner||user.email.toLowerCase()===owner;
- // A friend (DUA_FRIEND_EMAILS) may sign in, refresh and manage their own account too.
- const friends=friendEmails(env.friendEmails,owner||'');
- // An invited friend (dua_members, migration 202612010001) is checked with the service key, fail closed.
- let body;const store=memberStore({url:config.url,serviceRoleKey:env.serviceRoleKey,fetcher});const inviteCode=()=>normalizeInviteCode(body?.inviteCode);
- const memberAllowed=async user=>ownerAllowed(user)||(!!owner&&(friends.has(String(user.email||'').toLowerCase())||await isInvitedMember(store,user.id,{signal:req.signal})));
- // Joins with body.inviteCode when the verified user is not a member yet. Returns null when allowed, else the error response.
- const joinOrDeny=async user=>{if(await memberAllowed(user))return null;const code=inviteCode();if(!owner||!code)return ownerDenied();const joined=await redeemInvite(store,code,user,{signal:req.signal});if(joined.ok){console.info('[dua-auth] Invite code redeemed.');return null;}return json({error:REDEEM_ERRORS[joined.reason]||REDEEM_ERRORS.invalid},joined.reason==='unavailable'?503:403);};
+ // Owner only: friend sign-in (DUA_FRIEND_EMAILS) and invite codes were removed by owner decision on 2026-12-15.
+ let body;
+ const accountAllowed=async user=>ownerAllowed(user);
+ // Returns null when the verified user is the owner, else the 403 response.
+ const ownerOrDeny=async user=>await accountAllowed(user)?null:ownerDenied();
  const ownerDenied=()=>{console.warn('[dua-access] Account request from non-allowed account rejected (403).');return json({error:'Only the configured personal account can use this Dua server.'},403);};
  const stored=cookies(req);let token=req.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9._-]+)$/)?.[1]||stored[cookieNames.access];
  async function authenticated(){
@@ -155,10 +134,10 @@ export async function handleAccount(req,env={}){
   return null;
  }
  try{
-  // ai_access: true only for the Dua AI owner (isAiOwner); friends, invited members and signed-out callers get false.
+  // ai_access: true only for the Dua AI owner (isAiOwner); any other account and signed-out callers get false.
   if(url.pathname==='/api/account/session'&&req.method==='GET'){
    const user=await authenticated();
-   const allowed=Boolean(user)&&await memberAllowed(user);
+   const allowed=Boolean(user)&&await accountAllowed(user);
    return json({
     configured:true,
     user,
@@ -178,7 +157,7 @@ export async function handleAccount(req,env={}){
    if(!owner)return json({error:'Configure the owner email before using password reset.'},503);
    const email=typeof body.email==='string'?body.email.trim().toLowerCase():'';
    if(!email||email.length>254||ownerEmail(email)!==email)return json({error:'Enter a valid email address.'},400);
-   if(email!==owner&&!friends.has(email)&&!await isMemberEmail(store,email,{signal:req.signal}))return ownerDenied();
+   if(email!==owner)return ownerDenied();
    const redirectTarget=body.redirectTo||body.redirect_to;
    if(redirectTarget!==undefined){
     if(typeof redirectTarget!=='string'||!redirectTarget.trim()||redirectTarget.length>2048)return json({error:'Invalid redirect URL.'},400);
@@ -212,12 +191,7 @@ export async function handleAccount(req,env={}){
    const email=typeof body.email==='string'?body.email.trim().toLowerCase():'';
    if(!email||email.length>254||ownerEmail(email)!==email)return json({error:'Enter a valid email address.'},400);
    const signup=url.pathname.endsWith('email-signup');
-   if(email!==owner&&!friends.has(email)){
-    // A stranger needs a working invite code; a returning invited friend is found by email.
-    const code=inviteCode();
-    if(code){if(!await inviteUsable(store,code,{signal:req.signal}))return json({error:REDEEM_ERRORS.invalid},403);}
-    else if(signup||!await isMemberEmail(store,email,{signal:req.signal}))return ownerDenied();
-   }
+   if(email!==owner)return ownerDenied();
    if(typeof body.password!=='string'||!body.password.trim()||body.password.length<(signup?8:1)||body.password.length>128)
     return json({error:signup?'Use a password with 8\u2013128 characters.':'Enter your password (up to 128 characters).'},400);
    const setting=await request('/auth/v1/settings','GET');
@@ -227,11 +201,11 @@ export async function handleAccount(req,env={}){
    if(!result.response.ok)return json({error:signup?'Account setup failed. Check email/password settings. If you already use Google, sign in with Google and set an email password in Account.':'Email sign-in failed. Check your credentials and confirm your email. Existing Google accounts can set an email password from Account.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
    if(signup&&result.data?.access_token==null){
     const registered=publicUser(result.data?.user||result.data);
-    const refused=await joinOrDeny(registered);if(refused)return refused;
+    const refused=await ownerOrDeny(registered);if(refused)return refused;
     return json({configured:true,confirmationRequired:true,message:'Check your email to confirm the account, then return here to sign in. If this account already uses Google, sign in with Google and set an email password in Account.'});
    }
    const signedIn=validSession(result.data);
-   const refused=signedIn.user.email_confirmed_at?await joinOrDeny(publicUser(signedIn.user)):json({error:'Only the confirmed owner account can sign in.'},403);
+   const refused=signedIn.user.email_confirmed_at?await ownerOrDeny(publicUser(signedIn.user)):json({error:'Only the confirmed owner account can sign in.'},403);
    if(refused){
     try{await request('/auth/v1/logout?scope=local','POST',{},signedIn.access_token);}catch{}
     return refused;
@@ -245,7 +219,7 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/token?grant_type=id_token','POST',{provider:'google',id_token:body.idToken,...(body.nonce?{nonce:body.nonce}:{})});
    if(!result.response.ok){const reason=String(result.data?.error_description||result.data?.msg||result.data?.message||result.data?.error||'').replace(/[^\x20-\x7e]/g,' ').slice(0,200);console.warn('[dua-auth] Google ID token rejected ('+result.response.status+')'+(reason?': '+reason:'.'));return json({error:'Google sign-in failed. Check that this Google account is allowed and try again.'},result.response.status===429?429:401);}
    const signedIn=validSession(result.data);
-   const refused=await joinOrDeny(publicUser(signedIn.user));if(refused){try{await request('/auth/v1/logout?scope=local','POST',{},signedIn.access_token);}catch{}return refused;}
+   const refused=await ownerOrDeny(publicUser(signedIn.user));if(refused){try{await request('/auth/v1/logout?scope=local','POST',{},signedIn.access_token);}catch{}return refused;}
    console.info('[dua-auth] Google native sign-in succeeded.');return json(deliver(signedIn));
   }
   if(url.pathname==='/api/account/refresh'&&req.method==='POST'){
@@ -253,13 +227,13 @@ export async function handleAccount(req,env={}){
    // HttpOnly cookie only: a refreshToken in the body is ignored, never trusted.
    const limited=limitAuth(body);if(limited)return limited;
    const refresh=native?body.refreshToken:stored[cookieNames.refresh];if(typeof refresh!=='string'||refresh.length>10000||! /^[A-Za-z0-9._=-]+$/.test(refresh))return json({error:'Sign in again.'},401);
-   const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:refresh});if(!result.response.ok)return json({error:'Session expired. Sign in again.'},401);if(!await memberAllowed(publicUser(validSession(result.data).user)))return ownerDenied();return json(deliver(result.data));
+   const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:refresh});if(!result.response.ok)return json({error:'Session expired. Sign in again.'},401);if(!await accountAllowed(publicUser(validSession(result.data).user)))return ownerDenied();return json(deliver(result.data));
   }
   if(url.pathname==='/api/account/logout'&&req.method==='POST'){
    let revoked=false;try{if(token){const result=await request('/auth/v1/logout?scope=local','POST',{},token);revoked=result.response.ok;}}catch{}
    if(!native)extraCookies=web?[webRefreshCookie(null,true)]:sessionCookies(null,true);return json({user:null,revoked,message:revoked?'Signed out on this device.':'Signed out locally; server revocation could not be confirmed.'});
   }
-  const user=await authenticated();if(!user)return json({error:'Sign in from Profile to continue.'},401);if(!await memberAllowed(user))return ownerDenied();
+  const user=await authenticated();if(!user)return json({error:'Sign in from Profile to continue.'},401);if(!await accountAllowed(user))return ownerDenied();
   if(url.pathname==='/api/account/phone'){
    if(req.method!=='PUT')return json({error:'Method not allowed.'},405);
    if(!owner)return json({error:'Configure the owner email before editing the phone number.'},503);
@@ -272,11 +246,11 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/user','PUT',{data:{dua_phone_number:phoneNumber}},token);
    if(!result.response.ok)return json({error:'Phone number could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
    const updated=publicUser(result.data);
-   if(updated.id!==user.id||!await memberAllowed(updated)||updated.phoneNumber!==phoneNumber)throw Error('Invalid phone update response');
+   if(updated.id!==user.id||!await accountAllowed(updated)||updated.phoneNumber!==phoneNumber)throw Error('Invalid phone update response');
    return json({phoneUpdated:true,ownerId:user.id,user:updated});
   }
   if(url.pathname==='/api/account/profile'){
-   // Full friend-circle profile stored in Supabase user_metadata (owner and friends).
+   // Full profile stored in Supabase user_metadata (owner only).
    if(req.method!=='PUT')return json({error:'Method not allowed.'},405);
    if(body.expectedAccountId!==user.id)return json({error:'Account changed. Review the current account before editing your name.'},409);
    const allowedKeys=['displayName','expectedAccountId','about','username','links','location','gender','tags','avatarUrl'];
@@ -320,7 +294,7 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/user','PUT',{data:meta},token);
    if(!result.response.ok)return json({error:'Profile could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
    const updated=publicUser(result.data);
-   if(updated.id!==user.id||!await memberAllowed(updated)||(meta.full_name!==undefined&&updated.displayName!==meta.full_name))throw Error('Invalid profile update response');
+   if(updated.id!==user.id||!await accountAllowed(updated)||(meta.full_name!==undefined&&updated.displayName!==meta.full_name))throw Error('Invalid profile update response');
    return json({profileUpdated:true,user:updated});
   }
   if(url.pathname==='/api/account/password'&&req.method==='PUT'){
@@ -333,7 +307,7 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/user','PUT',{password:body.password},token);
    if(!result.response.ok)return json({error:'Password could not be set. Check the password policy or sign in again with Google and retry.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
    const updated=publicUser(result.data);
-   if(updated.id!==user.id||!await memberAllowed(updated)||!result.data.email_confirmed_at)throw Error('Invalid password update response');
+   if(updated.id!==user.id||!await accountAllowed(updated)||!result.data.email_confirmed_at)throw Error('Invalid password update response');
    return json({passwordUpdated:true,ownerId:user.id,message:'Email password set for this account. Google sign-in remains available.'});
   }
   if(url.pathname==='/api/account/delete'&&req.method==='DELETE'){
@@ -345,7 +319,7 @@ export async function handleAccount(req,env={}){
    const result=await fetcher(config.url+'/auth/v1/admin/users/'+encodeURIComponent(user.id),{method:'DELETE',headers:{apikey:serviceKey,Authorization:'Bearer '+serviceKey,'Content-Type':'application/json'},body:JSON.stringify({should_soft_delete:false}),signal:AbortSignal.any([req.signal,AbortSignal.timeout(15000)]),redirect:'error'});if(!result.ok)return json({error:'Account deletion failed. The account and local data may still be available. Check Profile before retrying.'},502);if(!native)extraCookies=web?[webRefreshCookie(null,true)]:sessionCookies(null,true);return json({user:null,deleted:true,message:'Account deleted. Its server snapshot and request usage were deleted. The phone cache remains until cleared.'});
   }
   if((url.pathname==='/api/cloud'&&(req.method==='PUT'||req.method==='DELETE'))||(url.pathname==='/api/cloud/chat'&&req.method==='DELETE')){
-   // Cloud snapshots stay owner-only; a friend's own chats live in conversations.
+   // Cloud snapshots stay owner-only.
    if(!ownerAllowed(user))return ownerDenied();
    const deleteChat=url.pathname==='/api/cloud/chat';
    if(deleteChat&&!owner)return json({error:'Owner account setup is required for chat deletion.'},503);

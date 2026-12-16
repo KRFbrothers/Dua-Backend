@@ -118,24 +118,6 @@ def _cap(text, max_chars):
     return text[:cut] if cut > 0 else text[:max_chars]
 
 
-def _conversation_has_members(url, headers, conversation_id, timeout, opener):
-    """True when the conversation has a member besides its owner (Node conversationHasMembers).
-
-    Fails closed: any error or unreadable answer counts as shared, so global memories stay out.
-    """
-    request = Request(url + "/rest/v1/dua_conversation_members?select=user_id&conversation_id=eq."
-                      + quote(conversation_id, safe="") + "&limit=1", method="GET", headers=headers)
-    try:
-        with (opener or auth_opener).open(request, timeout=timeout) as response:
-            if getattr(response, "status", 200) != 200:
-                return True
-            raw = response.read(MAX_MEMORY_BYTES + 1)
-        rows = json.loads(raw) if raw and len(raw) <= MAX_MEMORY_BYTES else None
-    except Exception:  # noqa: BLE001
-        return True
-    return not isinstance(rows, list) or len(rows) > 0
-
-
 _GRAPH_STOPWORDS = frozenset({
     "the", "and", "for", "are", "but", "not", "you", "your", "this", "that", "with", "from", "have", "was",
     "were", "what", "when", "where", "which", "who", "why", "how", "can", "could", "would", "should", "please",
@@ -253,8 +235,7 @@ def supabase_config():
 
 def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, max_chars=4000, timeout=5.0,
                          opener=None, query=""):
-    """Owner's newest dua_memories: 'global' plus 'group:<conversation_id>' when the id is a valid UUID,
-    and only 'group:<conversation_id>' when that conversation is a shared group with members.
+    """Owner's newest dua_memories: 'global' plus 'group:<conversation_id>' when the id is a valid UUID.
 
     When `query` is non-empty, loads a wider bounded pool (with tags/topic) and ranks it via
     rank_memory_graph while preserving the exact same scope privacy fence. Forgotten and soft-deleted
@@ -269,9 +250,6 @@ def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, 
     headers = {"apikey": key, "Authorization": "Bearer " + owner_token, "Accept": "application/json"}
     if not valid_conversation_id(conversation_id):
         scope = "scope=eq.global"
-    elif _conversation_has_members(url, headers, conversation_id, timeout, opener):
-        # A shared group: friends read the reply, so the owner's global memories stay out.
-        scope = f"scope=eq.group:{conversation_id}"
     else:
         scope = f"scope=in.(global,group:{conversation_id})"
     has_query = isinstance(query, str) and bool(query.strip())
@@ -605,9 +583,8 @@ def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, bo
                       timeout=5.0, opener=None, source_type="chat", source_label=""):
     """One dua_memories row with read_at NULL (new). Its title is the topic, else the summary's first 200 chars.
 
-    Scope follows the privacy fence of load_scoped_memories: a shared group conversation (or a failed check)
-    keeps the memory in 'group:<conversation_id>'; otherwise it is global. Fields are already redacted by the
-    caller. Returns {"id", "title", "kind": "memory"} or None (DISABLE_MEMORY_AUTOSAVE=1, no owner session,
+    Scope is always 'global' (the friends part, and with it shared group chats, was removed on
+    2026-12-15). Fields are already redacted by the caller. Returns {"id", "title", "kind": "memory"} or None (DISABLE_MEMORY_AUTOSAVE=1, no owner session,
     nothing to save, storage failed). Never raises.
     """
     import os
@@ -634,14 +611,12 @@ def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, bo
     auth = {"apikey": key, "Authorization": "Bearer " + owner_token}
     headers = {**auth, "Content-Type": "application/json", "Prefer": "return=minimal"}
     chat_id = conversation_id.lower() if valid_conversation_id(conversation_id) else None
-    shared = chat_id is not None and _conversation_has_members(url, {**auth, "Accept": "application/json"}, chat_id,
-                                                                timeout, opener)
     now = int(time.time() * 1000)
     memory_id = "mem_" + uuid.uuid4().hex[:20]
     row = {
         "owner_id": owner_id, "memory_id": memory_id, "title": title, "summary": clean_summary,
         "timestamp": "Just now", "category": "fact", "url": None,
-        "scope": f"group:{chat_id}" if shared else "global", "source_conversation_id": chat_id,
+        "scope": "global", "source_conversation_id": chat_id,
         "source_type": source_type if source_type in ("chat", "task") else "chat",
         "source_label": _one_line(source_label)[:200],
         "topic": clean_topic, "body": clean_body, "tags": space_tags(tags), "importance": max(0, min(100, level)),

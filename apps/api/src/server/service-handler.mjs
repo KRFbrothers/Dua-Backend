@@ -19,14 +19,12 @@ import { handleBuildPr } from '../core/build-pr.mjs';
 import { handleArtifactsMemories } from '../core/artifacts-memories.mjs';
 import { handleMemoryEnhancePrompt, handleMemoryReorganize } from '../core/memory-reorganize.mjs';
 import { handleGraph } from '../core/graph.mjs';
-import { handleArtifactShares, shareRoute } from '../core/artifact-shares.mjs';
 import { feedbackRoute, handleFeedback } from '../core/feedback.mjs';
 import { handleConversations, loadSuggestionAgents } from '../core/conversations.mjs';
 import { handleAgentsSkills } from '../core/agents-skills.mjs';
 import { handleTeams } from '../core/teams.mjs';
 import { handleNotifications } from '../core/notifications.mjs';
 import { handleComputers } from '../core/computers.mjs';
-import { handleInvites, handleProfiles } from '../core/invites.mjs';
 import { handleBrief } from '../core/morning-brief.mjs';
 import { resolveOwner, StorageError } from '../core/storage.mjs';
 import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
@@ -101,7 +99,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Account and cloud routes: owner-locked by DUA_ALLOWED_EMAIL inside handleAccount (session, features and logout stay open).
  if(path==='/api/auth/reset-password'||path==='/api/cloud'||path==='/api/cloud/chat'||/^\/api\/account\/(session|refresh|logout|features|google-token|email-login|email-signup|password|reset-password|phone|profile|delete)$/.test(path)) {
   const handler=path==='/api/cloud'&&request.method==='GET'?handleCloudRead:handleAccount;
-  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,aiOwnerUserId:env.DUA_AI_OWNER_USER_ID,friendEmails:env.DUA_FRIEND_EMAILS,webOrigins:env.WEB_ORIGINS,fetcher});
+  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,aiOwnerUserId:env.DUA_AI_OWNER_USER_ID,webOrigins:env.WEB_ORIGINS,fetcher});
  }
  // Stored files: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), checked inside handleFiles.
  if(path.startsWith('/api/files/'))return handleFiles(request,{env,fetcher});
@@ -112,8 +110,6 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(path==='/api/build/pr')return handleBuildPr(request,{env,fetcher});
  // Artifacts and Memory lists: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), checked inside
  // handleArtifactsMemories. Both resources share one handler, so one dispatch covers both.
- // Step 6: artifact shares and comments (/api/artifacts/:id/shares|comments|view, /api/conversations/:id/artifacts).
- if(shareRoute(path))return handleArtifactShares(request,{env,fetcher});
  if(path==='/api/memories/reorganize'&&request.method==='POST')return handleMemoryReorganize(request,{env,fetcher});
  if(path==='/api/memories/enhance-prompt'&&request.method==='POST')return handleMemoryEnhancePrompt(request,{env,fetcher});
  if(path==='/api/artifacts'||path.startsWith('/api/artifacts/')||path==='/api/memories'||path.startsWith('/api/memories/'))return handleArtifactsMemories(request,{env,fetcher});
@@ -125,13 +121,9 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(path==='/api/conversations'||path.startsWith('/api/conversations/'))return handleConversations(request,{env,fetcher});
  // Agents and skills: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleAgentsSkills.
  if(path==='/api/agents'||path.startsWith('/api/agents/')||path==='/api/skills'||path.startsWith('/api/skills/'))return handleAgentsSkills(request,{env,fetcher});
- // Agent teams (templates + create a group with agents and friends in one call): owner and friends, checked inside handleTeams.
+ // Agent teams (templates + create a group chat with agents in one call): owner-only, checked inside handleTeams.
  if(path==='/api/teams'||path.startsWith('/api/teams/'))return handleTeams(request,{env,fetcher});
  // Device tokens and notifications: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleNotifications.
- // Friend circle invites and members: owner-only, service key, checked inside handleInvites.
- if(path==='/api/invites'||path.startsWith('/api/invites/')||path.startsWith('/api/members/'))return handleInvites(request,{env,fetcher});
- // Friend circle directory (names and photos of the owner and friends): owner and friends, checked inside handleProfiles.
- if(path==='/api/profiles')return handleProfiles(request,{env,fetcher});
  // Computers Phase 1 (202612270001): owner routes check resolveOwner + isAiOwner; the helper's pair and heartbeat
  // routes need a live pair code or a stored token hash. Service key only, checked inside handleComputers.
  if(path==='/api/computers'||path.startsWith('/api/computers/'))return handleComputers(request,{env,fetcher});

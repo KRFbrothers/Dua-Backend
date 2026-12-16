@@ -6,35 +6,35 @@ The rollback scripts themselves live in `supabase/rollbacks/`, not beside the fo
 directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
-`supabase/rollbacks/` for every migration. The current inventory has 63 migrations, with rollback
-files for 34; each migration's rollback status is listed in its row below.
+`supabase/rollbacks/` for every migration. The current inventory has 64 migrations, with rollback
+files for 35; each migration's rollback status is listed in its row below.
 
 ## Summary
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 63 |
-| Rollback possible (YES) | 57 |
+| Total migrations | 64 |
+| Rollback possible (YES) | 58 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 34 |
+| Rollback file present | 35 |
 
-Read the counts as: 57 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 34 files have one in `supabase/rollbacks/`, and the other 23 YES files are undone by the steps
+Read the counts as: 58 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 35 files have one in `supabase/rollbacks/`, and the other 23 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
 ## How this was produced
 
-The 62 migrations already in this inventory were read end to end (1859 lines total). The new row
-is checked by `apps/api/test/team-run-record-migration.test.mjs`; this task does not run or apply SQL.
+The 62 migrations already in this inventory were read end to end (1859 lines total). Row 63 is
+checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`; this task does not run or apply SQL.
 No existing migration file was edited, renamed or deleted to produce this document.
 
 ## Naming convention
 
 Forward migrations stay in `supabase/migrations/` and are the only `.sql` files there.
 Rollback scripts live in `supabase/rollbacks/` with the same timestamp and a `.rollback.sql`
-suffix. The 34 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
+suffix. The 35 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
 no `supabase migration` down step in any workflow. Apply a rollback by hand against staging.
 Do not use `supabase db push` to run one.
 
@@ -114,6 +114,7 @@ into `supabase/rollbacks/`.
 | 61 | `202612300001_dua_space_autolink_same_chat.sql` | Space Graph auto-link: function `space_autolink_chat` (security definer, no API grant) and after-insert triggers `dua_artifacts_space_autolink` / `dua_memories_space_autolink` that link a chat-saved artifact or memory to the up to 5 newest live items of the same chat and owner (`space_edges` kind `same_chat`, idempotent, never fails the save), plus a backfill of existing rows. No table or column change. Refuses to run before 202612250001 and 202612290001 | YES | `supabase/rollbacks/202612300001_dua_space_autolink_same_chat.rollback.sql`: drops both triggers and both functions; safe to run twice | The links already made stay (`delete from public.space_edges where kind = 'same_chat'` removes them, see the file). New saves stop making links. Run it before the file 56 rollback |
 | 62 | `202612310001_dua_artifacts_kind_slides.sql` | Slides artifacts: replaces `dua_artifacts_kind_check` so `kind` may also be `slides` (the six old kinds stay). No column, index, policy, function or data change; no backfill | YES | `supabase/rollbacks/202612310001_dua_artifacts_kind_slides.rollback.sql`: moves every `slides` row to `website`, then restores the 202612070001 check; safe to run twice | Lossy in one way: slides rows become `website` rows (content and versions stay). Roll back the API first, or a slides save answers `502`. Apply the migration before the API that saves `slides` is deployed |
 | 63 | `202612310002_dua_team_runs.sql` | Team-run record: creates `dua_team_runs` with owner, optional conversation, route, up to three agent ids, outcome and token count; RLS allows owners to select and insert only their rows | YES | `supabase/rollbacks/202612310002_dua_team_runs.rollback.sql`: drops the table; safe to run twice | Lossy: every team-run metadata row is deleted; no chat messages are touched. Roll back the API first; if writes continue after the table is removed, they only log a best-effort failure and do not change replies |
+| 64 | `202701010001_dua_remove_friends.sql` | Owner decision 2026-12-15, friends part removed: deletes DM (`kind = 'dm'`) and friend-group (`agent_id = 'friend-group'`) conversations, then runs the statements of the 202612100001, 202612030001, 202612020001 and 202612010001 rollbacks (drops `dua_artifact_shares`, `dua_artifact_comments`, `dua_conversation_members`, `dua_invites`, `dua_members`, the `kind`, `dm_user_a`, `dm_user_b` and `sender_id` columns, three functions, the DM guard trigger and the friend policies). Run by hand only after the matching API and engine are deployed | YES | `supabase/rollbacks/202701010001_dua_remove_friends.rollback.sql`: re-creates the empty tables, columns, policies, trigger and functions from the four original migrations; safe to run twice | Lossy and NOT reversible for data: DMs, friend-group chats and their messages, invites, friends, group members, message senders, shares and comments are deleted; the rollback brings back empty tables only. Take a backup first. Agent team chats, their agents and messages stay |
 
 ## The six that cannot be rolled back
 
@@ -178,7 +179,7 @@ order, with these extra constraints:
 
 ## What this document does not do
 
-- It does not add rollback files. The 34 that exist are in `supabase/rollbacks/`.
+- It does not add rollback files. The 35 that exist are in `supabase/rollbacks/`.
 - It does not change any forward migration. Every file in `supabase/migrations/` stays untouched.
 - It does not claim any rollback was run by this inventory. Applying one needs an explicit
   owner yes and a staging database. Do not use `supabase db push` to run a rollback.

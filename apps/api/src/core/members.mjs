@@ -1,14 +1,10 @@
-// Friend circle membership backed by Supabase (dua_invites, dua_members), migration
-// 202612010001_dua_friend_invites.sql. Both tables are service_role only, so every call here
-// uses SUPABASE_SERVICE_ROLE_KEY and must run only after the caller has verified the account.
-// No key, a bad key or an unreachable database always means "not a member" (fail closed).
-import { createHash, randomInt } from 'node:crypto';
+// Service-role Supabase helpers shared by Computers (computers.mjs) and team agents (agents-skills.mjs).
+// The friend circle that first used them was removed by owner decision on 2026-12-15;
+// nothing here reads its tables any more.
+// No key or a bad key means memberStore returns null (fail closed).
+import { randomInt } from 'node:crypto';
 
-/** Most friends the circle can hold, from invites and DUA_FRIEND_EMAILS each. */
-export const MAX_MEMBERS = 20;
-export const INVITE_DAYS = 7;
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // no I, L, O, 0 or 1: easy to read out loud
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function serviceKey(value) {
   if (typeof value !== 'string' || value.length > 10000) return null;
@@ -39,8 +35,6 @@ export function normalizeInviteCode(value) {
   return /^[A-HJKMNP-Z2-9]{8}$/.test(code) ? code : null;
 }
 
-export const inviteHash = code => createHash('sha256').update('dua-invite:' + code).digest('hex');
-
 export async function storeCall(store, path, { method = 'GET', body, prefer, fetcher = store.fetcher || fetch, signal } = {}) {
   const response = await fetcher(store.url + path, {
     method, redirect: 'error', signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
@@ -52,52 +46,4 @@ export async function storeCall(store, path, { method = 'GET', body, prefer, fet
   if (text.length > 1024 * 1024) throw Error('Response too large');
   try { data = text ? JSON.parse(text) : null; } catch {}
   return { response, data };
-}
-
-/** True only when this verified user id has a dua_members row. */
-export async function isInvitedMember(store, userId, { fetcher, signal } = {}) {
-  if (!store || typeof userId !== 'string' || !UUID.test(userId)) return false;
-  try {
-    const { response, data } = await storeCall(store, `/rest/v1/dua_members?select=user_id&user_id=eq.${userId.toLowerCase()}&limit=1`, { fetcher, signal });
-    return response.ok && Array.isArray(data) && data.length === 1 && String(data[0]?.user_id).toLowerCase() === userId.toLowerCase();
-  } catch { return false; }
-}
-
-/** True when an invited member already uses this email (lets password reset and login pre-checks pass). */
-export async function isMemberEmail(store, email, { fetcher, signal } = {}) {
-  if (!store || typeof email !== 'string' || !email) return false;
-  try {
-    const { response, data } = await storeCall(store, `/rest/v1/dua_members?select=user_id&email=eq.${encodeURIComponent(email.toLowerCase())}&limit=1`, { fetcher, signal });
-    return response.ok && Array.isArray(data) && data.length === 1;
-  } catch { return false; }
-}
-
-/** True when the code is unused, unrevoked and unexpired. Checked before a sign-up creates an account. */
-export async function inviteUsable(store, code, { fetcher, signal } = {}) {
-  if (!store || !code) return false;
-  try {
-    const now = encodeURIComponent(new Date().toISOString());
-    const { response, data } = await storeCall(store, `/rest/v1/dua_invites?select=id&code_hash=eq.${inviteHash(code)}&used_at=is.null&revoked_at=is.null&expires_at=gt.${now}&limit=1`, { fetcher, signal });
-    return response.ok && Array.isArray(data) && data.length === 1;
-  } catch { return false; }
-}
-
-export const REDEEM_ERRORS = {
-  invalid: 'This invite code is wrong, used or expired. Ask the owner for a new one.',
-  full: `The friend circle is full (${MAX_MEMBERS} members).`,
-  unavailable: 'Invites are not available right now. Retry later.'
-};
-
-/** Uses the code for this verified user: { ok: true } or { ok: false, reason }. */
-export async function redeemInvite(store, code, user, { fetcher, signal } = {}) {
-  if (!store) return { ok: false, reason: 'unavailable' };
-  if (!code || !user || !UUID.test(String(user.id)) || typeof user.email !== 'string' || !user.email) return { ok: false, reason: 'invalid' };
-  try {
-    const { response, data } = await storeCall(store, '/rest/v1/rpc/dua_redeem_invite', {
-      method: 'POST', fetcher, signal,
-      body: { p_code_hash: inviteHash(code), p_user: user.id, p_email: user.email.toLowerCase(), p_limit: MAX_MEMBERS }
-    });
-    if (!response.ok || !data || typeof data.ok !== 'boolean') return { ok: false, reason: 'unavailable' };
-    return data.ok ? { ok: true } : { ok: false, reason: data.reason === 'full' ? 'full' : 'invalid' };
-  } catch { return { ok: false, reason: 'unavailable' }; }
 }

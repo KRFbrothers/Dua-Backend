@@ -31,7 +31,6 @@ function supabase() {
       const account = accounts[headers.get('authorization')?.slice(7)];
       return account ? json({ ...account, email_confirmed_at: '2026-12-01T00:00:00Z', user_metadata: {} }) : json({ msg: 'bad jwt' }, 401);
     }
-    if (url.pathname === '/rest/v1/dua_members') return json([]);
     assert.equal(url.pathname, '/rest/v1/dua_computers', 'only dua_computers is touched');
     assert.equal(headers.get('authorization'), 'Bearer ' + SERVICE, 'dua_computers uses the service key only');
     const match = row => {
