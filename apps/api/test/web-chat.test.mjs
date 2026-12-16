@@ -103,7 +103,7 @@ test('web chat shares the /api/chat daily quota and returns 429 when it is used 
  assert.ok(Number(response.headers.get('retry-after'))>0);
  assert.equal(fetcher.calls.length,2);
  assert.ok(fetcher.calls[1].url.endsWith('/rest/v1/rpc/dua_consume_daily_request'));
- assert.ok(!fetcher.calls.some(c=>c.url.startsWith('https://engine.test')));
+ assert.ok(!fetcher.calls.some(c => new URL(c.url).origin === 'https://engine.test'));
 });
 
 test('web chat counts an allowed request then proxies with remaining header',async()=>{

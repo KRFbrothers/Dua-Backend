@@ -6,7 +6,7 @@ import { handleService } from '../src/server/service-handler.mjs';
 import { prepareRepository } from '../src/core/build-chat.mjs';
 import { listRepositories } from '../src/core/github.mjs';
 import { prLimits, proposeChanges } from '../src/core/build-pr.mjs';
-import { filesEnv, router } from './files-helpers.mjs';
+import { filesEnv, router, hasOrigin } from './files-helpers.mjs';
 
 const repo = 'private-owner/private-repository';
 const content = 'private file contents not for logs';
@@ -31,7 +31,7 @@ const assertSafeSchema = records => {
 test('concurrent owner connector reads keep separate IDs and never log credentials or repository data', async () => {
   const { records, logWriter } = capture();
   const env = { ...filesEnv, ENABLE_GITHUB_CONNECTOR: '1', GITHUB_CONNECTOR_TOKEN: 'private-connector-token' };
-  const fetcher = router([[url => url.startsWith('https://api.github.com'), async url => {
+  const fetcher = router([[url => hasOrigin(url, 'https://api.github.com'), async url => {
     await delay(url.includes('/contents/') ? 5 : 1);
     return url.includes('/contents/')
       ? Response.json({ type: 'file', path: 'private-path.md', size: content.length, encoding: 'base64', content: Buffer.from(content).toString('base64') })

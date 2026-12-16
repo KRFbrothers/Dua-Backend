@@ -8,7 +8,7 @@ import { handleService } from '../src/server/service-handler.mjs';
 import { buildConfiguration } from '../src/core/build-chat.mjs';
 import { branchName, buildPrConfiguration, checkChanges, pathProblem, prLimits, proposeChanges, unifiedDiff, validatePrRequest, DIFF_MAX_CHARS } from '../src/core/build-pr.mjs';
 import { ALLOWED_WRITE_REQUESTS, githubWrite, GitHubWriteError } from '../src/core/github-write.mjs';
-import { filesEnv, router, authedChat } from './files-helpers.mjs';
+import { filesEnv, router, authedChat, hasOrigin } from './files-helpers.mjs';
 import { readEvents } from './helpers.mjs';
 
 const REPO = 'KRFbrothers/Dua-ai';
@@ -51,7 +51,7 @@ function github({ email, draftUnsupported = false, owner = 'KRFbrothers', refsRa
   const dirs = () => new Set(['', ...[...Object.keys(files), ...Object.keys(special)].flatMap(path => path.split('/').slice(0, -1).map((_, i, all) => all.slice(0, i + 1).join('/')))]);
   const script = [...gemini];
   const fetcher = router([
-    [url => url.startsWith(GH), (url, init, recorded) => {
+    [url => hasOrigin(url, GH), (url, init, recorded) => {
       const path = url.slice(GH.length);
       const auth = recorded.headers.get('authorization');
       const method = init.method || 'GET';
@@ -111,7 +111,7 @@ function github({ email, draftUnsupported = false, owner = 'KRFbrothers', refsRa
     [url => url.startsWith(GEMINI), (url, init, recorded) => { const next = script.shift(); if (!next) throw new Error('Unexpected Gemini round'); return typeof next === 'function' ? next(recorded.json) : next; }]
   ], email ? { email } : undefined);
   fetcher.state = state;
-  fetcher.gh = () => fetcher.calls.filter(c => c.url.startsWith(GH));
+  fetcher.gh = () => fetcher.calls.filter(c => hasOrigin(c.url, GH));
   fetcher.writes = () => fetcher.gh().filter(c => c.method !== 'GET');
   return fetcher;
 }
@@ -416,7 +416,7 @@ test('write client: GET/POST allowlist only (no PATCH/PUT/DELETE), dua/* refs an
   for (const [status, expected] of [[401, 502], [403, 403], [404, 404], [422, 422], [500, 502]]) {
     await assert.rejects(githubWrite('GET', '/user', { env, fetcher: failing(status) }), error => error.status === expected && !error.message.includes(WRITE) && !error.message.includes('Bad credentials'));
   }
-  const { status, body } = await create(approved(), { fetcher: router([[url => url.startsWith(GH), () => new Response(JSON.stringify({ message: `token ${WRITE} revoked` }), { status: 401 })]]) });
+  const { status, body } = await create(approved(), { fetcher: router([[url => hasOrigin(url, GH), () => new Response(JSON.stringify({ message: `token ${WRITE} revoked` }), { status: 401 })]]) });
   assert.equal(status, 502);
   assert.match(body.error, /write token .* invalid or expired/);
 });
@@ -453,12 +453,12 @@ test('PR failure recovery reaches the owner without exposing write-token or upst
     [429, 429, /Wait.*limit to reset.*same proposal/],
     [500, 502, /retry the same proposal.*existing branch or pull request/]
   ]) {
-    const fetcher = router([[url => url.startsWith(GH), () => Response.json({ message: `raw upstream ${WRITE}` }, { status: upstream })]]);
+    const fetcher = router([[url => hasOrigin(url, GH), () => Response.json({ message: `raw upstream ${WRITE}` }, { status: upstream })]]);
     const result = await create(approved(), { fetcher });
     assert.equal(result.status, expected);
     assert.match(result.body.error, hint);
     assert.doesNotMatch(JSON.stringify(result.body), /raw upstream/);
-    const calls = fetcher.calls.filter(call => call.url.startsWith(GH));
+    const calls = fetcher.calls.filter(call => hasOrigin(call.url, GH));
     assert.equal(calls.length, 1, 'no automatic retries or writes after a failed repository read');
     assert.equal(calls[0].method, 'GET');
   }
@@ -466,7 +466,7 @@ test('PR failure recovery reaches the owner without exposing write-token or upst
   assert.equal(missing.status, 503);
   assert.match(missing.body.error, /GITHUB_BUILD_WRITE_TOKEN.*selected repositories/);
   assert.equal(missing.fetcher.gh().length, 0);
-  const network = await create(approved(), { fetcher: router([[url => url.startsWith(GH), () => { throw new Error(`network ${WRITE}`); }]]) });
+  const network = await create(approved(), { fetcher: router([[url => hasOrigin(url, GH), () => { throw new Error(`network ${WRITE}`); }]]) });
   assert.equal(network.status, 502);
   assert.match(network.body.error, /retry the same proposal.*existing branch or pull request/);
 });

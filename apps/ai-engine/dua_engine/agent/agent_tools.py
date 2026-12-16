@@ -341,7 +341,9 @@ def now_ist(clock=None):
 
 # ---------------------------------------------------------------- fetch_url (SSRF-safe)
 class FetchError(Exception):
-    pass
+    def __init__(self, message=""):
+        super().__init__(message)
+        self.message = str(message)
 
 
 def public_ips(host, resolver=socket.getaddrinfo):
@@ -909,10 +911,14 @@ class AgentRun:
                 return self.coding.run_tool(name, args)
             return {"error": "Unknown tool."}
         except Exception as error:  # noqa: BLE001
-            message = str(error) if type(error).__name__ in ("FetchError", "ValueError", "ImagineError", "CodingError",
-                                                             "BlockedRequest", "ZeroDivisionError") else "The tool failed."
-            if type(error).__name__ == "ImagineError":
-                message = getattr(error, "message", message)
+            if isinstance(error, (FetchError, coding_agent.CodingError)) or type(error).__name__ in ("ImagineError", "AutomationError"):
+                message = getattr(error, "message", "The tool failed.")
+            elif isinstance(error, ZeroDivisionError):
+                message = "Division by zero."
+            elif isinstance(error, ValueError):
+                message = "Invalid tool arguments."
+            else:
+                message = "The tool failed."
             from dua_engine.agent.agent_resilience import transient
             return {"error": message[:300], **({"retryable": True} if transient(error) else {})}
 

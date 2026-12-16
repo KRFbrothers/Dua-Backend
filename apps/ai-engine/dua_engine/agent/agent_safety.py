@@ -500,7 +500,7 @@ def prepare(name, args):
         try:
             files = coding_agent.validate_changes(files)
         except coding_agent.CodingError as error:
-            raise ValueError(str(error)[:300]) from None
+            raise ValueError(error.message[:300]) from None
         if not files:
             raise ValueError("No file changes to submit. Nothing was proposed.")
         if pr_flow.enabled():
@@ -638,8 +638,10 @@ def execute(action, env):
             if "error" in result:
                 return False, str(result["error"])[:600]
             return True, "Approved device action result: " + json.dumps(result, ensure_ascii=False)[:2000]
-        except ValueError as error:
-            return False, str(error)[:600]
+        except agent_automation.AutomationError as error:
+            return False, error.message[:600]
+        except ValueError:
+            return False, "Approved device action failed. Nothing more will be retried."
     registry = env.get("custom_tools")
     spec = registry.tools.get(name) if registry else None
     if spec:
@@ -662,7 +664,7 @@ def execute(action, env):
         try:
             return True, coding_pr.apply_fix(github, args)
         except coding_agent.CodingError as error:
-            return False, str(error)[:600]
+            return False, error.message[:600]
     if name == "propose_changes":
         github = env.get("github")
         if github is None:
@@ -670,7 +672,7 @@ def execute(action, env):
         try:
             text = coding_agent.finish(github, lambda _d: None, args, action.get("request_text", ""))
         except coding_agent.CodingError as error:
-            return False, f"The pull request could not be opened: {str(error)[:300]}"
+            return False, f"The pull request could not be opened: {error.message[:300]}"
         return True, text
     run = agent_tools.AgentRun(dict(env, enqueue=lambda *a: True))
     result = run.run_tool(name, args)

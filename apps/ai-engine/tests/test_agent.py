@@ -4,6 +4,7 @@ import os
 import re
 import sys
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 
@@ -142,7 +143,8 @@ def test_real_genai_tool_thinking_and_global_endpoint(monkeypatch):
         url = engine.get_client()._api_client._http_options.base_url
     finally:
         engine._client = None
-    assert url.startswith("https://aiplatform.googleapis.com")
+    parsed = urlparse(url)
+    assert parsed.scheme == "https" and parsed.netloc == "aiplatform.googleapis.com"
 
 
 class RouterModel(AgentModel):

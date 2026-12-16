@@ -13,7 +13,13 @@ function citationUrl(value) {
 }
 function plainText(value, limit) {
   if (typeof value !== 'string') return '';
-  return value.replace(/<[^>]*>/g, '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, limit);
+  let text = value;
+  let previous;
+  do {
+    previous = text;
+    text = text.replace(/<[^>]*>/g, '');
+  } while (text !== previous);
+  return text.replace(/[<>]/g, '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, limit);
 }
 
 export async function handleSearch(request, { env = process.env, fetcher = fetch } = {}) {

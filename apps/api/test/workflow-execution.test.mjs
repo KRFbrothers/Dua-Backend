@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { agentTriggerDefinition, handleWorkflowExecution, normalizeDefinition } from '../src/core/workflow-execution.mjs';
 import { readAgentOutput, runWorkerOnce } from '../src/core/workflow-worker.mjs';
-import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
+import { filesEnv, router, SUPA, UID, hasHost } from './files-helpers.mjs';
 
 const env = { ...filesEnv, DUA_WORKFLOWS_ENABLED: '1' };
 const sample = () => ({ workflowId: 'flow', title: 'Review', requestKey: 'delivery-1', steps: [
@@ -188,7 +188,7 @@ function triggerHarness({ engineOk = true, fcm = false } = {}) {
       return new Response(null, { status: 201 });
     }],
     [SUPA + '/rest/v1/dua_device_tokens', () => Response.json([{ token: 'device-fcm-token', platform: 'android' }])],
-    [url => url.includes('fcm.googleapis.com'), (_url, _init, call) => { saved.pushes.push(call.json); return Response.json({ name: 'projects/p/messages/1' }); }],
+    [url => hasHost(url, 'fcm.googleapis.com'), (_url, _init, call) => { saved.pushes.push(call.json); return Response.json({ name: 'projects/p/messages/1' }); }],
     ['https://engine.test/api/agent/capabilities', () => Response.json({ tools: ['google_search', 'search_documents'], toolCatalog: [] })],
     ['https://engine.test/api/chat', (_url, _init, call) => {
       saved.chats.push(call.json);

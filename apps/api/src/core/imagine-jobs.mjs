@@ -1,10 +1,10 @@
 // Video jobs are stateless on the server: the app keeps an opaque, HMAC-signed job token
 // ({provider request id, target storage path, seconds, owner, created}) and polls with it.
 // The signing key is derived from the xAI key, so tokens cannot be forged or pointed at another path.
-import { createHmac, createHash, timingSafeEqual } from 'node:crypto';
+import { createHmac, hkdfSync, timingSafeEqual } from 'node:crypto';
 
 export const JOB_MAX_AGE_SECONDS = 48 * 3600;
-const keyFor = secret => createHash('sha256').update('dua-imagine-job-v1\0' + String(secret)).digest();
+const keyFor = secret => Buffer.from(hkdfSync('sha256', Buffer.from(String(secret), 'utf8'), Buffer.alloc(0), Buffer.from('dua-imagine-job-v1', 'utf8'), 32));
 
 export function signJob(job, secret) {
   const payload = Buffer.from(JSON.stringify({ v: 1, ...job })).toString('base64url');

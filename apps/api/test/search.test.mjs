@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleChat, validateChat } from '../src/core/providers.mjs';
+import { handleSearch } from '../src/core/search.mjs';
 import { buildRequest, extractReply, parseStreamRecord } from '../src/core/adapters.mjs';
 import { citationSources, searchPlan, PROVIDERS_FOR_TEST } from './search-helpers.mjs';
 import { mockFetch, chatRequest, readEvents, sseResponse, sse, env } from './helpers.mjs';
@@ -141,4 +142,20 @@ test('request builders and parsers: tools per provider, streamed grounding chunk
   const reply = extractReply('gemini', geminiDone([{ text: 'x' }], { webSearchQueries: ['q1'], groundingChunks: [{ web: { uri: 'https://c.example/', title: 'C site' } }] }));
   assert.deepEqual([reply.citations, reply.queries], [[{ url: 'https://c.example/', title: 'C site' }], ['q1']]);
   assert.equal(citationSources(Array.from({ length: 15 }, (_, i) => ({ url: `https://s${i}.example/`, title: 'T' }))).length, 10);
+});
+
+test('Brave search strips nested HTML tags and angle brackets from titles and snippets', async () => {
+  const fetcher = mockFetch(Response.json({
+    web: { results: [{ title: '<<script>script>Title<</script>/script>', url: 'https://news.example/a', description: '<b>Safe</b> <<img src=x> snippet' }] }
+  }));
+  const res = await handleSearch(new Request('https://dua.test/api/search', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ query: 'test' }),
+  }), { env: { ...env, BRAVE_SEARCH_API_KEY: 'brave' }, fetcher });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.results[0].title, 'scriptTitle/script');
+  assert.equal(body.results[0].snippet, 'Safe  snippet');
+  assert.ok(!body.results[0].title.includes('<') && !body.results[0].snippet.includes('<'));
 });

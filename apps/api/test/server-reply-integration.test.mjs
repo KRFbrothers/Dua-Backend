@@ -27,6 +27,9 @@ function fixture(email = settings.DUA_ALLOWED_EMAIL) {
   return { calls, handler: { fetch: request => handleService(request, { env: settings, fetcher }) }, stored: () => payload };
 }
 const req = data => chatRequest(data, { headers: { 'x-dua-native': '1', authorization: 'Bearer fake-access' } });
+const hasHost = (url, host) => {
+  try { return new URL(url).hostname === host; } catch { return false; }
+};
 test('native owner chat streams through the actual service handler and saves before completion without cloud sync', async () => {
   const state = fixture(); const response = await state.handler.fetch(req(prompt()));
   const events = await readEvents(response);
@@ -34,7 +37,7 @@ test('native owner chat streams through the actual service handler and saves bef
   assert.equal(events[1].ownerId, owner); assert.equal(events[1].revision, 1);
   assert.deepEqual(state.stored().chats[0].messages.map(message => message.id), ['new-user', 'new-reply']);
   assert.equal(state.stored().chats[0].messages[1].text, 'Five useful tips.');
-  assert.equal(state.calls.filter(url => url.includes('generativelanguage.googleapis.com')).length, 1);
+  assert.equal(state.calls.filter(url => hasHost(url, 'generativelanguage.googleapis.com')).length, 1);
   assert.equal(state.calls.filter(url => url.includes('/rpc/')).length, 1);
 });
 test('owner or stale-baseline failures cannot reach generation or storage writes', async () => {
@@ -43,5 +46,5 @@ test('owner or stale-baseline failures cannot reach generation or storage writes
   assert.equal(foreign.calls.length, 1);
   const stale = fixture(); const value = prompt(); value.persistence.baseHash = '0'.repeat(64);
   assert.equal((await stale.handler.fetch(req(value))).status, 409);
-  assert.ok(stale.calls.every(url => !url.includes('generativelanguage.googleapis.com') && !url.includes('/rpc/')));
+  assert.ok(stale.calls.every(url => !hasHost(url, 'generativelanguage.googleapis.com') && !url.includes('/rpc/')));
 });

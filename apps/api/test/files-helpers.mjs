@@ -7,6 +7,13 @@ export const OTHER = '99999999-2222-4333-8444-555555555555';
 export const filesEnv = { ...env, SUPABASE_URL: SUPA, SUPABASE_ANON_KEY: 'sb_publishable_test', SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test', DUA_ALLOWED_EMAIL: 'owner@example.com' };
 export const path = (name = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', ext = 'pdf', uid = UID) => `${uid}/${name}.${ext}`;
 
+export const hasHost = (url, host) => {
+  try { return new URL(url).hostname === host; } catch { return false; }
+};
+export const hasOrigin = (url, origin) => {
+  try { return new URL(url).origin === origin; } catch { return false; }
+};
+
 /** routes: [[predicate(url, init) | string prefix, handler(url, init, call)]]. Records {url, method, headers, body, json}. */
 export function router(routes, { email = 'owner@example.com' } = {}) {
   const calls = [];

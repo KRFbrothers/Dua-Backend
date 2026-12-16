@@ -245,6 +245,10 @@ class RunTokenBudget:
 class CodingError(Exception):
     """Message is safe to show to the user."""
 
+    def __init__(self, message=""):
+        super().__init__(message)
+        self.message = str(message)
+
 
 class BlockedRequest(CodingError):
     pass

@@ -8,7 +8,7 @@ import { advancedConfiguration } from '../src/core/advanced-integrations.mjs';
 import { buildConfiguration, buildLimits, runBuildLoop, prepareRepository, FUNCTION_DECLARATIONS, treeListing } from '../src/core/build-chat.mjs';
 import { githubGet, encodeRepoPath, ALLOWED_GITHUB_PATHS, GitHubError } from '../src/core/github.mjs';
 import { formatEvent } from '../src/core/sse.mjs';
-import { filesEnv, router, authedChat } from './files-helpers.mjs';
+import { filesEnv, router, authedChat, hasOrigin } from './files-helpers.mjs';
 import { readEvents } from './helpers.mjs';
 
 const REPO = 'KRFbrothers/Dua-ai';
@@ -28,7 +28,7 @@ const geminiReply = parts => Response.json({ candidates: [{ content: { role: 'mo
 function world({ gemini = [], files = FILES, email, tree } = {}) {
   const script = [...gemini];
   const fetcher = router([
-    [url => url.startsWith(GH), (url, init) => {
+    [url => hasOrigin(url, GH), (url, init) => {
       assert.equal(init.method, 'GET', 'GitHub requests must be GET');
       assert.equal(init.body, undefined);
       const path = url.slice(GH.length);
@@ -51,7 +51,7 @@ function world({ gemini = [], files = FILES, email, tree } = {}) {
       return typeof next === 'function' ? next(recorded.json) : next;
     }]
   ], email ? { email } : undefined);
-  fetcher.github = () => fetcher.calls.filter(c => c.url.startsWith(GH));
+  fetcher.github = () => fetcher.calls.filter(c => hasOrigin(c.url, GH));
   fetcher.gemini = () => fetcher.calls.filter(c => c.url.startsWith(GEMINI));
   return fetcher;
 }
@@ -282,7 +282,7 @@ test('Gemini and GitHub failures map to safe messages', async () => {
   const limited = await handleChat(authedChat(ask()), { env: buildEnv, fetcher: quota });
   assert.equal(limited.status, 429);
   assert.doesNotMatch(await limited.text(), /raw quota text/);
-  const wrong = await handleChat(authedChat(ask({ repository: 'KRFbrothers/missing' })), { env: buildEnv, fetcher: router([[url => url.startsWith(GH), () => new Response('{}', { status: 404 })]]) });
+  const wrong = await handleChat(authedChat(ask({ repository: 'KRFbrothers/missing' })), { env: buildEnv, fetcher: router([[url => hasOrigin(url, GH), () => new Response('{}', { status: 404 })]]) });
   assert.equal(wrong.status, 404);
   assert.match((await wrong.json()).error, /Not found/);
   const streamed = world({ gemini: [new Response('{}', { status: 500 })] });
@@ -327,7 +327,7 @@ test('read failures give token/access/reset recovery while preserving status map
     [429, 429, 502, /Wait.*limit to reset/],
     [500, 502, 502, /service availability.*retry/]
   ]) {
-    const fetcher = router([[url => url.startsWith(GH), () => Response.json({ message: `raw upstream ${TOKEN}` }, { status })]]);
+    const fetcher = router([[url => hasOrigin(url, GH), () => Response.json({ message: `raw upstream ${TOKEN}` }, { status })]]);
     await assert.rejects(githubGet(`/repos/${REPO}`, { env: buildEnv, fetcher }), error => {
       assert.equal(error.status, clientStatus);
       assert.match(error.message, hint);
@@ -341,7 +341,7 @@ test('read failures give token/access/reset recovery while preserving status map
     assert.match(JSON.parse(text).error, hint);
     assert.ok(!text.includes(TOKEN));
     assert.doesNotMatch(text, /raw upstream/);
-    assert.equal(fetcher.calls.filter(c => c.url.startsWith(GH)).length, 2, 'one read per attempt, no automatic retries');
+    assert.equal(fetcher.calls.filter(c => hasOrigin(c.url, GH)).length, 2, 'one read per attempt, no automatic retries');
     assert.ok(fetcher.calls.every(call => call.method === 'GET'));
   }
 });
@@ -365,7 +365,7 @@ test('connector and Build read network failures keep their existing statuses and
     [new Error(`network ${TOKEN}`), 502, 502, /Check your connection and GitHub service availability.*retry this read/],
     [new DOMException(`timeout ${TOKEN}`, 'TimeoutError'), 502, 504, /timed out.*Retry this read.*smaller repository/]
   ]) {
-    const fetcher = router([[url => url.startsWith(GH), () => { throw failure; }]]);
+    const fetcher = router([[url => hasOrigin(url, GH), () => { throw failure; }]]);
     const connector = await handleService(connectorRequest({ action: 'get-tree', repository: REPO }), { env: buildEnv, fetcher });
     const build = await handleChat(authedChat(ask()), { env: buildEnv, fetcher });
     assert.equal(connector.status, connectorStatus);
@@ -375,7 +375,7 @@ test('connector and Build read network failures keep their existing statuses and
       assert.match(error, hint);
       assert.ok(!error.includes(TOKEN));
     }
-    const reads = fetcher.calls.filter(call => call.url.startsWith(GH));
+    const reads = fetcher.calls.filter(call => hasOrigin(call.url, GH));
     assert.equal(reads.length, 3, 'connector reads the tree; Build prepares repository info and tree');
     assert.equal(reads.filter(call => call.url === `${GH}/repos/${REPO}`).length, 1);
     assert.ok(fetcher.calls.every(call => call.method === 'GET'));

@@ -133,15 +133,26 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class AutomationError(ValueError):
+    """Message is safe to show to the user."""
+
+    def __init__(self, message=""):
+        super().__init__(message)
+        self.message = str(message)
+
+
 def call(name, args, owner_id, request_id=None):
     cfg = configuration()
     if cfg is None:
-        raise ValueError("Device companion is not configured")
+        raise AutomationError("Device companion is not configured")
     endpoint, token = cfg
-    data = {"tool": name, "args": validate(name, args), "owner": owner(owner_id)}
+    try:
+        data = {"tool": name, "args": validate(name, args), "owner": owner(owner_id)}
+    except ValueError as error:
+        raise AutomationError(str(error)) from None
     if name in WRITE_TOOLS:
         if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", request_id):
-            raise ValueError("Device actions require a stored approval id")
+            raise AutomationError("Device actions require a stored approval id")
         data["request_id"] = request_id
     req = urllib.request.Request(endpoint + "/v1/tool", data=json.dumps(data).encode(), method="POST",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
@@ -150,13 +161,13 @@ def call(name, args, owner_id, request_id=None):
         with urllib.request.build_opener(NoRedirect).open(req, timeout=25) as response:
             raw = response.read(MAX_REPLY + 1)
         if len(raw) > MAX_REPLY:
-            raise ValueError("Companion response is too large")
+            raise AutomationError("Companion response is too large")
         result = json.loads(raw)
         if not isinstance(result, dict):
-            raise ValueError("Invalid companion response")
+            raise AutomationError("Invalid companion response")
         return result
     except (OSError, urllib.error.URLError, json.JSONDecodeError):
-        raise ValueError("Companion unavailable or action outcome unknown. Observe/read again; do not automatically retry.") from None
+        raise AutomationError("Companion unavailable or action outcome unknown. Observe/read again; do not automatically retry.") from None
 
 
 def take_image(result):

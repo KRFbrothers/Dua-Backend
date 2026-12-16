@@ -228,7 +228,7 @@ testPosix('Cloud Run deployment fails when the new revision does not answer /rea
   assert.equal(passed.status, 0, passed.stderr);
   const probes = passed.calls.filter(args => args[0] === 'curl');
   assert.equal(probes.length, 1);
-  assert.ok(probes[0].includes('https://dua-api.example.run.app/readyz'));
+  assert.ok(probes[0].some(arg => arg === 'https://dua-api.example.run.app/readyz'));
   assert.match(passed.stdout, /Smoke check passed/);
 
   const failed = deployment({ settings: { MOCK_READYZ: '503' } });

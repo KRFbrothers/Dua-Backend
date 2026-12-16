@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
 import { OFFICIAL_AGENTS, getStarterSkills, SLUG_REGEX } from '../src/core/agents-skills.mjs';
-import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
+import { filesEnv, router, SUPA, UID, OTHER, hasHost } from './files-helpers.mjs';
 
 const env = { ...filesEnv, GEMINI_API_KEY: 'test-gemini-key', GEMINI_MODEL: 'gemini-3.8-flash' };
 const workflowEnv = { ...env, DUA_WORKFLOWS_ENABLED: '1' };
@@ -137,7 +137,7 @@ function database() {
 
       return Response.json({ error: 'unexpected method' }, { status: 500 });
     }],
-    [url => url.includes('generativelanguage.googleapis.com'), (url, init) => {
+    [url => hasHost(url, 'generativelanguage.googleapis.com'), (url, init) => {
       // The Gemini key travels only in the x-goog-api-key header, never in the URL.
       if (new URL(url).search !== '' || new Headers(init.headers).get('x-goog-api-key') !== env.GEMINI_API_KEY)
         return Response.json({ error: 'Gemini key must be sent only in the x-goog-api-key header' }, { status: 400 });
@@ -544,7 +544,7 @@ test('K6: trigger run queues a real agent run for the worker and sends no push a
   db.agents.push({ id: 'research-bot', owner_id: UID, name: 'Research Bot', system_prompt: 'You are Research Bot.' });
   const fetcher = router([
     ...db.routes,
-    [url => url.includes('fcm.googleapis.com') || url.includes('generativelanguage.googleapis.com'), () => { throw new Error('no provider or push at request time'); }],
+    [url => hasHost(url, 'fcm.googleapis.com') || hasHost(url, 'generativelanguage.googleapis.com'), () => { throw new Error('no provider or push at request time'); }],
   ]);
   const conversationId = '11111111-2222-4333-8444-555555555555';
   db.triggers.push({ id: '22222222-3333-4444-8555-666666666666', owner_id: UID, agent_id: 'research-bot', conversation_id: conversationId,
