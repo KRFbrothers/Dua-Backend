@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sanitizeSlidesHtml } from '../src/core/slides-html.mjs';
+import { sanitizeSlidesHtml, sanitizeWebsiteHtml } from '../src/core/slides-html.mjs';
 
 const wrap = (body, head = '') => `<!DOCTYPE html><html><head>${head}</head><body>${body}</body></html>`;
 
@@ -40,4 +40,25 @@ test('a clean deck passes through unchanged in meaning and text is kept', () => 
   const html = wrap('<section><h1>Hello &amp; welcome</h1><p>1 &lt; 2</p></section>', '<meta charset="utf-8"><style>section{min-height:100vh;scroll-snap-align:start}</style>');
   const out = sanitizeSlidesHtml(html);
   assert.equal(out, html);
+});
+
+test('website HTML drops active content and keeps only safe anchor links', () => {
+  const out = sanitizeWebsiteHtml(wrap(
+    '<script>alert(1)</script><img onerror="alert(1)" src="https://evil.example/pixel.png">' +
+    '<a href="javascript:alert(1)">bad</a><a href="https://example.com">secure</a><a href="#section">jump</a>' +
+    '<iframe src="https://evil.example/frame">frame</iframe><form action="https://evil.example"><input></form>' +
+    '<meta http-equiv="refresh" content="0;url=https://evil.example">' +
+    '<scr<script>discarded</script>ipt> Body text https://example.com/visible',
+    '<style>@import url("https://evil.example/a.css");body{background:url(https://evil.example/b.png);width:expression(alert(1))}</style>',
+  ));
+
+  assert.equal(/<script\b/i.test(out), false);
+  assert.equal(/\sonerror\s*=/i.test(out), false);
+  assert.equal(/\ssrc\s*=/i.test(out), false);
+  assert.equal(/href="javascript:/i.test(out), false);
+  assert.equal(/<(iframe|form|meta)\b/i.test(out), false);
+  assert.match(out, /href="https:\/\/example\.com" rel="noopener noreferrer" target="_blank"/);
+  assert.match(out, /href="#section" rel="noopener noreferrer" target="_blank"/);
+  assert.match(out, /Body text https:\/\/example\.com\/visible/);
+  assert.doesNotMatch(out, /@import|url\s*\(|expression|alert\(1\)/i);
 });

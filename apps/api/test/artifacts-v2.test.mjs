@@ -245,11 +245,39 @@ test('auto-save writes one chat artifact plus version 1 with the owner token, ne
   assert.match(artifact.body.artifact_id, /^art_[0-9a-f]{20}$/);
   assert.equal(version.body.artifact_id, artifact.body.artifact_id);
   assert.equal(version.body.version_num, 1);
-  assert.equal(version.body.content, page);
+  assert.equal(version.body.content, page.replace(/^<!doctype html>/i, '<!DOCTYPE html>'));
   for (const c of calls) {
     assert.equal(c.headers.get('authorization'), 'Bearer user-token');
     assert.equal(c.headers.get('apikey'), env.SUPABASE_ANON_KEY);
   }
+});
+
+test('auto-save sanitizes a website page before storing the artifact and version', async () => {
+  const { calls, fetcher, finished } = autosaveFetcher();
+  const unsafePage = page.replace('</body>', '<script>alert(1)</script></body>');
+  triggerArtifactAutoSave({
+    assistantText: '```html\n' + unsafePage + '\n```',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await finished;
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].body.kind, 'website');
+  assert.equal(calls[0].body.size_bytes, Buffer.byteLength(calls[1].body.content, 'utf8'));
+  assert.doesNotMatch(calls[1].body.content, /<script\b|alert\(1\)/i);
+  assert.match(calls[1].body.content, /<h1>Fresh bread<\/h1>/);
+});
+
+test('auto-save writes nothing when website sanitization leaves no page', async () => {
+  const calls = [];
+  const fetcher = async (url, init) => { calls.push({ url: String(url), body: JSON.parse(init.body) }); return new Response(null, { status: 201 }); };
+  const hiddenPage = '<script><html><body>' + 'hidden page content. '.repeat(20) + '</body></html></script>';
+  triggerArtifactAutoSave({
+    assistantText: '```html\n' + hiddenPage + '\n```',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls, []);
 });
 
 test('auto-save does nothing for a plain reply, when switched off, or without a signed-in owner', async () => {

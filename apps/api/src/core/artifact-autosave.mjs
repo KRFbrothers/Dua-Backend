@@ -10,6 +10,8 @@
 // The Python engine mirrors these rules in dua_engine/agent/agent_context.py (detect_chat_artifact),
 // so personal chat and agent chat save the same things. Change both together.
 
+import { prepareWebsiteHtml } from './website-html.mjs';
+
 export const ARTIFACT_KINDS = ['website', 'slides', 'document', 'image', 'code', 'data', 'other'];
 export const ARTIFACT_KIND_LABELS = {
   website: 'Website', slides: 'Slides', document: 'Document', image: 'Image', code: 'Code', data: 'Data', other: 'File',
@@ -153,6 +155,8 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
   if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return;
   const found = detectArtifact(assistantText, { userText });
   if (!found) return;
+  const content = found.kind === 'website' ? prepareWebsiteHtml(found.content) : found.content;
+  if (!content) return;
 
   queueMicrotask(async () => {
     try {
@@ -170,7 +174,7 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
         title: found.title.slice(0, 200),
         type: found.type,
         timestamp: 'Just now',
-        size_bytes: Buffer.byteLength(found.content, 'utf8'),
+        size_bytes: Buffer.byteLength(content, 'utf8'),
         url: found.url,
         created_at_ms: now,
         updated_at_ms: now,
@@ -179,7 +183,7 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
         source: 'chat',
         conversation_id: typeof conversationId === 'string' && UUID.test(conversationId) ? conversationId : null,
         agent_id: typeof agentId === 'string' && AGENT_ID.test(agentId) ? agentId : null,
-        preview: artifactPreview(found.content) || null,
+        preview: artifactPreview(content) || null,
       };
       const saved = await fetcher(`${base}/rest/v1/dua_artifacts`, {
         method: 'POST', headers, body: JSON.stringify(row), redirect: 'error', signal: AbortSignal.timeout(10000),
@@ -188,7 +192,7 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
       await fetcher(`${base}/rest/v1/dua_artifact_versions`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ owner_id: owner.user.id, artifact_id: artifactId, version_num: 1, content: found.content, prompt_note: 'Saved from chat' }),
+        body: JSON.stringify({ owner_id: owner.user.id, artifact_id: artifactId, version_num: 1, content, prompt_note: 'Saved from chat' }),
         redirect: 'error',
         signal: AbortSignal.timeout(10000),
       });

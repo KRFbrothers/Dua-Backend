@@ -19,9 +19,10 @@ const DROP_TAG = new Set(['iframe', 'frame', 'frameset', 'object', 'embed', 'app
 const URL_ATTRS = new Set(['src', 'href', 'action', 'formaction', 'poster', 'srcset', 'data', 'xlink:href', 'background', 'ping', 'cite', 'longdesc', 'manifest', 'codebase']);
 const SAFE_URL = /^(#[\w-]*|data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,])/i;
 
-function cleanCss(css) {
+function cleanCss(css, website = false) {
   let out = String(css || '').replace(/\\/g, '');
   out = out.replace(/@import\b[^;]*;?/gi, '');
+  if (website) out = out.replace(/expression\s*\([^)]*\)/gi, '');
   out = out.replace(/url\s*\(\s*(["']?)([^)"']*)\1\s*\)/gi, (match, _q, value) => (SAFE_URL.test(value.trim()) ? match : 'none'));
   out = out.replace(/(?:image-set|src|expression|-moz-binding|behavior)\s*\(/gi, 'none(');
   return out;
@@ -59,16 +60,32 @@ function parseTag(raw) {
   return { name: name.toLowerCase(), attrs, closing };
 }
 
-function rebuildTag(tag) {
+function rebuildTag(tag, website = false) {
   const kept = [];
+  const seen = new Set();
+  let safeAnchorHref = false;
   for (const [attrName, value] of tag.attrs) {
     const lower = attrName.toLowerCase();
     if (!/^[a-z_:][a-z0-9_:.-]*$/.test(lower)) continue;
     if (lower.startsWith('on') || lower === 'srcdoc' || lower === 'xmlns' || lower.startsWith('xmlns:')) continue;
+    if (website && tag.name === 'a' && (lower === 'rel' || lower === 'target')) continue;
+    if (website && tag.name === 'a' && lower === 'href') {
+      const href = value.trim();
+      if (!(/^#[\w-]*$/.test(href) || /^https:\/\//i.test(href)) || seen.has(lower)) continue;
+      seen.add(lower);
+      safeAnchorHref = true;
+      kept.push([lower, value]);
+      continue;
+    }
     if (URL_ATTRS.has(lower) && !SAFE_URL.test(value.trim())) continue;
-    if (lower === 'style') kept.push([lower, cleanCss(value)]);
+    if (website && tag.name === 'a') {
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+    }
+    if (lower === 'style') kept.push([lower, cleanCss(value, website)]);
     else kept.push([lower, value]);
   }
+  if (website && tag.name === 'a' && safeAnchorHref) kept.push(['rel', 'noopener noreferrer'], ['target', '_blank']);
   const text = kept.map(([n, v]) => ` ${n}="${v.replace(/"/g, '&quot;')}"`).join('');
   return `<${tag.name}${text}>`;
 }
@@ -85,7 +102,7 @@ function tagEnd(source, start) {
   return -1;
 }
 
-function sanitizeOnce(source) {
+function sanitizeOnce(source, website = false) {
   const lower = source.toLowerCase();
   let out = '';
   let i = 0;
@@ -130,11 +147,11 @@ function sanitizeOnce(source) {
     }
     if (DROP_TAG.has(tag.name)) continue;
     if (tag.name === 'meta' && tag.attrs.some(([n]) => n.toLowerCase() === 'http-equiv')) continue;
-    out += rebuildTag(tag);
+    out += rebuildTag(tag, website);
     if (tag.name === 'style') {
       const close = lower.indexOf('</style', i);
       const cssEnd = close < 0 ? source.length : close;
-      out += cleanCss(source.slice(i, cssEnd));
+      out += cleanCss(source.slice(i, cssEnd), website);
       i = cssEnd;
     }
   }
@@ -147,6 +164,17 @@ export function sanitizeSlidesHtml(html) {
   for (let pass = 0; pass < 8; pass += 1) {
     const next = sanitizeOnce(source).replace(/https?:\/\/[^\s"'<>)]*/gi, '');
     if (next === source) return /<script|https?:\/\//i.test(next) ? '' : next;
+    source = next;
+  }
+  return '';
+}
+
+/** Sanitizer only: scripts, active attributes, unsafe URLs and embedded content are removed. */
+export function sanitizeWebsiteHtml(html) {
+  let source = String(html || '');
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = sanitizeOnce(source, true);
+    if (next === source) return next;
     source = next;
   }
   return '';

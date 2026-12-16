@@ -35,8 +35,11 @@ import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
 import { ARTIFACT_KINDS, kindFromType, artifactPreview } from './artifact-autosave.mjs';
 import { prepareSlidesHtml } from './slides-html.mjs';
+import { prepareWebsiteHtml, WEBSITE_HTML_MAX_BYTES } from './website-html.mjs';
 import { geminiModel } from './gemini.mjs';
 import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
+
+export { prepareWebsiteHtml, WEBSITE_HTML_MAX_BYTES };
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -49,8 +52,6 @@ export const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-f
 const MAX_BODY = 16 * 1024;
 const ARTIFACT_EDIT_MAX_REQUEST = 256 * 1024;
 const ARTIFACT_EDIT_MAX_CHARS = 200_000;
-// One website page is capped here, under the model's 8192 output tokens in page.py.
-export const WEBSITE_HTML_MAX_BYTES = 60 * 1024;
 const PAGE_ERROR = 'The page could not be made. Nothing was saved.';
 // A memory page body is up to MEMORY_BODY_MAX characters, so its request may be larger than MAX_BODY.
 const MEMORY_MAX_REQUEST = 96 * 1024;
@@ -457,12 +458,6 @@ function upstreamFailure(status) {
   return noStore('The list is temporarily unavailable. Retry.', 502);
 }
 
-function unwrapHtmlFence(text) {
-  const trimmed = String(text || '').trim();
-  const fenced = trimmed.match(/^```(?:html)?\s*([\s\S]*?)\s*```$/i);
-  return fenced ? fenced[1].trim() : trimmed;
-}
-
 /** True when this opening tag loads a file (`src=`), not an inline script. */
 function scriptTagLoadsFile(openTag) {
   return /\bsrc\s*=/i.test(openTag);
@@ -518,28 +513,6 @@ export function stripOutsideScripts(html) {
     source = next;
   }
   return '';
-}
-
-function capUtf8(text, maxBytes) {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let low = 0;
-  let high = text.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) low = mid;
-    else high = mid - 1;
-  }
-  const cut = text.slice(0, low);
-  const last = cut.lastIndexOf('>');
-  return last > 0 ? cut.slice(0, last + 1) : cut;
-}
-
-/** Fence off, outside scripts off, then at most WEBSITE_HTML_MAX_BYTES. Empty when it is not an HTML page. */
-export function prepareWebsiteHtml(raw) {
-  const stripped = stripOutsideScripts(unwrapHtmlFence(raw)).trim();
-  if (!/<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(stripped)) return '';
-  const capped = capUtf8(stripped, WEBSITE_HTML_MAX_BYTES).trim();
-  return /<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(capped) ? capped : '';
 }
 
 function artifactKind(row) {
@@ -798,6 +771,10 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       }
 
       const saveArtifactVersion = async (contentText, promptNoteText) => {
+        if (artifactKind(currentArtifact) === 'website') {
+          contentText = prepareWebsiteHtml(contentText);
+          if (!contentText) return { errorResponse: noStore('This page could not be saved.', 400) };
+        }
         const versionUrl = `${base}/rest/v1/dua_artifact_versions?select=version_num&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=1`;
         const insertNextVersion = async () => {
           const freshRes = await fetcher(versionUrl, {
