@@ -37,6 +37,8 @@ export const OWNED_TABLES = Object.freeze([
   'space_edges',
   // 202612280001: latest morning brief per owner (owner_id PK, owner-only RLS).
   'dua_morning_briefs',
+  // 202612310002: append-only team-run metadata, linked only to the same owner's conversation.
+  'dua_team_runs',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -85,11 +87,12 @@ export const SHARED_READ_ONLY_TABLES = Object.freeze(['dua_skill_catalog', 'dua_
 
 // Tables where the owner cannot delete or update through PostgREST, so S3/S4 are not applicable.
 // dua_messages and dua_task_events are append-only by design (select + insert policies only).
-const APPEND_ONLY = new Set(['dua_messages', 'dua_task_events', 'dua_feedback_events']);
+const APPEND_ONLY = new Set(['dua_messages', 'dua_task_events', 'dua_feedback_events', 'dua_team_runs']);
 
 // Tables whose insert needs a parent row first. The parent is created as A in the same run.
 const NEEDS_PARENT = Object.freeze({
   dua_messages: 'dua_conversations',
+  dua_team_runs: 'dua_conversations',
   dua_conversation_agents: 'dua_conversations',
   dua_artifact_versions: 'dua_artifacts',
   dua_artifact_comments: 'dua_artifacts',
@@ -110,6 +113,7 @@ function insertBody(table, ownerId, parentId) {
   switch (table) {
     case 'dua_conversations': return { title: 'rls-cross-tenant' };
     case 'dua_messages': return { conversation_id: parentId, role: 'user', content: 'rls-cross-tenant' };
+    case 'dua_team_runs': return { conversation_id: parentId, route: 'team', agent_ids: ['rls-a', 'rls-b'], status: 'done', total_tokens: 1 };
     case 'dua_artifacts': return { artifact_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant', type: 'html', created_at_ms: stamp, updated_at_ms: stamp };
     case 'dua_memories': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant', created_at_ms: stamp, updated_at_ms: stamp };
     case 'dua_agents': return { id: `rls-${randomUUID().slice(0, 8)}`, name: 'rls-cross-tenant' };

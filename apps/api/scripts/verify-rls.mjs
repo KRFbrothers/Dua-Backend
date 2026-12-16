@@ -38,6 +38,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_computers',
   // 202612280001: latest morning brief per owner (owner-only RLS).
   'dua_morning_briefs',
+  // 202612310002: owner-only, append-only metadata for engine team runs.
+  'dua_team_runs',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

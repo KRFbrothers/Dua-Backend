@@ -12,8 +12,10 @@ const agents = [
   { id: 'agent-d', name: 'Agent D', mode: 'auto', system_prompt: 'Prompt D' },
 ];
 
-function fixture({ ownerId = UID, assigned = ['dua-ai', 'agent-a'], email = 'owner@example.com', team, provider, userSaveFailure = false } = {}) {
+function fixture({ ownerId = UID, assigned = ['dua-ai', 'agent-a'], email = 'owner@example.com', team, provider, userSaveFailure = false, teamRunInsertFailure = false } = {}) {
   const messages = [];
+  const teamRuns = [];
+  const teamRunRequests = [];
   const engineCalls = [];
   let providerCalls = 0;
   const database = [(url, init) => url.startsWith(`${SUPA}/rest/v1/`), (url, init) => {
@@ -31,6 +33,13 @@ function fixture({ ownerId = UID, assigned = ['dua-ai', 'agent-a'], email = 'own
       messages.push(row);
       return Response.json([row], { status: 201 });
     }
+    if (init.method === 'POST' && table === 'dua_team_runs') {
+      const row = JSON.parse(init.body);
+      teamRunRequests.push({ row, init });
+      if (teamRunInsertFailure) return Response.json({ error: 'Run history is unavailable.' }, { status: 503 });
+      teamRuns.push(row);
+      return Response.json([row], { status: 201 });
+    }
     return Response.json([]);
   }];
   const providerRoute = [url => url.includes(':generateContent') || url.includes(':streamGenerateContent'), async url => {
@@ -45,7 +54,7 @@ function fixture({ ownerId = UID, assigned = ['dua-ai', 'agent-a'], email = 'own
     return team || Response.json({ error: 'Unexpected team-run request.' }, { status: 500 });
   }];
   const fetcher = router([engineRoute, providerRoute, database], { email });
-  return { fetcher, messages, engineCalls, providerCalls: () => providerCalls };
+  return { fetcher, messages, teamRuns, teamRunRequests, engineCalls, providerCalls: () => providerCalls };
 }
 
 function requestBody({ assigned, stream = false, ...overrides } = {}) {
@@ -81,6 +90,7 @@ test('switch off keeps the side-by-side provider replies and never calls the eng
   assert.equal(fx.providerCalls(), 2);
   assert.equal((await response.json()).replies.length, 2);
   assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 2);
+  assert.equal(fx.teamRunRequests.length, 0);
 });
 
 test('enabled owner team run sends at most three agents, mapped last-six history, and saves one answer', async () => {
@@ -120,12 +130,51 @@ test('enabled owner team run sends at most three agents, mapped last-six history
   assert.equal(data.text, 'One merged answer.');
   assert.equal(data.teamRun.route, 'team');
   assert.deepEqual(data.teamRun.plan, [{ agentId: 'agent-a', agentName: 'Agent A', task: 'Research this.' }]);
+  assert.deepEqual(fx.teamRuns, [{
+    owner_id: UID,
+    conversation_id: CONVERSATION_ID,
+    route: 'team',
+    agent_ids: ['dua-ai', 'agent-a', 'agent-b'],
+    status: 'done',
+    total_tokens: 42,
+  }]);
+  assert.deepEqual(Object.keys(fx.teamRunRequests[0].row).sort(), ['agent_ids', 'conversation_id', 'owner_id', 'route', 'status', 'total_tokens']);
+  assert.equal(fx.teamRunRequests[0].init.headers.Authorization, 'Bearer user-token');
+  assert.equal(fx.teamRunRequests[0].init.headers.apikey, env({ DUA_TEAM_RUN: '1' }).SUPABASE_ANON_KEY);
+  assert.equal(JSON.stringify(fx.teamRunRequests[0].row).includes('Research this.'), false);
+  assert.equal(JSON.stringify(fx.teamRunRequests[0].row).includes('Please answer together.'), false);
+  assert.equal(JSON.stringify(fx.teamRunRequests[0].row).includes('Prompt A'), false);
   assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 1);
   const saved = fx.messages.find(row => row.role === 'assistant');
   assert.equal(saved.content, 'One merged answer.');
   assert.equal(saved.agent_id, 'dua-ai');
   assert.equal(saved.model, 'team-run');
   assert.equal(saved.token_count, 42);
+});
+
+test('a failed team-run record insert logs once and does not change the reply', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a'],
+    teamRunInsertFailure: true,
+    team: Response.json({ route: 'team', plan: [], answer: 'Merged answer remains available.', usage: { total_tokens: 7 } }),
+  });
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  let response;
+  try {
+    response = await handleChat(chat(requestBody()), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).text, 'Merged answer remains available.');
+  assert.equal(fx.providerCalls(), 0);
+  assert.equal(fx.teamRunRequests.length, 1);
+  assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 1);
+  assert.equal(fx.messages.find(row => row.role === 'assistant').content, 'Merged answer remains available.');
+  assert.deepEqual(warnings, ['[team-run] record failed 503']);
 });
 
 test('team-run user-message save errors are returned without calling the engine', async t => {
@@ -188,6 +237,8 @@ for (const [label, failure] of [
     assert.equal(response.status, 200);
     assert.equal(fx.engineCalls.length, 1);
     assert.equal(fx.providerCalls(), 2);
+    assert.equal(fx.teamRuns.length, 1);
+    assert.equal(fx.teamRuns[0].status, 'failed');
     assert.equal((await response.json()).replies.length, 2);
   });
 }
@@ -205,6 +256,8 @@ test('engine token_limit answer is returned without provider fallback', async ()
   assert.equal(fx.providerCalls(), 0);
   assert.equal(fx.messages.filter(row => row.role === 'user').length, 1);
   assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 0);
+  assert.equal(fx.teamRuns.length, 1);
+  assert.equal(fx.teamRuns[0].status, 'token_limit');
 });
 
 test('maintenance or paused 503 is sent as an error without provider fallback', async () => {
@@ -216,6 +269,8 @@ test('maintenance or paused 503 is sent as an error without provider fallback', 
   assert.deepEqual(events, [{ type: 'error', message: 'Team run is paused.', status: 503 }]);
   assert.equal(fx.engineCalls.length, 1);
   assert.equal(fx.providerCalls(), 0);
+  assert.equal(fx.teamRuns.length, 1);
+  assert.equal(fx.teamRuns[0].status, 'failed');
 });
 
 test('team stream maps plan and agent steps, saves one merged reply', async () => {
@@ -243,6 +298,9 @@ test('team stream maps plan and agent steps, saves one merged reply', async () =
   assert.equal(fx.providerCalls(), 0);
   assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 1);
   assert.equal(fx.messages.find(row => row.role === 'assistant').content, 'Merged answer.');
+  assert.deepEqual(fx.teamRuns.map(({ route, status, total_tokens }) => ({ route, status, total_tokens })), [
+    { route: 'team', status: 'done', total_tokens: 9 },
+  ]);
 });
 
 test('team stream token_limit relays the text without saving an assistant reply', async () => {
@@ -265,6 +323,9 @@ test('team stream token_limit relays the text without saving an assistant reply'
   assert.equal(fx.providerCalls(), 0);
   assert.equal(fx.messages.filter(row => row.role === 'user').length, 1);
   assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 0);
+  assert.deepEqual(fx.teamRuns.map(({ route, status, total_tokens }) => ({ route, status, total_tokens })), [
+    { route: null, status: 'token_limit', total_tokens: 0 },
+  ]);
 });
 
 test('team stream error after text sends one error and never falls back', async () => {
@@ -287,4 +348,6 @@ test('team stream error after text sends one error and never falls back', async 
   assert.equal(fx.engineCalls.length, 1);
   assert.equal(fx.providerCalls(), 0);
   assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 0);
+  assert.equal(fx.teamRuns.length, 1);
+  assert.equal(fx.teamRuns[0].status, 'failed');
 });

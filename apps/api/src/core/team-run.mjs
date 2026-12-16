@@ -22,9 +22,46 @@ const planItems = plan => Array.isArray(plan) ? plan.map(item => ({
 })) : [];
 
 const totalTokens = usage => Number.isFinite(usage?.total_tokens) ? usage.total_tokens : null;
+const validRoute = route => route === 'single' || route === 'team' ? route : null;
 const upstreamMessage = body => typeof (body?.error ?? body?.message) === 'string' && (body.error ?? body.message).trim()
   ? (body.error ?? body.message).slice(0, 600)
   : 'Team run is temporarily unavailable. Retry.';
+
+async function saveTeamRunRecord({ conversationChat, env, fetcher, status, route, totalTokens: tokens }) {
+  try {
+    const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
+    const key = String(env.SUPABASE_ANON_KEY || '');
+    const owner = conversationChat.owner;
+    if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_') || !owner?.token || !owner?.user?.id) {
+      console.warn('[team-run] record failed not_configured');
+      return;
+    }
+    const row = {
+      owner_id: owner.user.id,
+      conversation_id: conversationChat.conversationId || null,
+      route: validRoute(route),
+      agent_ids: conversationChat.targetAgents.slice(0, 3).map(agent => agent.id),
+      status,
+      total_tokens: Number.isFinite(tokens) ? tokens : null,
+    };
+    const response = await fetcher(`${base}/rest/v1/dua_team_runs`, {
+      method: 'POST',
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${owner.token}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation',
+      },
+      body: JSON.stringify(row),
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) console.warn(`[team-run] record failed ${response.status}`);
+  } catch {
+    console.warn('[team-run] record failed network');
+  }
+}
 
 async function responseJson(response, maximumBytes = 65536) {
   try { return await readJsonLimited(response, maximumBytes); } catch { return {}; }
@@ -39,9 +76,10 @@ function sendFailure({ stream, send, body, status }) {
   return json({ error: message, ...(body?.maintenance === true ? { maintenance: true } : {}), ...(body?.paused ? { paused: body.paused } : {}) }, status);
 }
 
-async function relayStream(response, { send, signal, requestSignal, timeout, conversationChat, commitReply }) {
+async function relayStream(response, { send, signal, requestSignal, timeout, conversationChat, commitReply, recordTeamRun }) {
   let text = '';
   let textSent = false;
+  let route = null;
   try {
     for await (const record of readSse(response.body)) {
       signal.throwIfAborted();
@@ -49,6 +87,7 @@ async function relayStream(response, { send, signal, requestSignal, timeout, con
       try { event = JSON.parse(record.data); }
       catch { throw Object.assign(new Error('Invalid team-run event.'), { status: 502 }); }
       if (event.type === 'plan') {
+        route = validRoute(event.route) || route;
         send({ type: 'team_plan', route: event.route ?? null, plan: planItems(event.plan) });
       } else if (event.type === 'agent_done') {
         const agentId = event.agent_id ?? event.agentId;
@@ -59,10 +98,16 @@ async function relayStream(response, { send, signal, requestSignal, timeout, con
         textSent = true;
         send(event);
       } else if (event.type === 'error') {
+        await recordTeamRun({ status: 'failed', route });
         send({ type: 'error', message: upstreamMessage(event), status: Number.isInteger(event.status) ? event.status : 502 });
         return true;
       } else if (event.type === 'done') {
         const usage = { totalTokens: totalTokens(event.usage) };
+        await recordTeamRun({
+          status: event.code === 'token_limit' ? 'token_limit' : 'done',
+          route: validRoute(event.route) || route,
+          totalTokens: usage.totalTokens,
+        });
         const notice = event.code === 'token_limit' ? null : await commitReply(conversationChat, {
           text,
           agentId: conversationChat.targetAgents[0].id,
@@ -76,11 +121,16 @@ async function relayStream(response, { send, signal, requestSignal, timeout, con
     }
   } catch (error) {
     if (requestSignal.aborted) return true;
+    await recordTeamRun({ status: 'failed', route });
     if (!textSent) return fallback(timeout.aborted ? 504 : error?.status || 502);
     send({ type: 'error', message: 'Team run connection dropped mid-reply. Partial reply kept; retry.', status: 502 });
     return true;
   }
-  if (!textSent) return fallback(502);
+  if (!textSent) {
+    await recordTeamRun({ status: 'failed', route });
+    return fallback(502);
+  }
+  await recordTeamRun({ status: 'failed', route });
   send({ type: 'error', message: 'Team run ended before the reply was complete. Partial reply kept; retry.', status: 502 });
   return true;
 }
@@ -124,6 +174,12 @@ export async function tryTeamRun({ request, data, env = process.env, fetcher = f
     })),
     stream,
   };
+  let recordStarted = false;
+  const recordTeamRun = details => {
+    if (recordStarted) return Promise.resolve();
+    recordStarted = true;
+    return saveTeamRunRecord({ conversationChat, env, fetcher, ...details });
+  };
 
   let response;
   try { await conversationChat.saveUserMessage(signal); }
@@ -146,29 +202,45 @@ export async function tryTeamRun({ request, data, env = process.env, fetcher = f
     });
   } catch {
     if (signal.aborted) return stream ? true : json({ error: 'Request stopped.' }, 504);
+    await recordTeamRun({ status: 'failed' });
     return fallback(timeout.aborted ? 504 : 'network');
   }
 
   if (response.status === 404) {
     await response.body?.cancel().catch(() => {});
+    await recordTeamRun({ status: 'failed' });
     return fallback(404);
   }
   if (response.status >= 500) {
     const failure = response.status === 503 ? await responseJson(response) : null;
     const failureText = `${failure?.error || ''} ${failure?.message || ''}`;
     if (response.status === 503 && (failure?.maintenance || failure?.paused || /\b(?:maintenance|paused)\b/i.test(failureText))) {
+      await recordTeamRun({ status: 'failed' });
       return sendFailure({ stream, send, body: failure, status: 503 });
     }
     await response.body?.cancel().catch(() => {});
+    await recordTeamRun({ status: 'failed' });
     return fallback(response.status);
   }
-  if (!response.ok) return sendFailure({ stream, send, body: await responseJson(response), status: response.status });
+  if (!response.ok) {
+    const failure = await responseJson(response);
+    await recordTeamRun({ status: 'failed' });
+    return sendFailure({ stream, send, body: failure, status: response.status });
+  }
 
-  if (stream) return relayStream(response, { send, signal: upstreamSignal, requestSignal: signal, timeout, conversationChat, commitReply });
+  if (stream) return relayStream(response, { send, signal: upstreamSignal, requestSignal: signal, timeout, conversationChat, commitReply, recordTeamRun });
 
   const result = await responseJson(response, 1024 * 1024);
-  if (typeof result?.answer !== 'string') return json({ error: 'Team run returned an invalid response. Retry.' }, 502);
+  if (typeof result?.answer !== 'string') {
+    await recordTeamRun({ status: 'failed' });
+    return json({ error: 'Team run returned an invalid response. Retry.' }, 502);
+  }
   const usage = { totalTokens: totalTokens(result.usage) };
+  await recordTeamRun({
+    status: result.code === 'token_limit' ? 'token_limit' : 'done',
+    route: validRoute(result.route),
+    totalTokens: usage.totalTokens,
+  });
   const notice = result.code === 'token_limit' ? null : await commitReply(conversationChat, {
     text: result.answer,
     agentId: conversationChat.targetAgents[0].id,
