@@ -57,6 +57,8 @@ def register_team_routes(app):
         except ImportError:
             app.logger.warning("team run: ADK is not installed")
             return engine.no_store(jsonify({"error": team_run.UNAVAILABLE_MESSAGE}), 503)
+        # Same Vertex env the normal agent path sets, for both stream and non-stream team runs.
+        engine.prepare_adk_env()
         trace = Trace(**engine.incoming_trace_context())
         log = app.logger.info
 
