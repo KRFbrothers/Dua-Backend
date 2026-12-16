@@ -29,6 +29,10 @@ does not update or configure the other. There is no cross-service flag polling.
       "kind": "switch", "default": false,
       "implementedBy": ["api"], "apiField": "voice"
     },
+    "DUA_DISABLE_MENTIONS": {
+      "kind": "exact-switch", "default": false,
+      "implementedBy": ["api"]
+    },
     "DUA_MAINTENANCE": {
       "kind": "switch", "default": false,
       "implementedBy": ["api", "engine"], "apiField": "maintenance.enabled"
@@ -61,9 +65,10 @@ does not update or configure the other. There is no cross-service flag polling.
 ```
 
 Shared: Agent, Imagine, maintenance and the optional maintenance message.
-API-only: Voice. Engine-only: MCP, the legacy loop and the skill router shadow. The engine header
-documents its complete set and identifies Voice as API-only; the API does not
-implement the engine-only switches.
+API-only: Voice and mention parsing. `DUA_DISABLE_MENTIONS` is on only when its value is exactly `1`; unset or any other value leaves mention parsing on. It is not published in `/api/config`.
+Engine-only: MCP, the legacy loop and the skill router shadow. The engine header
+documents its complete set and identifies both API-only switches; the API does
+not implement the engine-only switches.
 
 Engine-only switches:
 - `DUA_DISABLE_MCP` stops every external MCP tool call (`agent_mcp.py`). The
@@ -85,12 +90,14 @@ Engine-only switches:
   prompt or the answer. Off, or with no embedding model, nothing is called; this
   is the switch that stops the cost (`skill_router.py`).
 
-Environment values are strings. Switches accept the listed truthy values after
+Environment values are strings. Regular switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other
 values leave a switch off. The message is not a boolean switch and has no effect
 while maintenance is off. It replaces runs of ASCII control characters
 U+0000–U+001F/U+007F with a space, trims whitespace and truncates to the existing
 limit, falling back to the maintenance message when empty.
+An `exact-switch` uses its documented exact string value instead of truthy
+normalization.
 
 Preserve the existing language details: Python's limit counts Unicode code
 points; JavaScript's counts UTF-16 code units. Trimming also follows each language's

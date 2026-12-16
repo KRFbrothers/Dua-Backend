@@ -2,6 +2,7 @@
  * API implementation of packages/contracts/KILL_SWITCHES.md (authoritative).
  * DUA_DISABLE_AGENT and DUA_DISABLE_IMAGINE are shared with the engine.
  * DUA_DISABLE_VOICE is API-only; device voice keeps working.
+ * DUA_DISABLE_MENTIONS is API-only and disables mention parsing only for the exact value '1'.
  * DUA_DISABLE_MCP, DUA_ENABLE_LEGACY_LOOP and DUA_ENABLE_SKILL_ROUTER_SHADOW are engine-only;
  * the API does not read them.
  * DUA_MAINTENANCE pauses selected AI routes; DUA_MAINTENANCE_MESSAGE is optional.
@@ -19,6 +20,10 @@ export const PAUSED = {
 export function maintenanceMessage(env = {}) {
   const text = String(env.DUA_MAINTENANCE_MESSAGE ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 300);
   return text || DEFAULT_MAINTENANCE_MESSAGE;
+}
+
+export function mentionsDisabled(env = {}) {
+  return env.DUA_DISABLE_MENTIONS === '1';
 }
 
 export function killSwitches(env = {}) {

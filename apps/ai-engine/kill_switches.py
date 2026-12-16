@@ -6,6 +6,7 @@ DUA_DISABLE_MCP stops external MCP tool calls;
 DUA_ENABLE_LEGACY_LOOP opts back into the legacy agent loop; DUA_ENABLE_SKILL_ROUTER_SHADOW turns on the
 shadow skill router (log only, one embedding call per turn). These three are engine-only.
 DUA_DISABLE_VOICE belongs to the API only; this engine does not implement it.
+DUA_DISABLE_MENTIONS belongs to the API only; it disables mention parsing for the exact value "1".
 All switches default off. Each service reads its own Cloud Run environment;
 shared names/messages do not synchronize service configuration automatically.
 """

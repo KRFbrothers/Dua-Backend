@@ -25,12 +25,14 @@ import { resolveOwner, StorageError } from './storage.mjs';
 import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } from './artifacts-memories.mjs';
 import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
 import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId, isTeamAgentId, loadTeamAgents } from './agents-skills.mjs';
+import { mentionsDisabled } from './kill-switches.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export const MENTION_MAX = 3;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
 const MAX_BODY = 16 * 1024;
 const MAX_QUERY = 100;
@@ -687,8 +689,8 @@ export async function prepareConversationChat(request, data, { env = process.env
     throw Object.assign(new Error('Unknown agent_id.'), { status: 400 });
   }
 
-  // Parse @mentions
-  const mentionedAgents = parseMentions(userContent, availableAgents);
+  // Parse @mentions unless disabled, and cap them in the order they appear in the turn.
+  const mentionedAgents = (mentionsDisabled(env) ? [] : parseMentions(userContent, availableAgents)).slice(0, MENTION_MAX);
 
   let targetAgents = [];
   if (mentionedAgents.length > 0) {
