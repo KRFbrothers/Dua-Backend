@@ -11,8 +11,8 @@ import os
 import re
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
 import uuid
+from urllib.parse import urlsplit
 
 
 WRITE_TOOLS = ("control_device", "open_terminal", "write_terminal", "close_terminal")
