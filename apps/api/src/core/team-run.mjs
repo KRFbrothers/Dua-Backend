@@ -8,7 +8,7 @@ const fallback = status => {
   return null;
 };
 
-export function canUseTeamRun(data, { env = process.env, conversationChat, role } = {}) {
+export function canUseTeamRun(data, { env = process.env, conversationChat } = {}) {
   const last = data?.messages?.at(-1);
   return env.DUA_TEAM_RUN === '1' && conversationChat?.isMultiAgent === true &&
     !data.attachments?.length && !last?.files?.length &&
