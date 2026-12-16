@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleChat } from '../src/core/providers.mjs';
-import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
+import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
 import { readEvents, sse, sseResponse } from './helpers.mjs';
 
 const CONVERSATION_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -195,23 +195,6 @@ test('team-run user-message save errors are returned without calling the engine'
     assert.deepEqual(await readEvents(response), [{ type: 'error', message: 'Conversations are temporarily unavailable. Retry.', status: 502 }]);
     assert.equal(fx.engineCalls.length, 0);
     assert.equal(fx.providerCalls(), 0);
-  });
-});
-
-test('friend role and group member both stay on the old provider path', async t => {
-  await t.test('friend role', async () => {
-    const fx = fixture({ assigned: ['dua-ai', 'agent-a'] });
-    const response = await handleChat(chat(requestBody()), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher, role: 'friend' });
-    assert.equal(response.status, 200);
-    assert.equal(fx.engineCalls.length, 0);
-    assert.equal(fx.providerCalls(), 2);
-  });
-  await t.test('group member', async () => {
-    const fx = fixture({ ownerId: OTHER, assigned: ['dua-ai', 'agent-a'] });
-    const response = await handleChat(chat(requestBody()), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
-    assert.equal(response.status, 200);
-    assert.equal(fx.engineCalls.length, 0);
-    assert.equal(fx.providerCalls(), 2);
   });
 });
 

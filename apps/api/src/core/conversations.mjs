@@ -639,10 +639,6 @@ export async function prepareConversationChat(request, data, { env = process.env
   const conv = convRows[0];
   // Every read and write below is the caller's own (owner filter, caller's token).
   const convOwnerId = me;
-  // Defensive only: with the owner filter above Supabase never returns another account's row, so this
-  // is always false in production. It is still returned because team-run.mjs canUseTeamRun reads
-  // `isGroupMember` and the team-run tests must stay unchanged (see the PR body).
-  const notOwnRow = String(conv.owner_id || me).toLowerCase() !== me;
   const ownerFilter = `owner_id=eq.${encodeURIComponent(convOwnerId)}`;
   const requestedAgentId = data.agent_id || data.agentId || null;
   const primaryFallbackAgentId = requestedAgentId || conv.agent_id || OFFICIAL_AGENT_ID;
@@ -750,7 +746,6 @@ export async function prepareConversationChat(request, data, { env = process.env
     agentId,
     targetAgents,
     isMultiAgent,
-    isGroupMember: notOwnRow,
     // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
     labelReplies: mentionedAgents.length > 0,
     saveUserMessage,
