@@ -14,7 +14,6 @@ import urllib.request
 import uuid
 from urllib.parse import urlsplit
 
-
 WRITE_TOOLS = ("control_device", "open_terminal", "write_terminal", "close_terminal")
 READ_TOOLS = ("automation_targets", "observe_device", "read_terminal")
 NAMES = READ_TOOLS + WRITE_TOOLS
