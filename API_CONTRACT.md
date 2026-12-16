@@ -209,7 +209,8 @@ For older messages, pass the first message's `createdAt` as `before` (the string
 
 **Multi-Agent Group Chat & @mention (Phase 4A):**
 - A conversation can have multiple participating agents via `dua_conversation_agents`.
-- When a user includes `@AgentName` or `@agent-id` in a turn, the backend parses the mentions and dispatches **only** those targeted agents in parallel.
+- When a user includes `@AgentName` or `@agent-id` in a turn, the backend parses up to 3 distinct matching agents in text order and dispatches **only** those targeted agents in parallel (`MENTION_MAX` in `prepareConversationChat`).
+- `DUA_DISABLE_MENTIONS=1` makes `prepareConversationChat` ignore mentions and use the conversation's normal agent routing; unset or any other value leaves mention parsing enabled.
 - If no `@mention` is present in a group thread, the first 3 assigned group agents are dispatched concurrently (owner decision 2026-12-07: a group can have any number of agents, and an `@mention` reaches any of them).
 - In SSE streaming mode (`"stream": true`), stream events include `agentId` and `agentName` (e.g. `{ "type": "text", "delta": "...", "agentId": "dua-ai", "agentName": "Dua AI" }`). Each agent emits an `agent_done` event upon completing. A turn that @mentions exactly one agent (for example `@Writer` inside a Dua AI chat) is tagged the same way, with one `agent_done` before `done`; a turn with no @mention keeps untagged events.
 - Each responding agent commits its own assistant message turn to `dua_messages` tagged with its `agent_id`.
