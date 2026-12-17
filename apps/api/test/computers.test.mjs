@@ -9,6 +9,10 @@ import { cleanFolders, pairCodeHash, tokenHash, presentComputer, ONLINE_SECONDS,
 import { normalizeInviteCode } from '../src/core/members.mjs';
 import { filesEnv } from './files-helpers.mjs';
 import { MIGRATIONS } from './migration-tables.mjs';
+import { mkdtemp, mkdir as makeDir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pair as helperPair, share as helperShare, heartbeat as helperHeartbeat } from '../../dua-helper/dua-helper.mjs';
 
 const SERVICE = filesEnv.SUPABASE_SERVICE_ROLE_KEY;
 const OWNER_ID = '11111111-2222-4333-8444-555555555555';
@@ -181,4 +185,29 @@ test('202612270001 keeps dua_computers service_role only, and its rollback drops
   assert.match(sql, /references auth\.users\(id\) on delete cascade/);
   const rollback = await readFile(MIGRATIONS + '../rollbacks/202612270001_dua_computers.rollback.sql', 'utf8');
   assert.match(rollback, /drop table if exists public\.dua_computers;/);
+});
+
+test('the Dua helper pairs, reports folder names and stops after removal, against the real routes', async t => {
+  const fake = supabase();
+  const root = await mkdtemp(join(tmpdir(), 'dua-helper-e2e-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, 'settings');
+  const toService = (url, init) => handleService(new Request(url, init), { env, fetcher: fake.fetcher });
+  const made = await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
+  const { code } = await made.json();
+  const linked = await helperPair(code.toLowerCase(), { name: 'Fareed/PC', server: 'https://dua.test', home, fetcher: toService, platform: 'win32' });
+  assert.equal(linked.ok, true, linked.message);
+  const folder = join(root, 'Projects');
+  await makeDir(folder);
+  assert.equal((await helperShare(folder, { home })).ok, true);
+  assert.equal((await helperHeartbeat({ home, fetcher: toService })).ok, true);
+  const listed = await (await send(fake, '/api/computers', { token: 'owner-token' })).json();
+  assert.equal(listed.computers.length, 1);
+  assert.equal(listed.computers[0].name, 'Fareed PC');
+  assert.equal(listed.computers[0].platform, 'windows');
+  assert.equal(listed.computers[0].online, true);
+  assert.deepEqual(listed.computers[0].folders, ['Projects']);
+  assert.equal((await send(fake, '/api/computers/' + listed.computers[0].id, { method: 'DELETE', token: 'owner-token' })).status, 200);
+  const after = await helperHeartbeat({ home, fetcher: toService });
+  assert.equal(after.stop, true, 'a removed computer stops its helper');
 });

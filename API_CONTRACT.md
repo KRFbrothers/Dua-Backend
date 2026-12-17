@@ -720,6 +720,8 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 
 `online` is `true` when the last heartbeat is at most 150 seconds old; the helper sends one every 60 seconds.
 
+The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`) and sends only folder names. It stops on `401` or `400` and retries every 60 seconds on a network error or `5xx`.
+
 ### Morning brief
 
 Migration `202612280001_dua_morning_briefs.sql`, handler `handleBrief` and worker generator `maybeMorningBrief` in `apps/api/src/core/morning-brief.mjs`, plus single-call engine endpoint `POST /api/brief` in `apps/ai-engine/dua_engine/chat/routes.py` (`apps/ai-engine/dua_engine/chat/brief.py`). Owner-only (`resolveOwner`, same auth as `/api/tasks*`; any other account gets `403`, unauthenticated gets `401`). Stored in `dua_morning_briefs` (at most one row per owner via `owner_id` primary key, owner-only RLS, `Cache-Control: no-store`).
