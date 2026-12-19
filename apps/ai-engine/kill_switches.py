@@ -5,7 +5,8 @@ DUA_MAINTENANCE pauses selected AI work; DUA_MAINTENANCE_MESSAGE is optional.
 DUA_DISABLE_MCP stops external MCP tool calls;
 DUA_ENABLE_LEGACY_LOOP opts back into the legacy agent loop; DUA_ENABLE_SKILL_ROUTER_SHADOW turns on the
 shadow skill router (log only, one embedding call per turn); DUA_DISABLE_REPLY_SUGGESTIONS stops the quick
-replies under Dua AI's answers (one small model call per answer). These four are engine-only.
+replies under Dua AI's answers (one small model call per answer); DUA_DISABLE_CHANNEL_RULES stops chat channel
+rules (no channel block in the prompt, no save_channel_rule, no dua://channel links). These five are engine-only.
 DUA_DISABLE_VOICE belongs to the API only; this engine does not implement it.
 DUA_DISABLE_MENTIONS belongs to the API only; it disables mention parsing for the exact value "1".
 All switches default off. Each service reads its own Cloud Run environment;
@@ -46,6 +47,10 @@ def skill_router_shadow_enabled():
 
 def reply_suggestions_disabled():
     return on("DUA_DISABLE_REPLY_SUGGESTIONS")
+
+
+def channel_rules_disabled():
+    return on("DUA_DISABLE_CHANNEL_RULES")
 
 
 def maintenance_message():

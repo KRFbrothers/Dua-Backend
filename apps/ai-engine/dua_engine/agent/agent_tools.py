@@ -14,6 +14,10 @@ The model decides which tools to call; every tool runs here on the server with i
   field passed through agent_policy.Redactor first; an SSE space_artifact_saved / space_memory_saved event follows.
   Not a WRITE_TOOL: the user's own request is the approval. Off switches: DISABLE_ARTIFACT_AUTOSAVE,
   DISABLE_MEMORY_AUTOSAVE.
+- Chat channels: `save_channel_rule` saves one rule for the channel this chat is (agent_context.save_channel_rule,
+  owner token, RLS), under the same checks as Space saves (asked in this message, no injection, Redactor); an SSE
+  channel_rule_saved event follows only for a client that asked (`channelRules: true`). Off switch:
+  DUA_DISABLE_CHANNEL_RULES.
 - Write tools (agent_safety.WRITE_TOOLS: propose_changes, propose_pr_fix, create_issue, comment_on_issue)
   never run inside the loop: the call is stored server-side and the user approves or rejects it in the app.
 - Untrusted tool output goes back to the model inside UNTRUSTED_DATA markers (agent_safety.fence).
@@ -61,7 +65,7 @@ def search_seconds():
 SLOW_TOOL_SECONDS = {"google_search": search_seconds(), "run_python": 90, "generate_image": 120, "run_command": 240, "inspect_pr_ci": 120, "open_pr_workspace": 120, "search_workspace": 120}
 TICK_SECONDS = 15
 LIMITS = {"google_search": 3, "fetch_url": 5, "run_python": 2, "generate_image": 1, "remember": 3,
-          "save_space_artifact": 2, "save_space_memory": 3,
+          "save_space_artifact": 2, "save_space_memory": 3, "save_channel_rule": 5,
           "calculator": 20, "current_time": 5, "recall": 3,
           # Issues: list/read/search share one read budget; one new issue and one comment per request.
           "issue_reads": 5, "create_issue": 1, "comment_on_issue": 1,
@@ -125,6 +129,26 @@ def asks_to_save(text):
             return True
     return False
 
+
+# A channel rule is often asked for in Hinglish that starts with "is" ("Is instruction ko save kar lo"), which
+# SAVE_QUESTION reads as an English question; an imperative save verb, or "save this rule", still counts here.
+RULE_SAVE_INTENT = re.compile(
+    r"\b(?:save|store|yaad)\s*(?:kar|rakh)\s*(?:lo|le|lena|lijiye|lijie|do|dena|dijiye|dijie)\b"
+    r"|^\s*" + _SAVE_LEAD + r"(?:save|store|remember|keep)\s+(?:(?:this|that|these|the|my|our|a|an|ye|yeh)\s+)?"
+    r"(?:channel\s+)?(?:rules?|instructions?|goals?)\b", re.IGNORECASE)
+
+
+def asks_to_save_rule(text):
+    """asks_to_save, or an explicit request to save a channel rule; a question ("kya save kar liya?") never is."""
+    if asks_to_save(text):
+        return True
+    for clause in SAVE_CLAUSE_SPLIT.split(str(text or "")):
+        if not clause.strip() or (SAVE_KYA.search(clause) and not SAVE_KYA_REQUEST.search(clause)):
+            continue
+        if RULE_SAVE_INTENT.search(clause):
+            return True
+    return False
+
 AGENT_PROMPT = (
     "You are Dua AI inside the user's own Dua AI app. Use tools when they help: google_search for current "
     "facts, fetch_url to read a specific page, run_python for exact calculations or data work, calculator for quick "
@@ -170,6 +194,7 @@ PROGRESS = {
     "recall": ("memory", "Checking memory\u2026"),
     "save_space_artifact": ("memory", "Saving to Space\u2026"),
     "save_space_memory": ("memory", "Saving to Memory\u2026"),
+    "save_channel_rule": ("memory", "Saving channel rule\u2026"),
     "list_files": ("read", "Reading files\u2026"),
     "read_file": ("read", "Reading files\u2026"),
     "search_code": ("search_code", "Searching the code\u2026"),
@@ -224,6 +249,10 @@ BASE_TOOLS = [
      "parameters": {"type": O, "properties": {"topic": {"type": S}, "summary": {"type": S}, "body": {"type": S},
                                               "tags": {"type": "ARRAY", "items": {"type": S}}, "importance": {"type": "INTEGER"}},
                     "required": ["topic", "summary"]}},
+    {"name": "save_channel_rule",
+     "description": "Save one rule, instruction or goal for this channel chat, in the user's words. Only in a channel "
+                    "chat, and only when the user asked in this message to save it.",
+     "parameters": {"type": O, "properties": {"rule": {"type": S}}, "required": ["rule"]}},
     {"name": "remember", "description": "Save one short fact about the user (max 200 characters) to the app's Memory.",
      "parameters": {"type": O, "properties": {"fact": {"type": S}}, "required": ["fact"]}},
     {"name": "recall", "description": "Search or read facts saved in the user's Memory. Optionally pass a short query to look up relevant memories and connected topics/tags.",
@@ -704,6 +733,43 @@ class AgentRun:
             result["link_hint"] = "When you mention this canvas in your reply, write its title as the markdown link [title](link)."
         return result
 
+    def save_channel_rule(self, args):
+        """save_channel_rule: only in a channel chat, only when asked in this message, redacted, one row, one event."""
+        import kill_switches
+        from dua_engine.agent import agent_context
+        from dua_engine.agent.agent_policy import Redactor
+        env = self.env
+        channel = env.get("channel") if isinstance(env.get("channel"), dict) else None
+        if kill_switches.channel_rules_disabled():
+            return {"error": "Channel rules are turned off right now. Nothing was saved.", "saved": False}
+        if not channel:
+            return {"error": "This chat is not a channel, so there is nowhere to save a channel rule. Nothing was saved.",
+                    "saved": False}
+        if not env.get("owner_id") or not env.get("owner_token"):
+            return {"error": "Saving needs the owner's signed-in app session. Nothing was saved.", "saved": False}
+        if not asks_to_save_rule(env.get("request_text")):
+            return {"error": "The user did not ask to save a rule in this message, so nothing was saved. "
+                             "Offer to save it instead.", "saved": False}
+        if self.injection_flagged:
+            return {"error": "A tool result in this request looked like a prompt injection, so nothing was saved "
+                             "automatically. Ask the user to confirm the rule in a new message.", "saved": False}
+        raw = args.get("rule") if isinstance(args.get("rule"), str) else ""
+        rule = Redactor().clean(raw)
+        changed = rule != raw
+        saved = agent_context.save_channel_rule(env.get("owner_id"), env.get("owner_token"), channel.get("id"), rule)
+        if isinstance(saved, dict) and saved.get("error") == "full":
+            return {"error": f"This channel already has {agent_context.CHANNEL_RULES_MAX} rules. Nothing was saved; "
+                             "the owner can delete one in channel info.", "saved": False}
+        if not saved:
+            return {"error": "It could not be saved right now. Nothing was saved; tell the user.", "saved": False}
+        if env.get("channel_rule_events") and not self.emit({"type": "channel_rule_saved", "id": saved["id"],
+                                                             "rule": saved["rule"], "channelId": channel.get("id")}):
+            return {"error": "Stopped."}
+        result = {"saved": True, "id": saved["id"], "rule": saved["rule"], "channel": channel.get("title")}
+        if changed:
+            result["note"] = "Secrets or tokens were removed before saving."
+        return result
+
     def add_sources(self, found):
         with self.lock:
             return self._add_sources(found)
@@ -853,6 +919,8 @@ class AgentRun:
                 return {"created": len(images), "note": "The image is already shown to the user in the chat; do not link it."}
             if name in SPACE_TOOLS:
                 return self.save_to_space(name, args)
+            if name == "save_channel_rule":
+                return self.save_channel_rule(args)
             if name == "remember":
                 fact = " ".join(str(args.get("fact", "")).split())[:200]
                 if not fact:

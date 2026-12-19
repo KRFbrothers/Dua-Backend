@@ -632,6 +632,160 @@ def save_space_memory(owner_id, owner_token, conversation_id, topic, summary, bo
     return {"id": memory_id, "title": title, "kind": "memory"}
 
 
+# --- Chat channels (migration 202701020001, owner decision 2026-12-19) --------------------------------------
+# A channel is one of the owner's conversations with a dua_chat_channels row; Dua follows the rules saved for it
+# (dua_chat_channel_rules). Memory stays one shared pool: nothing here reads or filters memories.
+CHANNEL_RULE_MAX = 2000  # dua_chat_channel_rules.rule check (char_length between 1 and 2000)
+CHANNEL_RULES_MAX = 50  # rules per channel (GET /api/chat-channels/:id/rules lists 50)
+CHANNELS_MAX = 100
+CHANNEL_BLOCK_MAX = 6000
+MAX_CHANNEL_BYTES = 256 * 1024
+
+
+def _channel_get(url, key, owner_token, path, timeout, opener):
+    """One PostgREST GET with the owner's token; a list, or None on any failure (a missing table included)."""
+    headers = {"apikey": key, "Authorization": "Bearer " + owner_token, "Accept": "application/json"}
+    try:
+        with (opener or auth_opener).open(Request(url + "/rest/v1/" + path, method="GET", headers=headers),
+                                          timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return None
+            raw = response.read(MAX_CHANNEL_BYTES + 1)
+        if len(raw) > MAX_CHANNEL_BYTES:
+            return None
+        rows = json.loads(raw) if raw else []
+    except Exception:  # noqa: BLE001
+        return None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
+
+
+def load_channel_context(owner_id, owner_token, conversation_id, timeout=5.0, opener=None):
+    """The channel this conversation is, with its saved rules, or None when it is not a channel.
+
+    {"id", "title", "everything", "rules": [str]}; the Everything channel also carries "others": the owner's other
+    channels as {"id", "title", "group", "subtitle", "rules"}. Read with the owner's token under RLS. Never raises:
+    a storage problem (or the migration not applied yet) reads as "not a channel", so chat always works.
+    """
+    import kill_switches
+    if kill_switches.channel_rules_disabled() or not _owner_ready(owner_id, owner_token) \
+            or not valid_conversation_id(conversation_id):
+        return None
+    config = supabase_config()
+    if not config:
+        return None
+    url, key = config
+    chat_id = conversation_id.lower()
+    owner = "owner_id=eq." + quote(owner_id, safe="")
+    get = lambda path: _channel_get(url, key, owner_token, path, timeout, opener)  # noqa: E731
+    found = get(f"dua_chat_channels?select=conversation_id,is_everything,group_name,subtitle"
+                f"&conversation_id=eq.{chat_id}&{owner}&limit=1")
+    if not found or str(found[0].get("conversation_id") or "").lower() != chat_id:
+        return None
+    everything = found[0].get("is_everything") is True
+    channels = found
+    if everything:
+        channels = get(f"dua_chat_channels?select=conversation_id,is_everything,group_name,subtitle&{owner}"
+                       f"&order=created_at.asc&limit={CHANNELS_MAX}") or found
+    ids = [str(row.get("conversation_id")) for row in channels if valid_conversation_id(row.get("conversation_id"))]
+    id_list = ",".join(ids)
+    titles = {str(row.get("id")): _one_line(row.get("title"))[:80]
+              for row in get(f"dua_conversations?select=id,title&{owner}&id=in.({id_list})") or []}
+    rules = {}
+    for row in get(f"dua_chat_channel_rules?select=conversation_id,rule&{owner}&conversation_id=in.({id_list})"
+                   f"&order=created_at.asc&limit={CHANNEL_RULES_MAX * (len(ids) if everything else 1)}") or []:
+        text = _one_line(row.get("rule"))[:CHANNEL_RULE_MAX]
+        if text:
+            rules.setdefault(str(row.get("conversation_id")), []).append(text)
+    context = {"id": chat_id, "title": titles.get(chat_id) or ("Everything" if everything else "this channel"),
+               "everything": everything, "rules": rules.get(chat_id, [])[:CHANNEL_RULES_MAX]}
+    if everything:
+        context["others"] = [
+            {"id": str(row["conversation_id"]), "title": titles.get(str(row["conversation_id"])) or "Channel",
+             "group": _one_line(row.get("group_name"))[:40], "subtitle": _one_line(row.get("subtitle"))[:120],
+             "rules": rules.get(str(row["conversation_id"]), [])[:CHANNEL_RULES_MAX]}
+            for row in channels if str(row.get("conversation_id")) != chat_id and str(row.get("conversation_id")) in titles]
+    return context
+
+
+def channel_block(context, links=False, can_save=True):
+    """System prompt block for a channel chat ('' when it is not one).
+
+    `links`: the client opens dua://channel/<id>. `can_save`: the save_channel_rule tool is offered (Agent mode).
+    """
+    if not context:
+        return ""
+    lines = []
+    if context.get("everything"):
+        lines.append('This chat is the owner\'s "Everything" channel: any request can come here. The owner\'s '
+                     "other channels (one shared memory; each is a topic folder, not a separate assistant):")
+        for other in context.get("others") or []:
+            label = f'- "{other["title"]}"' + (f' (group {other["group"]})' if other.get("group") else "")
+            if other.get("subtitle"):
+                label += f": {other['subtitle']}"
+            if other.get("rules"):
+                label += " Rules: " + " | ".join(other["rules"])
+            lines.append(label)
+        if not context.get("others"):
+            lines.append("- (none yet)")
+        lines.append("When the request clearly belongs to one of these channels, answer here and follow that "
+                     "channel's rules.")
+        if links and context.get("others"):
+            lines.append("Then end your reply with one line holding the markdown link [Open in <channel title>]"
+                         "(dua://channel/<id>) for that channel, using only these ids:")
+            lines.extend(f'- "{other["title"]}": {other["id"]}' for other in context["others"])
+    else:
+        lines.append(f'This chat is the owner\'s channel "{context.get("title")}". Keep to its topic.')
+    if context.get("rules"):
+        lines.append("Rules the owner saved for this channel (follow them here):")
+        lines.extend("- " + rule for rule in context["rules"])
+    if can_save:
+        lines.append("When the owner asks in this message to save an instruction, rule or goal for this channel, call "
+                     "save_channel_rule once per rule (short, in the owner's words). Never save a rule they did not "
+                     "ask for.")
+    return _cap("\n\nChannel:\n" + "\n".join(lines), CHANNEL_BLOCK_MAX)
+
+
+def save_channel_rule(owner_id, owner_token, conversation_id, rule, timeout=5.0, opener=None):
+    """One dua_chat_channel_rules row for the owner's channel. The caller has already redacted the rule.
+
+    Returns {"id", "rule"}, {"error": "full"} at CHANNEL_RULES_MAX rules, or None (switch on, no owner session, empty
+    rule, not a channel, storage failed). Never raises.
+    """
+    import kill_switches
+    text = _one_line(rule)[:CHANNEL_RULE_MAX] if isinstance(rule, str) else ""
+    if kill_switches.channel_rules_disabled() or not _owner_ready(owner_id, owner_token) or not text \
+            or not valid_conversation_id(conversation_id):
+        return None
+    config = supabase_config()
+    if not config:
+        return None
+    url, key = config
+    chat_id = conversation_id.lower()
+    owner = "owner_id=eq." + quote(owner_id, safe="")
+    existing = _channel_get(url, key, owner_token, f"dua_chat_channel_rules?select=id&{owner}&conversation_id=eq.{chat_id}"
+                            f"&limit={CHANNEL_RULES_MAX}", timeout, opener)
+    if existing is None:
+        return None
+    if len(existing) >= CHANNEL_RULES_MAX:
+        return {"error": "full"}
+    headers = {"apikey": key, "Authorization": "Bearer " + owner_token, "Content-Type": "application/json",
+               "Prefer": "return=representation", "Accept": "application/json"}
+    row = {"owner_id": owner_id, "conversation_id": chat_id, "rule": text}
+    request = Request(url + "/rest/v1/dua_chat_channel_rules", data=json.dumps(row).encode(), method="POST",
+                      headers=headers)
+    try:
+        with (opener or auth_opener).open(request, timeout=timeout) as response:
+            if getattr(response, "status", 201) not in (200, 201):
+                return None
+            saved = json.loads(response.read(64 * 1024) or b"[]")
+    except Exception:  # noqa: BLE001
+        return None
+    saved = saved[0] if isinstance(saved, list) and saved else saved
+    if not isinstance(saved, dict) or not saved.get("id"):
+        return None
+    return {"id": str(saved["id"]), "rule": text}
+
+
 def last_user_text(messages):
     """Text of the newest user turn in an /api/chat `messages` list, or "" when there is none."""
     for message in reversed(messages if isinstance(messages, list) else []):

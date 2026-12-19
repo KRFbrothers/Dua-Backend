@@ -132,7 +132,7 @@ Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mo
 
 `model` is `Dua`, `Gemini`, `ChatGPT`, `Claude`, `Grok`, or `Kimi`. `mode` is `auto`, `reasoning`, or `build`. `messages` is `[{ "role": "user"|"model", "text": "", "attachmentText": "", "files": [] }]`. The last message is `user`.
 
-`stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`. Agent mode on the engine's `POST /api/chat` (reached through `POST /api/agent/chat`) can also send `space_artifact_saved` and `space_memory_saved`, each `{ "type", "id", "title_or_topic", "kind" }`, after a Space save (see "Space Week 3" below); both are in `apps/api/src/core/sse.mjs` `TYPES`.
+`stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`. Agent mode on the engine's `POST /api/chat` (reached through `POST /api/agent/chat`) can also send `space_artifact_saved` and `space_memory_saved`, each `{ "type", "id", "title_or_topic", "kind" }`, after a Space save (see "Space Week 3" below), and `channel_rule_saved` `{ "type", "id", "rule", "channelId" }` after a channel rule save (see "Chat channels"); all three are in `apps/api/src/core/sse.mjs` `TYPES`.
 
 `replyLanguage` (engine `POST /api/chat`, also through `POST /api/agent/chat`, Agent mode only) is one of the engine's `REPLY_LANGUAGES` (`English`, `Hindi`, `Hinglish`, `Urdu`, `Bengali`, `Arabic`, `Spanish`, `French`, `German`, `Portuguese`, `Russian`, `Turkish`, `Indonesian`, `Chinese`, `Japanese`, `Korean`). The engine adds "Reply in <language>" to the last user turn. Anything else, or outside Agent mode, is `400` `replyLanguage must be one of the supported languages in Agent mode.` It is never free text.
 
@@ -237,7 +237,12 @@ Owner decision 2026-12-19, migration `202701020001_dua_chat_channels.sql`. A cha
 }
 ```
 
-Rules are saved by Dua inside the channel's chat (a later change); the app lists and deletes them here. `icon` and `color` are keys: each app maps them to its own icons and design tokens, never to a stored hex value.
+Rules are saved by Dua inside the channel's chat; the app lists and deletes them here. On the engine's `POST /api/chat` (direct or through `POST /api/agent/chat`) with the owner's token and a `conversationId` that is a channel:
+
+- The system prompt gets a channel block: the channel's title and saved rules, which Dua follows in that chat (plain chat and Agent mode). In the Everything channel it also lists the owner's other channels (title, group, subtitle, rules), so Dua answers in place and follows the matching channel's rules. Memory stays one shared pool; nothing is filtered per channel.
+- `channelLinks: true` (Agent mode only) says the client opens `dua://channel/<conversation id>`: in the Everything channel Dua then ends a reply that clearly belongs to one channel with `[Open in <channel title>](dua://channel/<id>)`. Without it no `dua://channel` link is asked for. It is a prompt instruction, so a client should open only ids it knows.
+- Agent mode offers the `save_channel_rule` tool `{ "rule" }`. It saves one row in `dua_chat_channel_rules` (owner token, RLS, max 2000 characters, 50 rules a channel) only when the chat is a channel, the owner asked to save in this message (English or Hinglish, e.g. "Is instruction ko save kar lo"), no prompt injection was flagged in the request, and the rule went through the secret redactor. `channelRules: true` adds the SSE event `channel_rule_saved` `{ "type", "id", "rule", "channelId" }` so the app can show "Rule saved"; without it the rule is still saved and Dua says so in the answer. A client that sends `allowedTools` must add `save_channel_rule` to offer it.
+- Kill switch `DUA_DISABLE_CHANNEL_RULES` (engine): on, no block, no tool save, no links; channel chats behave as ordinary chats. No extra model call either way; a channel chat costs up to four PostgREST reads per turn. `icon` and `color` are keys: each app maps them to its own icons and design tokens, never to a stored hex value.
 
 ### Artifacts and Collaborative Studios (Phase 4B)
 
