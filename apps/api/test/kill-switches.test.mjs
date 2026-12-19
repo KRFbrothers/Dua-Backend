@@ -8,14 +8,14 @@ import { env } from './helpers.mjs';
 const config = async extra => (await handleChat(new Request('https://dua.test/api/config'), { env: { ...env, ...extra } })).json();
 
 test('all switches default to off and /api/config publishes them', async () => {
-  assert.deepEqual(killSwitches({}), { agent: false, imagine: false, voice: false, maintenance: { enabled: false } });
-  assert.deepEqual((await config({})).switches, { agent: false, imagine: false, voice: false, maintenance: { enabled: false } });
+  assert.deepEqual(killSwitches({}), { agent: false, imagine: false, voice: false, channelRules: false, maintenance: { enabled: false } });
+  assert.deepEqual((await config({})).switches, { agent: false, imagine: false, voice: false, channelRules: false, maintenance: { enabled: false } });
   assert.deepEqual(killSwitches({ DUA_DISABLE_AGENT: '0', DUA_MAINTENANCE: 'false', DUA_DISABLE_VOICE: '' }).agent, false);
 });
 
 test('switches turn on with 1/true and maintenance carries a cleaned message', () => {
-  const s = killSwitches({ DUA_DISABLE_AGENT: '1', DUA_DISABLE_IMAGINE: 'true', DUA_DISABLE_VOICE: 'TRUE', DUA_MAINTENANCE: '1', DUA_MAINTENANCE_MESSAGE: ' Back\nat 6 pm ' });
-  assert.deepEqual(s, { agent: true, imagine: true, voice: true, maintenance: { enabled: true, message: 'Back at 6 pm' } });
+  const s = killSwitches({ DUA_DISABLE_AGENT: '1', DUA_DISABLE_IMAGINE: 'true', DUA_DISABLE_VOICE: 'TRUE', DUA_DISABLE_CHANNEL_RULES: 'on', DUA_MAINTENANCE: '1', DUA_MAINTENANCE_MESSAGE: ' Back\nat 6 pm ' });
+  assert.deepEqual(s, { agent: true, imagine: true, voice: true, channelRules: true, maintenance: { enabled: true, message: 'Back at 6 pm' } });
   assert.equal(maintenanceMessage({}), DEFAULT_MAINTENANCE_MESSAGE);
   assert.equal(maintenanceMessage({ DUA_MAINTENANCE_MESSAGE: 'x'.repeat(500) }).length, 300);
 });
