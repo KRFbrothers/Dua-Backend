@@ -856,6 +856,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "adk_request": owner.get("adk_request", {}),
         "allowed_tools": owner.get("allowed_tools"),
         "canvas_links": owner.get("canvas_links", False),
+        "channel": owner.get("channel"), "channel_rule_events": owner.get("channel_rule_events", False),
         "adk_system": system + "\n\n" + agent_safety.SAFETY_PROMPT + automation_hint,
     }
     adk_result = None

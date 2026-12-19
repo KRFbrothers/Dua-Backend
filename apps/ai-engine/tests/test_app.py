@@ -626,3 +626,38 @@ def test_artifact_preview_matches_the_node_rules():
     long = agent_context.artifact_preview("word " * 200)
     assert len(long) == agent_context.ARTIFACT_PREVIEW_MAX and long.endswith("\u2026")
 
+
+
+# --- Chat channels (202701020001): the channel block and the opt-in flags reach the agent ---------------------
+def test_a_channel_chat_gets_its_block_and_the_agent_gets_the_channel(client, fake, memories, monkeypatch):
+    seen = {}
+
+    def agent_producer(messages, attachments, system, owner, cancelled=None):
+        seen["system"], seen["owner"] = system, owner
+        def run(enqueue):
+            enqueue("done")
+        return run
+
+    calls = []
+
+    def load(owner_id, token, conversation_id):
+        calls.append((owner_id, token, conversation_id))
+        return {"id": conversation_id, "title": "Email", "everything": False, "rules": ["Skip ads"]}
+
+    monkeypatch.setattr(engine, "agent_producer", agent_producer)
+    monkeypatch.setattr(agent_context, "load_channel_context", load)
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID,
+        "channelRules": True, "channelLinks": True})
+    assert r.status_code == 200
+    assert calls == [("verified-owner", "owner-token-xyz", CONV_ID)]
+    assert 'channel "Email"' in seen["system"] and "- Skip ads" in seen["system"] and "save_channel_rule" in seen["system"]
+    assert seen["owner"]["channel"] == {"id": CONV_ID, "title": "Email"} and seen["owner"]["channel_rule_events"] is True
+
+
+def test_plain_chat_in_a_channel_follows_the_rules_without_the_tool(client, fake, memories, monkeypatch):
+    monkeypatch.setattr(agent_context, "load_channel_context",
+                        lambda *a: {"id": CONV_ID, "title": "Email", "everything": False, "rules": ["Skip ads"]})
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={"model": "Dua", "messages": HISTORY, "conversationId": CONV_ID})
+    assert r.status_code == 200
+    assert "- Skip ads" in fake.systems[-1] and "save_channel_rule" not in fake.systems[-1]

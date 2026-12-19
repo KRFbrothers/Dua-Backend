@@ -153,6 +153,14 @@ def register_chat_routes(app):
             query_text = agent_context.last_user_text(data.get("messages"))
             scoped_memory = agent_context.load_scoped_memories(g.owner_id, g.owner_token, conversation_id, query=query_text)
             system += agent_context.scoped_memory_block(scoped_memory)
+        # Chat channels (202701020001): a channel chat follows its saved rules; the Everything channel also knows the
+        # owner's other channels. dua://channel/<id> links only for a client that opens them (`channelLinks: true`).
+        channel = None
+        if conversation_id and getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
+            from dua_engine.agent import agent_context
+            channel = agent_context.load_channel_context(g.owner_id, g.owner_token, conversation_id)
+            system += agent_context.channel_block(channel, links=bool(agent) and data.get("channelLinks") is True,
+                                                  can_save=bool(agent))
         include_code = not agent and not use_free and bool(data.get("code")) and engine.CHAT_CODE_EXECUTION == "1"
         # Plain chat only: Agent (route_agent + tool loop) and OpenRouter free models keep their own models.
         chat_model = None if agent or use_free else engine.get_chat_model(system, data)
@@ -221,6 +229,10 @@ def register_chat_routes(app):
                  "reply_suggestions": bool(agent) and data.get("replySuggestions") is True,
                  # Duet inline canvas links, only for a client that opens `dua://canvas/<id>` (`canvasLinks: true`).
                  "canvas_links": bool(agent) and data.get("canvasLinks") is True,
+                 # Chat channels: the channel this chat is (save_channel_rule needs it), and a `channel_rule_saved`
+                 # event only for a client that shows it (`channelRules: true`).
+                 "channel": {"id": channel["id"], "title": channel["title"]} if agent and channel else None,
+                 "channel_rule_events": bool(agent) and data.get("channelRules") is True,
                  # Skill ids the app sent; only the shadow skill router reads them (skill_router.py).
                  "requested_skills": list(data.get("skills") or []) if agent and isinstance(data.get("skills"), list) else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,

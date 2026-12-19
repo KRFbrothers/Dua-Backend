@@ -73,10 +73,12 @@ SPECIALISTS = {
              "That separate approval is required to commit to the existing branch; never use propose_changes on a PR workspace. "
              "Call propose_changes at most once, "
              "only if the part asks for a change; the user approves it in the app, then it opens a pull request (never merges).")),
-    "actions": ("Actions", ("generate_image", "remember", "recall", "current_time", "save_space_artifact", "save_space_memory"),
+    "actions": ("Actions", ("generate_image", "remember", "recall", "current_time", "save_space_artifact", "save_space_memory",
+                            "save_channel_rule"),
                 ("You handle quick personal actions: generate_image for a requested picture, remember to keep one "
-                "short fact in the user's Memory, recall to read saved Memory, and save_space_memory / "
-                "save_space_artifact only when the user asked in this message to save something to Memory or Space.")),
+                "short fact in the user's Memory, recall to read saved Memory, save_space_memory / "
+                "save_space_artifact only when the user asked in this message to save something to Memory or Space, "
+                "and save_channel_rule only when the user asked in this message to save a rule for this channel.")),
     "connectors": ("Connectors", (),
                    ("You work with connected external apps and MCP tools. Use read tools to gather accurate facts, "
                    "citing exact details returned. Only call write tools when the user explicitly asked for that "
@@ -559,6 +561,10 @@ def make_tools(names, call, documents=False, allowed_tools=None):
         return await call("save_space_memory", {"topic": topic, "summary": summary, "body": body, "tags": tags,
                                                 "importance": importance})
 
+    async def save_channel_rule(rule: str) -> dict:
+        """Save one rule, instruction or goal for this channel chat, in the user's words. Only in a channel chat, and only when the user asked in this message to save it."""
+        return await call("save_channel_rule", {"rule": rule})
+
     async def recall(query: str = "") -> dict:
         """Search or read facts saved in the owner-approved Memory. Optional short query activates Memory Graph lookup."""
         return await call("recall", {"query": query} if query else {})
@@ -653,7 +659,7 @@ def make_tools(names, call, documents=False, allowed_tools=None):
         """Check the GitHub CI status of the pull request you opened in this request."""
         return await call("check_pr_ci", {})
 
-    table = {f.__name__: f for f in (update_plan, import_command_changes, checkpoint_workspace, list_workspaces, restore_workspace, list_runner_profiles, run_command, workspace_status, edit_file, workspace_diff, search_documents, google_search, fetch_url, calculator, current_time, run_python, recall, generate_image, remember, save_space_artifact, save_space_memory, list_files, read_file,
+    table = {f.__name__: f for f in (update_plan, import_command_changes, checkpoint_workspace, list_workspaces, restore_workspace, list_runner_profiles, run_command, workspace_status, edit_file, workspace_diff, search_documents, google_search, fetch_url, calculator, current_time, run_python, recall, generate_image, remember, save_space_artifact, save_space_memory, save_channel_rule, list_files, read_file,
                                      search_code, search_workspace, propose_changes, propose_pr_fix, open_pr_workspace, inspect_pr_ci, check_pr_ci)}
     from dua_engine.automation import agent_automation
     if agent_automation.status()["configured"] and "current_time" in names:

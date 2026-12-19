@@ -28,6 +28,9 @@
  *   event: space_artifact_saved  data: {"type":"space_artifact_saved","id":"art_…","title_or_topic":"…","kind":"document"}
  *   event: space_memory_saved    data: {"type":"space_memory_saved","id":"mem_…","title_or_topic":"…","kind":"memory"}
  *                    Agent mode saved what the owner asked for into Space (engine, Space Week 3); show a chip.
+ *   event: channel_rule_saved    data: {"type":"channel_rule_saved","id":"…","rule":"…","channelId":"<conversation id>"}
+ *                    Agent mode saved a rule the owner asked for in a chat channel (engine save_channel_rule), only
+ *                    when the client sent channelRules: true; show "Rule saved".
  *   event: done      data: {"type":"done","truncated":false,"usage":{...}}  last event of a successful reply
  *   event: saved     owner/chat/message-bound receipt with revision, chat metadata, replyHash and original metadata
  *                    before done, only when persistence was requested (see reply-persistence.mjs)
@@ -43,7 +46,9 @@ export const SSE_HEADERS = Object.freeze({
 });
 const TYPES = new Set(['thinking', 'text', 'sources', 'notice', 'files', 'context', 'code', 'build', 'proposal', 'progress', 'saved', 'done', 'error', 'agent_done', 'team_plan', 'team_step',
   // Space Week 3: the engine saved an artifact or memory the owner asked for (chips in chat).
-  'space_artifact_saved', 'space_memory_saved']);
+  'space_artifact_saved', 'space_memory_saved',
+  // Chat channels: the engine saved a channel rule the owner asked for.
+  'channel_rule_saved']);
 
 export function formatEvent(event) {
   if (!event || !TYPES.has(event.type)) throw new TypeError('Unknown stream event type.');
