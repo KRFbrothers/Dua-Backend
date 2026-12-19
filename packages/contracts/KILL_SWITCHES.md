@@ -52,6 +52,10 @@ does not update or configure the other. There is no cross-service flag polling.
     "DUA_ENABLE_SKILL_ROUTER_SHADOW": {
       "kind": "switch", "default": false,
       "implementedBy": ["engine"]
+    },
+    "DUA_DISABLE_REPLY_SUGGESTIONS": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
     }
   },
   "messages": {
@@ -66,7 +70,7 @@ does not update or configure the other. There is no cross-service flag polling.
 
 Shared: Agent, Imagine, maintenance and the optional maintenance message.
 API-only: Voice and mention parsing. `DUA_DISABLE_MENTIONS` is on only when its value is exactly `1`; unset or any other value leaves mention parsing on. It is not published in `/api/config`.
-Engine-only: MCP, the legacy loop and the skill router shadow. The engine header
+Engine-only: MCP, the legacy loop, the skill router shadow and reply suggestions. The engine header
 documents its complete set and identifies both API-only switches; the API does
 not implement the engine-only switches.
 
@@ -89,6 +93,10 @@ Engine-only switches:
   trace row (skill ids and scores, never the message text). It never changes the
   prompt or the answer. Off, or with no embedding model, nothing is called; this
   is the switch that stops the cost (`skill_router.py`).
+- `DUA_DISABLE_REPLY_SUGGESTIONS` stops the quick replies under Dua AI's answers
+  (`reply_suggest.py`): on, no `reply_suggestions` event is sent and the small
+  JSON model call that writes them is never made. Off (the default), each
+  finished Dua AI answer costs one extra small model call.
 
 Environment values are strings. Regular switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other
