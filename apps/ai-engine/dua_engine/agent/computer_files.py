@@ -17,6 +17,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 DEFAULT_API_URL = "https://dua-api-228305912525.us-central1.run.app"
@@ -123,7 +124,7 @@ def _pick(computers, wanted):
     return None, {"error": "Say which computer: " + ", ".join(c["name"] or "(no name)" for c in computers) + "."}
 
 
-def run(name, args, owner_token, opener=None):
+def run(name, args, owner_token, opener=None) -> dict[str, Any]:
     """Runs list_computer_files or read_computer_file for the owner; returns a dict for the model."""
     if not enabled():
         return {"error": "Reading files on the owner's computer is turned off right now. Nothing was read."}
@@ -136,25 +137,27 @@ def run(name, args, owner_token, opener=None):
     folder = _text(args.get("folder"), 100)
     if name == "list_computer_files" and not folder:
         if not computers:
-            return _pick(computers, "")[1]
+            return _pick(computers, "")[1] or {"error": "No computer is linked yet."}
         return {"computers": [{"name": c["name"], "online": c["online"], "folders": c["folders"]} for c in computers]}
     if not folder:
         return {"error": "Name one shared folder."}
     computer, failed = _pick(computers, args.get("computer"))
     if computer is None:
         return failed or {"error": "Say which computer."}
-    path = args.get("path") if isinstance(args.get("path"), str) else ""
+    raw_path = args.get("path")
+    path = raw_path if isinstance(raw_path, str) else ""
     action = "list" if name == "list_computer_files" else "read"
     status, data = _call("POST", f"/api/computers/{quote(computer['id'], safe='')}/files", owner_token,
                          {"action": action, "folder": folder, "path": path[:1000]}, opener)
     if status != 200:
         return _error(status, data, f"Could not {action} on {computer['name'] or 'the computer'}")
-    result = {"computer": computer["name"], "folder": folder, "path": _text(data.get("path"), 1000)}
+    result: dict[str, Any] = {"computer": computer["name"], "folder": folder, "path": _text(data.get("path"), 1000)}
     if action == "list":
-        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
-        result["entries"] = [e for e in entries if isinstance(e, dict)][:200]
+        entries = data.get("entries")
+        result["entries"] = [e for e in entries if isinstance(e, dict)][:200] if isinstance(entries, list) else []
     else:
-        result["text"] = data.get("text") if isinstance(data.get("text"), str) else ""
-        result["size"] = data.get("size") if isinstance(data.get("size"), int) else len(result["text"])
+        text, size = data.get("text"), data.get("size")
+        result["text"] = text if isinstance(text, str) else ""
+        result["size"] = size if isinstance(size, int) else len(result["text"])
     result["truncated"] = data.get("truncated") is True
     return result

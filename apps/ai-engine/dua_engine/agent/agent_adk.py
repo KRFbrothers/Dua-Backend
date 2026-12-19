@@ -671,7 +671,7 @@ def make_tools(names, call, documents=False, allowed_tools=None):
                                      search_code, search_workspace, propose_changes, propose_pr_fix, open_pr_workspace, inspect_pr_ci, check_pr_ci)}
     from dua_engine.agent import computer_files
     if computer_files.enabled() and "current_time" in names:
-        computer_tools = (list_computer_files, read_computer_file)
+        computer_tools: tuple[Any, ...] = (list_computer_files, read_computer_file)
         table.update({f.__name__: f for f in computer_tools})
         names = tuple(names) + tuple(f.__name__ for f in computer_tools)
     from dua_engine.automation import agent_automation

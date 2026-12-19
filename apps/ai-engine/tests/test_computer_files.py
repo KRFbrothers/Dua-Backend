@@ -7,6 +7,7 @@ import json
 import sys
 import urllib.error
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -83,7 +84,7 @@ def test_two_computers_need_a_name_and_api_errors_come_back_as_errors():
     off = computer_files.run("read_computer_file", {"computer": "laptop", "folder": "Projects", "path": "a.txt"}, "owner-jwt", opener=api)
     assert off == {"error": "Fareed PC is off. Start the Dua helper on it."}
     assert api.calls[-1]["url"].endswith(f"/api/computers/{LAPTOP}/files")
-    assert computer_files.run("list_computer_files", {}, "owner-jwt", opener=Api(computers=[]))["error"].startswith("No computer is linked")
+    assert str(computer_files.run("list_computer_files", {}, "owner-jwt", opener=Api(computers=[]))["error"]).startswith("No computer is linked")
 
 
 def test_no_token_or_the_switch_reads_nothing(monkeypatch):
@@ -109,7 +110,7 @@ def test_tools_are_offered_read_only_and_their_text_is_fenced(monkeypatch):
 
     async def call(name, args):
         return {"name": name, "args": args}
-    tools = {f.__name__: f for f in agent_adk.make_tools(("current_time",), call)}
+    tools: dict[str, Any] = {f.__name__: f for f in agent_adk.make_tools(("current_time",), call)}
     assert set(computer_files.NAMES) <= set(tools)
     sent = asyncio.run(tools["read_computer_file"]("Projects", "plan.txt"))
     assert sent == {"name": "read_computer_file", "args": {"computer": "", "folder": "Projects", "path": "plan.txt"}}
