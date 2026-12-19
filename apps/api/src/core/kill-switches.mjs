@@ -3,9 +3,9 @@
  * DUA_DISABLE_AGENT and DUA_DISABLE_IMAGINE are shared with the engine.
  * DUA_DISABLE_VOICE is API-only; device voice keeps working.
  * DUA_DISABLE_MENTIONS is API-only and disables mention parsing only for the exact value '1'.
- * DUA_DISABLE_MCP, DUA_ENABLE_LEGACY_LOOP, DUA_ENABLE_SKILL_ROUTER_SHADOW,
- * DUA_DISABLE_REPLY_SUGGESTIONS and DUA_DISABLE_CHANNEL_RULES are engine-only;
- * the API does not read them.
+ * DUA_DISABLE_CHANNEL_RULES is shared: the API worker leaves channel rules out of a scheduled run.
+ * DUA_DISABLE_MCP, DUA_ENABLE_LEGACY_LOOP, DUA_ENABLE_SKILL_ROUTER_SHADOW and
+ * DUA_DISABLE_REPLY_SUGGESTIONS are engine-only; the API does not read them.
  * DUA_MAINTENANCE pauses selected AI routes; DUA_MAINTENANCE_MESSAGE is optional.
  * All switches default off. Each service reads its own Cloud Run environment;
  * matching names do not synchronize configuration. Published in /api/config as `switches`.
@@ -33,6 +33,7 @@ export function killSwitches(env = {}) {
     agent: on(env.DUA_DISABLE_AGENT),
     imagine: on(env.DUA_DISABLE_IMAGINE),
     voice: on(env.DUA_DISABLE_VOICE),
+    channelRules: on(env.DUA_DISABLE_CHANNEL_RULES),
     maintenance: { enabled: maintenance, ...(maintenance ? { message: maintenanceMessage(env) } : {}) },
   };
 }

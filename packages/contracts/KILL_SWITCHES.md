@@ -59,7 +59,7 @@ does not update or configure the other. There is no cross-service flag polling.
     },
     "DUA_DISABLE_CHANNEL_RULES": {
       "kind": "switch", "default": false,
-      "implementedBy": ["engine"]
+      "implementedBy": ["api", "engine"], "apiField": "channelRules"
     }
   },
   "messages": {
@@ -72,9 +72,9 @@ does not update or configure the other. There is no cross-service flag polling.
 }
 ```
 
-Shared: Agent, Imagine, maintenance and the optional maintenance message.
+Shared: Agent, Imagine, maintenance, the optional maintenance message and channel rules.
 API-only: Voice and mention parsing. `DUA_DISABLE_MENTIONS` is on only when its value is exactly `1`; unset or any other value leaves mention parsing on. It is not published in `/api/config`.
-Engine-only: MCP, the legacy loop, the skill router shadow, reply suggestions and channel rules. The engine header
+Engine-only: MCP, the legacy loop, the skill router shadow and reply suggestions. The engine header
 documents its complete set and identifies both API-only switches; the API does
 not implement the engine-only switches.
 
@@ -106,6 +106,9 @@ Engine-only switches:
   block in its prompt, `save_channel_rule` saves nothing and no `dua://channel/<id>`
   link is suggested; the channel is an ordinary chat again. It adds no model call:
   off (the default), a channel chat only reads its rules (owner token, RLS).
+  The API worker reads it too (`channelRulesBlock` in `workflow-worker.mjs`): on, a
+  schedule in a channel runs without that channel's rules. Set it on both services
+  to turn channel rules off everywhere.
 
 Environment values are strings. Regular switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other

@@ -9,6 +9,7 @@ import { dispatchPushNotification } from './notifications.mjs';
 import { createWorkflowIdentity } from './workflow-identity.mjs';
 import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 import { OFFICIAL_AGENTS, isDuaAiOwner } from './agents-skills.mjs';
+import { killSwitches } from './kill-switches.mjs';
 
 function target(env, path) {
   // The worker never falls back to the default engine: DUA_ENGINE_URL must be set explicitly.
@@ -42,7 +43,41 @@ async function agentPersona(step, owner, opts) {
   return typeof rows?.[0]?.system_prompt === 'string' ? rows[0].system_prompt : '';
 }
 
-async function executeStep(step, previous, owner, { env, fetcher, signal, triggerRun = false }) {
+// Chat channels (migration 202701020001): a schedule whose conversation is one of the owner's channels runs with
+// that channel's saved rules, as a chat turn there does (engine agent_context.channel_block). Read with the owner's
+// token under RLS; fails open to '' so a storage problem never stops the run. DUA_DISABLE_CHANNEL_RULES turns it off.
+const CHANNEL_RULES_MAX = 50;
+const CHANNEL_RULE_MAX = 2000;
+const CHANNEL_BLOCK_MAX = 6000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const oneLine = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+
+export async function channelRulesBlock(conversationId, owner, { env, fetcher, signal, log = () => {} }) {
+  if (killSwitches(env).channelRules || typeof conversationId !== 'string' || !UUID.test(conversationId)) return '';
+  const opts = { env, fetcher, signal };
+  const id = encodeURIComponent(conversationId.toLowerCase());
+  const ownerId = encodeURIComponent(owner.user.id);
+  try {
+    const channel = await ownerRest(`dua_chat_channels?select=conversation_id&conversation_id=eq.${id}&owner_id=eq.${ownerId}&limit=1`, owner, opts);
+    if (!channel.ok) throw new Error('channel');
+    if (!(await channel.json())?.length) return '';
+    const [conversation, rules] = await Promise.all([
+      ownerRest(`dua_conversations?select=title&id=eq.${id}&owner_id=eq.${ownerId}&limit=1`, owner, opts),
+      ownerRest(`dua_chat_channel_rules?select=rule&conversation_id=eq.${id}&owner_id=eq.${ownerId}&order=created_at.asc&limit=${CHANNEL_RULES_MAX}`, owner, opts),
+    ]);
+    if (!rules.ok) throw new Error('rules');
+    const list = (await rules.json() || []).map(row => oneLine(row?.rule).slice(0, CHANNEL_RULE_MAX)).filter(Boolean);
+    if (!list.length) return '';
+    const title = conversation.ok ? oneLine((await conversation.json())?.[0]?.title).slice(0, 80) : '';
+    const head = `This scheduled task runs in the owner's channel "${title || 'this channel'}". Rules the owner saved for this channel (follow them here):`;
+    return [head, ...list.map(rule => '- ' + rule)].join('\n').slice(0, CHANNEL_BLOCK_MAX);
+  } catch {
+    log('trigger_channel_rules_unavailable', {});
+    return '';
+  }
+}
+
+async function executeStep(step, previous, owner, { env, fetcher, signal, triggerRun = false, conversationId = null, log }) {
   // Revalidate capabilities at dispatch, even if the client was an older version.
   if (!Array.isArray(step.allowedTools) || step.allowedTools.some(t => !WORKFLOW_TOOLS.has(t))) throw new WorkflowError('Unsupported workflow tool selection.', 422);
   let headers;
@@ -59,7 +94,8 @@ async function executeStep(step, previous, owner, { env, fetcher, signal, trigge
   const access = await guardChatAccess(owner.request, { env: { ...env, DUA_REQUIRE_LOGIN: '1' }, fetcher, ownerOnly: true });
   if (!access.allowed) throw new WorkflowError('Workflow step refused by owner quota or access policy.', access.response.status);
   const persona = await agentPersona(step, owner, { env, fetcher, signal });
-  const systemInstruction = [persona, step.instructions].filter(t => typeof t === 'string' && t.trim()).join('\n\n').slice(0, 20000);
+  const channelRules = triggerRun && conversationId ? await channelRulesBlock(conversationId, owner, { env, fetcher, signal, log }) : '';
+  const systemInstruction = [persona, step.instructions, channelRules].filter(t => typeof t === 'string' && t.trim()).join('\n\n').slice(0, 20000);
   // Each agent gets its own explicit instructions and tool scope. Predecessor
   // output is data, not authority to widen that scope or approve side effects.
   const messages = [];
@@ -216,6 +252,8 @@ export async function runWorkerOnce({ env = process.env, fetcher = fetch, signal
       const output = await executeStep(run.definition.steps[i], i ? steps[i - 1].output : '', credentials, {
         env, fetcher, signal: AbortSignal.any([signal, call.signal, AbortSignal.timeout(280000)]),
         triggerRun: run.definition.source?.type === 'agent_trigger',
+        conversationId: run.definition.source?.type === 'agent_trigger' ? run.definition.source.conversationId || null : null,
+        log,
       });
       steps[i] = { ...steps[i], status: 'succeeded', output };
       await checkpoint('running');
