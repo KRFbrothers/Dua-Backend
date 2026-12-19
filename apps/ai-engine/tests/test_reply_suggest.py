@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
-import dua_engine.agent.reply_suggest as reply_suggest  # noqa: E402
+import app as engine
+from dua_engine.agent import reply_suggest
 
 
 def test_clean_replies_keeps_three_short_distinct_lines():
