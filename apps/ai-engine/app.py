@@ -1016,7 +1016,7 @@ def agent_producer(messages, attachments, system, owner=None, cancelled=None):
     owner_id = (owner or {}).get("id")
     inner = _agent_producer(messages, attachments, system, owner, cancelled, observe=limit > 0 and bool(owner_id))
     if limit <= 0 or not owner_id:
-        return _with_agent_suggestion(inner, messages, owner)
+        return _with_agent_suggestion(_with_reply_suggestions(inner, messages, owner), messages, owner)
 
     def produce(enqueue):
         if tokens_used_today(owner_id) >= limit:
@@ -1028,7 +1028,7 @@ def agent_producer(messages, attachments, system, owner=None, cancelled=None):
             inner(enqueue)
         finally:
             add_tokens(owner_id, trace_tokens(inner.trace) if getattr(inner, "trace", None) is not None else 0)
-    return _with_agent_suggestion(produce, messages, owner)
+    return _with_agent_suggestion(_with_reply_suggestions(produce, messages, owner), messages, owner)
 
 
 def _suggest_generate(prompt, schema):
@@ -1048,6 +1048,28 @@ def _with_agent_suggestion(produce, messages, owner):
     from dua_engine.agent import agent_suggest
     return agent_suggest.with_suggestion(produce, last_user_text(messages), owner["suggest_agents"], _suggest_generate,
                                          log=app.logger.warning)
+
+
+def _reply_generate(prompt, schema):
+    from dua_engine.agent import reply_suggest
+    response = get_model(reply_suggest.SUGGEST_PROMPT).generate_content(
+        build_contents([{"role": "user", "text": prompt}], []),
+        generation_config={"max_output_tokens": reply_suggest.SUGGEST_TOKENS, "temperature": 0.3, "thinking_level": "low",
+                           "response_mime_type": "application/json", "response_schema": schema})
+    return chunk_text(response)
+
+
+def _with_reply_suggestions(produce, messages, owner):
+    """Duet quick replies: up to three short replies under Dua AI's answer (reply_suggest.py), only when the
+    client asked (`replySuggestions: true`). A resumed run never adds them; DUA_DISABLE_REPLY_SUGGESTIONS stops
+    the call."""
+    import kill_switches
+    owner = owner or {}
+    if not owner.get("reply_suggestions") or owner.get("adk_resume") or kill_switches.reply_suggestions_disabled():
+        return produce
+    from dua_engine.agent import reply_suggest
+    return reply_suggest.with_reply_suggestions(produce, last_user_text(messages), _reply_generate, chunk_text,
+                                                log=app.logger.warning)
 
 
 def incoming_trace_context():
