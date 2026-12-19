@@ -216,6 +216,29 @@ For older messages, pass the first message's `createdAt` as `before` (the string
 - Each responding agent commits its own assistant message turn to `dua_messages` tagged with its `agent_id`.
 - `/api/cloud` is unchanged.
 
+### Chat channels
+
+Owner decision 2026-12-19, migration `202701020001_dua_chat_channels.sql`. A channel is one of the owner's conversations marked as a topic thread (Design, Email Checker, Daily Planning), optionally in a group, plus one Everything channel per owner. Its messages are ordinary conversation messages (`/api/conversations/:id/messages`, `POST /api/chat` with `conversation_id`), and deleting a channel is `DELETE /api/conversations/:id` (the channel and its rules go with it). Memory stays one shared pool: a channel keeps no memories of its own. This is not `/api/channels/*` (Telegram and mail inbound). Owner-only, the owner's token and the anon key only; every response is `Cache-Control: no-store`, errors are `{ "error": "..." }`, `:id` and `:ruleId` are UUIDs (anything else is `404`), wrong methods are `405`, bodies are limited to 8 KB. Before the migration is applied every route answers `503` naming it.
+
+| Method and path | Request | Response |
+|---|---|---|
+| `GET /api/chat-channels` | none | `{ "channels": [ channel ] }`: Everything first, then ungrouped channels, then by group name, oldest first inside a group; at most 100. The first call creates the Everything channel (a `dua-ai` conversation titled `Everything`) |
+| `POST /api/chat-channels` | `{ "title": "Design", "group"?: "Work", "icon"?: "brush", "color"?: "violet", "subtitle"?: "" }` title 1–80, group up to 40 (blank is none), icon `^[a-z0-9_]{1,32}$` (default `chat`), color one of `clay`, `ember`, `blue`, `green`, `violet`, `pink`, `gray` (default `clay`), subtitle up to 120 | `201` `{ "channel": channel }` on a new `dua-ai` conversation; `409` at 100 channels |
+| `PATCH /api/chat-channels/:id` | any of the `POST` fields; `"group": null` removes the group | `{ "channel": channel }`; `404` when not the owner's. Everything keeps its title and has no group (`400`) |
+| `GET /api/chat-channels/:id/rules` | none | `{ "rules": [ rule ] }`, oldest first, at most 50; `404` when the channel is not the owner's |
+| `DELETE /api/chat-channels/:id/rules/:ruleId` | none | `204`; `404` when not found |
+
+```json
+{
+  "channel": { "id": "conversation uuid", "title": "Design", "group": "Work", "icon": "brush", "color": "violet",
+    "subtitle": "", "everything": false, "pinned": false, "lastMessagePreview": "", "lastMessageAt": "ISO-8601",
+    "createdAt": "ISO-8601" },
+  "rule": { "id": "uuid", "channelId": "conversation uuid", "rule": "Only important mails.", "createdAt": "ISO-8601" }
+}
+```
+
+Rules are saved by Dua inside the channel's chat (a later change); the app lists and deletes them here. `icon` and `color` are keys: each app maps them to its own icons and design tokens, never to a stored hex value.
+
 ### Artifacts and Collaborative Studios (Phase 4B)
 
 Owner-only persistent artifacts and versioned revision history (`dua_artifacts`, `dua_artifact_versions`). The API uses the owner's token and the anon key only. Every response is `Cache-Control: no-store`; errors are `{ "error": "..." }`. `:id` matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (anything else is `404`), wrong methods are `405`, bodies limited to 16 KB.

@@ -21,6 +21,7 @@ import { handleMemoryEnhancePrompt, handleMemoryReorganize } from '../core/memor
 import { handleGraph } from '../core/graph.mjs';
 import { feedbackRoute, handleFeedback } from '../core/feedback.mjs';
 import { handleConversations, loadSuggestionAgents } from '../core/conversations.mjs';
+import { handleChatChannels } from '../core/chat-channels.mjs';
 import { handleAgentsSkills } from '../core/agents-skills.mjs';
 import { handleTeams } from '../core/teams.mjs';
 import { handleNotifications } from '../core/notifications.mjs';
@@ -119,6 +120,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(feedbackRoute(path)!==null)return handleFeedback(request,{env,fetcher});
  // Conversations and messages: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleConversations.
  if(path==='/api/conversations'||path.startsWith('/api/conversations/'))return handleConversations(request,{env,fetcher});
+ if(path==='/api/chat-channels'||path.startsWith('/api/chat-channels/'))return handleChatChannels(request,{env,fetcher});
  // Agents and skills: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), user token + anon key, checked inside handleAgentsSkills.
  if(path==='/api/agents'||path.startsWith('/api/agents/')||path==='/api/skills'||path.startsWith('/api/skills/'))return handleAgentsSkills(request,{env,fetcher});
  // Agent teams (templates + create a group chat with agents in one call): owner-only, checked inside handleTeams.

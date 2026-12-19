@@ -36,6 +36,8 @@ export const OWNED_TABLES = Object.freeze([
   'dua_morning_briefs',
   // 202612310002: append-only team-run metadata, linked only to the same owner's conversation.
   'dua_team_runs',
+  // 202701020001: a channel marks one of A's conversations; its rules point at that channel (composite FKs).
+  'dua_chat_channels', 'dua_chat_channel_rules',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -94,6 +96,9 @@ const NEEDS_PARENT = Object.freeze({
   dua_feedback_events: ['dua_conversations', 'dua_messages'],
   // Two independent parents (the link's two ends), both A's.
   space_edges: ['dua_artifacts', 'dua_memories'],
+  dua_chat_channels: 'dua_conversations',
+  // A chain: the channel row is made on A's conversation, and the rule on that channel.
+  dua_chat_channel_rules: ['dua_conversations', 'dua_chat_channels'],
 });
 
 const fail = reason => ({ ok: false, reason });
@@ -127,6 +132,8 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_feedback_events': return { message_id: parentId.dua_messages, kind: 'thumbs_up' };
     case 'space_edges': return { from_type: 'artifact', from_id: parentId.dua_artifacts, to_type: 'memory', to_id: parentId.dua_memories, kind: 'related' };
     case 'dua_morning_briefs': return { text: 'rls-cross-tenant', status: 'ok', slot_day: '2026-12-14' };
+    case 'dua_chat_channels': return { conversation_id: parentId, group_name: 'rls', subtitle: 'rls-cross-tenant' };
+    case 'dua_chat_channel_rules': return { conversation_id: parentId.dua_chat_channels, rule: 'rls-cross-tenant' };
     default: return null;
   }
 }
@@ -149,6 +156,7 @@ function rowFilter(table, row) {
     case 'dua_workflow_executions': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_workflow_automation': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_morning_briefs': return `owner_id=eq.${encodeURIComponent(row.owner_id)}`;
+    case 'dua_chat_channels': return `conversation_id=eq.${encodeURIComponent(row.conversation_id)}`;
     default: return `id=eq.${encodeURIComponent(row.id)}`;
   }
 }
@@ -284,7 +292,9 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
         }
         // dua_artifacts / dua_memories are keyed on (owner_id, <text id>), so the child needs that id, not id.
         parentIds[parentTable] = parentTable === 'dua_artifacts' ? parent.rows[0].artifact_id
-          : parentTable === 'dua_memories' ? parent.rows[0].memory_id : parent.rows[0].id;
+          : parentTable === 'dua_memories' ? parent.rows[0].memory_id
+          // dua_chat_channels is keyed on its conversation, so a rule points at conversation_id.
+          : parentTable === 'dua_chat_channels' ? parent.rows[0].conversation_id : parent.rows[0].id;
       }
       if (parentFailed) continue;
       // One parent: its id. Two parents: { table: id }.

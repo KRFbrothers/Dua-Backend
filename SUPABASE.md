@@ -403,6 +403,14 @@ Owner decision 2026-12-15: only the owner signs in. `supabase/migrations/2027010
 - **Run by hand** in the Supabase SQL Editor, after a backup. One transaction, safe to run twice. Never `supabase db push`.
 - Rollback: `supabase/rollbacks/202701010001_dua_remove_friends.rollback.sql` re-creates the empty tables, columns, functions and policies only. Deleted rows do not come back, and the old friend code must be redeployed for them to be useful.
 
+## 1z. Chat channels (`202701020001`)
+
+Owner decision 2026-12-19: channels are topic threads (Design, Email Checker, Daily Planning) kept in groups, plus one Everything channel. `supabase/migrations/202701020001_dua_chat_channels.sql` creates `dua_chat_channels` (one row marks one of the owner's conversations as a channel: group, icon key, colour key, subtitle, at most one `is_everything` per owner) and `dua_chat_channel_rules` (the rules Dua saved for a channel). Both follow their conversation (`on delete cascade`) and are owner-only under RLS. Memories, messages and tasks are not touched: memory stays one shared pool.
+
+- **Order:** apply this file first, then deploy `dua-api`. Until it is applied, `/api/chat-channels` answers `503` with the migration name; nothing else changes.
+- **Run by hand** in the Supabase SQL Editor. One transaction. Never `supabase db push`.
+- Rollback: `supabase/rollbacks/202701020001_dua_chat_channels.rollback.sql` drops both tables (rules first); the conversations and their messages stay as ordinary chats. Roll the API back first.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:

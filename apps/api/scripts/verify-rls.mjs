@@ -34,6 +34,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_morning_briefs',
   // 202612310002: owner-only, append-only metadata for engine team runs.
   'dua_team_runs',
+  // 202701020001: the owner's chat channels and the rules Dua saved for them (owner-only RLS).
+  'dua_chat_channels', 'dua_chat_channel_rules',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {
