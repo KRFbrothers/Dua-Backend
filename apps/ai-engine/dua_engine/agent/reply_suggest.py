@@ -58,7 +58,7 @@ def suggest(user_text, answer, generate):
     prompt = f"User's last message:\n{(user_text or '')[:USER_MAX]}\n\nAssistant's answer:\n{answer[-ANSWER_MAX:]}"
     try:
         parsed = json.loads(generate(prompt, SCHEMA) or "{}")
-    except Exception:
+    except Exception:  # noqa: BLE001 - fails open: any model or JSON error means no quick replies
         return None
     if not isinstance(parsed, dict):
         return None
@@ -102,7 +102,7 @@ def _bounded(user_text, answer, generate, log, wait_seconds):
     def work():
         try:
             result["event"] = suggest(user_text, answer, generate)
-        except Exception:
+        except Exception:  # noqa: BLE001 - fails open: the answer is already sent, only the chips are lost
             if log is not None:
                 log("reply suggestions failed")
 
