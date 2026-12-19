@@ -161,7 +161,7 @@ test('history and get-one use the owner access token and the anon key', async ()
 // K6: agent trigger runs (PR H) through the same worker.
 const TRIGGER = { id: '22222222-3333-4444-8555-666666666666', agent_id: 'research-bot', conversation_id: '33333333-4444-4555-8666-777777777777',
   trigger_type: 'schedule', prompt: 'Morning research digest' };
-function triggerHarness({ engineOk = true, fcm = false } = {}) {
+function triggerHarness({ engineOk = true, fcm = false, channel = null, channelDown = false, env: extraEnv = {} } = {}) {
   const job = agentTriggerDefinition(TRIGGER, 'Research Bot');
   let run = { ...row, owner_id: UID, workflow_id: job.workflowId, definition: job.definition, steps: [{ id: 'trigger', agentName: 'Research Bot', status: 'queued', output: '' }] };
   const saved = { messages: [], notifications: [], chats: [], pushes: [] };
@@ -187,6 +187,20 @@ function triggerHarness({ engineOk = true, fcm = false } = {}) {
       saved.notifications.push(call.json);
       return new Response(null, { status: 201 });
     }],
+    // Chat channels: `channel` is { title, rules } when the trigger's conversation is one of the owner's channels.
+    [SUPA + '/rest/v1/dua_chat_channels?', (url, _init, call) => {
+      assert.equal(call.headers.get('authorization'), 'Bearer user-token');
+      assert.match(url, new RegExp('conversation_id=eq\\.' + TRIGGER.conversation_id));
+      assert.match(url, new RegExp('owner_id=eq\\.' + UID));
+      if (channelDown) return Response.json({ message: 'down' }, { status: 503 });
+      return Response.json(channel ? [{ conversation_id: TRIGGER.conversation_id }] : []);
+    }],
+    [SUPA + '/rest/v1/dua_conversations?', () => Response.json(channel ? [{ title: channel.title }] : [])],
+    [SUPA + '/rest/v1/dua_chat_channel_rules?', (url, _init, call) => {
+      assert.equal(call.headers.get('authorization'), 'Bearer user-token');
+      assert.match(url, /order=created_at\.asc/);
+      return Response.json((channel?.rules || []).map(rule => ({ rule })));
+    }],
     [SUPA + '/rest/v1/dua_device_tokens', () => Response.json([{ token: 'device-fcm-token', platform: 'android' }])],
     [url => url.includes('fcm.googleapis.com'), (_url, _init, call) => { saved.pushes.push(call.json); return Response.json({ name: 'projects/p/messages/1' }); }],
     ['https://engine.test/api/agent/capabilities', () => Response.json({ tools: ['google_search', 'search_documents'], toolCatalog: [] })],
@@ -196,7 +210,7 @@ function triggerHarness({ engineOk = true, fcm = false } = {}) {
       return new Response(stream([{ type: 'text', delta: 'Digest ready' }, { type: 'done' }]), { headers: { 'content-type': 'text/event-stream' } });
     }],
   ]);
-  const runEnv = { ...env, DUA_ENGINE_URL: 'https://engine.test', ...(fcm ? { FCM_PROJECT_ID: 'dua-project', FCM_ACCESS_TOKEN: 'ya29.test' } : {}) };
+  const runEnv = { ...env, DUA_ENGINE_URL: 'https://engine.test', ...(fcm ? { FCM_PROJECT_ID: 'dua-project', FCM_ACCESS_TOKEN: 'ya29.test' } : {}), ...extraEnv };
   const getOwner = async () => ({ user: { id: UID }, token: 'user-token', request: request(sample()) });
   return { fetcher, saved, runEnv, getOwner, get run() { return run; } };
 }
@@ -220,6 +234,33 @@ test('K6 worker: trigger run uses the agent persona, keeps only engine-offered r
   assert.deepEqual(note.data, { triggerId: TRIGGER.id, triggerType: 'schedule', runId: row.id, status: 'succeeded', conversationId: TRIGGER.conversation_id });
   assert.equal(h.saved.pushes.length, 1);
   assert.equal(h.saved.pushes[0].message.token, 'device-fcm-token');
+});
+
+test('channel schedule: a trigger in one of the owner\'s channels runs with that channel\'s saved rules', async () => {
+  const h = triggerHarness({ channel: { title: 'Email checker', rules: ['Only important mails', 'Reply in\nHinglish'] } });
+  await runWorkerOnce({ env: h.runEnv, fetcher: h.fetcher, getOwner: h.getOwner, log: () => {} });
+  assert.equal(h.run.status, 'succeeded');
+  assert.equal(h.saved.chats[0].systemInstruction, [
+    'You are Research Bot.',
+    'This scheduled task runs in the owner\'s channel "Email checker". Rules the owner saved for this channel (follow them here):\n- Only important mails\n- Reply in Hinglish',
+  ].join('\n\n'));
+  // The reply is still saved once, by the worker, in the channel's chat.
+  assert.equal(h.saved.messages.length, 1);
+  assert.equal(h.saved.chats[0].conversationId, undefined);
+});
+
+test('channel schedule: no rules, not a channel, storage down or DUA_DISABLE_CHANNEL_RULES add nothing', async () => {
+  for (const options of [
+    { channel: { title: 'Email checker', rules: [] } },
+    { channel: null },
+    { channel: { title: 'Email checker', rules: ['x'] }, channelDown: true },
+    { channel: { title: 'Email checker', rules: ['x'] }, env: { DUA_DISABLE_CHANNEL_RULES: '1' } },
+  ]) {
+    const h = triggerHarness(options);
+    await runWorkerOnce({ env: h.runEnv, fetcher: h.fetcher, getOwner: h.getOwner, log: () => {} });
+    assert.equal(h.run.status, 'succeeded');
+    assert.equal(h.saved.chats[0].systemInstruction, 'You are Research Bot.');
+  }
 });
 
 test('K6 worker: failed trigger run records failure and sends a failure notification (pending without FCM)', async () => {

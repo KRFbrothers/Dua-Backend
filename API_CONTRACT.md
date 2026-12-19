@@ -122,7 +122,7 @@ Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats
 | `GET /api/setup` | none, or owner session / `X-Dua-App-Token` | Anonymous: `{ "configured": { "providers": 0, "search": false, "sync": false, "memory": true, "connectors": false, "computer": true, "imagine": false, "voice": false }, "account": { "configured": false, "deletionConfigured": false, "requireLogin": false, "ownerRestricted": false, "dailyRequestLimit": 0 } }`. Owner: the full `{ "providers": [], "account": {}, "search": {}, "advanced": {}, "files": {}, "imagine": {}, "voice": {}, "groups": [] }` inventory. |
 | `GET /api/config` | none | `{ "geminiConfigured": false, "model": "", "providers": [], "web": {}, "streaming": true, "personalization": { "personality": true }, "files": {}, "context": {}, "imagine": {}, "voice": {}, "switches": {}, "history": {}, "realtime": { "enabled": true, "tables": [] }, "code": {}, "build": {}, "projects": {} }` |
 
-`switches` is `{ "agent": false, "imagine": false, "voice": false, "maintenance": { "enabled": false } }`.
+`switches` is `{ "agent": false, "imagine": false, "voice": false, "channelRules": false, "maintenance": { "enabled": false } }`.
 
 ### Chat, search, GitHub read
 
@@ -665,6 +665,7 @@ Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the age
 
 **Trigger runs (K6).** `/run` does not call the model or send a push in the request. It queues a one-step workflow execution (`workflowId` `agent-trigger:<triggerId>`) for the single server workflow worker, so the run shows in `GET /api/workflow-executions` with `runId`. The `push` field is kept for older clients and is always the `queued` value above. The worker runs the agent with its own persona (`dua_agents.system_prompt`) and only read tools (`google_search`, `fetch_url`, `search_notes`, `search_documents`, limited to what the engine offers). When the run finishes:
 
+- **channel rules:** when the trigger's `conversationId` is one of the owner's chat channels, the run's system instruction also carries that channel's saved rules (read with the owner's token, at most 50, oldest first), as a chat turn there would; no rules, not a channel, a storage failure or `DUA_DISABLE_CHANNEL_RULES` leave them out and the run goes on;
 - **success:** if the trigger has a `conversationId`, the reply is saved there as an assistant message; a `dua_notifications` row (`title` "<agent> finished", `data` `{ triggerId, triggerType, runId, status, conversationId? }`) is written and the push is sent;
 - **failure:** a failure notification ("<agent> trigger failed") is written and pushed. Cancelled runs send nothing.
 
