@@ -52,7 +52,7 @@ class Db:
         if self.fail:
             raise OSError("down")
         if request.get_method() == "POST":
-            row = {"id": "rule-%d" % (len(self.calls)), **body}
+            row = {"id": f"rule-{len(self.calls)}", **body}
             self.rules.setdefault(body["conversation_id"], []).append(body["rule"])
             return Reply(json.dumps([row]).encode(), 201)
         if "/dua_chat_channels?" in url:

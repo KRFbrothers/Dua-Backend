@@ -676,7 +676,8 @@ def load_channel_context(owner_id, owner_token, conversation_id, timeout=5.0, op
     url, key = config
     chat_id = conversation_id.lower()
     owner = "owner_id=eq." + quote(owner_id, safe="")
-    get = lambda path: _channel_get(url, key, owner_token, path, timeout, opener)  # noqa: E731
+    def get(path):
+        return _channel_get(url, key, owner_token, path, timeout, opener)
     found = get(f"dua_chat_channels?select=conversation_id,is_everything,group_name,subtitle"
                 f"&conversation_id=eq.{chat_id}&{owner}&limit=1")
     if not found or str(found[0].get("conversation_id") or "").lower() != chat_id:
