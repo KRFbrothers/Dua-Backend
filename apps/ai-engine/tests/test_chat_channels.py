@@ -52,6 +52,7 @@ class Db:
         if self.fail:
             raise OSError("down")
         if request.get_method() == "POST":
+            assert body is not None
             row = {"id": f"rule-{len(self.calls)}", **body}
             self.rules.setdefault(body["conversation_id"], []).append(body["rule"])
             return Reply(json.dumps([row]).encode(), 201)
@@ -106,6 +107,7 @@ def test_a_channel_chat_reads_its_own_rules_with_the_owner_token(db):
 
 def test_the_everything_channel_knows_the_other_channels_and_their_rules(db):
     context = agent_context.load_channel_context(OWNER, "owner-jwt", EVERYTHING)
+    assert context is not None
     assert context["everything"] is True and context["rules"] == []
     assert [o["title"] for o in context["others"]] == ["Email", "Goa trip"]
     assert context["others"][0] == {"id": MAIL, "title": "Email", "group": "Work", "subtitle": "Gmail triage",
