@@ -219,6 +219,8 @@ def register_chat_routes(app):
                  "suggest_agents": agent_suggest.clean_agents(data.get("agents")) if agent else [],
                  # Duet quick replies, only for a client that asks (`replySuggestions: true`, reply_suggest.py).
                  "reply_suggestions": bool(agent) and data.get("replySuggestions") is True,
+                 # Duet inline canvas links, only for a client that opens `dua://canvas/<id>` (`canvasLinks: true`).
+                 "canvas_links": bool(agent) and data.get("canvasLinks") is True,
                  # Skill ids the app sent; only the shadow skill router reads them (skill_router.py).
                  "requested_skills": list(data.get("skills") or []) if agent and isinstance(data.get("skills"), list) else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,

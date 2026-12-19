@@ -99,6 +99,19 @@ def test_artifact_save_redacts_every_field_writes_the_owner_row_and_emits_the_ch
     assert agent.space_saved == [{"type": "space_artifact_saved", "id": row["artifact_id"]}]
 
 
+def test_a_client_that_opens_canvas_links_gets_one_for_the_saved_artifact(store):
+    def saved_result(**extra):
+        model = Script([call("save_space_artifact", {"title": "Trip plan", "type": "markdown", "content": "# Goa"}),
+                        final("Saved.")])
+        run(model, **owner("save my trip plan", **extra))
+        [[(_, result)]] = tool_results(model)
+        return result
+    result = saved_result(canvas_links=True)
+    assert result["link"] == "dua://canvas/" + result["id"] and "[title](link)" in result["link_hint"]
+    # Older clients (and the web) never see a dua:// link.
+    assert "link" not in saved_result() and "link_hint" not in saved_result()
+
+
 def test_memory_save_is_new_and_unread_with_topic_summary_body_and_clamped_importance(store):
     model = Script([call("save_space_memory", {"topic": "  Travel   prefs ", "summary": "Likes window seats",
                                                "body": "# Notes\nAisle never.", "tags": ["travel"], "importance": 150}),

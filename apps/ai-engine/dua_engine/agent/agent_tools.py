@@ -698,6 +698,10 @@ class AgentRun:
         result = {"saved": True, "id": saved["id"], "title_or_topic": saved["title"], "kind": saved["kind"]}
         if changed:
             result["note"] = "Secrets or tokens were removed before saving."
+        if event_type == "space_artifact_saved" and env.get("canvas_links"):
+            # Duet inline link: the app opens dua://canvas/<id> in Canvases. Only for a client that asked.
+            result["link"] = f"dua://canvas/{saved['id']}"
+            result["link_hint"] = "When you mention this canvas in your reply, write its title as the markdown link [title](link)."
         return result
 
     def add_sources(self, found):
