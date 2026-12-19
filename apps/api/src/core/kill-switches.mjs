@@ -4,8 +4,8 @@
  * DUA_DISABLE_VOICE is API-only; device voice keeps working.
  * DUA_DISABLE_MENTIONS is API-only and disables mention parsing only for the exact value '1'.
  * DUA_DISABLE_CHANNEL_RULES is shared: the API worker leaves channel rules out of a scheduled run.
- * DUA_DISABLE_MCP, DUA_ENABLE_LEGACY_LOOP, DUA_ENABLE_SKILL_ROUTER_SHADOW and
- * DUA_DISABLE_REPLY_SUGGESTIONS are engine-only; the API does not read them.
+ * DUA_DISABLE_MCP, DUA_ENABLE_LEGACY_LOOP, DUA_ENABLE_SKILL_ROUTER_SHADOW,
+ * DUA_DISABLE_REPLY_SUGGESTIONS and DUA_DISABLE_COMPUTER_READS are engine-only; the API does not read them.
  * DUA_MAINTENANCE pauses selected AI routes; DUA_MAINTENANCE_MESSAGE is optional.
  * All switches default off. Each service reads its own Cloud Run environment;
  * matching names do not synchronize configuration. Published in /api/config as `switches`.

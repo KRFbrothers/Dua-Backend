@@ -8,6 +8,14 @@
 //   POST   /api/computers/pair       helper -> 201 { computer, token }    (body { code, name, platform }; token shown once)
 //   POST   /api/computers/heartbeat  helper -> { computer }               (Bearer duapc_ token; body { folders })
 //
+// Phase 2 (migration 202701030001_dua_computer_reads.sql): Dua AI reads inside a shared folder. Read only.
+//   POST   /api/computers/:id/files    owner  -> { computer, folder, path, entries | text }
+//          body { action: 'list' | 'read', folder: NAME, path: 'relative/path' }; waits up to READ_WAIT_MS
+//   POST   /api/computers/reads/next   helper -> { reads: [{ id, kind, folder, path }] }  (Bearer duapc_ token)
+//   POST   /api/computers/reads/:id    helper -> { saved: true }      (body { result } or { error })
+// A read row lives only while Dua AI waits: it is deleted as soon as the answer is returned (or the wait
+// ends), and rows older than READ_KEEP_MINUTES are deleted on the next owner request.
+//
 // AUTH: owner routes go through resolveOwner (no friends) and then isAiOwner, the same check behind
 // ai_access: Dua AI is 100% owner-only (AGENTS.md 4.8). Helper routes never take a user session: pair
 // needs a live code the owner created, heartbeat needs a token whose hash is stored. dua_computers is
@@ -25,6 +33,16 @@ export const MAX_FOLDERS = 20;
 /** A computer counts as on when its last heartbeat is newer than this. The helper beats every 60 s. */
 export const ONLINE_SECONDS = 150;
 const MAX_BODY = 8 * 1024;
+/** How long Dua AI waits for the helper. The helper asks for new reads every few seconds. */
+export const READ_WAIT_MS = 20_000;
+const READ_POLL_MS = 700;
+/** A queued read older than this is not handed to the helper: nobody is waiting for it any more. */
+const READ_PICKUP_SECONDS = 60;
+export const READ_KEEP_MINUTES = 10;
+export const MAX_ENTRIES = 200;
+export const MAX_TEXT = 200_000;
+const MAX_RESULT_BODY = 1024 * 1024;
+const MAX_PATH = 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN = /^duapc_[A-Za-z0-9_-]{43}$/;
 const PLATFORMS = new Set(['windows', 'macos', 'linux']);
@@ -57,6 +75,47 @@ export function cleanFolders(value) {
   return names;
 }
 
+/**
+ * A path inside a shared folder, as 'a/b/c.txt' with forward slashes, or null. Never absolute, never a
+ * drive, never '..'. '' is the folder itself. The helper checks again on the computer (realpath inside
+ * the shared folder), so this is the first of two checks.
+ */
+export function cleanPath(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string' || value.length > MAX_PATH || /[\u0000-\u001f\u007f]/.test(value)) return null;
+  const text = value.replace(/\\/g, '/').trim();
+  if (text.startsWith('/') || /^[A-Za-z]:/.test(text)) return null;
+  const parts = text.split('/').filter(part => part && part !== '.');
+  if (parts.some(part => part === '..' || part.length > 255)) return null;
+  return parts.join('/');
+}
+
+/** The helper's answer, shaped and capped for its kind, or null when it does not fit. */
+export function cleanResult(kind, value) {
+  if (!isObject(value)) return null;
+  if (kind === 'list') {
+    if (!Array.isArray(value.entries) || value.entries.length > MAX_ENTRIES) return null;
+    const entries = [];
+    for (const entry of value.entries) {
+      if (!isObject(entry)) return null;
+      const name = cleanLabel(entry.name, 255);
+      const type = entry.type === 'folder' ? 'folder' : entry.type === 'file' ? 'file' : null;
+      if (!name || !type) return null;
+      const size = Number.isSafeInteger(entry.size) && entry.size >= 0 ? entry.size : null;
+      entries.push(type === 'file' && size !== null ? { name, type, size } : { name, type });
+    }
+    return { entries, truncated: value.truncated === true };
+  }
+  if (kind === 'read') {
+    if (typeof value.text !== 'string' || value.text.length > MAX_TEXT) return null;
+    const size = Number.isSafeInteger(value.size) && value.size >= 0 ? value.size : value.text.length;
+    return { text: value.text, size, truncated: value.truncated === true };
+  }
+  return null;
+}
+
+const cleanError = value => (typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 300) : '') || 'The computer could not do that.';
+
 export function presentComputer(row, now = Date.now()) {
   const seen = row.last_seen_at ? Date.parse(row.last_seen_at) : NaN;
   const folders = Array.isArray(row.folders) ? row.folders : [];
@@ -72,8 +131,8 @@ export function presentComputer(row, now = Date.now()) {
   };
 }
 
-async function readBody(request) {
-  try { return { data: await readJsonLimited(request, MAX_BODY) }; }
+async function readBody(request, limit = MAX_BODY) {
+  try { return { data: await readJsonLimited(request, limit) }; }
   catch (error) { return { response: reply({ error: error.status === 413 ? 'This request is too large.' : 'Invalid request.' }, error.status || 400) }; }
 }
 
@@ -82,8 +141,9 @@ const COLUMNS = 'id,name,platform,folders,paired_at,last_seen_at';
 
 export async function handleComputers(request, { env = process.env, fetcher = fetch } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean); // ['api', 'computers', action|id?]
-  if (parts[0] !== 'api' || parts[1] !== 'computers' || parts.length > 3) return reply({ error: 'Not found.' }, 404);
+  if (parts[0] !== 'api' || parts[1] !== 'computers' || parts.length > 4) return reply({ error: 'Not found.' }, 404);
   const action = parts[2];
+  if (parts.length === 4 && action !== 'reads' && parts[3] !== 'files') return reply({ error: 'Not found.' }, 404);
   const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
   const call = (path, options = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...options });
 
@@ -92,6 +152,13 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
     if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
     return action === 'pair' ? pair(request, call) : heartbeat(request, call);
+  }
+  if (action === 'reads') {
+    if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
+    if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
+    if (parts[3] === 'next') return nextReads(request, call);
+    if (parts.length === 4 && UUID.test(parts[3])) return saveRead(request, call, parts[3].toLowerCase());
+    return reply({ error: 'Not found.' }, 404);
   }
 
   let owner;
@@ -131,6 +198,12 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
     });
     if (!response.ok || !Array.isArray(data) || !data[0]?.id) return failed();
     return reply({ code, expiresAt }, 201);
+  }
+
+  if (parts[3] === 'files') {
+    if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
+    if (!UUID.test(action)) return reply({ error: 'Choose a valid computer.' }, 400);
+    return readFiles(request, call, ownerId, action.toLowerCase());
   }
 
   if (request.method !== 'DELETE') return reply({ error: 'Method not allowed.' }, 405);
@@ -181,4 +254,116 @@ async function heartbeat(request, call) {
   if (!response.ok || !Array.isArray(rows)) return failed();
   if (!rows.length) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
   return reply({ computer: presentComputer(rows[0]) });
+}
+
+/** The linked computer this helper token belongs to ({ id, owner_id }), or a 401/502 reply. */
+async function computerForToken(request, call) {
+  const header = request.headers.get('authorization') || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!TOKEN.test(token)) return { response: reply({ error: 'This computer is not linked. Pair it again.' }, 401) };
+  const { response, data } = await call(`/rest/v1/dua_computers?select=id,owner_id&token_hash=eq.${tokenHash(token)}&limit=1`);
+  if (!response.ok || !Array.isArray(data)) return { response: failed() };
+  if (!data.length) return { response: reply({ error: 'This computer is not linked. Pair it again.' }, 401) };
+  return { computer: data[0] };
+}
+
+const wait = (ms, signal) => new Promise(done => {
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(timer); done(); }, { once: true });
+});
+
+/**
+ * Owner: list a shared folder or read one text file in it, on one linked computer that is on.
+ * Queues one dua_computer_reads row, waits for the helper's answer and deletes the row again.
+ */
+async function readFiles(request, call, ownerId, computerId) {
+  const { data, response: invalid } = await readBody(request);
+  if (invalid) return invalid;
+  if (!isObject(data)) return reply({ error: 'Invalid request.' }, 400);
+  const kind = data.action === 'list' ? 'list' : data.action === 'read' ? 'read' : null;
+  if (!kind) return reply({ error: 'Action must be list or read.' }, 400);
+  const folder = cleanLabel(data.folder, 100);
+  if (!folder) return reply({ error: 'Name one shared folder (its name, not a path).' }, 400);
+  const path = cleanPath(data.path);
+  if (path === null) return reply({ error: 'Give a path inside the shared folder, like notes/plan.txt (no .. and no drive).' }, 400);
+  if (kind === 'read' && !path) return reply({ error: 'Name the file to read inside the folder.' }, 400);
+
+  const found = await call(`/rest/v1/dua_computers?select=${COLUMNS}&id=eq.${computerId}&owner_id=eq.${ownerId}&token_hash=not.is.null&limit=1`);
+  if (!found.response.ok || !Array.isArray(found.data)) return failed();
+  if (!found.data.length) return reply({ error: 'Computer not found.' }, 404);
+  const computer = presentComputer(found.data[0]);
+  const label = { id: computer.id, name: computer.name };
+  if (!computer.online) {
+    return reply({ error: `${computer.name || 'This computer'} is off. Start the Dua helper on it (node dua-helper.mjs run).`, offline: true, computer: label }, 409);
+  }
+  if (!computer.folders.includes(folder)) {
+    return reply({ error: `"${folder}" is not shared from ${computer.name || 'this computer'}.`, folders: computer.folders, computer: label }, 404);
+  }
+
+  const old = new Date(Date.now() - READ_KEEP_MINUTES * 60000).toISOString();
+  await call(`/rest/v1/dua_computer_reads?owner_id=eq.${ownerId}&created_at=lt.${encodeURIComponent(old)}`, { method: 'DELETE' });
+  const queued = await call('/rest/v1/dua_computer_reads', {
+    method: 'POST', prefer: 'return=representation',
+    body: { owner_id: ownerId, computer_id: computer.id, kind, folder, path },
+  });
+  const id = Array.isArray(queued.data) ? queued.data[0]?.id : null;
+  if (!queued.response.ok || !UUID.test(String(id || ''))) return failed();
+
+  try {
+    const deadline = Date.now() + READ_WAIT_MS;
+    while (Date.now() < deadline && !request.signal?.aborted) {
+      await wait(READ_POLL_MS, request.signal);
+      const { response, data: rows } = await call(`/rest/v1/dua_computer_reads?select=status,result,error&id=eq.${id}&owner_id=eq.${ownerId}`);
+      if (!response.ok || !Array.isArray(rows)) return failed();
+      const row = rows[0];
+      if (!row) return failed();
+      if (row.status === 'failed') return reply({ error: cleanError(row.error), computer: label, folder, path }, 422);
+      if (row.status === 'done') {
+        let result = null;
+        try { result = cleanResult(kind, JSON.parse(row.result)); } catch { result = null; }
+        if (!result) return failed();
+        return reply({ computer: label, folder, path, ...result });
+      }
+    }
+    return reply({ error: `${computer.name || 'The computer'} did not answer in ${READ_WAIT_MS / 1000} seconds. Check that the Dua helper is running.`, computer: label }, 504);
+  } finally {
+    await call(`/rest/v1/dua_computer_reads?id=eq.${id}&owner_id=eq.${ownerId}`, { method: 'DELETE' }).catch(() => {});
+  }
+}
+
+/** Helper: hands over this computer's waiting reads (each once) and marks them sent. */
+async function nextReads(request, call) {
+  const { computer, response: refused } = await computerForToken(request, call);
+  if (refused) return refused;
+  const since = new Date(Date.now() - READ_PICKUP_SECONDS * 1000).toISOString();
+  const { response, data } = await call(
+    `/rest/v1/dua_computer_reads?select=id,kind,folder,path&computer_id=eq.${computer.id}&status=eq.queued&created_at=gt.${encodeURIComponent(since)}`,
+    { method: 'PATCH', prefer: 'return=representation', body: { status: 'sent' } });
+  if (!response.ok || !Array.isArray(data)) return failed();
+  return reply({ reads: data.map(row => ({ id: row.id, kind: row.kind, folder: row.folder, path: row.path || '' })) });
+}
+
+/** Helper: stores the answer to one read it was handed (status sent), as done or failed. */
+async function saveRead(request, call, id) {
+  const { computer, response: refused } = await computerForToken(request, call);
+  if (refused) return refused;
+  const { data, response: invalid } = await readBody(request, MAX_RESULT_BODY);
+  if (invalid) return invalid;
+  if (!isObject(data)) return reply({ error: 'Invalid request.' }, 400);
+  const found = await call(`/rest/v1/dua_computer_reads?select=kind&id=eq.${id}&computer_id=eq.${computer.id}&status=eq.sent`);
+  if (!found.response.ok || !Array.isArray(found.data)) return failed();
+  if (!found.data.length) return reply({ error: 'Nobody is waiting for this read any more.' }, 404);
+  let body;
+  if (data.error !== undefined) {
+    body = { status: 'failed', error: cleanError(data.error), done_at: new Date().toISOString() };
+  } else {
+    const result = cleanResult(found.data[0].kind, data.result);
+    if (!result) return reply({ error: 'This answer does not fit the read.' }, 400);
+    body = { status: 'done', result: JSON.stringify(result), done_at: new Date().toISOString() };
+  }
+  const { response, data: rows } = await call(`/rest/v1/dua_computer_reads?id=eq.${id}&computer_id=eq.${computer.id}&status=eq.sent`,
+    { method: 'PATCH', prefer: 'return=representation', body });
+  if (!response.ok || !Array.isArray(rows)) return failed();
+  if (!rows.length) return reply({ error: 'Nobody is waiting for this read any more.' }, 404);
+  return reply({ saved: true });
 }

@@ -47,9 +47,10 @@ WRITE_TOOLS = ("propose_changes", "propose_pr_fix", "create_issue", "comment_on_
 UNTRUSTED_TOOLS = ("google_search", "fetch_url", "run_python", "list_files", "read_file", "search_code", "search_workspace",
                    "list_issues", "read_issue", "search_issues", "check_pr_ci", "inspect_pr_ci", "search_documents",
                    "update_plan", "workspace_status", "open_pr_workspace", "list_runner_profiles", "workspace_diff", "edit_file", "run_command", "import_command_changes",
-                   "checkpoint_workspace", "list_workspaces", "restore_workspace") + agent_automation.READ_TOOLS
+                   "checkpoint_workspace", "list_workspaces", "restore_workspace",
+                   "list_computer_files", "read_computer_file") + agent_automation.READ_TOOLS
 # The main text field of a tool result; kept as raw text inside the fence (easier for the model than JSON escapes).
-TEXT_FIELDS = {"fetch_url": "text", "read_file": "content", "google_search": "notes"}
+TEXT_FIELDS = {"fetch_url": "text", "read_file": "content", "google_search": "notes", "read_computer_file": "text"}
 
 # Legacy (pre nonce) markers; still recognised by unfence/is_fenced and stripped from data.
 LEGACY_BEGIN = "<<<UNTRUSTED_DATA tool={tool}>>>"

@@ -95,6 +95,8 @@ def configured():
     reserved = {d['name'] for d in agent_tools.BASE_TOOLS + agent_tools.ISSUE_TOOLS + coding_agent.TOOLS}
     reserved |= {'search_documents', 'check_pr_ci'}
     reserved.update(agent_automation.NAMES)
+    from dua_engine.agent import computer_files
+    reserved.update(computer_files.NAMES)
     specs = []
     for path in filter(None, os.environ.get('ADK_TOOL_MODULES', '').split(',')):
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]*', path):

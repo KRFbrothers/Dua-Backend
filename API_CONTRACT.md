@@ -751,6 +751,18 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 
 The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`) and sends only folder names. It stops on `401` or `400` and retries every 60 seconds on a network error or `5xx`.
 
+### Computers (Phase 2: read shared folders)
+
+Migration `202701030001_dua_computer_reads.sql`, same handler. Dua AI can list a folder the owner shared from a linked computer, or read one text file in it. **Read only**: nothing is written, moved, deleted or run on the computer. The engine tools `list_computer_files` and `read_computer_file` (`apps/ai-engine/dua_engine/agent/computer_files.py`) call the owner route below with the owner's own session token; `DUA_DISABLE_COMPUTER_READS` (engine only) stops them. `dua_computer_reads` is `service_role` only, and a row lives only while Dua AI waits: it is deleted as soon as the answer is returned or the wait ends, and rows older than 10 minutes are deleted on the next owner request.
+
+| Method and path | Auth | Request | Response |
+|---|---|---|---|
+| `POST /api/computers/:id/files` | owner session | `{ "action": "list"\|"read", "folder": "Projects", "path": "notes/plan.txt" }`. `folder` is a shared folder name; `path` is relative (forward or back slashes, no `..`, no leading slash, no drive), `''` is the folder itself, and `read` needs a file | Waits up to 20 seconds for the helper. `list`: `{ "computer": { "id", "name" }, "folder", "path", "entries": [ { "name", "type": "file"\|"folder", "size"? } ], "truncated" }` (at most 200 entries). `read`: `{ "computer", "folder", "path", "text", "size", "truncated" }` (at most 200,000 characters). `400` for a bad action, folder or path; `404` for an unknown computer or a folder it does not share (with `folders`); `409` `{ "offline": true }` when the computer is off; `422` with the helper's reason (not a text file, not found, too large); `504` when the helper did not answer |
+| `POST /api/computers/reads/next` | `Authorization: Bearer duapc_...` | `{}` | `{ "reads": [ { "id", "kind": "list"\|"read", "folder", "path" } ] }`: this computer's waiting reads from the last 60 seconds, each handed over once. `401` for an unknown token |
+| `POST /api/computers/reads/:id` | `Authorization: Bearer duapc_...` | `{ "result": { ... } }` in the shape above for its kind, or `{ "error": "Only text files can be read." }` (up to 300 characters) | `{ "saved": true }`. `400` when the result does not fit the read, `404` when nobody waits for it any more, `401` for an unknown token |
+
+The helper must check again on the computer that every path resolves inside the shared folder (symbolic links included) before it lists or reads anything.
+
 ### Morning brief
 
 Migration `202612280001_dua_morning_briefs.sql`, handler `handleBrief` and worker generator `maybeMorningBrief` in `apps/api/src/core/morning-brief.mjs`, plus single-call engine endpoint `POST /api/brief` in `apps/ai-engine/dua_engine/chat/routes.py` (`apps/ai-engine/dua_engine/chat/brief.py`). Owner-only (`resolveOwner`, same auth as `/api/tasks*`; any other account gets `403`, unauthenticated gets `401`). Stored in `dua_morning_briefs` (at most one row per owner via `owner_id` primary key, owner-only RLS, `Cache-Control: no-store`).
