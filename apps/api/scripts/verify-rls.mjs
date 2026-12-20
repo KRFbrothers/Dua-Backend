@@ -36,6 +36,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_team_runs',
   // 202701020001: the owner's chat channels and the rules Dua saved for them (owner-only RLS).
   'dua_chat_channels', 'dua_chat_channel_rules',
+  // 202701030001: short-lived file read requests for linked computers (Computers Phase 2). service_role only.
+  'dua_computer_reads',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

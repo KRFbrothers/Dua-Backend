@@ -49,6 +49,8 @@ export const RPC_ONLY_TABLES = Object.freeze([
   // 202612270001: linked computers. service_role only: the Node API reads and writes it with the service
   // key after checking the owner (computers.mjs), so no token may read or write a row directly.
   'dua_computers',
+  // 202701030001: file read requests for a linked computer (Computers Phase 2). service_role only, the same way.
+  'dua_computer_reads',
 ]);
 
 // Tables that carry owner_id and have a select policy only. The owner cannot insert, update or

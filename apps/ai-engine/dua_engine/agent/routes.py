@@ -49,6 +49,8 @@ def register_agent_routes(app):
             catalog = {item["name"] for item in agent_tools.BASE_TOOLS + agent_automation.TOOLS +
                        agent_tools.ISSUE_TOOLS + coding_agent.TOOLS}
             catalog.add("search_documents")
+            from dua_engine.agent import computer_files
+            catalog.update(computer_files.NAMES)
             if pr_flow.enabled():
                 catalog.add("check_pr_ci")
             if agent_adk.enabled():

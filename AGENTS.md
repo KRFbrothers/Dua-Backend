@@ -18,7 +18,8 @@ added on 2026-12-06 and removed on 2026-12-07 by owner decision (`docs/MASTER_PL
 `apps/api/` is a bare `node:http` ESM server, Cloud Run `dua-api`, entry `src/server/server.mjs`.
 `apps/ai-engine/` is Flask plus Google ADK, Cloud Run `dua-ai-engine`, served by `wsgi.py`.
 `apps/dua-helper/` is one Node file (built-ins only, no packages) that the owner runs on his own computer to
-link it to Dua (Computers, `handleComputers` in `apps/api/src/core/computers.mjs`); it is never deployed. Its tests live in
+link it to Dua (Computers, `handleComputers` in `apps/api/src/core/computers.mjs`; Phase 2 lets Dua AI read inside the
+shared folders through `apps/ai-engine/dua_engine/agent/computer_files.py`, read only); it is never deployed. Its tests live in
 `apps/api/test/dua-helper.test.mjs`.
 `supabase/` holds numbered SQL in `supabase/migrations/`. `packages/contracts/` holds one file. Two
 clients live elsewhere: Android (`KRFbrothers/Dua-Android-UI`) and the web UI (`KRFbrothers/Dua-Web-UI`),

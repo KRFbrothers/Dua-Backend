@@ -60,6 +60,10 @@ does not update or configure the other. There is no cross-service flag polling.
     "DUA_DISABLE_CHANNEL_RULES": {
       "kind": "switch", "default": false,
       "implementedBy": ["api", "engine"], "apiField": "channelRules"
+    },
+    "DUA_DISABLE_COMPUTER_READS": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
     }
   },
   "messages": {
@@ -109,6 +113,11 @@ Engine-only switches:
   The API worker reads it too (`channelRulesBlock` in `workflow-worker.mjs`): on, a
   schedule in a channel runs without that channel's rules. Set it on both services
   to turn channel rules off everywhere.
+- `DUA_DISABLE_COMPUTER_READS` stops Dua AI reading files on the owner's linked
+  computers (`dua_engine/agent/computer_files.py`, Computers Phase 2): on,
+  `list_computer_files` and `read_computer_file` are not offered and the engine asks
+  the API for nothing. Engine only. It adds no model call. The API routes stay up,
+  but with the switch on nothing queues a read, so no helper is handed one.
 
 Environment values are strings. Regular switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other

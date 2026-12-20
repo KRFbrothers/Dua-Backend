@@ -18,6 +18,9 @@ The model decides which tools to call; every tool runs here on the server with i
   owner token, RLS), under the same checks as Space saves (asked in this message, no injection, Redactor); an SSE
   channel_rule_saved event follows only for a client that asked (`channelRules: true`). Off switch:
   DUA_DISABLE_CHANNEL_RULES.
+- Computers (Phase 2): `list_computer_files` / `read_computer_file` list a folder the owner shared from a linked
+  computer or read one text file in it, read only, through the Node API with the owner's token
+  (computer_files.py). The text is untrusted data. Off switch: DUA_DISABLE_COMPUTER_READS.
 - Write tools (agent_safety.WRITE_TOOLS: propose_changes, propose_pr_fix, create_issue, comment_on_issue)
   never run inside the loop: the call is stored server-side and the user approves or rejects it in the app.
 - Untrusted tool output goes back to the model inside UNTRUSTED_DATA markers (agent_safety.fence).
@@ -62,10 +65,11 @@ def search_seconds():
     return max(10, min(value, 300))
 
 
-SLOW_TOOL_SECONDS = {"google_search": search_seconds(), "run_python": 90, "generate_image": 120, "run_command": 240, "inspect_pr_ci": 120, "open_pr_workspace": 120, "search_workspace": 120}
+SLOW_TOOL_SECONDS = {"google_search": search_seconds(), "run_python": 90, "list_computer_files": 35, "read_computer_file": 35, "generate_image": 120, "run_command": 240, "inspect_pr_ci": 120, "open_pr_workspace": 120, "search_workspace": 120}
 TICK_SECONDS = 15
 LIMITS = {"google_search": 3, "fetch_url": 5, "run_python": 2, "generate_image": 1, "remember": 3,
           "save_space_artifact": 2, "save_space_memory": 3, "save_channel_rule": 5,
+          "list_computer_files": 6, "read_computer_file": 6,
           "calculator": 20, "current_time": 5, "recall": 3,
           # Issues: list/read/search share one read budget; one new issue and one comment per request.
           "issue_reads": 5, "create_issue": 1, "comment_on_issue": 1,
@@ -195,6 +199,8 @@ PROGRESS = {
     "save_space_artifact": ("memory", "Saving to Space\u2026"),
     "save_space_memory": ("memory", "Saving to Memory\u2026"),
     "save_channel_rule": ("memory", "Saving channel rule\u2026"),
+    "list_computer_files": ("read", "Looking on your computer\u2026"),
+    "read_computer_file": ("read", "Reading a file on your computer\u2026"),
     "list_files": ("read", "Reading files\u2026"),
     "read_file": ("read", "Reading files\u2026"),
     "search_code": ("search_code", "Searching the code\u2026"),
@@ -301,13 +307,21 @@ def hidden_tools():
     return hidden
 
 
+def base_tools():
+    """BASE_TOOLS with the computer file tools (when on) placed before recall, which stays last."""
+    from dua_engine.agent import computer_files
+    if not computer_files.enabled():
+        return list(BASE_TOOLS)
+    return BASE_TOOLS[:-1] + computer_files.TOOLS + BASE_TOOLS[-1:]
+
+
 def declarations(github, issues=False, documents=False):
     from dua_engine.automation import agent_automation
     from dua_engine.coding import coding_agent, pr_flow
     ci = [coding_agent.CHECK_CI_TOOL] if github and pr_flow.enabled() else []
     hidden = hidden_tools() if github else set()
     coding = [t for t in coding_agent.TOOLS if t["name"] not in hidden] if github else []
-    return (BASE_TOOLS + (agent_automation.TOOLS if agent_automation.status()["configured"] else []) + ([SEARCH_DOCUMENTS_TOOL] if documents else []) + coding + ci +
+    return (base_tools() + (agent_automation.TOOLS if agent_automation.status()["configured"] else []) + ([SEARCH_DOCUMENTS_TOOL] if documents else []) + coding + ci +
             (ISSUE_TOOLS if github and issues else []))
 
 
@@ -921,6 +935,9 @@ class AgentRun:
                 return self.save_to_space(name, args)
             if name == "save_channel_rule":
                 return self.save_channel_rule(args)
+            if name in ("list_computer_files", "read_computer_file"):
+                from dua_engine.agent import computer_files
+                return computer_files.run(name, args, env.get("owner_token"))
             if name == "remember":
                 fact = " ".join(str(args.get("fact", "")).split())[:200]
                 if not fact:
