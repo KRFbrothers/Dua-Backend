@@ -118,6 +118,11 @@ def _check_session_db() -> dict:
         return {"ok": False, "reason": "unreachable"}
 
 
+def _version():
+    """The commit this revision runs, as 12 characters. deploy-adk.sh sets DUA_BUILD_SHA on every deploy."""
+    return os.environ.get("DUA_BUILD_SHA", "")[:12]
+
+
 @health.route("/healthz", methods=["GET"])
 def healthz():
     """Liveness. Deliberately does no I/O."""
@@ -125,7 +130,7 @@ def healthz():
         {
             "status": "ok",
             "service": "dua-ai-engine",
-            "version": os.environ.get("DUA_BUILD_VERSION", ""),
+            "version": _version(),
             "uptimeSeconds": int(time.monotonic() - _STARTED),
         },
         200,
@@ -141,7 +146,7 @@ def readyz():
     payload = {
         "status": "ready" if ready else "not_ready",
         "service": "dua-ai-engine",
-        "version": os.environ.get("DUA_BUILD_VERSION", ""),
+        "version": _version(),
         "checks": checks,
     }
     if failed:

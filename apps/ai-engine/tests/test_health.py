@@ -71,6 +71,15 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["status"], "ready")
 
+    def test_version_is_the_deployed_commit_that_the_deploy_script_sets(self):
+        script = (Path(__file__).resolve().parents[1] / "deploy-adk.sh").read_text(encoding="utf-8")
+        self.assertIn("DUA_BUILD_SHA=$(git", script)
+        with mock.patch.dict(os.environ, {"DUA_BUILD_SHA": "46c7a015a07ba518cb1c04eb6786766837343d3e"}, clear=True):
+            versions = [self.client.get(path).get_json()["version"] for path in ("/healthz", "/readyz")]
+        self.assertEqual(versions, ["46c7a015a07b", "46c7a015a07b"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.client.get("/healthz").get_json()["version"], "")
+
     def test_readiness_names_only_the_failing_dependency(self):
         with mock.patch.object(health_module, "_check_supabase", return_value={"ok": True}), \
              mock.patch.object(health_module, "_check_vertex", return_value={"ok": False, "reason": "credentials_unavailable"}):
