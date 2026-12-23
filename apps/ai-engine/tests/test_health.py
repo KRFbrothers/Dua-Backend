@@ -18,7 +18,7 @@ from flask import Flask
 # `dua_engine` resolves without a conftest.py (there is none in this repo).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dua_engine import health as health_module  # noqa: E402
+from dua_engine import health as health_module
 
 
 def make_app():
