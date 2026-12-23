@@ -72,6 +72,10 @@ def register_chat_routes(app):
             if channel_future is not None:
                 channel_future.cancel()
 
+        def _abort(response):
+            _cancel_prestream()
+            return response
+
         try:
             attachments = engine.decode_attachments(data.get("attachments"))
             contents = engine.build_contents(data.get("messages"), attachments)
@@ -88,38 +92,37 @@ def register_chat_routes(app):
             # Custom skill bodies are read with the owner's own token (RLS); starter-only requests skip Supabase.
             system = engine.system_text(data, engine.custom_skills_for(data, owner_token))
         except engine.BadRequest as error:
-            _cancel_prestream()
-            return jsonify({"error": error.message}), error.status
+            return _abort((jsonify({"error": error.message}), error.status))
 
         agent = data.get("mode") == "agent"
         # Dua AI composer mode (Teamily-style Auto / Instant / Agentic); Agent mode only, default "auto".
         agent_mode = data.get("agentMode", "auto")
         if "agentMode" in data and (not agent or agent_mode not in engine.AGENT_MODES):
-            return engine.no_store(jsonify({"error": "agentMode must be auto, instant or agentic in Agent mode."}), 400)
+            return _abort(engine.no_store(jsonify({"error": "agentMode must be auto, instant or agentic in Agent mode."}), 400))
         # Dua AI composer Quick Actions Memory / Recall (#4); Agent mode only.
         context_actions = data.get("contextActions", [])
         if "contextActions" in data and (
                 not agent or not isinstance(context_actions, list) or len(context_actions) > len(engine.CONTEXT_ACTIONS) or
                 any(action not in engine.CONTEXT_ACTIONS for action in context_actions) or
                 len(set(context_actions)) != len(context_actions)):
-            return engine.no_store(jsonify({"error": "contextActions must list remember and/or recall in Agent mode."}), 400)
+            return _abort(engine.no_store(jsonify({"error": "contextActions must list remember and/or recall in Agent mode."}), 400))
         # Dua AI chat info drawer "Reply language" (#7); Agent mode only, one of engine.REPLY_LANGUAGES.
         reply_language = data.get("replyLanguage")
         if "replyLanguage" in data and (not agent or reply_language not in engine.REPLY_LANGUAGES):
-            return engine.no_store(jsonify({"error": "replyLanguage must be one of the supported languages in Agent mode."}), 400)
+            return _abort(engine.no_store(jsonify({"error": "replyLanguage must be one of the supported languages in Agent mode."}), 400))
         # Dua AI composer Think pill (Low / Medium / High); Agent mode only. Absent: the engine picks the level.
         thinking_hint = data.get("thinkingLevel")
         if "thinkingLevel" in data and (not agent or thinking_hint not in engine.THINKING_LEVELS):
-            return engine.no_store(jsonify({"error": "thinkingLevel must be low, medium or high in Agent mode."}), 400)
+            return _abort(engine.no_store(jsonify({"error": "thinkingLevel must be low, medium or high in Agent mode."}), 400))
         allowed_tools = None
         if "allowedTools" in data:
             selected = data.get("allowedTools")
             if not agent:
-                return engine.no_store(jsonify({"error": "allowedTools is only valid for Agent mode."}), 400)
+                return _abort(engine.no_store(jsonify({"error": "allowedTools is only valid for Agent mode."}), 400))
             if (not isinstance(selected, list) or len(selected) > 128 or
                     any(not isinstance(name, str) or not name or len(name) > 64 for name in selected) or
                     len(set(selected)) != len(selected)):
-                return engine.no_store(jsonify({"error": "allowedTools must be a list of unique tool IDs."}), 400)
+                return _abort(engine.no_store(jsonify({"error": "allowedTools must be a list of unique tool IDs."}), 400))
             allowed_tools = set(selected)
             try:
                 import kill_switches
@@ -137,26 +140,26 @@ def register_chat_routes(app):
                     names.discard("generate_image")
                 unavailable = sorted(allowed_tools - names)
                 if unavailable:
-                    return engine.no_store(jsonify({"code": "tool_unavailable", "error": "One or more selected tools are unavailable.",
-                                             "tools": unavailable}), 422)
+                    return _abort(engine.no_store(jsonify({"code": "tool_unavailable", "error": "One or more selected tools are unavailable.",
+                                             "tools": unavailable}), 422))
             except Exception:
                 app.logger.exception("agent tool capability validation failed")
-                return engine.no_store(jsonify({"error": "Agent tool capabilities are unavailable."}), 503)
+                return _abort(engine.no_store(jsonify({"error": "Agent tool capabilities are unavailable."}), 503))
         import kill_switches
         paused = kill_switches.maintenance_message()
         if paused:
-            return engine.no_store(jsonify({"error": paused, "maintenance": True}), 503)
+            return _abort(engine.no_store(jsonify({"error": paused, "maintenance": True}), 503))
         if agent and kill_switches.agent_disabled():
-            return engine.no_store(jsonify({"error": kill_switches.AGENT_PAUSED, "paused": "agent"}), 503)
+            return _abort(engine.no_store(jsonify({"error": kill_switches.AGENT_PAUSED, "paused": "agent"}), 503))
         import openrouter
         free_model = data.get("openrouter")
         if free_model is not None and (not openrouter.enabled() or not openrouter.allowed(free_model)):
-            return jsonify({"error": "This free model is not available. Choose another model."}), 400
+            return _abort((jsonify({"error": "This free model is not available. Choose another model."}), 400))
         # Free models answer plain chat only; Agent, web, code and Build stay on Gemini.
         use_free = free_model is not None and data.get("stream") is True and not agent and data.get("mode") in (None, "auto", "reasoning") \
             and not data.get("web") and not data.get("code")
         if agent and data.get("stream") is not True:
-            return jsonify({"error": "Agent mode needs streaming. Update the app."}), 400
+            return _abort((jsonify({"error": "Agent mode needs streaming. Update the app."}), 400))
         chat_config = {}
         if not agent and not use_free:
             level = engine.pick_thinking_level(data)
@@ -171,7 +174,7 @@ def register_chat_routes(app):
                 tools = engine.plain_chat_tools(data)
             except Exception:  # noqa: BLE001 - plain chat tool configuration failure is 502
                 app.logger.warning("plain chat tool configuration unavailable")
-                return jsonify({"error": engine.GENERIC_ERROR}), 502
+                return _abort((jsonify({"error": engine.GENERIC_ERROR}), 502))
             if tools:
                 chat_config["tools"] = tools
         # Scoped Living Memory (global + group:<conversation_id>), read with the owner's token under RLS.
