@@ -13,22 +13,54 @@ MAX_TURNS = 24
 MAX_TEXT_CHARS = 96_000
 
 
+def _shallow_clone_contents(items):
+    """Copy outer contents and per-turn parts lists while sharing immutable Part objects (e.g. binary attachments)."""
+    cloned = []
+    for item in items:
+        if isinstance(item, dict):
+            entry = dict(item)
+            if isinstance(entry.get("parts"), list):
+                entry["parts"] = list(entry["parts"])
+            cloned.append(entry)
+        elif hasattr(item, "model_copy"):
+            parts = getattr(item, "parts", None)
+            cloned.append(item.model_copy(update={"parts": list(parts)}) if isinstance(parts, list) else item.model_copy())
+        else:
+            entry = copy.copy(item)
+            parts = getattr(entry, "parts", None)
+            if isinstance(parts, list):
+                entry.parts = list(parts)
+            cloned.append(entry)
+    return cloned
+
+
+def _with_part_text(part, text):
+    """Return a shallow copy of a text part with updated text, leaving the caller's part untouched."""
+    if isinstance(part, dict):
+        return {**part, "text": text}
+    if hasattr(part, "model_copy"):
+        return part.model_copy(update={"text": text})
+    cloned = copy.copy(part)
+    cloned.text = text
+    return cloned
+
+
 def bounded(contents):
-    """Keep newest complete multimodal turns; visibly mark omitted older text."""
-    result = copy.deepcopy(list(contents or [])[-MAX_TURNS:])
+    """Keep newest complete multimodal turns; visibly mark omitted older text without deep-copying attachments."""
+    result = _shallow_clone_contents(list(contents or [])[-MAX_TURNS:])
     while result and result[0].role != "user":
         result.pop(0)
     remaining = MAX_TEXT_CHARS
     for content in reversed(result):
-        for part in reversed(content.parts or []):
+        parts = content.parts or []
+        for idx in range(len(parts) - 1, -1, -1):
+            part = parts[idx]
             if part.text:
                 text = part.text
                 if remaining <= 0:
-                    part.text = '[Earlier text omitted: context limit]'
+                    parts[idx] = _with_part_text(part, '[Earlier text omitted: context limit]')
                 elif len(text) > remaining:
-                    part.text = '[Earlier text omitted: context limit]\n' + text[-remaining:]
-                else:
-                    part.text = text
+                    parts[idx] = _with_part_text(part, '[Earlier text omitted: context limit]\n' + text[-remaining:])
                 remaining = max(0, remaining - len(text))
     if result and len(contents or []) > MAX_TURNS:
         from google.genai import types
@@ -60,7 +92,7 @@ def callback(contents, system, then=None, request_text="", observer=None):
                 first_text = "".join(getattr(p, "text", "") if not isinstance(p, dict) else p.get("text", "") for p in parts)
                 if first_text.strip() == request_text.strip():
                     own = own[1:]
-            llm_request.contents = copy.deepcopy(original) + own
+            llm_request.contents = _shallow_clone_contents(original) + own
             if system:
                 existing = llm_request.config.system_instruction or ''
                 if not isinstance(existing, str):
