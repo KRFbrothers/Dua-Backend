@@ -9,6 +9,7 @@ import sys
 import types
 import unittest
 import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -18,7 +19,7 @@ from flask import Flask
 # `dua_engine` resolves without a conftest.py (there is none in this repo).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dua_engine import health as health_module  # noqa: E402
+from dua_engine import health as health_module
 
 
 def make_app():
@@ -71,6 +72,15 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["status"], "ready")
 
+    def test_version_is_the_deployed_commit_that_the_deploy_script_sets(self):
+        script = (Path(__file__).resolve().parents[1] / "deploy-adk.sh").read_text(encoding="utf-8")
+        self.assertIn("DUA_BUILD_SHA=$(git", script)
+        with mock.patch.dict(os.environ, {"DUA_BUILD_SHA": "46c7a015a07ba518cb1c04eb6786766837343d3e"}, clear=True):
+            versions = [self.client.get(path).get_json()["version"] for path in ("/healthz", "/readyz")]
+        self.assertEqual(versions, ["46c7a015a07b", "46c7a015a07b"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.client.get("/healthz").get_json()["version"], "")
+
     def test_readiness_names_only_the_failing_dependency(self):
         with mock.patch.object(health_module, "_check_supabase", return_value={"ok": True}), \
              mock.patch.object(health_module, "_check_vertex", return_value={"ok": False, "reason": "credentials_unavailable"}):
@@ -87,7 +97,7 @@ class HealthTest(unittest.TestCase):
 
     def test_supabase_check_reports_a_non_2xx_status(self):
         with mock.patch.dict(os.environ, {"SUPABASE_URL": "https://proj.supabase.co", "SUPABASE_ANON_KEY": "k"}, clear=True), \
-             mock.patch.object(health_module._OPENER, "open", side_effect=urllib.error.HTTPError("u", 401, "no", {}, None)):
+             mock.patch.object(health_module._OPENER, "open", side_effect=urllib.error.HTTPError("u", 401, "no", Message(), None)):
             self.assertEqual(health_module._check_supabase(), {"ok": False, "reason": "status_401"})
 
     def test_supabase_check_passes_on_2xx(self):
@@ -103,10 +113,10 @@ class HealthTest(unittest.TestCase):
         # A fake google.auth that fails to mint a token. The check must report a reason and
         # must never reach a model call, which is what makes it cheap enough for a probe.
         fake_auth = types.ModuleType("google.auth")
-        fake_auth.default = mock.Mock(side_effect=Exception("no creds"))
+        vars(fake_auth)["default"] = mock.Mock(side_effect=Exception("no creds"))
         fake_transport = types.ModuleType("google.auth.transport")
         fake_requests = types.ModuleType("google.auth.transport.requests")
-        fake_requests.Request = mock.Mock()
+        vars(fake_requests)["Request"] = mock.Mock()
         with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "proj"}, clear=True), \
              mock.patch.dict(sys.modules, {
                  "google": types.ModuleType("google"),

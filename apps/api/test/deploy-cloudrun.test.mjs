@@ -9,7 +9,7 @@ const testPosix = (name, fn) => test(name, { skip: process.platform === 'win32' 
 
 const required = ['SUPABASE_URL', 'SUPABASE_ANON_KEY', 'DUA_ALLOWED_EMAIL'];
 
-function deployment({ secrets = required, version = '7', listFailure = false, buildFailure = false, resourcesExist = false, omitTemplateFlags = [], appendTemplate = '', settings = {} } = {}) {
+function deployment({ secrets = required, version = '7', listFailure = false, buildFailure = false, resourcesExist = false, omitTemplateFlags = [], appendTemplate = '', settings = {}, prepare } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dua-cloudrun-deploy-'));
   try {
     for (const file of ['deploy-cloudrun.sh', '.env.example', 'cloudbuild.yaml']) copyFileSync(new URL('../' + file, import.meta.url), join(dir, file));
@@ -43,6 +43,7 @@ process.stdout.write(process.env.MOCK_READYZ || '200');
 `, { mode: 0o755 });
     // .mjs isn't required: the temporary directory opts into ESM for the gcloud stub.
     writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
+    if (prepare) prepare(dir);
     const result = spawnSync('bash', [join(dir, 'deploy-cloudrun.sh')], {
       env: { PROJECT_ID: 'dua-test-project', GCLOUD_CALLS: log,
         MOCK_SECRET_NAMES: JSON.stringify(secrets), MOCK_SECRET_VERSION: version,
@@ -287,4 +288,30 @@ testPosix('DUA_DEPLOY_SKIP_SETUP accepts only 0 or 1, and 0 keeps the full setup
   assert.equal(full.status, 0, full.stderr);
   assert.ok(full.calls.some(args => args[0] === 'services' && args[1] === 'enable'));
   assert.ok(full.calls.some(args => args.includes('add-iam-policy-binding')));
+});
+
+testPosix('every deploy labels the revision with the commit it ships, so /readyz never shows an old version', () => {
+  const git = (dir, ...args) => {
+    const run = spawnSync('git', ['-C', dir, '-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.trim();
+  };
+  const label = result => {
+    assert.equal(result.status, 0, result.stderr);
+    const env = deployCall(result).find(arg => arg.startsWith('--update-env-vars=')).slice('--update-env-vars='.length).split(',');
+    return env.filter(entry => entry.startsWith('DUA_BUILD_VERSION='));
+  };
+  let sha;
+  const commit = dir => {
+    git(dir, 'init', '-q');
+    git(dir, 'add', 'deploy-cloudrun.sh', 'cloudbuild.yaml');
+    git(dir, 'commit', '-q', '-m', 'fixture');
+    sha = git(dir, 'rev-parse', '--short=12', 'HEAD');
+  };
+  const clean = label(deployment({ prepare: commit }));
+  assert.match(sha, /^[0-9a-f]{12}$/);
+  assert.deepEqual(clean, [`DUA_BUILD_VERSION=${sha}`]);
+  const edited = label(deployment({ prepare: dir => { commit(dir); writeFileSync(join(dir, 'cloudbuild.yaml'), 'steps: []\n'); } }));
+  assert.deepEqual(edited, [`DUA_BUILD_VERSION=${sha}-dirty`], 'uncommitted edits are never labelled as the plain commit');
+  assert.deepEqual(label(deployment()), ['DUA_BUILD_VERSION=unknown'], 'outside a git checkout the old label is still replaced');
 });
