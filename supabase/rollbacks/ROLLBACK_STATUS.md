@@ -6,35 +6,35 @@ The rollback scripts themselves live in `supabase/rollbacks/`, not beside the fo
 directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
-`supabase/rollbacks/` for every migration. The current inventory has 65 migrations, with rollback
-files for 36; each migration's rollback status is listed in its row below.
+`supabase/rollbacks/` for every migration. The current inventory has 67 migrations, with rollback
+files for 42; each migration's rollback status is listed in its row below.
 
 ## Summary
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 65 |
-| Rollback possible (YES) | 59 |
+| Total migrations | 67 |
+| Rollback possible (YES) | 61 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 36 |
+| Rollback file present | 42 |
 
-Read the counts as: 59 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 36 files have one in `supabase/rollbacks/`, and the other 23 YES files are undone by the steps
+Read the counts as: 61 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 42 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
 ## How this was produced
 
 The 62 migrations already in this inventory were read end to end (1859 lines total). Row 63 is
-checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`; this task does not run or apply SQL.
+checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, and row 67 by `apps/api/test/search-hot-indexes-migration.test.mjs`; this task does not run or apply SQL.
 No existing migration file was edited, renamed or deleted to produce this document.
 
 ## Naming convention
 
 Forward migrations stay in `supabase/migrations/` and are the only `.sql` files there.
 Rollback scripts live in `supabase/rollbacks/` with the same timestamp and a `.rollback.sql`
-suffix. The 36 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
+suffix. The 42 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
 no `supabase migration` down step in any workflow. Apply a rollback by hand against staging.
 Do not use `supabase db push` to run one.
 
@@ -117,6 +117,7 @@ into `supabase/rollbacks/`.
 | 64 | `202701010001_dua_remove_friends.sql` | Owner decision 2026-12-15, friends part removed: deletes DM (`kind = 'dm'`) and friend-group (`agent_id = 'friend-group'`) conversations, then runs the statements of the 202612100001, 202612030001, 202612020001 and 202612010001 rollbacks (drops `dua_artifact_shares`, `dua_artifact_comments`, `dua_conversation_members`, `dua_invites`, `dua_members`, the `kind`, `dm_user_a`, `dm_user_b` and `sender_id` columns, three functions, the DM guard trigger and the friend policies). Run by hand only after the matching API and engine are deployed | YES | `supabase/rollbacks/202701010001_dua_remove_friends.rollback.sql`: re-creates the empty tables, columns, policies, trigger and functions from the four original migrations; safe to run twice | Lossy and NOT reversible for data: DMs, friend-group chats and their messages, invites, friends, group members, message senders, shares and comments are deleted; the rollback brings back empty tables only. Take a backup first. Agent team chats, their agents and messages stay |
 | 65 | `202701020001_dua_chat_channels.sql` | Chat channels (owner decision 2026-12-19): creates `dua_chat_channels` (one row marks one of the owner's conversations as a channel: group, icon key, colour key, subtitle, `is_everything` with at most one per owner) and `dua_chat_channel_rules` (rules Dua saved for a channel). Both follow their conversation through composite foreign keys with `on delete cascade`; owner-only RLS; no change to conversations, messages, memories or tasks | YES | `supabase/rollbacks/202701020001_dua_chat_channels.rollback.sql`: drops the rules table, then the channels table; safe to run twice | Lossy: every channel mark and saved rule is deleted; the conversations and their messages stay as ordinary chats. Roll back the API first, or `/api/chat-channels` answers `503` |
 | 66 | `202701030001_dua_computer_reads.sql` | Computers Phase 2 (read shared folders): creates `dua_computer_reads` (one short-lived list or read request for a linked computer: `owner_id` FK to `auth.users` and `computer_id` FK to `dua_computers` with `on delete cascade`, kind, folder name, relative path, status, result text up to 256 KB, error) and two indexes. RLS on with zero policies; `service_role` only | YES | `supabase/rollbacks/202701030001_dua_computer_reads.rollback.sql`: drops the table; safe to run twice | Lossy only for reads still waiting; results are deleted after each read anyway. Roll back the API first, or `/api/computers/:id/files` and `/api/computers/reads*` answer `502` |
+| 67 | `202701040001_dua_search_and_hot_indexes.sql` | Search and hot-path indexes plus `agent_notes` RLS initplan fix: enables `pg_trgm`, adds partial GIN trigram indexes on `dua_artifacts` (`title`, `tags_text`) and `dua_memories` (`title`, `topic`, `summary`, `tags_text`), a GIN trigram index on `dua_conversations` (`title`), a partial GIN index on `dua_memories` (`tags`), B-tree indexes on `dua_workflow_executions` (`owner_id, updated_at desc`), `dua_memories` (`owner_id, source_conversation_id, created_at desc` for `space_autolink_chat`), and `dua_memories` (`owner_id, memory_id` for `unreadCount`), and recreates `agent_notes_select`, `agent_notes_insert`, and `agent_notes_delete` using `owner_id = (select auth.uid())` | YES | `supabase/rollbacks/202701040001_dua_search_and_hot_indexes.rollback.sql`: drops all 11 indexes with `if exists` and restores the 202610160001 `agent_notes` policies; keeps `pg_trgm` installed; safe to run twice | No data loss. Search, workflow history, auto-link, and unread-count queries fall back to sequential scans and `agent_notes` RLS evaluates `auth.uid()` per row again |
 
 ## The six that cannot be rolled back
 
@@ -182,7 +183,7 @@ order, with these extra constraints:
 
 ## What this document does not do
 
-- It does not add rollback files. The 36 that exist are in `supabase/rollbacks/`.
+- It does not add rollback files. The 42 that exist are in `supabase/rollbacks/`.
 - It does not change any forward migration. Every file in `supabase/migrations/` stays untouched.
 - It does not claim any rollback was run by this inventory. Applying one needs an explicit
   owner yes and a staging database. Do not use `supabase db push` to run a rollback.
