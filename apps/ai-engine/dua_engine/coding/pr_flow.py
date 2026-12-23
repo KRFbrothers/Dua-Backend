@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-import dua_engine.coding.coding_agent as coding_agent
+from dua_engine.coding import coding_agent
 
 PRECHECK_SECONDS = 20
 # Total CI waiting per request (both waits together), so a request stays inside Cloud Run's 900 s limit.
@@ -51,7 +51,8 @@ def precheck(files):
             for path, original in paths:
                 try:
                     done = subprocess.run([sys.executable, "-m", "py_compile", path], capture_output=True, text=True,
-                                          timeout=PRECHECK_SECONDS, cwd=root, env={"PATH": os.environ.get("PATH", "")})
+                                          timeout=PRECHECK_SECONDS, cwd=root, env={"PATH": os.environ.get("PATH", "")},
+                                          check=False)
                 except subprocess.TimeoutExpired:
                     problems.append(f"{original}: compile check timed out")
                     continue

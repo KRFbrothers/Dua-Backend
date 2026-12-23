@@ -67,7 +67,7 @@ class Workspace:
         workspace = cls(github)
         workspace.start(record["base_sha"])
         if record.get("pr_target") is not None:
-            import dua_engine.coding.coding_pr as coding_pr
+            from dua_engine.coding import coding_pr
             workspace.pr_target = coding_pr.clean_target(record["pr_target"], workspace.base_sha)
         for item in record["files"]:
             workspace.check_path(item["path"], write=True)
@@ -131,8 +131,7 @@ class Workspace:
         return result
 
     def status(self, path=""):
-        import dua_engine.coding.coding_terminal as coding_terminal
-        import dua_engine.coding.coding_checkpoints as coding_checkpoints
+        from dua_engine.coding import coding_checkpoints, coding_terminal
         instructions = self.instructions(path)
         self.instructions_seen.update(item["path"] for item in instructions)
         return {"repository": self.github.repo, "base_sha": self.base_sha,

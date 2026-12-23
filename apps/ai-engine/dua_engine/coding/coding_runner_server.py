@@ -8,7 +8,6 @@ import base64
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import selectors
@@ -16,14 +15,13 @@ import subprocess
 import tempfile
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from flask import Flask, jsonify, request
 
 import dua_engine.coding.coding_agent as coding
-import dua_engine.coding.coding_snapshot as coding_snapshot
-import dua_engine.coding.coding_artifacts as coding_artifacts
-import dua_engine.coding.coding_profiles as coding_profiles
+from dua_engine.coding import coding_artifacts, coding_profiles, coding_snapshot
 from dua_engine.coding.coding_terminal import FINAL_STATES, JOB_ID, MAX_OUTPUT_BYTES, validate_command
 
 app = Flask("coding_runner_server", root_path=str(Path(__file__).resolve().parents[2]))
@@ -228,7 +226,7 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
                     if code == 0 and not job.cancel.is_set():
                         try:
                             job.artifacts = collect_exports(client_config, name, export_paths, files, job)
-                        except Exception:
+                        except (coding.CodingError, OSError, subprocess.SubprocessError, ValueError):
                             job.artifact_error = "Command ran, but file export failed validation or timed out. Nothing is available to import."
                     else:
                         job.artifact_error = "Files are exported only after a successful command."
@@ -245,7 +243,7 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
                         process.kill()
                     process.wait(timeout=3)
                     process.stdout.close()
-    except Exception as error:
+    except (coding.CodingError, OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
         # No Docker diagnostics/source/command text in HTTP errors or logs.
         if job.state not in FINAL_STATES:
             message = str(error) if isinstance(error, coding.CodingError) else "Sandbox infrastructure failed; inspect the runner host configuration."

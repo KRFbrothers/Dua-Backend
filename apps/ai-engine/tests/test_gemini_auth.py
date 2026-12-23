@@ -9,8 +9,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import dua_engine.agent.agent_models as agent_models  # noqa: E402
-import app as engine  # noqa: E402
+import app as engine
+from dua_engine.agent import agent_models
 
 KEY = "test-key-not-real"
 
@@ -78,7 +78,8 @@ def test_imagine_and_embeddings_stay_on_adc(fake_genai):
     adc = engine.get_adc_client()
     assert adc.kwargs == {"vertexai": True, "project": "proj-test", "location": engine.LOCATION}
     assert engine.get_client() is not adc
-    source = open(engine.__file__, encoding="utf-8").read()
+    with open(engine.__file__, encoding="utf-8") as handle:
+        source = handle.read()
     assert "VertexEmbeddings(get_client()" not in source
     assert "imagine.handle(body, owner[\"token\"], owner[\"id\"], get_adc_client())" in source
     assert "token, user_id, get_adc_client())" in source

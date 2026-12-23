@@ -5,20 +5,20 @@ service token authenticates the engine and the owner UUID scopes every request.
 All driver work uses one thread, so observations/actions cannot race each other.
 """
 import atexit
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from pathlib import Path
 
 from flask import Flask, jsonify, request
 
-import dua_engine.automation.agent_automation as agent_automation
-import dua_engine.automation.automation_drivers as automation_drivers
+from dua_engine.automation import agent_automation, automation_drivers
 from dua_engine.automation.automation_terminal import Terminals, cleanup_orphans
 
 
@@ -158,10 +158,10 @@ def create_app(config, token, companion=None):
             return jsonify({"error": "Unauthorized"}), 401
         try:
             return jsonify(control.handle(request.get_json(silent=True)))
-        except ValueError as error:
+        except ValueError:
             # Only static messages: driver errors may include URLs, entered text or private data.
             return jsonify({"error": "Operation refused (check owner, target, fresh view and session expiry). Observe/read again; do not automatically retry."})
-        except Exception:
+        except Exception:  # noqa: BLE001 - HTTP boundary must never leak driver URLs, text, or private data
             return jsonify({"error": "Device unavailable or outcome unknown. Observe/read again; do not automatically retry."})
 
     return app
@@ -170,6 +170,7 @@ def create_app(config, token, companion=None):
 def main():
     import argparse
     import logging
+
     from waitress import serve
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)

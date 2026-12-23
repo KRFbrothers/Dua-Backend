@@ -7,8 +7,8 @@ import urllib.error
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
-import openrouter  # noqa: E402
+import app as engine
+import openrouter
 
 FREE = "google/gemma-4-31b-it:free"
 

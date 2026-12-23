@@ -10,6 +10,7 @@ service_role-only after the F-01 migration, so it is charged with the server's s
 import json
 import os
 import uuid
+from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
@@ -105,7 +106,7 @@ def consume(user_id, amount=1):
         if status == 404:
             raise ImagineError("Imagine usage caps need the Supabase Imagine migration (see SUPABASE.md).", 503) from None
         raise ImagineError("Imagine usage storage is unavailable. Retry.", 503) from None
-    except Exception:
+    except (OSError, HTTPException, ValueError):
         raise ImagineError("Imagine usage storage is unavailable. Retry.", 503) from None
     if not isinstance(data, dict) or not isinstance(data.get("allowed"), bool) or not isinstance(data.get("used"), int):
         raise ImagineError("Imagine usage storage returned an invalid response. Retry.", 503)
@@ -125,7 +126,7 @@ def store(token, user_id, data, mime):
         signed = _call(Request(f"{url}/storage/v1/object/sign/{quote(bucket)}/{quote(path)}", method="POST",
                                data=json.dumps({"expiresIn": RESULT_URL_SECONDS}).encode(),
                                headers={"apikey": key, "Authorization": "Bearer " + token, "Content-Type": "application/json"}))
-    except Exception:
+    except (OSError, HTTPException, ValueError):
         raise ImagineError("The image was created but could not be saved to your storage. Retry.", 502) from None
     relative = (signed or {}).get("signedURL") or (signed or {}).get("signedUrl") or ""
     if not isinstance(relative, str) or "token=" not in relative:

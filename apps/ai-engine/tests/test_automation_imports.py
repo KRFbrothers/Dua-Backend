@@ -1,11 +1,11 @@
 """Canonical automation imports and the supported companion entrypoint."""
 import importlib
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -78,7 +78,7 @@ def shipped_runtime(tmp_path_factory):
 def run_isolated(runtime, script, *args):
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", textwrap.dedent(script), str(runtime), *args],
-        cwd=runtime, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=30,
+        cwd=runtime, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return result

@@ -8,8 +8,8 @@ from urllib.error import HTTPError
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
-import imagine  # noqa: E402
+import app as engine
+import imagine
 
 OWNER = "8f14e45f-ceea-467f-a0e6-3c4b1d2f9a10"
 

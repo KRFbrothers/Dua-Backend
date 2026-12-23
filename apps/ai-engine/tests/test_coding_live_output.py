@@ -7,10 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_tools as agent_tools
-import dua_engine.coding.coding_agent as coding_agent
-import dua_engine.coding.coding_terminal as coding_terminal
-import dua_engine.coding.coding_ui as coding_ui
+from dua_engine.agent import agent_tools
+from dua_engine.coding import coding_agent, coding_terminal, coding_ui
 
 
 def relay(monkeypatch):
@@ -22,7 +20,7 @@ def relay(monkeypatch):
 
 
 def snapshot(output="", state="running"):
-    return dict(output=output, state=state, profile="python", truncated=False)
+    return {"output": output, "state": state, "profile": "python", "truncated": False}
 
 
 def test_live_snapshots_hold_split_secrets_and_private_key_blocks(monkeypatch):
@@ -124,7 +122,7 @@ def test_timed_command_uses_one_activity_for_live_and_final_events(monkeypatch):
     def command(name, args, command_progress=None):
         callbacks.append(command_progress)
         command_progress(snapshot("working\n"))
-        return dict(state="succeeded", output="done\n", exit_code=0)
+        return {"state": "succeeded", "output": "done\n", "exit_code": 0}
 
     agent.coding = SimpleNamespace(lock=threading.RLock(), workspace=None, run_tool=command)
     monkeypatch.setattr(agent_tools, "call_with_deadline", lambda fn, *a, **kw: fn())

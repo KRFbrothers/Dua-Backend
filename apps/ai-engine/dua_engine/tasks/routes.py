@@ -71,7 +71,7 @@ def register_task_routes(app):
             output = run_agent_step(agent, prompt, limited, complete, None if os.environ.get("CHAT_WEB_SEARCH", "1") == "0" else search)
         except StepFailure as error:
             return engine.no_store(jsonify({"status": "failed", "error": error.message}))
-        except Exception:
+        except Exception:  # noqa: BLE001 - HTTP route boundary: any provider failure returns a generic 502
             app.logger.warning("task step failed")
             return engine.no_store(jsonify({"error": "Dua AI could not finish this step."}), 502)
         return engine.no_store(jsonify({"status": "completed", "output": output}))

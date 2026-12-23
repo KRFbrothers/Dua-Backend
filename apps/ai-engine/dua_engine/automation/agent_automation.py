@@ -11,9 +11,8 @@ import os
 import re
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
 import uuid
-
+from urllib.parse import urlsplit
 
 WRITE_TOOLS = ("control_device", "open_terminal", "write_terminal", "close_terminal")
 READ_TOOLS = ("automation_targets", "observe_device", "read_terminal")
@@ -153,7 +152,7 @@ def call(name, args, owner_id, request_id=None):
             raise ValueError("Companion response is too large")
         result = json.loads(raw)
         if not isinstance(result, dict):
-            raise ValueError("Invalid companion response")
+            raise TypeError("Invalid companion response")
         return result
     except (OSError, urllib.error.URLError, json.JSONDecodeError):
         raise ValueError("Companion unavailable or action outcome unknown. Observe/read again; do not automatically retry.") from None

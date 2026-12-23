@@ -7,10 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_adk as agent_adk
-import dua_engine.agent.agent_tools as agent_tools
-import dua_engine.coding.coding_agent as coding_agent
-import dua_engine.coding.coding_plan as coding_plan
+from dua_engine.agent import agent_adk, agent_tools
+from dua_engine.coding import coding_agent, coding_plan
 
 
 def args(status="in_progress"):
