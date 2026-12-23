@@ -622,7 +622,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
     afterOwner: owner => (!isAiOwner(owner.user, env) ? noStore(`${resource.feature} is only for the owner account.`, 403) : null),
   });
   if (ctx.response) return ctx.response;
-  const { owner } = ctx;
+  const { owner, base, headers } = ctx;
   const db = (path, init = {}) => ctx.db(resource.table, path, init);
 
   try {
