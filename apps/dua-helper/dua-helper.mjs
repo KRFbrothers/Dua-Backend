@@ -1,20 +1,24 @@
 #!/usr/bin/env node
-// Dua helper, Phase 1: links this computer to the owner's Dua account and tells Dua that it is on,
-// with the NAMES of the folders the owner chose to share. It reads no file, runs no command and sends
-// no path: the full folder paths stay in the local config file. Node 24 built-ins only, no packages.
+// Dua helper: links this computer to the owner's Dua account, tells Dua that it is on with the NAMES of
+// the folders the owner chose to share (Phase 1), and while "run" is open lets Dua AI LIST a shared
+// folder or READ one text file in it (Phase 2, read only). It never writes, moves, deletes or runs
+// anything, and sends no folder path: the full paths stay in the local config file. Every read is checked
+// here again, on this computer: the path must resolve (symbolic links included) inside the shared folder,
+// and keys, passwords and .git are never listed or read. Node 24 built-ins only, no packages.
 //
 //   node dua-helper.mjs pair DUA-XXXX-XXXX [--name "Fareed PC"] [--server https://...]
 //   node dua-helper.mjs share "C:\Users\me\Projects"
 //   node dua-helper.mjs unshare Projects
 //   node dua-helper.mjs status
-//   node dua-helper.mjs run          (keep this window open; Dua shows the computer as on)
+//   node dua-helper.mjs run          (keep this window open; Dua shows the computer as on and can read shared folders)
 //   node dua-helper.mjs forget       (deletes the local link; remove the computer in the app too)
 //
 // Server side: handleComputers in apps/api/src/core/computers.mjs (POST /api/computers/pair and
-// POST /api/computers/heartbeat in API_CONTRACT.md, section "Computers (Phase 1: link and presence)").
-import { mkdir, readFile, rename, rm, stat, writeFile, chmod } from 'node:fs/promises';
+// POST /api/computers/heartbeat in API_CONTRACT.md, section "Computers (Phase 1: link and presence)";
+// POST /api/computers/reads/next and /reads/:id in the section "Computers (Phase 2: read shared folders)").
+import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile, chmod } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
@@ -22,6 +26,13 @@ export const DEFAULT_SERVER = 'https://dua-api-228305912525.us-central1.run.app'
 /** The server counts a computer as on for 150 s after a heartbeat (ONLINE_SECONDS in computers.mjs). */
 export const HEARTBEAT_SECONDS = 60;
 export const MAX_FOLDERS = 20;
+/** Same caps as MAX_ENTRIES and MAX_TEXT in computers.mjs: a bigger answer would be refused by the server. */
+export const MAX_ENTRIES = 200;
+export const MAX_TEXT = 200_000;
+export const READ_POLL_SECONDS = 2;
+const MAX_PATH = 1000;
+/** A folder with more names than this is only partly listed (and marked truncated by the 200 entry cap). */
+const MAX_SCANNED = 5000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const TOKEN = /^duapc_[A-Za-z0-9_-]{43}$/;
 // Same rule as cleanLabel in computers.mjs: no control characters and no slashes.
@@ -134,7 +145,7 @@ export async function share(folderPath, { home = defaultHome() } = {}) {
   if (config.folders.length >= MAX_FOLDERS) return { ok: false, message: `Dua takes up to ${MAX_FOLDERS} folders. Unshare one first.` };
   config.folders.push({ name, path: full });
   await saveConfig(config, home);
-  return { ok: true, message: `Shared "${name}". Dua sees only the name, never what is inside, in this version.` };
+  return { ok: true, message: `Shared "${name}". Dua sees only the name. While "run" is open, Dua AI can list this folder and read text files in it (read only; keys, passwords and .git stay hidden).` };
 }
 
 /** Removes a folder by its path or its name. */
@@ -193,10 +204,169 @@ export async function forget({ home = defaultHome() } = {}) {
   return { ok: true, message: 'This computer is no longer linked here. Remove it in the app too, if it is still listed.' };
 }
 
-const HELP = `Dua helper (Phase 1: tells Dua this computer is on and which folder names you shared)
+// ---- Phase 2: read only access to a shared folder ------------------------------------------------------
+
+/** A refusal the owner can read. Never carries a full path from this computer. */
+export class ReadRefused extends Error {}
+const refuse = text => new ReadRefused(text);
+
+const DEVICE_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+const SECRET_DIRS = new Set(['.ssh', '.aws', '.gnupg', '.git', '.kube', '.azure', '.docker']);
+const SECRET_FILES = [
+  /^\.env(\..*)?$/i, /\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk)$/i, /^id_(rsa|dsa|ecdsa|ed25519)$/i,
+  /^\.(npmrc|netrc|pypirc|git-credentials)$/i, /^(credentials|secrets?)(\.(json|ya?ml|txt|toml))?$/i, /^keystore\.properties$/i,
+];
+const SECRET_OK = /\.(example|sample|template)$/i;
+
+/** True for names that hold keys or passwords: a folder like .ssh, or a file like .env or id_rsa. */
+export function isSecretName(name, isFolder) {
+  const text = String(name);
+  if (isFolder) return SECRET_DIRS.has(text.toLowerCase());
+  return !SECRET_OK.test(text) && SECRET_FILES.some(pattern => pattern.test(text));
+}
+
+/**
+ * The path parts inside a shared folder, [] for the folder itself. Refuses an absolute path, a drive, '..',
+ * control characters, Windows device names and streams, and any part on the private list. This is the
+ * second check: computers.mjs (cleanPath) is the first.
+ */
+export function cleanRelative(value, platform = process.platform) {
+  if (value === undefined || value === null || value === '') return [];
+  if (typeof value !== 'string' || value.length > MAX_PATH || /[\u0000-\u001f\u007f]/.test(value)) throw refuse('That path is not allowed.');
+  const text = value.replace(/\\/g, '/').trim();
+  if (text.startsWith('/') || /^[A-Za-z]:/.test(text)) throw refuse('Give a path inside the shared folder.');
+  const parts = text.split('/').filter(part => part && part !== '.');
+  for (const part of parts) {
+    if (part === '..' || part.length > 255) throw refuse('That path is not allowed.');
+    if (platform === 'win32' && (part.includes(':') || DEVICE_NAME.test(part) || /[. ]$/.test(part))) throw refuse('That path is not allowed.');
+  }
+  return parts;
+}
+
+/** True when `target` is the folder `base` itself or lies inside it. Both must already be real paths. */
+export function isInside(base, target) {
+  const rel = relative(base, target);
+  return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep));
+}
+
+function fsRefusal(error) {
+  if (error instanceof ReadRefused) return error;
+  if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return refuse('That was not found in the shared folder.');
+  if (error?.code === 'EACCES' || error?.code === 'EPERM') return refuse('The helper is not allowed to open that on this computer.');
+  return refuse('The computer could not read that.');
+}
+
+/** The shared folder called `name` as { base: real path }, or a refusal. */
+async function sharedBase(config, name) {
+  const matches = (config.folders ?? []).filter(entry => entry.name === name);
+  if (!matches.length) throw refuse('That folder is not shared from this computer.');
+  if (matches.length > 1) throw refuse('Two shared folders have that name. Unshare one on the computer.');
+  let base;
+  try { base = await realpath(matches[0].path); } catch { throw refuse('The shared folder is not on this computer any more.'); }
+  if (!(await stat(base)).isDirectory()) throw refuse('The shared folder is not on this computer any more.');
+  return base;
+}
+
+/** Resolves base + parts to a real path that is still inside base (symbolic links followed), or a refusal. */
+async function realInside(base, parts) {
+  const real = await realpath(join(base, ...parts));
+  if (!isInside(base, real)) throw refuse('That path leaves the shared folder.');
+  return real;
+}
+
+/** Lists one folder inside a shared folder: at most MAX_ENTRIES, folders first. Hides secrets and links that leave. */
+export async function listShared(config, folder, pathText, platform = process.platform) {
+  try {
+    const parts = cleanRelative(pathText, platform);
+    if (parts.some(part => isSecretName(part, true))) throw refuse('That folder holds keys or passwords and is not shared with Dua.');
+    const base = await sharedBase(config, folder);
+    const dir = await realInside(base, parts);
+    if (!(await stat(dir)).isDirectory()) throw refuse('That is a file. Use read for a file.');
+    const names = (await readdir(dir)).sort((a, b) => a.localeCompare(b)).slice(0, MAX_SCANNED);
+    const folders = [];
+    const files = [];
+    for (const name of names) {
+      if (!name.trim() || name.length > 255 || /[\u0000-\u001f\u007f/\\]/.test(name)) continue;
+      let real;
+      let info;
+      try { real = await realInside(base, [...parts, name]); info = await stat(real); } catch { continue; }
+      if (info.isDirectory()) { if (!isSecretName(name, true)) folders.push({ name, type: 'folder' }); }
+      else if (info.isFile() && !isSecretName(name, false)) files.push({ name, type: 'file', size: info.size });
+    }
+    const all = [...folders, ...files];
+    return { entries: all.slice(0, MAX_ENTRIES), truncated: all.length > MAX_ENTRIES };
+  } catch (error) { throw fsRefusal(error); }
+}
+
+/** Reads one text file inside a shared folder: the first MAX_TEXT characters. Binary files are refused. */
+export async function readShared(config, folder, pathText, platform = process.platform) {
+  try {
+    const parts = cleanRelative(pathText, platform);
+    if (!parts.length) throw refuse('Name the file to read inside the folder.');
+    if (parts.slice(0, -1).some(part => isSecretName(part, true)) || isSecretName(parts.at(-1), false)) {
+      throw refuse('That file holds keys or passwords and is not shared with Dua.');
+    }
+    const base = await sharedBase(config, folder);
+    const file = await realInside(base, parts);
+    // A link may point at a private file inside the folder: check the real name and its folders again.
+    const inner = relative(base, file).split(sep);
+    if (inner.slice(0, -1).some(part => isSecretName(part, true)) || isSecretName(inner.at(-1), false)) {
+      throw refuse('That file holds keys or passwords and is not shared with Dua.');
+    }
+    const info = await stat(file);
+    if (info.isDirectory()) throw refuse('That is a folder. Use list for a folder.');
+    if (!info.isFile()) throw refuse('Only text files can be read.');
+    const handle = await open(file, 'r');
+    let bytes;
+    try {
+      const buffer = Buffer.alloc(Math.min(info.size, MAX_TEXT * 4));
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      bytes = buffer.subarray(0, bytesRead);
+    } finally { await handle.close(); }
+    if (bytes.includes(0)) throw refuse('Only text files can be read.');
+    let text = bytes.toString('utf8');
+    const cut = bytes.length < info.size || text.length > MAX_TEXT;
+    if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT);
+    const broken = (text.slice(0, cut ? -1 : undefined).match(/\uFFFD/g) ?? []).length;
+    if (broken > 8 && broken > text.length / 100) throw refuse('Only text files can be read.');
+    return { text, size: info.size, truncated: cut };
+  } catch (error) { throw fsRefusal(error); }
+}
+
+/** Answers one read from the server: { result } or { error }. Never throws. */
+export async function answerRead(config, read, platform = process.platform) {
+  try {
+    if (!read || typeof read.folder !== 'string' || (read.kind !== 'list' && read.kind !== 'read')) return { error: 'The computer could not do that.' };
+    const path = typeof read.path === 'string' ? read.path : '';
+    return { result: read.kind === 'list' ? await listShared(config, read.folder, path, platform) : await readShared(config, read.folder, path, platform) };
+  } catch (error) { return { error: error instanceof ReadRefused ? error.message : 'The computer could not do that.' }; }
+}
+
+/** Asks Dua for waiting reads, answers each one, and repeats every READ_POLL_SECONDS until the link is gone. */
+export async function serveReads({ home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, platform = process.platform } = {}) {
+  const wait = sleep ?? (ms => new Promise(done => setTimeout(done, ms)));
+  while (!signal?.aborted) {
+    const config = await loadConfig(home);
+    if (!config) return { ok: false, stop: true, message: 'Link this computer first with "pair".' };
+    let next;
+    try { next = await post(fetcher, config.server, '/api/computers/reads/next', {}, config.token); } catch { next = null; }
+    if (next?.status === 401) return { ok: false, stop: true, message: 'This computer was removed in the app. Run "forget", then pair again.' };
+    const reads = next?.status === 200 && Array.isArray(next.data?.reads) ? next.data.reads : [];
+    for (const read of reads) {
+      if (typeof read?.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(read.id)) continue;
+      const answer = await answerRead(config, read, platform);
+      try { await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token); } catch { /* the owner's request ends on its own */ }
+      log(`${new Date().toLocaleTimeString()}  ${read.kind} "${String(read.folder).slice(0, 100)}": ${answer.error ? 'refused' : 'answered'}`);
+    }
+    await wait(READ_POLL_SECONDS * 1000);
+  }
+  return { ok: true, stop: true, message: 'Stopped.' };
+}
+
+const HELP = `Dua helper (tells Dua this computer is on; while "run" is open Dua AI can list and read text files in shared folders, read only)
 
   pair CODE [--name NAME] [--server URL]   link this computer with the code from the app
-  share FOLDER                             share a folder (Dua sees only its name)
+  share FOLDER                             share a folder (Dua sees its name; while run is open it can list and read text files in it)
   unshare NAME_OR_FOLDER                   stop sharing a folder
   status                                   show the link and the shared folders
   run                                      keep Dua updated every ${HEARTBEAT_SECONDS} seconds (Ctrl+C stops)
@@ -217,8 +387,13 @@ export async function main(argv = process.argv.slice(2), { log = console.log, ho
   else if (command === 'run') {
     const controller = new AbortController();
     process.once('SIGINT', () => { controller.abort(); log('Stopped. Dua will show this computer as off in a few minutes.'); process.exit(0); });
-    result = await run({ home, fetcher, log, signal: controller.signal });
-    return result.ok ? 0 : 1;
+    // The heartbeat keeps Dua showing the computer as on; serveReads answers Dua AI's read-only file requests.
+    const [beat, reads] = await Promise.all([
+      run({ home, fetcher, log, signal: controller.signal }).finally(() => controller.abort()),
+      serveReads({ home, fetcher, log, signal: controller.signal }).finally(() => controller.abort()),
+    ]);
+    if (!reads.ok && reads.message) log(reads.message);
+    return beat.ok && reads.ok ? 0 : 1;
   } else { log(HELP); return command && !values.help ? 1 : 0; }
   log(result.message);
   return result.ok ? 0 : 1;
