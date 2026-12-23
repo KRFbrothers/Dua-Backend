@@ -14,7 +14,7 @@ adk_root="$(cd "$(dirname "$0")/../.." && pwd)"
 #   --max-instances  revision-level: stored on each revision; changing it deploys a new revision.
 # The engine is staged at 0% and promoted later, so the cap must be service-level: it then covers the
 # candidate, the serving revision and any rollback target. Override with ENGINE_MAX_INSTANCES=N.
-# Default 3: enough for the owner and friends; the engine runs 1 process x 8 threads per instance.
+# Default 3: enough for the owner alone (friends were removed on 2026-12-15); the engine runs 1 process x 8 threads per instance.
 engine_max="${ENGINE_MAX_INSTANCES:-3}"
 # AGENT_DAILY_TOKEN_LIMIT (engine code default 0 = off) is never turned on silently. When this shell has it,
 # deploy passes it through; when it is unset, the service keeps its current value and a warning is printed.
