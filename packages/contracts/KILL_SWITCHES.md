@@ -64,6 +64,10 @@ does not update or configure the other. There is no cross-service flag polling.
     "DUA_DISABLE_COMPUTER_READS": {
       "kind": "switch", "default": false,
       "implementedBy": ["engine"]
+    },
+    "DUA_DISABLE_AUTO_AGENT": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
     }
   },
   "messages": {
@@ -78,7 +82,7 @@ does not update or configure the other. There is no cross-service flag polling.
 
 Shared: Agent, Imagine, maintenance, the optional maintenance message and channel rules.
 API-only: Voice and mention parsing. `DUA_DISABLE_MENTIONS` is on only when its value is exactly `1`; unset or any other value leaves mention parsing on. It is not published in `/api/config`.
-Engine-only: MCP, the legacy loop, the skill router shadow and reply suggestions. The engine header
+Engine-only: MCP, the legacy loop, the skill router shadow, reply suggestions, computer reads and the auto agent. The engine header
 documents its complete set and identifies both API-only switches; the API does
 not implement the engine-only switches.
 
@@ -118,6 +122,12 @@ Engine-only switches:
   `list_computer_files` and `read_computer_file` are not offered and the engine asks
   the API for nothing. Engine only. It adds no model call. The API routes stay up,
   but with the switch on nothing queues a read, so no helper is handed one.
+- `DUA_DISABLE_AUTO_AGENT` stops the auto agent (`agent_suggest.py`): on, no agent is
+  chosen before the reply, no `agent_selected` event is sent and Dua AI answers every
+  message, also when the client sends `agentAuto: true`; the older `agent_suggestion`
+  after the reply works as for clients that do not send it. Off (the default), a
+  message from a client that sends `agentAuto: true` costs at most one small model
+  call before the reply; other clients never pay it.
 
 Environment values are strings. Regular switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other

@@ -1,0 +1,702 @@
+{
+ "version": 1,
+ "description": "Auto agent eval: which made-up agent should answer the last message; [] means Dua AI. 'previous' is the agent that wrote the previous reply. Draft labels, to be reviewed by the owner. No real user data.",
+ "reviewed": false,
+ "agents": [
+  {
+   "id": "writer",
+   "name": "Writer",
+   "about": "Writes blog posts, captions and social media posts."
+  },
+  {
+   "id": "fitness-coach",
+   "name": "Fitness Coach",
+   "about": "Workout plans, exercise form and gym routines."
+  },
+  {
+   "id": "chef",
+   "name": "Chef",
+   "about": "Recipes and weekly meal ideas from what is in the kitchen."
+  },
+  {
+   "id": "travel-planner",
+   "name": "Travel Planner",
+   "about": "Trip itineraries, packing lists and places to visit."
+  },
+  {
+   "id": "code-reviewer",
+   "name": "Code Reviewer",
+   "about": "Reviews pasted code for bugs, security risks and missing tests."
+  },
+  {
+   "id": "tutor",
+   "name": "Maths Tutor",
+   "about": "Explains school maths step by step and sets practice questions."
+  }
+ ],
+ "cases": [
+  {
+   "id": "new-hi-1",
+   "type": "new",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Mere naye cafe ke liye ek Instagram post likh do"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "writer"
+   ]
+  },
+  {
+   "id": "new-en-1",
+   "type": "new",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Write a blog post about morning walks"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "writer"
+   ]
+  },
+  {
+   "id": "new-hi-2",
+   "type": "new",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Ghar par bina dumbbell ke workout plan bana do"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "fitness-coach"
+   ]
+  },
+  {
+   "id": "new-en-2",
+   "type": "new",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "How should I keep my back during a deadlift?"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "fitness-coach"
+   ]
+  },
+  {
+   "id": "new-hi-3",
+   "type": "new",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Aloo aur gobhi pade hain, dinner mein kya banau?"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "chef"
+   ]
+  },
+  {
+   "id": "new-en-3",
+   "type": "new",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Give me an easy recipe for lentil soup"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "chef"
+   ]
+  },
+  {
+   "id": "new-hi-4",
+   "type": "new",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Goa ka 4 din ka trip plan karo"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "travel-planner"
+   ]
+  },
+  {
+   "id": "new-en-4",
+   "type": "new",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "What should I pack for a week in the mountains?"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "travel-planner"
+   ]
+  },
+  {
+   "id": "new-en-5",
+   "type": "new",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Review this: def add(a, b): return a - b"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "code-reviewer"
+   ]
+  },
+  {
+   "id": "new-hi-5",
+   "type": "new",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Trigonometry ke 5 practice sawal do"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "tutor"
+   ]
+  },
+  {
+   "id": "new-en-6",
+   "type": "new",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Explain fractions step by step for a class 6 student"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "tutor"
+   ]
+  },
+  {
+   "id": "none-hi-1",
+   "type": "none",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Aaj mausam kaisa rahega?"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "none-en-1",
+   "type": "none",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "What is the capital of Australia?"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "none-hi-2",
+   "type": "none",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Mujhe kal 8 baje doctor ko call karna yaad dila dena"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "none-en-2",
+   "type": "none",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "I feel a bit low today"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "none-hi-3",
+   "type": "none",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Train aur bus mein se sasta kya hota hai aam taur par?"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "none-en-3",
+   "type": "none",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Who won the 2011 cricket world cup?"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "none-hi-4",
+   "type": "none",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Tum kya kya kar sakte ho?"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "none-en-4",
+   "type": "none",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Translate 'good luck' to French"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "small-hi-1",
+   "type": "small_talk",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "kaise ho bhai"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "small-en-1",
+   "type": "small_talk",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Diwali sale ke liye ek Instagram caption likho"
+    },
+    {
+     "role": "model",
+     "text": "Is Diwali, roshni ke saath khushiyan bhi ghar laiye! Aaj hi hamari sale dekhiye aur apno ke liye kuch khaas chuniye."
+    },
+    {
+     "role": "user",
+     "text": "Thanks!"
+    }
+   ],
+   "previous": "writer",
+   "expected": []
+  },
+  {
+   "id": "follow-hi-1",
+   "type": "follow_up",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Diwali sale ke liye ek Instagram caption likho"
+    },
+    {
+     "role": "model",
+     "text": "Is Diwali, roshni ke saath khushiyan bhi ghar laiye! Aaj hi hamari sale dekhiye aur apno ke liye kuch khaas chuniye."
+    },
+    {
+     "role": "user",
+     "text": "thoda chhota karo"
+    }
+   ],
+   "previous": "writer",
+   "expected": [
+    "writer"
+   ]
+  },
+  {
+   "id": "follow-en-1",
+   "type": "follow_up",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Diwali sale ke liye ek Instagram caption likho"
+    },
+    {
+     "role": "model",
+     "text": "Is Diwali, roshni ke saath khushiyan bhi ghar laiye! Aaj hi hamari sale dekhiye aur apno ke liye kuch khaas chuniye."
+    },
+    {
+     "role": "user",
+     "text": "make it funnier"
+    }
+   ],
+   "previous": "writer",
+   "expected": [
+    "writer"
+   ]
+  },
+  {
+   "id": "follow-hi-2",
+   "type": "follow_up",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Diwali sale ke liye ek Instagram caption likho"
+    },
+    {
+     "role": "model",
+     "text": "Is Diwali, roshni ke saath khushiyan bhi ghar laiye! Aaj hi hamari sale dekhiye aur apno ke liye kuch khaas chuniye."
+    },
+    {
+     "role": "user",
+     "text": "ek aur do"
+    }
+   ],
+   "previous": "writer",
+   "expected": [
+    "writer"
+   ]
+  },
+  {
+   "id": "follow-en-2",
+   "type": "follow_up",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Make me a 3 day gym plan"
+    },
+    {
+     "role": "model",
+     "text": "Day 1: chest and triceps. Day 2: back and biceps. Day 3: legs and shoulders. Rest one day between sessions."
+    },
+    {
+     "role": "user",
+     "text": "Can you make it 4 days instead?"
+    }
+   ],
+   "previous": "fitness-coach",
+   "expected": [
+    "fitness-coach"
+   ]
+  },
+  {
+   "id": "follow-hi-3",
+   "type": "follow_up",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Paneer aur palak hai, kya banau?"
+    },
+    {
+     "role": "model",
+     "text": "Palak paneer banaiye: palak ublaiye, pees lijiye, phir masale aur paneer daaliye. 25 minute lagenge."
+    },
+    {
+     "role": "user",
+     "text": "paneer ki jagah tofu chalega?"
+    }
+   ],
+   "previous": "chef",
+   "expected": [
+    "chef"
+   ]
+  },
+  {
+   "id": "follow-en-3",
+   "type": "follow_up",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Plan 3 days in Jaipur"
+    },
+    {
+     "role": "model",
+     "text": "Day 1: Amber Fort and Jal Mahal. Day 2: City Palace and Hawa Mahal. Day 3: Nahargarh and local markets."
+    },
+    {
+     "role": "user",
+     "text": "swap day 2 with something outdoors"
+    }
+   ],
+   "previous": "travel-planner",
+   "expected": [
+    "travel-planner"
+   ]
+  },
+  {
+   "id": "follow-hi-4",
+   "type": "follow_up",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Quadratic equation samjhao"
+    },
+    {
+     "role": "model",
+     "text": "ax^2 + bx + c = 0 ko factor karke ya formula se solve karte hain. Example: x^2 - 5x + 6 = 0, to x = 2 ya 3."
+    },
+    {
+     "role": "user",
+     "text": "ye step samajh nahi aaya"
+    }
+   ],
+   "previous": "tutor",
+   "expected": [
+    "tutor"
+   ]
+  },
+  {
+   "id": "follow-hi-5",
+   "type": "follow_up",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Diwali sale ke liye ek Instagram caption likho"
+    },
+    {
+     "role": "model",
+     "text": "Is Diwali, roshni ke saath khushiyan bhi ghar laiye! Aaj hi hamari sale dekhiye aur apno ke liye kuch khaas chuniye."
+    },
+    {
+     "role": "user",
+     "text": "haan"
+    }
+   ],
+   "previous": "writer",
+   "expected": [
+    "writer"
+   ]
+  },
+  {
+   "id": "follow-hi-6",
+   "type": "follow_up",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Barish kyun hoti hai?"
+    },
+    {
+     "role": "model",
+     "text": "Paani bhaap ban kar upar jata hai, thanda hokar baadal banta hai aur boondein bhaari hokar girti hain."
+    },
+    {
+     "role": "user",
+     "text": "thoda aur detail mein batao"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "follow-en-4",
+   "type": "follow_up",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Barish kyun hoti hai?"
+    },
+    {
+     "role": "model",
+     "text": "Paani bhaap ban kar upar jata hai, thanda hokar baadal banta hai aur boondein bhaari hokar girti hain."
+    },
+    {
+     "role": "user",
+     "text": "make it shorter"
+    }
+   ],
+   "previous": null,
+   "expected": []
+  },
+  {
+   "id": "change-hi-1",
+   "type": "topic_change",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Diwali sale ke liye ek Instagram caption likho"
+    },
+    {
+     "role": "model",
+     "text": "Is Diwali, roshni ke saath khushiyan bhi ghar laiye! Aaj hi hamari sale dekhiye aur apno ke liye kuch khaas chuniye."
+    },
+    {
+     "role": "user",
+     "text": "Accha ab bata, raat ke khane mein kya banau?"
+    }
+   ],
+   "previous": "writer",
+   "expected": [
+    "chef"
+   ]
+  },
+  {
+   "id": "change-en-1",
+   "type": "topic_change",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Make me a 3 day gym plan"
+    },
+    {
+     "role": "model",
+     "text": "Day 1: chest and triceps. Day 2: back and biceps. Day 3: legs and shoulders. Rest one day between sessions."
+    },
+    {
+     "role": "user",
+     "text": "Now write a caption for my gym photo"
+    }
+   ],
+   "previous": "fitness-coach",
+   "expected": [
+    "writer"
+   ]
+  },
+  {
+   "id": "change-hi-2",
+   "type": "topic_change",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Diwali sale ke liye ek Instagram caption likho"
+    },
+    {
+     "role": "model",
+     "text": "Is Diwali, roshni ke saath khushiyan bhi ghar laiye! Aaj hi hamari sale dekhiye aur apno ke liye kuch khaas chuniye."
+    },
+    {
+     "role": "user",
+     "text": "Chhodo, ye batao India ki aabadi kitni hai?"
+    }
+   ],
+   "previous": "writer",
+   "expected": []
+  },
+  {
+   "id": "change-en-2",
+   "type": "topic_change",
+   "lang": "english",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Plan 3 days in Jaipur"
+    },
+    {
+     "role": "model",
+     "text": "Day 1: Amber Fort and Jal Mahal. Day 2: City Palace and Hawa Mahal. Day 3: Nahargarh and local markets."
+    },
+    {
+     "role": "user",
+     "text": "By the way, what time is it in London?"
+    }
+   ],
+   "previous": "travel-planner",
+   "expected": []
+  },
+  {
+   "id": "change-hi-3",
+   "type": "topic_change",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Paneer aur palak hai, kya banau?"
+    },
+    {
+     "role": "model",
+     "text": "Palak paneer banaiye: palak ublaiye, pees lijiye, phir masale aur paneer daaliye. 25 minute lagenge."
+    },
+    {
+     "role": "user",
+     "text": "Ab Manali ke liye 5 din ka plan bana do"
+    }
+   ],
+   "previous": "chef",
+   "expected": [
+    "travel-planner"
+   ]
+  },
+  {
+   "id": "change-hi-4",
+   "type": "topic_change",
+   "lang": "hinglish",
+   "messages": [
+    {
+     "role": "user",
+     "text": "Barish kyun hoti hai?"
+    },
+    {
+     "role": "model",
+     "text": "Paani bhaap ban kar upar jata hai, thanda hokar baadal banta hai aur boondein bhaari hokar girti hain."
+    },
+    {
+     "role": "user",
+     "text": "Is topic par ek blog post likh do"
+    }
+   ],
+   "previous": null,
+   "expected": [
+    "writer"
+   ]
+  }
+ ]
+}
