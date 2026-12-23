@@ -649,8 +649,10 @@ def test_real_adk_runner_emits_live_thoughts_and_closes_on_success_or_error(fail
 
     adk = agent_adk.load_adk()
     original = adk.InMemoryRunner
-    def runner_with_cleanup(agent, app_name):
+    def runner_with_cleanup(agent=None, app_name=None, app=None):
         loops.append((asyncio.get_running_loop(), asyncio.current_task()))
+        if app is not None:
+            return original(app=app.model_copy(update={'plugins': [*app.plugins, Cleanup(name='cleanup_probe')]}))
         return original(app=App(name=app_name, root_agent=agent, plugins=[Cleanup(name='cleanup_probe')]))
 
     adk.InMemoryRunner = runner_with_cleanup
@@ -697,7 +699,9 @@ def test_real_adk_disconnect_cancels_waiting_model_and_closes_runner(monkeypatch
 
     adk = agent_adk.load_adk()
     original = adk.InMemoryRunner
-    def runner_with_cleanup(agent, app_name):
+    def runner_with_cleanup(agent=None, app_name=None, app=None):
+        if app is not None:
+            return original(app=app.model_copy(update={'plugins': [*app.plugins, Cleanup(name='cleanup_probe')]}))
         return original(app=App(name=app_name, root_agent=agent, plugins=[Cleanup(name='cleanup_probe')]))
 
     adk.InMemoryRunner = runner_with_cleanup
