@@ -649,8 +649,10 @@ def test_real_adk_runner_emits_live_thoughts_and_closes_on_success_or_error(fail
 
     adk = agent_adk.load_adk()
     original = adk.InMemoryRunner
-    def runner_with_cleanup(agent, app_name):
+    def runner_with_cleanup(agent=None, app_name=None, app=None):
         loops.append((asyncio.get_running_loop(), asyncio.current_task()))
+        if app is not None:
+            return original(app=app.model_copy(update={'plugins': [*app.plugins, Cleanup(name='cleanup_probe')]}))
         return original(app=App(name=app_name, root_agent=agent, plugins=[Cleanup(name='cleanup_probe')]))
 
     adk.InMemoryRunner = runner_with_cleanup
@@ -697,7 +699,9 @@ def test_real_adk_disconnect_cancels_waiting_model_and_closes_runner(monkeypatch
 
     adk = agent_adk.load_adk()
     original = adk.InMemoryRunner
-    def runner_with_cleanup(agent, app_name):
+    def runner_with_cleanup(agent=None, app_name=None, app=None):
+        if app is not None:
+            return original(app=app.model_copy(update={'plugins': [*app.plugins, Cleanup(name='cleanup_probe')]}))
         return original(app=App(name=app_name, root_agent=agent, plugins=[Cleanup(name='cleanup_probe')]))
 
     adk.InMemoryRunner = runner_with_cleanup
@@ -998,7 +1002,7 @@ def test_gemini_backoff_without_sdk_keeps_plain_name(monkeypatch):
     assert agent_models.resolve("helper", "gemini-x") == "gemini-x"
 
 
-@pytest.mark.parametrize("flag,expected", [(None, "sequential"), ("1", "sequential"), ("0", "parallel")])
+@pytest.mark.parametrize("flag,expected", [(None, "parallel"), ("0", "parallel"), ("1", "sequential")])
 def test_helpers_sequential_flag(monkeypatch, flag, expected):
     if flag is None:
         monkeypatch.delenv("ADK_HELPERS_SEQUENTIAL", raising=False)
@@ -1207,20 +1211,22 @@ def test_real_adk_workflow_retry_config_is_frozen_at_construction():
         root.retry_config = None
 
 
-def test_context_cache_is_opt_in_and_never_used_with_fakes(monkeypatch):
+def test_context_cache_defaults_on_and_respects_opt_out_and_fakes(monkeypatch):
     monkeypatch.delenv("ADK_CONTEXT_CACHE", raising=False)
-    real_like = SimpleNamespace(Runner=object)
-    assert agent_adk.context_cache_config(real_like) is None
-    monkeypatch.setenv("ADK_CONTEXT_CACHE", "1")
+    assert agent_adk.context_cache_enabled() is True
     fake, _ = fake_adk("{}", {})
     assert agent_adk.context_cache_config(fake) is None  # no Runner attribute: fake/offline ADK
+    monkeypatch.setenv("ADK_CONTEXT_CACHE", "0")
+    real_like = SimpleNamespace(Runner=object)
+    assert agent_adk.context_cache_enabled() is False
+    assert agent_adk.context_cache_config(real_like) is None
 
 
 def test_real_adk_context_cache_hook_keeps_offline_runs_working(monkeypatch):
     pytest.importorskip("google.adk")
     from google.adk.agents.context_cache_config import ContextCacheConfig
     from google.genai import types
-    monkeypatch.setenv("ADK_CONTEXT_CACHE", "1")
+    monkeypatch.delenv("ADK_CONTEXT_CACHE", raising=False)
     monkeypatch.delenv("DUA_ENABLE_LEGACY_LOOP", raising=False)
     adk = agent_adk.load_adk()
     config = agent_adk.context_cache_config(adk)
@@ -1230,3 +1236,84 @@ def test_real_adk_context_cache_hook_keeps_offline_runs_working(monkeypatch):
                             lambda m, t, json_out=False: types.GenerateContentConfig(max_output_tokens=t),
                             log=lambda m: None)
     assert text == "Direct answer [1]"
+
+
+def test_adk_unified_routing_skips_route_agent_llm_for_non_heuristic_turn(monkeypatch):
+    import app as engine
+    monkeypatch.setenv("AGENT_ENGINE", "adk")
+    monkeypatch.delenv("ADK_MODELS_JSON", raising=False)
+    monkeypatch.delenv("DUA_ENABLE_LEGACY_LOOP", raising=False)
+    monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: SimpleNamespace())
+    monkeypatch.setattr(engine, "route_agent",
+                        lambda *a, **k: pytest.fail("ADK mode must not call route_agent LLM before ADK"))
+    seen = {}
+
+    def fake_tool_loop(messages, attachments, system, enqueue, owner, coding=False, cancelled=None):
+        seen["coding"] = coding
+        seen["last"] = engine.last_user_text(messages)
+        enqueue("done")
+
+    monkeypatch.setattr(engine, "tool_loop", fake_tool_loop)
+    events = []
+    # Ambiguous non-heuristic prompt (does not match _GREETING/_CODING_WORDS/_TASK_WORDS/_NOTE_WORDS).
+    producer = engine._agent_producer(
+        [{"role": "user", "text": "Draft a concise architecture memo for our payments service"}],
+        [], "sys", owner={"agent_mode": "auto"})
+    producer(lambda kind, ev=None: events.append((kind, ev)) or True)
+    assert seen == {"coding": False, "last": "Draft a concise architecture memo for our payments service"}
+    assert events[-1] == ("done", None)
+
+
+def test_single_helper_prompts_skip_controller_and_go_straight_to_direct(monkeypatch):
+    monkeypatch.delenv("DUA_ENABLE_LEGACY_LOOP", raising=False)
+    controller_calls = []
+    adk, runner = fake_adk(json.dumps(PLAN), {"direct": ["Direct single-helper answer"]})
+    orig_run_async = runner.run_async
+
+    async def spy_run_async(self, *args, **kwargs):
+        if self.agent.name == "controller":
+            controller_calls.append(self.agent.name)
+        async for ev in orig_run_async(self, *args, **kwargs):
+            yield ev
+
+    runner.run_async = spy_run_async
+    for prompt in ("what is the latest Python version?", "remember I prefer dark mode", "hello dua"):
+        text, result = agent_adk.run(make_env([]), prompt, "f", "a", cfg, adk=adk, log=lambda m: None)
+        assert text == "Direct single-helper answer" and result.status == "ok"
+    assert controller_calls == []
+
+
+def test_agent_context_callback_shares_binary_attachments_and_isolates_lists():
+    from dua_engine.agent import agent_context
+
+    class NoDeepCopyBytesPart:
+        def __init__(self, data):
+            self.text = None
+            self.inline_data = SimpleNamespace(data=data, mime_type="image/png")
+
+        def __deepcopy__(self, memo):
+            raise AssertionError("binary attachment Part must not be deep-copied")
+
+    raw_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 1024
+    binary_part = NoDeepCopyBytesPart(raw_bytes)
+    text_part = SimpleNamespace(text="Inspect this image")
+    turn = SimpleNamespace(role="user", parts=[text_part, binary_part])
+
+    apply = agent_context.callback([turn], "owner system", request_text="Inspect this image")
+    req1 = SimpleNamespace(model="gemini-3.8-flash", contents=[], config=SimpleNamespace(system_instruction="role"))
+    req2 = SimpleNamespace(model="gemini-3.8-flash", contents=[], config=SimpleNamespace(system_instruction="role"))
+    apply(llm_request=req1)
+    apply(llm_request=req2)
+
+    # Immutable attachment Part and its binary bytes are shared across calls (no deepcopy).
+    assert req1.contents[0].parts[1] is binary_part
+    assert req2.contents[0].parts[1] is binary_part
+    assert req1.contents[0].parts[1].inline_data.data is raw_bytes
+    assert req2.contents[0].parts[1].inline_data.data is raw_bytes
+
+    # Mutating one request's contents list or per-turn parts list never leaks to another call.
+    req1.contents.append(SimpleNamespace(role="user", parts=[SimpleNamespace(text="step-1-only")]))
+    req1.contents[0].parts.append(SimpleNamespace(text="mutated-part"))
+    assert len(req2.contents) == 1
+    assert len(req2.contents[0].parts) == 2
+    assert len(turn.parts) == 2

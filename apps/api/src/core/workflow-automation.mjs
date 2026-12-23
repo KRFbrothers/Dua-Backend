@@ -121,22 +121,44 @@ export function isMorningBriefTrigger(trigger) {
 }
 
 /**
+ * Fetches all schedule triggers for the owner once (including disabled triggers so
+ * morning-brief.mjs can detect an explicitly disabled brief trigger).
+ */
+export async function fetchScheduleTriggers({ owner, env, fetcher = fetch, signal }) {
+  const { base, key } = executionConfig(env);
+  const ownerId = encodeURIComponent(owner.user.id);
+  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, 'Content-Type': 'application/json' };
+  const sig = AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]);
+  const list = await fetcher(`${base}/rest/v1/dua_agent_triggers?select=id,agent_id,conversation_id,trigger_type,cron_expr,prompt,enabled,last_run_at,created_at&owner_id=eq.${ownerId}&trigger_type=eq.schedule&order=created_at.asc&limit=100`,
+    { headers, redirect: 'error', signal: sig });
+  if (!list.ok) throw new WorkflowError('Agent triggers are unavailable.', list.status === 401 || list.status === 403 ? list.status : 503);
+  const rows = await list.json();
+  return Array.isArray(rows) ? rows : [];
+}
+
+/**
  * Worker tick (only with DUA_WORKFLOW_AUTOMATION_ENABLED=1): for each enabled schedule trigger of the
  * owner, queue only the latest due IST slot that is newer than last_run_at (or created_at). Request key
  * trg:<id>:<slotEpoch> makes redelivery idempotent; an already active run for the trigger is skipped.
  */
-export async function tickAgentTriggers({ owner, env, fetcher = fetch, signal, now = new Date(), log = () => {} }) {
+export async function tickAgentTriggers({ owner, env, fetcher = fetch, signal, now = new Date(), log = () => {}, triggers: providedTriggers }) {
   const { base, key } = executionConfig(env);
   const ownerId = encodeURIComponent(owner.user.id);
   const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, 'Content-Type': 'application/json' };
   const sig = () => AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]);
-  const list = await fetcher(`${base}/rest/v1/dua_agent_triggers?select=id,agent_id,conversation_id,trigger_type,cron_expr,prompt,last_run_at,created_at&owner_id=eq.${ownerId}&trigger_type=eq.schedule&enabled=is.true&order=created_at.asc&limit=100`,
-    { headers, redirect: 'error', signal: sig() });
-  if (!list.ok) throw new WorkflowError('Agent triggers are unavailable.');
-  const triggers = await list.json();
+  let triggers;
+  if (Array.isArray(providedTriggers)) {
+    triggers = providedTriggers;
+  } else {
+    const list = await fetcher(`${base}/rest/v1/dua_agent_triggers?select=id,agent_id,conversation_id,trigger_type,cron_expr,prompt,last_run_at,created_at&owner_id=eq.${ownerId}&trigger_type=eq.schedule&enabled=is.true&order=created_at.asc&limit=100`,
+      { headers, redirect: 'error', signal: sig() });
+    if (!list.ok) throw new WorkflowError('Agent triggers are unavailable.', list.status === 401 || list.status === 403 ? list.status : 503);
+    triggers = await list.json();
+  }
   let agents = null;
   let queued = 0;
   for (const trigger of Array.isArray(triggers) ? triggers : []) {
+    if (!trigger || trigger.enabled === false) continue;
     if (isMorningBriefTrigger(trigger)) continue;
     const cron = parseCron(trigger.cron_expr);
     if (!cron) { log('trigger_cron_invalid', { triggerId: trigger.id }); continue; }

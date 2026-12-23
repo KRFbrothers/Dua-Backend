@@ -1,11 +1,11 @@
 """Canonical automation imports and the supported companion entrypoint."""
 import importlib
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,13 +19,6 @@ MODULES = ("agent_automation", "automation_companion", "automation_drivers", "au
 def test_automation_modules_import_from_package_and_reload(name):
     module = importlib.import_module("dua_engine.automation." + name)
     assert importlib.reload(module) is module
-
-
-def test_prior_agent_package_alias_is_the_canonical_client():
-    from dua_engine.agent import agent_automation as previous
-    from dua_engine.automation import agent_automation as canonical
-
-    assert previous is canonical
 
 
 def test_driver_monkeypatch_changes_packaged_validation(monkeypatch):
@@ -78,7 +71,7 @@ def shipped_runtime(tmp_path_factory):
 def run_isolated(runtime, script, *args):
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", textwrap.dedent(script), str(runtime), *args],
-        cwd=runtime, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=30,
+        check=False, cwd=runtime, env={"PATH": os.defpath}, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return result

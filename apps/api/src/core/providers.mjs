@@ -1,4 +1,5 @@
 import { killSwitches, PAUSED } from './kill-switches.mjs';
+import { hasEnvKey, parseModelId } from './env-config.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { geminiUpstreamError, GEMINI_SYSTEM_PROMPT } from './gemini.mjs';
 import { attachmentParts, MAX_REQUEST_BYTES, providerType } from './attachments.mjs';
@@ -55,8 +56,6 @@ const definitions = [
   { name: 'Kimi', prefix: 'KIMI', type: 'compatible', url: 'https://api.moonshot.ai/v1/chat/completions', reasoning: false, allowed: fileTypes.filter(type => type !== 'application/pdf') }
 ].map(provider => ({ ...provider, key: provider.prefix + '_API_KEY', model: provider.prefix + '_MODEL' }));
 export const PROVIDER_DEFINITIONS = definitions;
-const publicModel = value => typeof value === 'string' && !/^(?:sk-|AIza|xai-|sb_secret_|sb_publishable_)/.test(value.trim()) && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/.test(value.trim()) ? value.trim() : null;
-const hasKey = value => typeof value === 'string' && Boolean(value.trim());
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 
 function providerAttachmentTypes(provider, env) {
@@ -82,7 +81,8 @@ export function storedFileTypes(provider, env = {}) {
 export function providerConfiguration(env = {}) {
   return definitions.map(provider => {
     const attachmentTypes = providerAttachmentTypes(provider, env);
-    return { name: provider.name, configured: hasKey(env[provider.key]) && Boolean(publicModel(env[provider.model])), model: publicModel(env[provider.model]), supportsAttachments: attachmentTypes.length > 0, attachmentTypes, reasoning: provider.reasoning, streaming: true };
+    const model = parseModelId(env[provider.model], null);
+    return { name: provider.name, configured: hasEnvKey(env[provider.key]) && Boolean(model), model, supportsAttachments: attachmentTypes.length > 0, attachmentTypes, reasoning: provider.reasoning, streaming: true };
   });
 }
 
@@ -301,7 +301,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   if (unsupported) return json({ error: provider.name === 'Grok' && unsupported.mimeType === 'image/webp'
     ? 'Grok accepts JPEG or PNG images. Convert the WebP image to JPEG or select Dua/Gemini.'
     : `${provider.name} does not support this file type with its current configuration. Remove it or select Dua/Gemini.` }, 415);
-  const model = publicModel(env[provider.model]);
+  const model = parseModelId(env[provider.model], null);
   const reasoning = data.mode === 'reasoning';
   if (data.xSearch === true && !xSearchAvailable(env)) return json({ error: 'X search is turned off on this server. Turn X off and retry.' }, 403);
   const search = searchPlan(provider, data, env, definitions);
@@ -403,7 +403,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       return eventStreamResponse(async (send, streamSignal) => {
         const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: streamSignal, send, commitReply });
         if (teamResponse !== null) return;
-        if (!hasKey(env[provider.key]) || !model) {
+        if (!hasEnvKey(env[provider.key]) || !model) {
           send({ type: 'error', message: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.`, status: 503 });
           return;
         }
@@ -420,7 +420,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
     if (teamResponse !== null) return teamResponse;
   }
 
-  if (!hasKey(env[provider.key]) || !model) return json({ error: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.` }, 503);
+  if (!hasEnvKey(env[provider.key]) || !model) return json({ error: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.` }, 503);
   const userTurnFailed = await saveConversationUserTurn(conversationChat, request.signal);
   if (userTurnFailed) return userTurnFailed;
   if (data.stream === true) {
@@ -576,7 +576,7 @@ async function handleBuildChat(request, data, provider, { env, fetcher, startedA
     if (aborted(error, signal)) return json({ error: 'Request stopped.' }, 504);
     return json({ error: error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.' }, error instanceof StorageError ? error.status : 503);
   }
-  const model = publicModel(env[provider.model]);
+  const model = parseModelId(env[provider.model], null);
   let prepared;
   try { prepared = await prepareRepository(data.repository, { env, fetcher, signal }); }
   catch (error) {
