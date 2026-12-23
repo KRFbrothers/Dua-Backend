@@ -145,7 +145,9 @@ test('preflight rejects stale history, wrong owner, deleted IDs and invalid meta
 
 test('expired auth during commit is a save error and cannot request automatic regeneration', async () => {
   const captured = fixture(); const originalFetcher = captured.fetcher; let expired = false;
-  captured.fetcher = (url, init) => expired && url.endsWith('/auth/v1/user') ? Response.json({ error: 'expired' }, { status: 401 }) : originalFetcher(url, init);
+  captured.fetcher = (url, init) => expired && (url.endsWith('/auth/v1/user') || url.includes('/rest/v1/dua_cloud_snapshots?'))
+    ? Response.json({ error: 'expired' }, { status: 401 })
+    : originalFetcher(url, init);
   const ready = await prepare(captured); expired = true;
   const events = await complete(ready);
   assert.equal(events.at(-1).status, 503); assert.equal(captured.writes.length, 0);

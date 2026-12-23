@@ -79,7 +79,7 @@ function ownerRequest(accessToken, signal) {
 
 async function verifiedOwner(session, env, fetcher, signal) {
   const request = ownerRequest(session.access_token, signal);
-  const owner = await resolveOwner(request, { env, fetcher, feature: 'workflow worker' });
+  const owner = await resolveOwner(request, { env, fetcher, feature: 'workflow worker', bypassCache: true });
   if (owner.user.id !== identityConfig(env).owner) throw new WorkflowError('Worker session does not belong to its configured owner.', 403);
   return { ...owner, request };
 }

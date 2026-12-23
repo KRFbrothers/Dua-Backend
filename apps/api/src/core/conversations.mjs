@@ -597,7 +597,7 @@ export function usageTokenCount(usage) {
  * (@mention or group members). Nothing is written here: the caller runs its remaining checks, then
  * calls saveUserMessage() just before generation, and commitAssistantMessage() after the reply.
  */
-export async function prepareConversationChat(request, data, { env = process.env, fetcher = fetch } = {}) {
+export async function prepareConversationChat(request, data, { env = process.env, fetcher = fetch, auth = null } = {}) {
   const conversationId = (data.conversation_id || data.conversationId)?.toLowerCase();
   if (!conversationId || !UUID.test(conversationId)) {
     throw Object.assign(new Error('Invalid conversation_id.'), { status: 400 });
@@ -605,7 +605,7 @@ export async function prepareConversationChat(request, data, { env = process.env
 
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
+    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE, auth });
   } catch (error) {
     throw Object.assign(
       new Error(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.'),

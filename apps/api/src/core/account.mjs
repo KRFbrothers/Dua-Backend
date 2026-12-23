@@ -1,8 +1,79 @@
+import { createHash } from 'node:crypto';
 import { ownsPath } from './file-types.mjs';
 import { validateCloudSnapshot } from './cloud-snapshot.mjs';
 import { requestOriginAllowed, allowedWebOrigins } from './cors.mjs';
 import { authRateLimiter } from './request-rate-limit.mjs';
+import { getRequestAuth, setRequestAuth } from './request-logging.mjs';
 const cookieNames={access:'dua_access',refresh:'dua_refresh'};
+export const TOKEN_CACHE_TTL_MS=30_000;
+export const TOKEN_CACHE_MAX_ENTRIES=64;
+// Isolated per fetcher function so custom test mock fetchers never leak state across tests or into global fetch.
+const tokenCaches=new WeakMap();
+function tokenCacheKey(url,token){
+ return createHash('sha256').update(url).update('\0').update(token).digest('hex');
+}
+// Unverified JWT exp decode used ONLY to clamp a 200 OK /auth/v1/user cache entry downward; never used for auth decisions.
+function jwtExpMs(token){
+ const parts=String(token||'').split('.');
+ if(parts.length!==3)return null;
+ try{
+  const payload=JSON.parse(Buffer.from(parts[1],'base64url').toString('utf8'));
+  if(typeof payload?.exp==='number'&&Number.isFinite(payload.exp)&&payload.exp>0)return payload.exp*1000;
+ }catch{}
+ return null;
+}
+function cloneCachedUser(user){
+ return {...user,tags:[...(user.tags||[])]};
+}
+function readCachedUser(fetcher,url,token,now=Date.now()){
+ if(!url||!token)return null;
+ const store=tokenCaches.get(fetcher);
+ if(!store)return null;
+ const key=tokenCacheKey(url,token);
+ const entry=store.get(key);
+ if(!entry)return null;
+ if(entry.expiresAt<=now){store.delete(key);return null;}
+ store.delete(key);
+ store.set(key,entry);
+ return cloneCachedUser(entry.user);
+}
+function writeCachedUser(fetcher,url,token,user,now=Date.now()){
+ if(!url||!token||!user)return;
+ const maxExpiry=now+TOKEN_CACHE_TTL_MS;
+ const expMs=jwtExpMs(token);
+ const expiresAt=expMs!==null?Math.min(maxExpiry,expMs):maxExpiry;
+ if(expiresAt<=now)return;
+ let store=tokenCaches.get(fetcher);
+ if(!store){store=new Map();tokenCaches.set(fetcher,store);}
+ const key=tokenCacheKey(url,token);
+ if(store.has(key))store.delete(key);
+ else if(store.size>=TOKEN_CACHE_MAX_ENTRIES){
+  const oldest=store.keys().next().value;
+  if(oldest!==undefined)store.delete(oldest);
+ }
+ store.set(key,{user:cloneCachedUser(user),expiresAt});
+}
+export function evictCachedToken(fetcher,url,token){
+ if(!url||!token)return;
+ const store=tokenCaches.get(fetcher||fetch);
+ if(!store)return;
+ store.delete(tokenCacheKey(String(url).trim().replace(/\/$/,''),token));
+}
+export function extractRequestToken(req){
+ const bearer=req?.headers?.get('authorization')?.match(/^Bearer ([A-Za-z0-9._-]+)$/)?.[1];
+ if(bearer)return bearer;
+ return readCookies(req?.headers?.get('cookie'))[cookieNames.access]||null;
+}
+export function matchVerifiedAuth(auth,req,supabaseUrl){
+ if(!auth?.user?.id||!auth?.token)return null;
+ const normalizedUrl=String(supabaseUrl||'').trim().replace(/\/$/,'');
+ if(!normalizedUrl)return null;
+ if(auth.url&&auth.url!==normalizedUrl)return null;
+ const reqToken=extractRequestToken(req);
+ if(!reqToken&&!auth.refreshed)return null;
+ if(reqToken&&reqToken!==auth.token&&!auth.refreshed)return null;
+ return auth;
+}
 function configuration(env){
  const url=String(env.url||'').replace(/\/$/,'');const key=env.key;
  if(!url&&!key)return null;
@@ -128,15 +199,34 @@ export async function handleAccount(req,env={}){
  const ownerOrDeny=async user=>await accountAllowed(user)?null:ownerDenied();
  const ownerDenied=()=>{console.warn('[dua-access] Account request from non-allowed account rejected (403).');return json({error:'Only the configured personal account can use this Dua server.'},403);};
  const stored=cookies(req);let token=req.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9._-]+)$/)?.[1]||stored[cookieNames.access];
- async function authenticated(){
-  if(token){const result=await request('/auth/v1/user','GET',undefined,token);if(result.response.ok)return publicUser(result.data);if(result.response.status!==401&&result.response.status!==403)throw Error('Account unavailable');}
-  if(!native&&stored[cookieNames.refresh]){const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:stored[cookieNames.refresh]});if(result.response.ok){const session=validSession(result.data);token=session.access_token;extraCookies=web?[webRefreshCookie(session)]:sessionCookies(session);return publicUser(session.user);}}
+ const evictCurrentTokens=()=>{
+  if(token)evictCachedToken(fetcher,config.url,token);
+  if(stored[cookieNames.access]&&stored[cookieNames.access]!==token)evictCachedToken(fetcher,config.url,stored[cookieNames.access]);
+  setRequestAuth(null);
+ };
+ async function authenticated(useCache=false){
+  if(token){
+   if(useCache&&!env.bypassTokenCache){
+    const cached=readCachedUser(fetcher,config.url,token);
+    if(cached)return cached;
+   }
+   const result=await request('/auth/v1/user','GET',undefined,token);
+   if(result.response.ok){
+    const verified=publicUser(result.data);
+    if(!env.bypassTokenCache)writeCachedUser(fetcher,config.url,token,verified);
+    return verified;
+   }
+   if(result.response.status===401||result.response.status===403)evictCachedToken(fetcher,config.url,token);
+   else throw Error('Account unavailable');
+  }
+  if(!native&&stored[cookieNames.refresh]){const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:stored[cookieNames.refresh]});if(result.response.ok){const session=validSession(result.data);token=session.access_token;extraCookies=web?[webRefreshCookie(session)]:sessionCookies(session);const verified=publicUser(session.user);if(!env.bypassTokenCache)writeCachedUser(fetcher,config.url,token,verified);return verified;}}
   return null;
  }
  try{
   // ai_access: true only for the Dua AI owner (isAiOwner); any other account and signed-out callers get false.
+  // Direct client calls to GET /api/account/session bypass the cross-request cache (allowTokenCache is internal-only).
   if(url.pathname==='/api/account/session'&&req.method==='GET'){
-   const user=await authenticated();
+   const user=await authenticated(env.allowTokenCache===true&&!env.bypassTokenCache);
    const allowed=Boolean(user)&&await accountAllowed(user);
    return json({
     configured:true,
@@ -230,10 +320,11 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:refresh});if(!result.response.ok)return json({error:'Session expired. Sign in again.'},401);if(!await accountAllowed(publicUser(validSession(result.data).user)))return ownerDenied();return json(deliver(result.data));
   }
   if(url.pathname==='/api/account/logout'&&req.method==='POST'){
+   evictCurrentTokens();
    let revoked=false;try{if(token){const result=await request('/auth/v1/logout?scope=local','POST',{},token);revoked=result.response.ok;}}catch{}
    if(!native)extraCookies=web?[webRefreshCookie(null,true)]:sessionCookies(null,true);return json({user:null,revoked,message:revoked?'Signed out on this device.':'Signed out locally; server revocation could not be confirmed.'});
   }
-  const user=await authenticated();if(!user)return json({error:'Sign in from Profile to continue.'},401);if(!await accountAllowed(user))return ownerDenied();
+  const user=await authenticated(url.pathname!=='/api/account/delete');if(!user)return json({error:'Sign in from Profile to continue.'},401);if(!await accountAllowed(user))return ownerDenied();
   if(url.pathname==='/api/account/phone'){
    if(req.method!=='PUT')return json({error:'Method not allowed.'},405);
    if(!owner)return json({error:'Configure the owner email before editing the phone number.'},503);
@@ -243,6 +334,7 @@ export async function handleAccount(req,env={}){
    const phoneNumber=body.phoneNumber.replace(/[(). -]/g,'');
    if(phoneNumber&&!/^\+[1-9][0-9]{6,14}$/.test(phoneNumber))return json({error:'Use an international phone number with a country code, or leave it blank to remove it.'},400);
    // Profile contact data only. Do not modify Supabase's verified phone, identities, email or password.
+   evictCurrentTokens();
    const result=await request('/auth/v1/user','PUT',{data:{dua_phone_number:phoneNumber}},token);
    if(!result.response.ok)return json({error:'Phone number could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
    const updated=publicUser(result.data);
@@ -291,6 +383,7 @@ export async function handleAccount(req,env={}){
     meta.avatar_url=body.avatarUrl.trim();
    }
    if(!Object.keys(meta).length)return json({error:'No profile field to update.'},400);
+   evictCurrentTokens();
    const result=await request('/auth/v1/user','PUT',{data:meta},token);
    if(!result.response.ok)return json({error:'Profile could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
    const updated=publicUser(result.data);
@@ -304,6 +397,7 @@ export async function handleAccount(req,env={}){
    const setting=await request('/auth/v1/settings','GET');
    if(!setting.response.ok||setting.data?.external?.email!==true||setting.data?.mailer_autoconfirm!==false)
     return json({error:'Enable Email auth and Confirm email in Supabase before using email authentication.'},503);
+   evictCurrentTokens();
    const result=await request('/auth/v1/user','PUT',{password:body.password},token);
    if(!result.response.ok)return json({error:'Password could not be set. Check the password policy or sign in again with Google and retry.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
    const updated=publicUser(result.data);
@@ -316,6 +410,7 @@ export async function handleAccount(req,env={}){
    // Best effort: remove this user's stored files first (Storage objects are not removed with the auth user).
    try{const storage=await import('./storage.mjs');const files=storage.storageConfig({SUPABASE_URL:config.url,SUPABASE_ANON_KEY:config.key,DUA_FILES_BUCKET:env.filesBucket});if(files.enabled&&token){const list=await storage.listOwnerFiles(files,token,user.id.toLowerCase(),{fetcher,signal:req.signal});if(list.length)await storage.removeFiles(files,token,list.map(file=>file.path),{fetcher,signal:req.signal});}}catch{}
    // Only this verified user's id is used. Never accept an owner id from request JSON.
+   evictCurrentTokens();
    const result=await fetcher(config.url+'/auth/v1/admin/users/'+encodeURIComponent(user.id),{method:'DELETE',headers:{apikey:serviceKey,Authorization:'Bearer '+serviceKey,'Content-Type':'application/json'},body:JSON.stringify({should_soft_delete:false}),signal:AbortSignal.any([req.signal,AbortSignal.timeout(15000)]),redirect:'error'});if(!result.ok)return json({error:'Account deletion failed. The account and local data may still be available. Check Profile before retrying.'},502);if(!native)extraCookies=web?[webRefreshCookie(null,true)]:sessionCookies(null,true);return json({user:null,deleted:true,message:'Account deleted. Its server snapshot and request usage were deleted. The phone cache remains until cleared.'});
   }
   if((url.pathname==='/api/cloud'&&(req.method==='PUT'||req.method==='DELETE'))||(url.pathname==='/api/cloud/chat'&&req.method==='DELETE')){
@@ -371,15 +466,32 @@ export async function handleAccount(req,env={}){
  }catch(error){return json({error:error?.name==='AbortError'||error?.name==='TimeoutError'?'Account request timed out. Retry.':'Account service unavailable. Retry without changing local data.'},502);}
 }
 export async function handleCloudRead(req,env={}){
- // Reuse authenticated account validation; then forward the same access token through RLS.
- const session=await handleAccount(new Request(new URL('/api/account/session',req.url),{headers:req.headers,signal:req.signal}),env);const details=await session.json();
- if(!session.ok)return Response.json(details,{status:session.status,headers:{'Cache-Control':'no-store'}});
- if(!details.configured)return Response.json({error:'Supabase account setup is not configured.'},{status:503,headers:{'Cache-Control':'no-store'}});
- if(!session.ok||!details.user)return Response.json({error:'Sign in from Profile to continue.'},{status:401,headers:{'Cache-Control':'no-store'}});
+ const url=new URL(req.url);
+ if(!requestOriginAllowed(req,url,env))return Response.json({error:'Request origin is not allowed.'},{status:403,headers:{'Cache-Control':'no-store'}});
+ const config=configuration(env);
+ if(!config)return Response.json({error:'Supabase account setup is not configured.'},{status:503,headers:{'Cache-Control':'no-store'}});
  const owner=ownerEmail(env.allowedEmail);
  if(owner===null)return Response.json({error:'Allowed account email setup is invalid.'},{status:503,headers:{'Cache-Control':'no-store'}});
- if(owner&&String(details.user.email).toLowerCase()!==owner){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
- const config=configuration(env);let token=req.headers.get('authorization')?.replace(/^Bearer /,'')||cookies(req)[cookieNames.access];const fresh=session.headers.getSetCookie?.()||[];for(const value of fresh)if(value.startsWith(cookieNames.access+'='))token=value.split(';')[0].slice(cookieNames.access.length+1);
+ const reused=matchVerifiedAuth(env.auth||getRequestAuth(),req,config.url);
+ let user,token,fresh=[];
+ if(reused){
+  user=reused.user;
+  token=reused.token;
+  if(owner&&String(user.email).toLowerCase()!==owner){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
+ }else{
+  // Reuse authenticated account validation; then forward the same access token through RLS.
+  const session=await handleAccount(new Request(new URL('/api/account/session',req.url),{headers:req.headers,signal:req.signal}),{...env,allowTokenCache:true});const details=await session.json();
+  if(!session.ok)return Response.json(details,{status:session.status,headers:{'Cache-Control':'no-store'}});
+  if(!details.configured)return Response.json({error:'Supabase account setup is not configured.'},{status:503,headers:{'Cache-Control':'no-store'}});
+  if(!details.user)return Response.json({error:'Sign in from Profile to continue.'},{status:401,headers:{'Cache-Control':'no-store'}});
+  if(owner&&String(details.user.email).toLowerCase()!==owner){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
+  user=details.user;
+  token=req.headers.get('authorization')?.replace(/^Bearer /,'')||cookies(req)[cookieNames.access];
+  fresh=session.headers.getSetCookie?.()||[];
+  let refreshed=false;
+  for(const value of fresh)if(value.startsWith(cookieNames.access+'=')){token=value.split(';')[0].slice(cookieNames.access.length+1);refreshed=true;}
+  setRequestAuth({user,token,role:'owner',url:config.url,refreshed});
+ }
  const headers=new Headers({'Cache-Control':'no-store','Content-Type':'application/json'});fresh.forEach(value=>headers.append('Set-Cookie',value));
- try{const response=await (env.fetcher||fetch)(config.url+'/rest/v1/dua_cloud_snapshots?select=revision,payload,updated_at&owner_id=eq.'+encodeURIComponent(details.user.id),{headers:{apikey:config.key,Authorization:'Bearer '+token},signal:AbortSignal.any([req.signal,AbortSignal.timeout(15000)]),redirect:'error'});if(!response.ok)return new Response(JSON.stringify({error:'Cloud database setup is not finished.'}),{status:503,headers});const rows=await response.json();if(!Array.isArray(rows)||rows.length>1)throw Error('Invalid snapshot');const row=rows[0];if(row&&(!Number.isSafeInteger(row.revision)||row.revision<1||row.revision>2147483647))throw Error('Invalid revision');const snapshot=row?validateCloudSnapshot(row.payload):{format:'dua-cloud-snapshot',version:1,chats:[],memory:[]};return new Response(JSON.stringify({ownerId:details.user.id,revision:row?.revision||0,snapshot}),{headers});}catch{return new Response(JSON.stringify({error:'Cloud could not be loaded. Local data was kept.'}),{status:502,headers});}
+ try{const response=await (env.fetcher||fetch)(config.url+'/rest/v1/dua_cloud_snapshots?select=revision,payload,updated_at&owner_id=eq.'+encodeURIComponent(user.id),{headers:{apikey:config.key,Authorization:'Bearer '+token},signal:AbortSignal.any([req.signal,AbortSignal.timeout(15000)]),redirect:'error'});if(!response.ok)return new Response(JSON.stringify({error:'Cloud database setup is not finished.'}),{status:503,headers});const rows=await response.json();if(!Array.isArray(rows)||rows.length>1)throw Error('Invalid snapshot');const row=rows[0];if(row&&(!Number.isSafeInteger(row.revision)||row.revision<1||row.revision>2147483647))throw Error('Invalid revision');const snapshot=row?validateCloudSnapshot(row.payload):{format:'dua-cloud-snapshot',version:1,chats:[],memory:[]};return new Response(JSON.stringify({ownerId:user.id,revision:row?.revision||0,snapshot}),{headers});}catch{return new Response(JSON.stringify({error:'Cloud could not be loaded. Local data was kept.'}),{status:502,headers});}
 }

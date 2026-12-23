@@ -138,7 +138,8 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
   // Chat, search and the GitHub connector: owner only (Dua AI is owner-only; friends get 403).
   const access=await guardChatAccess(request,{env:advanced?{...env,DUA_REQUIRE_LOGIN:'1'}:env,fetcher});
   if(!access.allowed)return access.response;
-  const response=path==='/api/chat'?await handleChat(request,{env,fetcher,deadlineAt,role:access.role}):path==='/api/search'?await handleSearch(request,{env,fetcher}):await handleAdvanced(request,{env,fetcher,authorized:true});
+  const auth=access.user&&access.token?{user:access.user,token:access.token,role:access.role,url:String(env.SUPABASE_URL||'').trim().replace(/\/$/,''),refreshed:Boolean(access.refreshed)}:null;
+  const response=path==='/api/chat'?await handleChat(request,{env,fetcher,deadlineAt,role:access.role,auth}):path==='/api/search'?await handleSearch(request,{env,fetcher}):await handleAdvanced(request,{env,fetcher,authorized:true});
   // Keep renewed HttpOnly sessions returned by the access guard.
   if(access.headers){const headers=new Headers(access.headers);for(const [key,value] of headers)if(!['set-cookie','content-type','cache-control'].includes(key))response.headers.set(key,value);for(const cookie of headers.getSetCookie())response.headers.append('Set-Cookie',cookie);}
   return response;

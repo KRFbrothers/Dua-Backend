@@ -289,7 +289,7 @@ export async function handleMemoryReorganize(request, { env = process.env, fetch
   if (!access.allowed) return access.response;
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: 'Memory' });
+    owner = await resolveOwner(request, { env, fetcher, feature: 'Memory', auth: access });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }
@@ -344,7 +344,7 @@ export async function handleMemoryEnhancePrompt(request, { env = process.env, fe
   if (!access.allowed) return access.response;
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature: 'Memory' });
+    owner = await resolveOwner(request, { env, fetcher, feature: 'Memory', auth: access });
   } catch (error) {
     return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
   }

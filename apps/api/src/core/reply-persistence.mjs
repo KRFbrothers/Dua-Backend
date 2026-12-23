@@ -54,10 +54,10 @@ export function validateReplySave(data) {
 }
 
 const metadataRequest = (request, signal) => new Request(request.url, { headers: request.headers, signal });
-async function readCloud(request, env, fetcher, signal) {
+async function readCloud(request, env, fetcher, signal, auth = null) {
   signal.throwIfAborted();
   const response = await handleCloudRead(metadataRequest(request, signal), {
-    url: env.SUPABASE_URL, key: env.SUPABASE_ANON_KEY, allowedEmail: env.DUA_ALLOWED_EMAIL, fetcher
+    url: env.SUPABASE_URL, key: env.SUPABASE_ANON_KEY, allowedEmail: env.DUA_ALLOWED_EMAIL, fetcher, auth
   });
   const data = await response.json();
   if (!response.ok) throw new ReplySaveError(data.error || 'Cloud chat could not be checked.', response.status);
@@ -65,11 +65,17 @@ async function readCloud(request, env, fetcher, signal) {
 }
 
 /** Preflight never writes. Reuse the owner snapshot for project isolation and prompt context. */
-export async function prepareReplySave(request, data, { env, fetcher }) {
+export async function prepareReplySave(request, data, { env, fetcher, auth = null }) {
   if (request.headers.get('x-dua-native') !== '1' || !env.DUA_ALLOWED_EMAIL?.trim()) throw new ReplySaveError('Owner sign-in is required for server reply saving.', 503);
   const token = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9._-]{1,10000})$/)?.[1];
   if (!token) throw new ReplySaveError('Sign in before saving server replies.', 401);
-  const cloud = await readCloud(request, env, fetcher, request.signal);
+  const cloud = await readCloud(request, env, fetcher, request.signal, auth);
+  const commitAuth = auth || {
+    user: { id: cloud.ownerId, email: String(env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase() },
+    token,
+    role: 'owner',
+    url: String(env.SUPABASE_URL || '').trim().replace(/\/$/, ''),
+  };
   const save = data.persistence;
   if (cloud.ownerId !== save.ownerId) throw new ReplySaveError('Account changed. Sign in and review cloud history.', 403);
   if (cloud.snapshot.deletedChatIds?.includes(save.chatId)) throw new ReplySaveError('This chat was deleted. Start a new chat.');
@@ -95,7 +101,7 @@ export async function prepareReplySave(request, data, { env, fetcher }) {
       // Re-read and merge only this chat, retaining unrelated chats, drafts, memory and deletion IDs.
       for (let attempt = 0; attempt < 2; attempt++) {
         let current;
-        try { current = await readCloud(request, env, fetcher, signal); }
+        try { current = await readCloud(request, env, fetcher, signal, commitAuth); }
         catch (error) {
           // A 401 after generation must not trigger Android's automatic whole-request auth retry.
           if (error.status === 401 || error.status === 403) throw new ReplySaveError('Session changed before server saving. Sign in, sync and review the phone reply.', 503);

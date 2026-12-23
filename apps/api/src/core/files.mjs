@@ -43,7 +43,8 @@ export async function handleFiles(request, { env = process.env, fetcher = fetch 
   const config = storageConfig(env);
   if (!config.enabled) return json({ error: 'Stored files are not configured. Set Supabase settings and apply the dua-files migration.' }, 503);
   try {
-    const { user, token } = await resolveOwner(request, { env, fetcher });
+    const owner = await resolveOwner(request, { env, fetcher });
+    const { user, token } = owner;
     const signal = request.signal;
     let body = {};
     if (request.method === 'POST') {
@@ -96,7 +97,7 @@ export async function handleFiles(request, { env = process.env, fetcher = fetch 
       // Old APKs also queue per-file deletes when clearing cached chats. Keep server references alive.
       const cloud = await handleCloudRead(new Request(new URL('/api/cloud', request.url), {
         headers: { authorization: 'Bearer ' + token, 'x-dua-native': '1' }, signal
-      }), { url: config.url, key: config.key, allowedEmail: env.DUA_ALLOWED_EMAIL, fetcher });
+      }), { url: config.url, key: config.key, allowedEmail: env.DUA_ALLOWED_EMAIL, fetcher, auth: owner });
       if (!cloud.ok) throw new StorageError('Server file references could not be checked. No files were deleted. Retry.', cloud.status);
       const review = await cloud.json();
       if (review.ownerId !== user.id) throw new StorageError('Cloud account changed. No files were deleted. Retry.', 409);
