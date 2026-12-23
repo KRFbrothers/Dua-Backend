@@ -12,7 +12,7 @@ fi
 # "--max" is used on purpose: it covers every revision that gets traffic and can be changed later with
 # "gcloud run services update --max=N" without a new revision. ("--max-instances" is revision-level and
 # a change to it deploys a new revision.) Override with API_MAX_INSTANCES=N. Default 3: enough for the
-# owner and friends, and a hard ceiling if a bug or a leaked login loops on requests.
+# the owner (friends were removed on 2026-12-15), and a hard ceiling if a bug or a leaked login loops on requests.
 api_max="${API_MAX_INSTANCES:-3}"
 if [[ ! "$api_max" =~ ^[1-9][0-9]{0,3}$ ]]; then
   echo "API_MAX_INSTANCES must be a whole number from 1 to 9999 (default 3)." >&2

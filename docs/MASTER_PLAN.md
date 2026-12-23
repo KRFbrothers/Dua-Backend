@@ -43,7 +43,7 @@ shipped behaviour; this file describes the target and the order of work.
    written with the user's JWT plus the anon key, so RLS decides every access. `service_role` is
    allowed only server-side, after the backend has verified the caller, and is never sent to a client.
    It is used for: the quota and Imagine RPCs (PR #15, `SUPABASE.md`); the friend circle tables
-   `dua_invites` and `dua_members` and the user directory in Supabase Auth (`members.mjs`,
+   `dua_invites` and `dua_members` (removed on 2026-12-15, history only) and the user directory in Supabase Auth (`members.mjs`,
    `invites.mjs`); and adding or removing a group member in `dua_conversation_members`
    (`conversations.mjs`), only after checking the caller owns the group (or is leaving it) and the
    person is in the circle. That last write keeps a token from adding itself to a group; reading a
@@ -248,6 +248,9 @@ a sharing change ships a non-member test (`AGENTS.md` 4.16), and the owner appli
 the deploy.
 
 ## 6. Workspaces: added 2026-12-06, removed 2026-12-07
+
+> History only. The friend circle itself was removed on 2026-12-15 (`202701010001_dua_remove_friends.sql`),
+> so the friend, member and team-agent-for-friends lines below no longer apply. Only the owner signs in.
 
 The owner asked on 2026-12-06 to move data from `owner_id` to `workspace_id`. Phases 1 to 3 shipped
 (PRs #116 to #118, migrations `202612150001` to `202612150003`) and were applied live. On 2026-12-07 the
