@@ -842,3 +842,121 @@ test('memories: POST /api/memories/:id/forget hides row from lists/prompts and b
   assert.equal(postedRows[0].source_type, 'task');
   assert.equal(postedRows[0].source_label, 'Nightly summary task');
 });
+
+test('artifacts and memories lists use explicit column projections and cap artifact versions at 50', async () => {
+  const artStore = store('dua_artifacts', 'artifact_id');
+  const memStore = store('dua_memories', 'memory_id');
+  const versionRows = [
+    { id: 'v1', artifact_id: 'art_q3_deck', version_num: 1, content: 'hello', prompt_note: 'init', created_at: '2026-12-20T00:00:00Z' },
+  ];
+  const fetcher = router([
+    ...artStore.routes,
+    ...memStore.routes,
+    [url => url.startsWith(`${SUPA}/rest/v1/dua_artifact_versions`), () => Response.json(versionRows)],
+  ]);
+
+  await handleService(call('POST', '/api/artifacts', artifact), { env, fetcher });
+  await handleService(call('POST', '/api/memories', memory), { env, fetcher });
+
+  const artList = await handleService(call('GET', '/api/artifacts'), { env, fetcher });
+  assert.equal(artList.status, 200);
+  const artQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_artifacts`).at(-1).url).searchParams;
+  const artCols = artQuery.get('select').split(',');
+  assert.notEqual(artQuery.get('select'), '*');
+  assert.ok(artCols.includes('artifact_id'));
+  assert.ok(artCols.includes('preview'));
+  assert.ok(!artCols.includes('owner_id'));
+  assert.ok(!artCols.includes('tags_text'));
+  assert.ok(!artCols.includes('deleted_at'));
+  assert.ok(!artCols.includes('connection_count'));
+
+  const memList = await handleService(call('GET', '/api/memories'), { env, fetcher });
+  assert.equal(memList.status, 200);
+  const memQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_memories`).at(-1).url).searchParams;
+  const memCols = memQuery.get('select').split(',');
+  assert.notEqual(memQuery.get('select'), '*');
+  assert.ok(memCols.includes('memory_id'));
+  assert.ok(memCols.includes('forgotten'));
+  assert.ok(!memCols.includes('owner_id'));
+  assert.ok(!memCols.includes('tags_text'));
+  assert.ok(!memCols.includes('deleted_at'));
+  assert.ok(!memCols.includes('connection_count'));
+
+  const versionsRes = await handleService(call('GET', '/api/artifacts/art_q3_deck/versions'), { env, fetcher });
+  assert.equal(versionsRes.status, 200);
+  const versionsQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_artifact_versions`).at(-1).url).searchParams;
+  assert.equal(versionsQuery.get('limit'), '50');
+});
+
+test('paged memory list runs unreadCount in parallel and does not mask list failures', async () => {
+  let resolveList;
+  let resolveUnread;
+  const listDeferred = new Promise(resolve => { resolveList = resolve; });
+  const unreadDeferred = new Promise(resolve => { resolveUnread = resolve; });
+  let listStarted = false;
+  let unreadStarted = false;
+
+  const parallelFetcher = router([
+    [url => url.startsWith(`${SUPA}/rest/v1/dua_memories`), async (url, init) => {
+      const prefer = new Headers(init.headers).get('prefer') || '';
+      if (prefer.includes('count=exact')) {
+        unreadStarted = true;
+        return unreadDeferred;
+      }
+      listStarted = true;
+      return listDeferred;
+    }],
+  ]);
+
+  const responsePromise = handleService(call('GET', '/api/memories?limit=10'), { env, fetcher: parallelFetcher });
+  // Wait a microtask tick after auth so both PostgREST requests are dispatched concurrently.
+  for (let i = 0; i < 20 && !(listStarted && unreadStarted); i++) await new Promise(r => setTimeout(r, 5));
+  assert.equal(listStarted, true, 'list query started');
+  assert.equal(unreadStarted, true, 'unreadCount started before list query resolved');
+
+  resolveUnread(new Response(JSON.stringify([{ memory_id: 'm1' }]), {
+    status: 200,
+    headers: { 'content-type': 'application/json', 'content-range': '0-0/7' },
+  }));
+  resolveList(Response.json([{
+    memory_id: 'm1',
+    title: 'Saved fact',
+    summary: 'Detail',
+    timestamp: 'now',
+    category: 'pref',
+    url: null,
+    scope: 'global',
+    source_conversation_id: null,
+    source_type: null,
+    source_label: '',
+    body: '',
+    tags: [],
+    topic: '',
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    importance: 50,
+    read_at: null,
+    created_at: '2026-12-20T00:00:00Z',
+    updated_at: '2026-12-20T00:00:00Z',
+    forgotten: false,
+    forgotten_at: null,
+  }]));
+
+  const res = await responsePromise;
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.memories.length, 1);
+  assert.equal(body.unread_count, 7);
+
+  // If the list query fails with 429 while unreadCount fails with 500, the list failure wins.
+  const failFetcher = router([
+    [url => url.startsWith(`${SUPA}/rest/v1/dua_memories`), (_url, init) => {
+      const prefer = new Headers(init.headers).get('prefer') || '';
+      if (prefer.includes('count=exact')) return new Response(null, { status: 500 });
+      return new Response(null, { status: 429 });
+    }],
+  ]);
+  const failed = await handleService(call('GET', '/api/memories?limit=10'), { env, fetcher: failFetcher });
+  assert.equal(failed.status, 429);
+});
+

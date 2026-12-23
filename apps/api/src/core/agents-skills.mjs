@@ -92,6 +92,13 @@ export function getStarterSkills() {
   return STARTER_SKILLS;
 }
 
+const LIST_LIMIT = 200;
+const AGENT_COLUMNS = 'id,name,description,mode,system_prompt,model,pinned,is_official,kind,avatar,created_at,updated_at';
+const TEAM_AGENT_COLUMNS = 'id,owner_id,name,mode,system_prompt,kind';
+const SKILL_COLUMNS = 'id,agent_id,title,summary,body,enabled,created_at,updated_at';
+const INSTRUCTION_COLUMNS = 'id,agent_id,instruction,is_active,created_at';
+const TRIGGER_COLUMNS = 'id,agent_id,conversation_id,trigger_type,cron_expr,prompt,enabled,last_run_at,created_at';
+
 const presentAgent = row => ({
   id: row.id,
   name: row.name,
@@ -148,7 +155,7 @@ export async function loadTeamAgents({ env = process.env, fetcher = fetch, signa
   const idFilter = id !== null ? `&id=eq.${encodeURIComponent(id)}` : '';
   try {
     const { response, data } = await storeCall(store,
-      `/rest/v1/dua_agents?select=*&owner_id=eq.${aiOwnerId}&kind=eq.team&is_official=eq.false${idFilter}&order=pinned.desc,updated_at.desc,id.asc&limit=200`,
+      `/rest/v1/dua_agents?select=${TEAM_AGENT_COLUMNS}&owner_id=eq.${aiOwnerId}&kind=eq.team&is_official=eq.false${idFilter}&order=pinned.desc,updated_at.desc,id.asc&limit=${LIST_LIMIT}`,
       { fetcher, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) });
     if (!response.ok || !Array.isArray(data)) {
       // 400 here usually means migration 202612170001 (dua_agents.kind) is not applied yet.
@@ -308,7 +315,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
     if (resource === 'agents') {
       // GET /api/agents
       if (parts.length === 2 && request.method === 'GET') {
-        const response = await db('dua_agents', `?select=*&${ownerFilter}&order=pinned.desc,updated_at.desc,id.asc`, { method: 'GET' });
+        const response = await db('dua_agents', `?select=${AGENT_COLUMNS}&${ownerFilter}&order=pinned.desc,updated_at.desc,id.asc&limit=${LIST_LIMIT}`, { method: 'GET' });
         if (!response.ok) return upstreamFailure(response.status, 'Agents');
         const rows = await rowsOf(response);
         if (!rows) return noStore('Agents returned an invalid list.', 502);
@@ -432,7 +439,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         if (subResource === 'instructions') {
           // GET /api/agents/:id/instructions
           if (parts.length === 4 && request.method === 'GET') {
-            const response = await db('dua_agent_instructions', `?select=*&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc`, { method: 'GET' });
+            const response = await db('dua_agent_instructions', `?select=${INSTRUCTION_COLUMNS}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc&limit=${LIST_LIMIT}`, { method: 'GET' });
             if (!response.ok) return upstreamFailure(response.status, 'Instructions');
             const rows = await rowsOf(response);
             if (!rows) return noStore('Instructions returned an invalid list.', 502);
@@ -530,7 +537,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         if (subResource === 'triggers') {
           // GET /api/agents/:id/triggers
           if (parts.length === 4 && request.method === 'GET') {
-            const response = await db('dua_agent_triggers', `?select=*&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc`, { method: 'GET' });
+            const response = await db('dua_agent_triggers', `?select=${TRIGGER_COLUMNS}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc&limit=${LIST_LIMIT}`, { method: 'GET' });
             if (!response.ok) return upstreamFailure(response.status, 'Triggers');
             const rows = await rowsOf(response);
             if (!rows) return noStore('Triggers returned an invalid list.', 502);
@@ -877,7 +884,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
       // GET /api/skills
       if (parts.length === 2 && request.method === 'GET') {
-        const response = await db('dua_agent_skills', `?select=*&${ownerFilter}&order=updated_at.desc,id.asc`, { method: 'GET' });
+        const response = await db('dua_agent_skills', `?select=${SKILL_COLUMNS}&${ownerFilter}&order=updated_at.desc,id.asc&limit=${LIST_LIMIT}`, { method: 'GET' });
         if (!response.ok) return upstreamFailure(response.status, 'Skills');
         const rows = await rowsOf(response);
         if (!rows) return noStore('Skills returned an invalid list.', 502);

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleAccount, handleCloudRead } from '../src/core/account.mjs';
 import { validateCloudSnapshot } from '../src/core/cloud-snapshot.mjs';
+import { handleConversations } from '../src/core/conversations.mjs';
 import { mockFetch } from './helpers.mjs';
 
 const owner = '11111111-1111-4111-8111-111111111111';
@@ -55,3 +56,47 @@ test('read includes pin metadata and a stale revision or non-owner cannot change
   const wrong = mockFetch(user('other@example.com'));
   assert.equal((await handleAccount(req(value), env(wrong))).status, 403); assert.equal(wrong.calls.length, 1);
 });
+
+test('GET /api/conversations/:id/pins caps pinned message rows at 100', async () => {
+  const convId = 'aaaaaaaa-0000-4000-8000-000000000001';
+  const msgId = '20000000-0000-4000-8000-000000000001';
+  const fetcher = mockFetch(
+    user(),
+    Response.json([{ id: convId, owner_id: owner, title: 'Notes' }]),
+    Response.json([{
+      id: msgId,
+      conversation_id: convId,
+      agent_id: null,
+      role: 'assistant',
+      content: 'Pinned answer',
+      model: null,
+      token_count: null,
+      usage: null,
+      created_at: '2026-12-20T00:00:00Z',
+      pinned: true,
+      pinned_at: '2026-12-20T00:01:00Z',
+    }]),
+  );
+  const res = await handleConversations(
+    new Request(`https://dua.test/api/conversations/${convId}/pins`, {
+      method: 'GET',
+      headers: { 'x-dua-native': '1', authorization: 'Bearer fake-access' },
+    }),
+    {
+      env: {
+        SUPABASE_URL: 'https://project.supabase.co',
+        SUPABASE_ANON_KEY: 'public-anon-key',
+        DUA_ALLOWED_EMAIL: 'owner@example.com',
+      },
+      fetcher,
+    },
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.messages.length, 1);
+  assert.equal(body.messages[0].id, msgId);
+  assert.equal(body.messages[0].pinned, true);
+  const pinsQuery = new URL(fetcher.calls[2].url).searchParams;
+  assert.equal(pinsQuery.get('limit'), '100');
+});
+

@@ -65,6 +65,7 @@ const LIST_LIMIT = 200;
 // Space Phase 1 keyset pages: default and largest page, and the shortest q that searches.
 export const SPACE_PAGE_DEFAULT = 20;
 export const SPACE_PAGE_MAX = 50;
+const ARTIFACT_VERSIONS_MAX = 50;
 const SPACE_QUERY_MIN = 2;
 // ?source=: the stored values are 'chat' and 'manual'; 'agent' and 'user' are the Space names for them.
 const SPACE_SOURCES = Object.freeze({ chat: 'chat', agent: 'chat', manual: 'manual', user: 'manual' });
@@ -159,6 +160,7 @@ const RESOURCES = {
   artifacts: {
     table: 'dua_artifacts',
     idColumn: 'artifact_id',
+    listSelect: 'artifact_id,title,type,timestamp,size_bytes,url,kind,saved,source,conversation_id,agent_id,file_path,mime_type,preview,tags,opened_at,created_at,updated_at',
     // The key the app reads the single saved item from: { artifact: {...} }.
     itemKey: 'artifact',
     feature: 'Artifacts',
@@ -196,6 +198,7 @@ const RESOURCES = {
   memories: {
     table: 'dua_memories',
     idColumn: 'memory_id',
+    listSelect: 'memory_id,title,summary,timestamp,category,url,scope,source_conversation_id,source_type,source_label,body,tags,topic,created_at_ms,updated_at_ms,importance,read_at,created_at,updated_at,forgotten,forgotten_at',
     itemKey: 'memory',
     feature: 'Memory',
     text: [['title', 200, true], ['summary', 2000, false], ['timestamp', 60, false], ['category', 40, false],
@@ -689,7 +692,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       }
 
       if (action === 'versions' && request.method === 'GET') {
-        const vRes = await fetcher(`${base}/rest/v1/dua_artifact_versions?select=id,artifact_id,version_num,content,prompt_note,created_at&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc`, {
+        const vRes = await fetcher(`${base}/rest/v1/dua_artifact_versions?select=id,artifact_id,version_num,content,prompt_note,created_at&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=${ARTIFACT_VERSIONS_MAX}`, {
           method: 'GET',
           headers,
           redirect: 'error',
@@ -993,7 +996,14 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       // One row past the page tells whether there is a next page.
       filter += paged ? `&order=created_at.desc,${idColumn}.desc&limit=${limit + 1}` : `&order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
 
-      const response = await db(`?select=*&${filter}`, { method: 'GET' });
+      const listPromise = db(`?select=${resource.listSelect}&${filter}`, { method: 'GET' });
+      const unreadPromise = paged && resource.table === 'dua_memories'
+        ? unreadCount(db, ownerFilter).then(
+            value => ({ ok: true, value }),
+            error => ({ ok: false, error }),
+          )
+        : null;
+      const response = await listPromise;
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await response.json();
       if (!Array.isArray(rows)) return noStore(`${resource.feature} returned an invalid list.`, 502);
@@ -1013,7 +1023,11 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         nextCursor = encodeCursor(last.created_at, last[idColumn]);
       }
       const body = { [parts[1]]: items, has_more: hasMore, next_cursor: nextCursor };
-      if (resource.table === 'dua_memories') body.unread_count = await unreadCount(db, ownerFilter);
+      if (unreadPromise) {
+        const unread = await unreadPromise;
+        if (!unread.ok) throw unread.error;
+        body.unread_count = unread.value;
+      }
       return ok(body);
     }
 
