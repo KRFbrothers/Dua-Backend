@@ -40,24 +40,50 @@ test('reapOnce returns [] and logs when the service key is missing', async () =>
   assert.deepEqual(events, ['reaper_not_configured']);
 });
 
-test('reapOnce moves overdue tasks and appends one reaped event each', async () => {
+test('reapOnce moves overdue tasks and appends one reaped event each via atomic RPC', async () => {
   const reaped = [
     { owner_id: '11111111-2222-4333-8444-555555555555', task_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' },
     { owner_id: '11111111-2222-4333-8444-555555555555', task_id: 'bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee' },
   ];
-  const inserts = [];
+  const appends = [];
   const fetcher = router([
     ['/rpc/dua_tasks_reap', () => Response.json(reaped)],
-    ['/rpc/dua_task_events_next_seq', () => Response.json(1)],
-    ['/rest/v1/dua_task_events', (url, init) => { inserts.push(JSON.parse(init.body)); return new Response(null, { status: 201 }); }],
+    ['/rpc/dua_task_events_append', (url, init) => { appends.push(JSON.parse(init.body)); return Response.json(1); }],
   ]);
   const rows = await reapOnce({ env, fetcher, maxMinutes: 10 });
   assert.equal(rows.length, 2);
-  assert.equal(inserts.length, 2);
-  assert.ok(inserts.every(row => row.event === 'reaped'));
-  assert.deepEqual(inserts.map(r => r.task_id), reaped.map(r => r.task_id));
+  assert.equal(appends.length, 2);
+  assert.ok(appends.every(row => row.p_event === 'reaped'));
+  assert.deepEqual(appends.map(r => r.p_task).sort(), reaped.map(r => r.task_id).sort());
   // The RPC is called with the configured limit, not a client value.
   assert.deepEqual(fetcher.calls[0].body, { p_max_minutes: 10 });
+  // 1 reap RPC + 2 atomic append RPCs = 3 total calls (no next_seq + insert pair).
+  assert.equal(fetcher.calls.length, 3);
+});
+
+test('reapOnce appends reaped events across distinct tasks concurrently with Promise.all', async () => {
+  const reaped = [
+    { owner_id: '11111111-2222-4333-8444-555555555555', task_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' },
+    { owner_id: '11111111-2222-4333-8444-555555555555', task_id: 'bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee' },
+  ];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let releaseBoth;
+  const bothStarted = new Promise(resolve => { releaseBoth = resolve; });
+  const fetcher = router([
+    ['/rpc/dua_tasks_reap', () => Response.json(reaped)],
+    ['/rpc/dua_task_events_append', async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (inFlight === 2) releaseBoth();
+      await bothStarted;
+      inFlight -= 1;
+      return Response.json(1);
+    }],
+  ]);
+  const rows = await reapOnce({ env, fetcher, maxMinutes: 10 });
+  assert.equal(rows.length, 2);
+  assert.equal(maxInFlight, 2);
 });
 
 test('a failed reap RPC is logged and returns []', async () => {

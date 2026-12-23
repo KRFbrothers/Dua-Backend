@@ -89,13 +89,27 @@ async function listEvents(eventsDb, taskId) {
 }
 
 async function listTasks(db, ownerId) {
-  const expired = await expireOverdue(db, `&owner_id=eq.${ownerId}`);
-  if (expired instanceof Response) return expired;
   const response = await db(`?select=${COLUMNS}&order=updated_at_ms.desc&limit=30`, { method: 'GET' });
   if (!response.ok) return upstreamFailure(response.status);
   const rows = await response.json();
   if (!Array.isArray(rows)) return noStore('Dua AI returned an invalid task list.', 502);
-  return Response.json({ tasks: rows.map(present) }, { headers: { 'Cache-Control': 'no-store' } });
+  const overdue = rows.filter(row => isOverdue(row));
+  if (!overdue.length) {
+    return Response.json({ tasks: rows.map(present) }, { headers: { 'Cache-Control': 'no-store' } });
+  }
+  const expired = await expireOverdue(db, `&owner_id=eq.${ownerId}`);
+  if (expired instanceof Response) return expired;
+  if (overdue.length === 1 && expired) {
+    const updated = rows
+      .map(row => (row.task_id === expired.task_id ? expired : row))
+      .sort((a, b) => Number(b.updated_at_ms) - Number(a.updated_at_ms));
+    return Response.json({ tasks: updated.map(present) }, { headers: { 'Cache-Control': 'no-store' } });
+  }
+  const retry = await db(`?select=${COLUMNS}&order=updated_at_ms.desc&limit=30`, { method: 'GET' });
+  if (!retry.ok) return upstreamFailure(retry.status);
+  const fresh = await retry.json();
+  if (!Array.isArray(fresh)) return noStore('Dua AI returned an invalid task list.', 502);
+  return Response.json({ tasks: fresh.map(present) }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
 async function createTask(request, db, owner, env, fetcher, log) {
@@ -221,9 +235,20 @@ async function findByKey(db, key) {
   return Array.isArray(rows) && rows[0] ? rows[0] : null;
 }
 
+function isOverdue(row, now = Date.now()) {
+  return row?.status === 'running' && Number(row.started_at_ms) < now - MAX_MINUTES * 60 * 1000;
+}
+
 async function getTask(db, taskId) {
+  const row = await load(db, taskId);
+  if (!isOverdue(row)) {
+    return Response.json({ task: present(row) }, { headers: { 'Cache-Control': 'no-store' } });
+  }
   const expired = await expireOverdue(db, `&task_id=eq.${taskId}`);
   if (expired instanceof Response) return expired;
+  if (expired) {
+    return Response.json({ task: present(expired) }, { headers: { 'Cache-Control': 'no-store' } });
+  }
   return loadResponse(db, taskId);
 }
 
@@ -232,23 +257,31 @@ async function getTask(db, taskId) {
 async function expireOverdue(db, filter) {
   const now = Date.now();
   const cutoff = now - MAX_MINUTES * 60 * 1000;
-  const saved = await write(db, `?status=eq.running&started_at_ms=lt.${cutoff}${filter}`, 'PATCH', {
+  return await write(db, `?status=eq.running&started_at_ms=lt.${cutoff}${filter}`, 'PATCH', {
     status: 'failed', end_reason: 'timeout', error: TIME_LIMIT_ERROR, finished_at_ms: now, updated_at_ms: now,
   });
-  return saved instanceof Response ? saved : null;
 }
 
 async function startTask(db, ownerId, taskId, log) {
   await load(db, taskId);
-  // The lazy sweep stays as it was; its timed_out events are written by the background
-  // reaper (task-reaper.mjs), which sees the rows it moved.
-  const expired = await expireOverdue(db, `&owner_id=eq.${ownerId}`);
-  if (expired instanceof Response) return expired;
-  const running = await db(`?select=task_id&owner_id=eq.${ownerId}&status=eq.running&limit=1`, { method: 'GET' });
+  // Read-first active check: only run the lazy expiry PATCH when the active running task is overdue.
+  // Its timed_out events are written by the background reaper (task-reaper.mjs).
+  const running = await db(`?select=task_id,started_at_ms&owner_id=eq.${ownerId}&status=eq.running&limit=1`, { method: 'GET' });
   if (!running.ok) return upstreamFailure(running.status);
   const active = await running.json();
   if (!Array.isArray(active)) return noStore('Dua AI returned an invalid task list.', 502);
-  if (active.length) return noStore('Dua AI is already running a task. Wait for it to finish or cancel it.', 409);
+  if (active.length) {
+    if (!isOverdue({ status: 'running', started_at_ms: active[0].started_at_ms })) {
+      return noStore('Dua AI is already running a task. Wait for it to finish or cancel it.', 409);
+    }
+    const expired = await expireOverdue(db, `&owner_id=eq.${ownerId}`);
+    if (expired instanceof Response) return expired;
+    const stillRunning = await db(`?select=task_id&owner_id=eq.${ownerId}&status=eq.running&limit=1`, { method: 'GET' });
+    if (!stillRunning.ok) return upstreamFailure(stillRunning.status);
+    const remaining = await stillRunning.json();
+    if (!Array.isArray(remaining)) return noStore('Dua AI returned an invalid task list.', 502);
+    if (remaining.length) return noStore('Dua AI is already running a task. Wait for it to finish or cancel it.', 409);
+  }
   const now = Date.now();
   const saved = await write(db, `?task_id=eq.${taskId}&status=eq.waiting`, 'PATCH', { status: 'running', error: null, started_at_ms: now, updated_at_ms: now });
   if (saved instanceof Response) return saved;

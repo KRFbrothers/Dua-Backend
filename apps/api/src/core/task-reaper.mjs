@@ -58,8 +58,8 @@ export async function reapOnce({ env = process.env, fetcher = fetch, signal, max
     return [];
   }
 
-  // Append one 'reaped' event per task. A failure here is logged, never thrown.
-  for (const row of reaped) {
+  // Append one 'reaped' event per distinct task concurrently. A failure here is logged, never thrown.
+  await Promise.all(reaped.map(async row => {
     const append = createTaskEventWriter({ db, ownerId: row.owner_id, taskId: row.task_id, signal });
     // The RPC returns the full task row, so the three lifecycle values it just wrote go
     // into the event detail too, spelled as 202611280003 backfilled them.
@@ -70,7 +70,7 @@ export async function reapOnce({ env = process.env, fetcher = fetch, signal, max
       stopped_at_ms: Number(row.stopped_at_ms) || undefined,
     });
     if (!ok) log('reaper_event_failed', { taskId: row.task_id });
-  }
+  }));
   if (reaped.length) log('reaped', { count: reaped.length });
   return reaped;
 }

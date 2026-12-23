@@ -43,6 +43,7 @@ function store(stepHandler) {
       const before = /started_at_ms=lt\.(\d+)/.exec(url);
       if (before) list = list.filter(row => Number(row.started_at_ms) < Number(before[1]));
       if (method === 'GET') {
+        if (url.includes('select=task_id,started_at_ms&')) return Response.json(list.map(row => ({ task_id: row.task_id, started_at_ms: row.started_at_ms })));
         if (url.includes('select=task_id&')) return Response.json(list.map(row => ({ task_id: row.task_id })));
         return Response.json(list);
       }
@@ -576,6 +577,19 @@ function storeWithEvents(stepHandler) {
   let seq = 0;
   const fetcher = async (url, init = {}) => {
     url = String(url);
+    if (url.endsWith('/rest/v1/rpc/dua_task_events_append')) {
+      const body = JSON.parse(init.body);
+      seq += 1;
+      events.push({
+        owner_id: body.p_owner,
+        task_id: body.p_task,
+        seq,
+        event: body.p_event,
+        step_id: body.p_step_id,
+        detail: body.p_detail,
+      });
+      return Response.json(seq);
+    }
     if (url.endsWith('/rest/v1/rpc/dua_task_events_next_seq')) return Response.json(++seq);
     if (url.startsWith(SUPA + '/rest/v1/dua_task_events') && (init.method || 'GET') === 'POST') {
       events.push(JSON.parse(init.body));
@@ -612,3 +626,101 @@ for (const [label, stepStatus, expected] of [['all steps completed', 'completed'
     assert.deepEqual(engineCalls, ['plan'], 'the engine is not called');
   });
 }
+
+test('read-first expiry: non-overdue GET /api/tasks, GET /api/tasks/:id, and startTask issue zero expiry PATCH calls', async t => {
+  const start = Date.UTC(2026, 10, 25, 12, 0, 0);
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const { fetcher } = store(plan);
+  const task = await createTask(fetcher);
+  const second = await createTask(fetcher);
+
+  const taskCalls = () => fetcher.calls.filter(c => c.url.startsWith(SUPA + '/rest/v1/dua_tasks'));
+
+  // Non-overdue GET /api/tasks/:id (waiting): exactly 1 GET, 0 PATCH.
+  const beforeGetWaiting = taskCalls().length;
+  assert.equal((await send(fetcher, 'GET', `/api/tasks/${task.id}`)).status, 200);
+  const getWaitingCalls = taskCalls().slice(beforeGetWaiting);
+  assert.deepEqual(getWaitingCalls.map(c => c.method), ['GET']);
+
+  // Non-overdue GET /api/tasks: exactly 1 GET, 0 PATCH.
+  const beforeList = taskCalls().length;
+  assert.equal((await send(fetcher, 'GET', '/api/tasks')).status, 200);
+  const listCalls = taskCalls().slice(beforeList);
+  assert.deepEqual(listCalls.map(c => c.method), ['GET']);
+
+  // startTask with no active running task: 0 expireOverdue PATCH calls.
+  const beforeStart = taskCalls().length;
+  assert.equal((await send(fetcher, 'POST', `/api/tasks/${task.id}/start`)).status, 200);
+  const startCalls = taskCalls().slice(beforeStart);
+  assert.equal(startCalls.filter(c => c.method === 'PATCH' && c.url.includes('started_at_ms=lt.')).length, 0);
+
+  // Non-overdue running task: GET /api/tasks/:id and GET /api/tasks still do 1 GET and 0 PATCH.
+  t.mock.timers.tick(TEN_MINUTES - 1000);
+  const beforeGetRunning = taskCalls().length;
+  assert.equal((await taskOf(await send(fetcher, 'GET', `/api/tasks/${task.id}`))).lifecycleStatus, 'running');
+  assert.deepEqual(taskCalls().slice(beforeGetRunning).map(c => c.method), ['GET']);
+
+  const beforeListRunning = taskCalls().length;
+  assert.equal((await send(fetcher, 'GET', '/api/tasks')).status, 200);
+  assert.deepEqual(taskCalls().slice(beforeListRunning).map(c => c.method), ['GET']);
+
+  // startTask while a non-overdue task is running: 409 with 0 PATCH calls.
+  const beforeBlockedStart = taskCalls().length;
+  assert.equal((await send(fetcher, 'POST', `/api/tasks/${second.id}/start`)).status, 409);
+  assert.deepEqual(taskCalls().slice(beforeBlockedStart).map(c => c.method), ['GET', 'GET']);
+});
+
+test('read-first expiry: overdue getTask returns PATCH row directly and falls back to loadResponse on concurrent update', async t => {
+  const start = Date.UTC(2026, 10, 25, 12, 0, 0);
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const { rows, fetcher } = store(plan);
+  const task = await createTask(fetcher);
+  await send(fetcher, 'POST', `/api/tasks/${task.id}/start`);
+  t.mock.timers.tick(TEN_MINUTES + 1000);
+
+  // Happy overdue path: 1 GET + 1 PATCH (no second GET).
+  const taskCalls = () => fetcher.calls.filter(c => c.url.startsWith(SUPA + '/rest/v1/dua_tasks'));
+  const before = taskCalls().length;
+  const expired = await taskOf(await send(fetcher, 'GET', `/api/tasks/${task.id}`));
+  assert.equal(expired.lifecycleStatus, 'timed_out');
+  assert.deepEqual(taskCalls().slice(before).map(c => c.method), ['GET', 'PATCH']);
+
+  // Concurrent status change between GET and PATCH: PATCH returns [] so getTask reloads fresh row.
+  const second = await createTask(fetcher);
+  await send(fetcher, 'POST', `/api/tasks/${second.id}/start`);
+  t.mock.timers.tick(TEN_MINUTES + 1000);
+  const raceCalls = [];
+  const raceFetcher = async (url, init = {}) => {
+    const s = String(url);
+    const method = init.method || 'GET';
+    if (s.startsWith(SUPA + '/rest/v1/dua_tasks')) {
+      raceCalls.push(method);
+      if (method === 'PATCH' && s.includes('started_at_ms=lt.')) {
+        // Simulate another request completing the task right before our PATCH.
+        const row = rows.find(r => r.task_id === second.id);
+        row.status = 'completed';
+        row.finished_at_ms = Date.now();
+        return Response.json([]);
+      }
+    }
+    return fetcher(url, init);
+  };
+  const fresh = await taskOf(await send(raceFetcher, 'GET', `/api/tasks/${second.id}`));
+  assert.equal(fresh.status, 'completed');
+  assert.equal(fresh.lifecycleStatus, 'completed');
+  assert.deepEqual(raceCalls, ['GET', 'PATCH', 'GET']);
+});
+
+test('read-first expiry: overdue startTask expires the old running task and starts the new one', async t => {
+  const start = Date.UTC(2026, 10, 25, 12, 0, 0);
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const { rows, fetcher } = store(plan);
+  const first = await createTask(fetcher);
+  const second = await createTask(fetcher);
+  assert.equal((await send(fetcher, 'POST', `/api/tasks/${first.id}/start`)).status, 200);
+  t.mock.timers.tick(TEN_MINUTES + 1000);
+  const started = await send(fetcher, 'POST', `/api/tasks/${second.id}/start`);
+  assert.equal(started.status, 200);
+  assert.equal((await taskOf(started)).status, 'running');
+  assert.equal(rows.find(r => r.task_id === first.id).end_reason, 'timeout');
+});

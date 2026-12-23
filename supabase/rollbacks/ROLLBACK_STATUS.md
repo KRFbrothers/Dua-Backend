@@ -6,21 +6,21 @@ The rollback scripts themselves live in `supabase/rollbacks/`, not beside the fo
 directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
-`supabase/rollbacks/` for every migration. The current inventory has 65 migrations, with rollback
-files for 36; each migration's rollback status is listed in its row below.
+`supabase/rollbacks/` for every migration. The current inventory has 67 migrations, with rollback
+files for 42; each migration's rollback status is listed in its row below.
 
 ## Summary
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 65 |
-| Rollback possible (YES) | 59 |
+| Total migrations | 67 |
+| Rollback possible (YES) | 61 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 36 |
+| Rollback file present | 42 |
 
-Read the counts as: 59 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 36 files have one in `supabase/rollbacks/`, and the other 23 YES files are undone by the steps
+Read the counts as: 61 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 42 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
@@ -117,6 +117,7 @@ into `supabase/rollbacks/`.
 | 64 | `202701010001_dua_remove_friends.sql` | Owner decision 2026-12-15, friends part removed: deletes DM (`kind = 'dm'`) and friend-group (`agent_id = 'friend-group'`) conversations, then runs the statements of the 202612100001, 202612030001, 202612020001 and 202612010001 rollbacks (drops `dua_artifact_shares`, `dua_artifact_comments`, `dua_conversation_members`, `dua_invites`, `dua_members`, the `kind`, `dm_user_a`, `dm_user_b` and `sender_id` columns, three functions, the DM guard trigger and the friend policies). Run by hand only after the matching API and engine are deployed | YES | `supabase/rollbacks/202701010001_dua_remove_friends.rollback.sql`: re-creates the empty tables, columns, policies, trigger and functions from the four original migrations; safe to run twice | Lossy and NOT reversible for data: DMs, friend-group chats and their messages, invites, friends, group members, message senders, shares and comments are deleted; the rollback brings back empty tables only. Take a backup first. Agent team chats, their agents and messages stay |
 | 65 | `202701020001_dua_chat_channels.sql` | Chat channels (owner decision 2026-12-19): creates `dua_chat_channels` (one row marks one of the owner's conversations as a channel: group, icon key, colour key, subtitle, `is_everything` with at most one per owner) and `dua_chat_channel_rules` (rules Dua saved for a channel). Both follow their conversation through composite foreign keys with `on delete cascade`; owner-only RLS; no change to conversations, messages, memories or tasks | YES | `supabase/rollbacks/202701020001_dua_chat_channels.rollback.sql`: drops the rules table, then the channels table; safe to run twice | Lossy: every channel mark and saved rule is deleted; the conversations and their messages stay as ordinary chats. Roll back the API first, or `/api/chat-channels` answers `503` |
 | 66 | `202701030001_dua_computer_reads.sql` | Computers Phase 2 (read shared folders): creates `dua_computer_reads` (one short-lived list or read request for a linked computer: `owner_id` FK to `auth.users` and `computer_id` FK to `dua_computers` with `on delete cascade`, kind, folder name, relative path, status, result text up to 256 KB, error) and two indexes. RLS on with zero policies; `service_role` only | YES | `supabase/rollbacks/202701030001_dua_computer_reads.rollback.sql`: drops the table; safe to run twice | Lossy only for reads still waiting; results are deleted after each read anyway. Roll back the API first, or `/api/computers/:id/files` and `/api/computers/reads*` answer `502` |
+| 67 | `202701040001_dua_task_event_append_rpc.sql` | Task event append RPC and running-task index: adds `public.dua_task_events_append(uuid, text, text, text, jsonb)` (`security invoker`, `set search_path = ''`, per-task advisory transaction lock, granted to `authenticated` and `service_role`; keeps `dua_task_events_next_seq` intact) and partial index `dua_tasks_owner_running_started` on `public.dua_tasks (owner_id, started_at_ms) where status = 'running'` | YES | `supabase/rollbacks/202701040001_dua_task_event_append_rpc.rollback.sql`: drops the function and partial index; safe to run twice | No data loss. `createTaskEventWriter` falls back to `dua_task_events_next_seq` + `POST /rest/v1/dua_task_events` on `404`, so rolling back does not break event logging |
 
 ## The six that cannot be rolled back
 
