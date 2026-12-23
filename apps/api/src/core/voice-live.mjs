@@ -11,6 +11,7 @@
 //    Video goes in as JPEG frames, at most 1 per second. Audio-only sessions are limited to 15 minutes and
 //    audio plus video sessions to 2 minutes by Google.
 // Minutes are capped durably per UTC day with the RPCs in supabase/migrations/202610100001_dua_voice.sql.
+import { hasEnvKey, isBoolOff, parseModelId } from './env-config.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { callSupabaseRpc } from './supabase-handler.mjs';
 import { GEMINI_VOICES, SPEED, VoiceError } from './voice-tts.mjs';
@@ -44,20 +45,17 @@ export const VOICE_PROMPT = 'You are Dua AI, a warm and helpful personal AI assi
   'Reply in the language the user speaks: Hinglish, English, Hindi or Urdu, and they may mix them. If you are interrupted, stop speaking at once and listen. If you do not know something current, say so.';
 const VISION_PROMPT = 'The user may also share their camera or screen as still frames, about one per second. Describe or use what you see only when it helps; say so if a frame is unclear.';
 
-const hasKey = value => typeof value === 'string' && Boolean(value.trim());
-const off = value => ['0', 'false'].includes(String(value ?? '').trim().toLowerCase());
 const intEnv = (value, fallback, min, max) => {
   const text = String(value ?? '').trim();
   if (!/^\d+$/.test(text)) return fallback;
   return Math.min(max, Math.max(min, Number(text)));
 };
-const modelId = (value, fallback) => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$/.test(value.trim()) && !/^(?:sk-|xai-|AIza)/.test(value.trim()) ? value.trim() : fallback;
 
 /** Live voice settings from the environment. */
 export function liveSettings(env = {}) {
   return {
-    disabled: off(env.DUA_VOICE_REALTIME),
-    model: modelId(env.DUA_VOICE_REALTIME_MODEL, DEFAULT_REALTIME_MODEL),
+    disabled: isBoolOff(env.DUA_VOICE_REALTIME),
+    model: parseModelId(env.DUA_VOICE_REALTIME_MODEL, DEFAULT_REALTIME_MODEL, { allowSlash: false }),
     dailyMinutes: intEnv(env.DUA_VOICE_DAILY_MINUTES, 30, 0, 1440),
     sessionMinutes: intEnv(env.DUA_VOICE_SESSION_MAX_MINUTES, 10, 1, 120),
   };
@@ -68,7 +66,7 @@ export function liveConfiguration(env = {}, baseReason = null) {
   const settings = liveSettings(env);
   const reason = baseReason
     || (settings.disabled ? 'Live voice is turned off on the server (DUA_VOICE_REALTIME=0).' : null)
-    || (!hasKey(env.GEMINI_API_KEY) ? 'Live voice needs GEMINI_API_KEY on the server.' : null)
+    || (!hasEnvKey(env.GEMINI_API_KEY) ? 'Live voice needs GEMINI_API_KEY on the server.' : null)
     || (settings.dailyMinutes === 0 ? 'Live voice is off: DUA_VOICE_DAILY_MINUTES is 0.' : null);
   return {
     enabled: !reason, ...(reason ? { reason } : {}), provider: 'gemini', model: settings.model, wsUrl: GEMINI_LIVE_WS_URL,
