@@ -279,6 +279,8 @@ class AutoPick:
 
 def pick_report(dataset, generate):
     """Accuracy of [choose] on evals/agent-pick-v1.json, using agent_evaluation.evaluate_routing."""
+    from concurrent.futures import ThreadPoolExecutor
+
     from dua_engine.agent.agent_evaluation import evaluate_routing
     picks, outcomes, times = {}, {}, []
 
@@ -288,8 +290,9 @@ def pick_report(dataset, generate):
             return generate(prompt, schema)
         finally:
             times.append(round((time.monotonic() - started) * 1000))
-    for case in dataset["cases"]:
-        outcome, agent_id, _ = choose(case["messages"], dataset["agents"], case.get("previous"), timed)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        chosen = list(pool.map(lambda c: choose(c["messages"], dataset["agents"], c.get("previous"), timed), dataset["cases"]))
+    for case, (outcome, agent_id, _) in zip(dataset["cases"], chosen, strict=True):
         picks[case["id"]], outcomes[case["id"]] = [agent_id] if agent_id else [], outcome
     report = evaluate_routing(dataset, picks, k=1)
     correct = {c["id"]: picks[c["id"]] == c["expected"] for c in dataset["cases"]}
@@ -301,7 +304,9 @@ def pick_report(dataset, generate):
         errors=[i for i, outcome in outcomes.items() if outcome == "error"],
         wrong=[{"id": c["id"], "expected": c["expected"], "got": picks[c["id"]]}
                for c in dataset["cases"] if not correct[c["id"]]],
-        modelCalls=len(times), medianMs=sorted(times)[len(times) // 2] if times else None)
+        # A live message gives up at WAIT_SECONDS, so these right answers would still have come from Dua AI.
+        modelCalls=len(times), overLimit=sum(ms > WAIT_SECONDS * 1000 for ms in times), callMs=sorted(times),
+        medianMs=sorted(times)[len(times) // 2] if times else None)
     return report
 
 
@@ -315,7 +320,7 @@ def main(argv=None):
     import app as engine
     report = pick_report(json.loads(args.cases.read_text(encoding="utf-8")), engine._auto_generate(None))
     args.output.write_text(json.dumps(report, indent=1), encoding="utf-8")
-    print(json.dumps({k: report[k] for k in ("accuracy", "byType", "modelCalls", "medianMs", "errors")}))
+    print(json.dumps({k: report[k] for k in ("accuracy", "byType", "modelCalls", "medianMs", "overLimit", "errors")}))
     return 0
 
 
