@@ -9,6 +9,7 @@ import sys
 import types
 import unittest
 import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -96,7 +97,7 @@ class HealthTest(unittest.TestCase):
 
     def test_supabase_check_reports_a_non_2xx_status(self):
         with mock.patch.dict(os.environ, {"SUPABASE_URL": "https://proj.supabase.co", "SUPABASE_ANON_KEY": "k"}, clear=True), \
-             mock.patch.object(health_module._OPENER, "open", side_effect=urllib.error.HTTPError("u", 401, "no", {}, None)):
+             mock.patch.object(health_module._OPENER, "open", side_effect=urllib.error.HTTPError("u", 401, "no", Message(), None)):
             self.assertEqual(health_module._check_supabase(), {"ok": False, "reason": "status_401"})
 
     def test_supabase_check_passes_on_2xx(self):
@@ -112,10 +113,10 @@ class HealthTest(unittest.TestCase):
         # A fake google.auth that fails to mint a token. The check must report a reason and
         # must never reach a model call, which is what makes it cheap enough for a probe.
         fake_auth = types.ModuleType("google.auth")
-        fake_auth.default = mock.Mock(side_effect=Exception("no creds"))
+        vars(fake_auth)["default"] = mock.Mock(side_effect=Exception("no creds"))
         fake_transport = types.ModuleType("google.auth.transport")
         fake_requests = types.ModuleType("google.auth.transport.requests")
-        fake_requests.Request = mock.Mock()
+        vars(fake_requests)["Request"] = mock.Mock()
         with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "proj"}, clear=True), \
              mock.patch.dict(sys.modules, {
                  "google": types.ModuleType("google"),
