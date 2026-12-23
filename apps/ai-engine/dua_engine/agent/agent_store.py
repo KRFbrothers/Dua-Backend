@@ -10,6 +10,7 @@ import os
 import secrets
 import threading
 import time
+from typing import Any
 
 
 def database_url():
@@ -99,6 +100,7 @@ def service():
     from sqlalchemy.engine import make_url
     from sqlalchemy.pool import NullPool
     url = make_url(database_url())
+    options: dict[str, Any]
     if _use_null_pool(url):
         options = {'poolclass': NullPool, 'hide_parameters': True}
     else:
@@ -143,7 +145,7 @@ def engine():
         cached = _ENGINES.get(key)
         if cached is not None:
             return cached
-        options = {'hide_parameters': True}
+        options: dict[str, Any] = {'hide_parameters': True}
         if null_pool:
             options['poolclass'] = NullPool
         else:
