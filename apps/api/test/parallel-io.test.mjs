@@ -295,7 +295,7 @@ test('generateChatReply starts prepareChatWeb, summariseTurns, and resolveChatFi
 
   const fetcher = async (url, init = {}) => {
     const u = String(url);
-    if (u.includes('api.search.brave.com')) {
+    if (new URL(u).hostname === 'api.search.brave.com') {
       started.push('web');
       return webGate.promise;
     }
@@ -362,7 +362,7 @@ test('generateChatReply preserves non-abort summary notice and returns 504 on ab
   let generateCount = 0;
   const noticeFetcher = async url => {
     const u = String(url);
-    if (u.includes('api.search.brave.com')) {
+    if (new URL(u).hostname === 'api.search.brave.com') {
       return Response.json({ web: { results: [{ title: 'News', url: 'https://example.com/news', description: 'Latest update' }] } });
     }
     if (u.includes(':generateContent')) {
