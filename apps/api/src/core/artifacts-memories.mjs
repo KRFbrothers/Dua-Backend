@@ -29,7 +29,8 @@
 // - GET /:id, PATCH /api/artifacts/:id, POST /api/memories/:id/read, POST /api/memories/read-all.
 import { readJsonLimited } from './limited-json.mjs';
 import { isAiOwner } from './account.mjs';
-import { resolveOwner, StorageError, storageConfig, signDownload, signDownloads } from './storage.mjs';
+import { StorageError, storageConfig, signDownload, signDownloads } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase } from './supabase-handler.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
@@ -449,14 +450,12 @@ async function withThumbnails(rows, owner, env, fetcher, signal) {
 }
 
 /** Maps an upstream Supabase failure to a safe message; raw upstream text is never returned. */
-function upstreamFailure(status) {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore('This account cannot use this list.', 403);
-  if (status === 409) return noStore('That item already exists.', 409);
-  if (status === 404) return noStore('This list is not set up. Apply the dua-artifacts-memories migration (see SUPABASE.md).', 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore('The list is temporarily unavailable. Retry.', 502);
-}
+const upstreamFailure = createUpstreamFailure({
+  forbidden: 'This account cannot use this list.',
+  conflict: 'That item already exists.',
+  notFound: 'This list is not set up. Apply the dua-artifacts-memories migration (see SUPABASE.md).',
+  fallback: 'The list is temporarily unavailable. Retry.',
+});
 
 /** True when this opening tag loads a file (`src=`), not an inline script. */
 function scriptTagLoadsFile(openTag) {
@@ -615,26 +614,16 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
     (action === 'versions' || action === 'file' ? ['GET'] : ['POST']);
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource.feature });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-  // Space Phase 1: owner-only, the same check as ai_access (isAiOwner, DUA_AI_OWNER_USER_ID when set).
-  if (!isAiOwner(owner.user, env)) return noStore(`${resource.feature} is only for the owner account.`, 403);
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore(`${resource.feature} storage is not configured.`, 503);
-  const endpoint = `${base}/rest/v1/${resource.table}`;
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (path, init = {}) => fetcher(endpoint + path, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+  const ctx = await initOwnerSupabase(request, {
+    env,
+    fetcher,
+    feature: resource.feature,
+    // Space Phase 1: owner-only, the same check as ai_access (isAiOwner, DUA_AI_OWNER_USER_ID when set).
+    afterOwner: owner => (!isAiOwner(owner.user, env) ? noStore(`${resource.feature} is only for the owner account.`, 403) : null),
   });
+  if (ctx.response) return ctx.response;
+  const { owner } = ctx;
+  const db = (path, init = {}) => ctx.db(resource.table, path, init);
 
   try {
     if (topicsRoute) return await memoryTopics(db, owner.user.id);

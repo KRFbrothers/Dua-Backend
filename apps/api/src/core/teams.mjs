@@ -16,13 +16,12 @@
 // Reads and writes use the caller's token plus the anon key, never a service key.
 
 import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { initOwnerSupabase, isPlainObject } from './supabase-handler.mjs';
 import { AGENT_CATALOG_CATEGORIES, catalogAgentRow, isReservedAgentSlug } from './agents-skills.mjs';
 import { CONVERSATION_COLUMNS, presentConversation, upstreamFailure } from './conversations.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 // Owner decision 2026-12-07: a group takes any number of agents. The request body limit bounds the list.
 // Without an @mention only the first three still reply (prepareConversationChat); @mention reaches any.
@@ -62,7 +61,7 @@ const presentTemplate = (row, catalog) => ({
 
 /** Validates the POST body; returns { request } or { error }. */
 export function parseTeamRequest(data) {
-  if (!isObject(data)) return { error: 'Invalid request.' };
+  if (!isPlainObject(data)) return { error: 'Invalid request.' };
   const known = new Set(['templateSlug', 'title', 'agentSlugs', 'memberIds']);
   if (Object.keys(data).some(key => !known.has(key))) return { error: 'Invalid request.' };
 
@@ -107,28 +106,9 @@ export async function handleTeams(request, { env = process.env, fetcher = fetch 
   if (parts.length === 3 && !templatesRoute) return noStore('Not found.', 404);
   if (request.method !== (templatesRoute ? 'GET' : 'POST')) return noStore('Method not allowed.', 405);
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-
-  // The anon (publishable) key only: a secret or service-role key is refused, never used.
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore(`${FEATURE} storage is not configured.`, 503);
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (table, path, init = {}) => fetcher(`${base}/rest/v1/${table}${path}`, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-  });
-  const rowsOf = async response => {
-    const rows = await response.json().catch(() => null);
-    return Array.isArray(rows) ? rows : null;
-  };
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE });
+  if (ctx.response) return ctx.response;
+  const { owner, db, rowsOf } = ctx;
   const catalogEntries = async slugs => {
     const response = await db('dua_agent_catalog', `?select=${CATALOG_FIELDS}&slug=in.(${slugs.map(encodeURIComponent).join(',')})`, { method: 'GET' });
     if (!response.ok) throw catalogFailure(response.status);
