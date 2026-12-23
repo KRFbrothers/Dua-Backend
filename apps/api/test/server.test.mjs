@@ -4,7 +4,7 @@ import { request } from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { makeServer, listenOptions } from '../src/server/server.mjs';
+import { makeServer, listenOptions, requestOrigin } from '../src/server/server.mjs';
 import { ownerLockProblem, guardChatAccess } from '../src/core/access-policy.mjs';
 import { mockFetch, sseResponse, sse, env, chatRequest, readEvents } from './helpers.mjs';
 
@@ -19,6 +19,14 @@ test('local development keeps loopback:3000; production/Cloud Run bind all inter
     assert.deepEqual(listenOptions({ ...container, PORT: '0' }), { port: 0, host: '0.0.0.0' });
   }
   for (const port of ['bad', '-1', '65536', '1.5']) assert.throws(() => listenOptions({ PORT: port }), /PORT must be an integer/);
+});
+
+test('request origin honors Cloud Run X-Forwarded-Proto so same-origin browser checks pass', () => {
+  assert.equal(requestOrigin({ host: 'dua-api.example.run.app', 'x-forwarded-proto': 'https' }), 'https://dua-api.example.run.app');
+  assert.equal(requestOrigin({ host: 'dua-api.example.run.app', 'x-forwarded-proto': 'https,http' }), 'https://dua-api.example.run.app');
+  assert.equal(requestOrigin({ host: '127.0.0.1:3000' }), 'http://127.0.0.1:3000');
+  assert.equal(requestOrigin({ host: 'x', 'x-forwarded-proto': 'gopher' }), 'http://x');
+  assert.equal(requestOrigin({}), 'http://localhost');
 });
 
 test('server entry point honors container binding and serves unauthenticated configuration smoke tests', { timeout: 15000 }, async () => {
