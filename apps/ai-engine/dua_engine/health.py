@@ -29,20 +29,15 @@ import urllib.request
 
 from flask import Blueprint, jsonify
 
+from dua_engine.http_config import build_no_redirect_opener, supabase_public_config
+
 health = Blueprint("dua_health", __name__)
 
 _STARTED = time.monotonic()
 _TIMEOUT = 4.0
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A probe must not follow a redirect: the answer is about this exact URL."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
+_OPENER = build_no_redirect_opener()
 
 
 def _no_store(payload, status: int):
@@ -53,10 +48,10 @@ def _no_store(payload, status: int):
 
 
 def _check_supabase() -> dict:
-    base = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
-    key = os.environ.get("SUPABASE_ANON_KEY") or os.environ.get("SUPABASE_PUBLISHABLE_KEY") or ""
-    if not base.startswith("https://") or not key:
+    config = supabase_public_config()
+    if not config:
         return {"ok": False, "reason": "not_configured"}
+    base, key = config
     request = urllib.request.Request(f"{base}/auth/v1/health", headers={"apikey": key}, method="GET")
     try:
         with _OPENER.open(request, timeout=_TIMEOUT) as response:

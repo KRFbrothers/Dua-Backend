@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
 
+from dua_engine.http_config import supabase_public_config
 from owner_auth import auth_opener
 
 MAX_TURNS = 24
@@ -225,12 +226,7 @@ def rank_memory_graph(rows, query, limit=10):
 
 def supabase_config():
     """Shared Supabase REST URL + anon/publishable key reader (never a service-role key)."""
-    import os
-    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-    key = (os.environ.get("SUPABASE_PUBLISHABLE_KEY") or os.environ.get("SUPABASE_ANON_KEY") or "").strip()
-    if not url.startswith("https://") or not key or key.startswith("sb_secret_"):
-        return None
-    return url, key
+    return supabase_public_config()
 
 
 def load_scoped_memories(owner_id, owner_token, conversation_id=None, limit=10, max_chars=4000, timeout=5.0,
