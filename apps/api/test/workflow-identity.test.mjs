@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createWorkflowIdentity, sealSession, openSession, identityConfig } from '../src/core/workflow-identity.mjs';
+import {
+  createWorkflowIdentity,
+  sealSession,
+  openSession,
+  identityConfig,
+  sessionCacheTtlMs,
+  REFRESH_BUFFER_MS,
+} from '../src/core/workflow-identity.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 
 // Synthetic fixtures only; no valid session or production secret.
@@ -92,4 +99,124 @@ test('unknown refresh result or a failed secret write never exposes a new access
   ]);
   await assert.rejects(createWorkflowIdentity({ env, fetcher: writeFail }).getOwner(), /rotation was not confirmed/);
   assert.equal(wrote, true);
+});
+
+test('sessionCacheTtlMs defaults to 120s, caps below 360s refresh buffer, and supports 0 to disable', () => {
+  assert.equal(sessionCacheTtlMs({}), 120_000);
+  assert.equal(sessionCacheTtlMs({ DUA_WORKFLOW_SESSION_CACHE_TTL_SECONDS: '60' }), 60_000);
+  assert.equal(sessionCacheTtlMs({ DUA_WORKFLOW_SESSION_CACHE_TTL_SECONDS: '0' }), 0);
+  assert.equal(sessionCacheTtlMs({ DUA_WORKFLOW_SESSION_CACHE_TTL_SECONDS: '600' }), 300_000);
+  assert.ok(sessionCacheTtlMs({ DUA_WORKFLOW_SESSION_CACHE_TTL_SECONDS: '9999' }) < REFRESH_BUFFER_MS);
+  assert.equal(sessionCacheTtlMs({ DUA_WORKFLOW_SESSION_CACHE_TTL_SECONDS: 'invalid' }), 120_000);
+});
+
+test('getOwner caches verified owner session and GCP metadata within TTL, then refreshes after TTL expiry', async () => {
+  const META_PROJECT = 'http://metadata.google.internal/computeMetadata/v1/project/project-id';
+  let clock = 1_700_000_000_000;
+  const tok = 'fixture.' + Buffer.from(JSON.stringify({ sub: UID, exp: Math.floor(clock / 1000) + 3600 })).toString('base64url') + '.fixture';
+  const sealed = sealSession({ access_token: tok, refresh_token: 'fixture-refresh', expires_at: Math.floor(clock / 1000) + 3600 }, env);
+  const envNoProject = { ...env };
+  delete envNoProject.GOOGLE_CLOUD_PROJECT;
+
+  const fetcher = router([
+    [META_PROJECT, () => new Response(PROJECT)],
+    [META_TOKEN, () => Response.json({ access_token: 'metadata-token', expires_in: 600 })],
+    [SM_ACCESS, () => Response.json({ payload: { data: pack(sealed) } })],
+  ]);
+
+  const identity = createWorkflowIdentity({ env: envNoProject, fetcher, now: () => clock });
+  const first = await identity.getOwner();
+  assert.equal(first.user.id, UID);
+  assert.equal(first.token, tok);
+  assert.equal(fetcher.find(SM_ACCESS).length, 1);
+  assert.equal(fetcher.find(SUPA + '/auth/v1/user').length, 1);
+  assert.equal(fetcher.find(META_PROJECT).length, 1);
+  assert.equal(fetcher.find(META_TOKEN).length, 1);
+
+  // Within default 120s TTL: served from memory with zero external calls.
+  clock += 60_000;
+  const second = await identity.getOwner();
+  assert.equal(second.user.id, UID);
+  assert.equal(second.token, tok);
+  assert.equal(fetcher.find(SM_ACCESS).length, 1);
+  assert.equal(fetcher.find(SUPA + '/auth/v1/user').length, 1);
+  assert.equal(fetcher.find(META_PROJECT).length, 1);
+  assert.equal(fetcher.find(META_TOKEN).length, 1);
+
+  // After 120s session TTL expires (still within 300s metadata token TTL):
+  // re-reads Secret Manager & re-verifies Auth, while reusing cached GCP metadata project & token.
+  clock += 61_000;
+  const third = await identity.getOwner();
+  assert.equal(third.user.id, UID);
+  assert.equal(fetcher.find(SM_ACCESS).length, 2);
+  assert.equal(fetcher.find(SUPA + '/auth/v1/user').length, 2);
+  assert.equal(fetcher.find(META_PROJECT).length, 1);
+  assert.equal(fetcher.find(META_TOKEN).length, 1);
+});
+
+test('getOwner expires cache before the 360s refresh buffer and rotates before expiry', async () => {
+  let clock = 1_700_000_000_000;
+  const exp1 = Math.floor(clock / 1000) + 400; // 40s until 360s refresh buffer
+  const tok1 = 'fixture.' + Buffer.from(JSON.stringify({ sub: UID, exp: exp1 })).toString('base64url') + '.fixture';
+  const exp2 = Math.floor(clock / 1000) + 3600;
+  const tok2 = 'fixture.' + Buffer.from(JSON.stringify({ sub: UID, exp: exp2 })).toString('base64url') + '.fixture';
+  let latest = sealSession({ access_token: tok1, refresh_token: 'refresh-1', expires_at: exp1 }, env);
+
+  const fetcher = router([
+    ...smRoutes({ get latest() { return latest; }, onAdd(text) { latest = text; } }),
+    [SUPA + '/auth/v1/token?grant_type=refresh_token', () => Response.json({
+      access_token: tok2, refresh_token: 'refresh-2', user: { email_confirmed_at: 'synthetic-confirmation' },
+    })],
+  ]);
+
+  const identity = createWorkflowIdentity({ env, fetcher, now: () => clock });
+  assert.equal((await identity.getOwner()).token, tok1);
+  assert.equal(fetcher.find(SM_ACCESS).length, 1);
+
+  // 20s later: still 20s before 360s buffer -> cache hit.
+  clock += 20_000;
+  assert.equal((await identity.getOwner()).token, tok1);
+  assert.equal(fetcher.find(SM_ACCESS).length, 1);
+
+  // 25s later (total 45s): inside 360s refresh buffer even though 120s TTL has not elapsed -> refreshes & rotates.
+  clock += 25_000;
+  const rotated = await identity.getOwner();
+  assert.equal(rotated.token, tok2);
+  assert.equal(fetcher.find(SM_ACCESS).length, 2);
+  assert.equal(fetcher.find(SM_ADD).length, 1);
+});
+
+test('invalidate() and 401/403 revocation immediately clear cached owner session and fail closed', async () => {
+  let clock = 1_700_000_000_000;
+  const exp = Math.floor(clock / 1000) + 3600;
+  const tok = 'fixture.' + Buffer.from(JSON.stringify({ sub: UID, exp })).toString('base64url') + '.fixture';
+  let latest = sealSession({ access_token: tok, refresh_token: 'fixture-refresh', expires_at: exp }, env);
+  let authRevoked = false;
+
+  const baseFetcher = router([
+    [META_TOKEN, () => Response.json({ access_token: 'metadata-token' })],
+    [SM_ACCESS, () => Response.json({ payload: { data: pack(latest) } })],
+  ]);
+  const fetcher = async (url, init) => {
+    if (authRevoked && String(url) === SUPA + '/auth/v1/user') {
+      return new Response(null, { status: 401 });
+    }
+    return baseFetcher(url, init);
+  };
+  fetcher.find = baseFetcher.find;
+
+  const identity = createWorkflowIdentity({ env, fetcher, now: () => clock });
+  assert.equal((await identity.getOwner()).token, tok);
+  assert.equal(fetcher.find(SM_ACCESS).length, 1);
+
+  // Simulate 401/403 from Supabase triggering invalidate() and revoking the session.
+  authRevoked = true;
+  identity.invalidate();
+  await assert.rejects(identity.getOwner(), /verification failed/);
+  assert.equal(fetcher.find(SM_ACCESS).length, 2);
+
+  // Even if Auth recovers but Secret Manager is marked revoked, fail closed without serving stale cache.
+  authRevoked = false;
+  latest = '{"state":"reauthorize"}';
+  await assert.rejects(identity.getOwner(), /Reauthorize/);
 });
