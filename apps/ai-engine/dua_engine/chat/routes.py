@@ -6,8 +6,15 @@ app-level helper or setting as ``engine.NAME``, so monkeypatching ``app`` in tes
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 from flask import Response, g, jsonify, request, stream_with_context
+
+_PRE_STREAM_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="dua-prestream")
+_SAVE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dua-msg-save")
+PRE_STREAM_MEMORY_TIMEOUT = 6.0
+PRE_STREAM_CHANNEL_TIMEOUT = 10.0
+USER_SAVE_SYNC_TIMEOUT = 6.0
 
 
 def register_chat_routes(app):
@@ -54,12 +61,34 @@ def register_chat_routes(app):
             return jsonify({"error": "Server reply saving is not available on the Google Cloud engine."}), 400
         if data.get("model") is not None and data.get("model") not in engine.APP_MODELS:
             return jsonify({"error": "Supported model select karein."}), 400
+        owner_id = getattr(g, "owner_id", None)
+        owner_token = getattr(g, "owner_token", "")
+        memories_future = None
+        channel_future = None
+
+        def _cancel_prestream():
+            if memories_future is not None:
+                memories_future.cancel()
+            if channel_future is not None:
+                channel_future.cancel()
+
         try:
             attachments = engine.decode_attachments(data.get("attachments"))
             contents = engine.build_contents(data.get("messages"), attachments)
+            if owner_id and owner_token:
+                from dua_engine.agent import agent_context
+                query_text = agent_context.last_user_text(data.get("messages"))
+                memories_future = _PRE_STREAM_POOL.submit(
+                    agent_context.load_scoped_memories, owner_id, owner_token, conversation_id, query=query_text
+                )
+                if conversation_id:
+                    channel_future = _PRE_STREAM_POOL.submit(
+                        agent_context.load_channel_context, owner_id, owner_token, conversation_id
+                    )
             # Custom skill bodies are read with the owner's own token (RLS); starter-only requests skip Supabase.
-            system = engine.system_text(data, engine.custom_skills_for(data, getattr(g, "owner_token", "")))
+            system = engine.system_text(data, engine.custom_skills_for(data, owner_token))
         except engine.BadRequest as error:
+            _cancel_prestream()
             return jsonify({"error": error.message}), error.status
 
         agent = data.get("mode") == "agent"
@@ -148,17 +177,24 @@ def register_chat_routes(app):
         # Scoped Living Memory (global + group:<conversation_id>), read with the owner's token under RLS.
         # A separate system block, so the client "memory" 8192 cap is untouched; fails open to "" within the timeout.
         scoped_memory = ""
-        if getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
+        if memories_future is not None:
             from dua_engine.agent import agent_context
-            query_text = agent_context.last_user_text(data.get("messages"))
-            scoped_memory = agent_context.load_scoped_memories(g.owner_id, g.owner_token, conversation_id, query=query_text)
+            try:
+                scoped_memory = memories_future.result(timeout=PRE_STREAM_MEMORY_TIMEOUT) or ""
+            except Exception:  # noqa: BLE001 - fail open within timeout
+                memories_future.cancel()
+                scoped_memory = ""
             system += agent_context.scoped_memory_block(scoped_memory)
         # Chat channels (202701020001): a channel chat follows its saved rules; the Everything channel also knows the
         # owner's other channels. dua://channel/<id> links only for a client that opens them (`channelLinks: true`).
         channel = None
-        if conversation_id and getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
+        if channel_future is not None:
             from dua_engine.agent import agent_context
-            channel = agent_context.load_channel_context(g.owner_id, g.owner_token, conversation_id)
+            try:
+                channel = channel_future.result(timeout=PRE_STREAM_CHANNEL_TIMEOUT)
+            except Exception:  # noqa: BLE001 - fail open within timeout
+                channel_future.cancel()
+                channel = None
             system += agent_context.channel_block(channel, links=bool(agent) and data.get("channelLinks") is True,
                                                   can_save=bool(agent))
         include_code = not agent and not use_free and bool(data.get("code")) and engine.CHAT_CODE_EXECUTION == "1"
@@ -245,29 +281,39 @@ def register_chat_routes(app):
                  "adk_request": _trim_adk_request(data)}
 
         # Save this turn in the owner's conversation (dua_messages) when the app sent a conversation_id:
-        # the user turn now, the reply after "done", like Node's /api/chat. Fails open (a storage problem
-        # never breaks chat), needs the owner's token (RLS), and a resumed run is not saved twice.
+        # the user turn starts asynchronously alongside the stream, and the reply waits for its outcome
+        # after "done", like Node's /api/chat. Fails open (a storage problem never breaks chat), needs
+        # the owner's token (RLS), and a resumed run is not saved twice.
         save_reply = None  # pyright: ignore[reportAssignmentType]
+        user_save_future = None
         auto_agent = []  # events() puts the id of the agent that answers here (agent_selected), else the reply is Dua AI's
         space_artifact_saved = []  # events() marks it when save_space_artifact already saved this reply's artifact
-        if conversation_id and resume_id is None and getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
+        if conversation_id and resume_id is None and owner_id and owner_token:
             from dua_engine.agent import agent_context
-            save_owner = (g.owner_id, g.owner_token)
-            if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id, "user",
-                                                       agent_context.last_user_text(data.get("messages"))):
-                reply_agent = "dua-ai" if agent else None
-                reply_trace = trace_context.get("trace_id") if agent else None
-                save_user_text = agent_context.last_user_text(data.get("messages"))
+            save_owner = (owner_id, owner_token)
+            save_user_text = agent_context.last_user_text(data.get("messages"))
+            user_save_future = _SAVE_POOL.submit(
+                agent_context.save_conversation_message,
+                save_owner[0], save_owner[1], conversation_id, "user", save_user_text,
+            )
+            reply_agent = "dua-ai" if agent else None
+            reply_trace = trace_context.get("trace_id") if agent else None
 
-                def save_reply(text):
-                    author = auto_agent[0] if auto_agent else reply_agent
-                    if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
-                                                               "assistant", text, agent_id=author,
-                                                               trace_id=reply_trace) and not space_artifact_saved:
-                        # Artifacts v2: a page, image or long document in the reply goes into the library,
-                        # unless save_space_artifact already saved it in this request (no second copy).
-                        agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
-                                                         save_user_text, agent_id=author)
+            def save_reply(text):
+                try:
+                    user_saved = bool(user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT))
+                except Exception:  # noqa: BLE001 - fail open if user-turn save timed out or failed
+                    user_saved = False
+                if not user_saved:
+                    return
+                author = auto_agent[0] if auto_agent else reply_agent
+                if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
+                                                           "assistant", text, agent_id=author,
+                                                           trace_id=reply_trace) and not space_artifact_saved:
+                    # Artifacts v2: a page, image or long document in the reply goes into the library,
+                    # unless save_space_artifact already saved it in this request (no second copy).
+                    agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
+                                                     save_user_text, agent_id=author)
 
         def events():
             chunks = engine.queue.Queue(maxsize=16)
@@ -408,6 +454,11 @@ def register_chat_routes(app):
                         save_reply("".join(reply_parts))
                     except Exception:
                         app.logger.exception("post-done save_reply failed")
+                elif stream_done and user_save_future is not None:
+                    try:
+                        user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT)
+                    except Exception:  # noqa: BLE001, S110 - fail open on background user-turn save
+                        pass
                 # After a completed stream, join so post-done work (notes.learn) still has CPU:
                 # Cloud Run allocates CPU only during the request. Mid-stream disconnect skips
                 # the wait and stops the worker immediately.
