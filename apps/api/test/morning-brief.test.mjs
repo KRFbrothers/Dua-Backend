@@ -233,3 +233,44 @@ test('runWorkerOnce invokes maybeMorningBrief only when DUA_WORKFLOW_AUTOMATION_
     assert.equal(fetcher.calls.some(c => c.url.includes('dua_morning_briefs') || c.url.includes('dua_agent_triggers')), flag === '1');
   }
 });
+
+test('runWorkerOnce shares one dua_agent_triggers fetch between tickAgentTriggers and maybeMorningBrief and respects runScheduleTick=false', async () => {
+  resetMorningBriefState();
+  const briefTrigId = 'aaaaaaaa-0000-4000-8000-000000000031';
+  const disabledTrigId = 'aaaaaaaa-0000-4000-8000-000000000032';
+  const fetcher = router([
+    [SUPA + '/rest/v1/rpc/dua_workflow_tick', () => Response.json([])],
+    [SUPA + '/rest/v1/dua_agent_triggers?select=', () => Response.json([
+      { id: briefTrigId, agent_id: 'dua-ai', trigger_type: 'schedule', cron_expr: '0 11 * * *', prompt: 'Morning brief', enabled: false, last_run_at: null, created_at: '2026-11-01T00:00:00Z' },
+      { id: disabledTrigId, agent_id: 'research-bot', trigger_type: 'schedule', cron_expr: '* * * * *', prompt: 'Disabled digest', enabled: false, last_run_at: null, created_at: '2026-11-01T00:00:00Z' },
+    ])],
+    [SUPA + '/rest/v1/rpc/dua_workflow_claim', () => Response.json([])],
+  ]);
+  const getOwner = async () => owner;
+  await runWorkerOnce({
+    env: { ...filesEnv, DUA_WORKFLOWS_ENABLED: '1', DUA_WORKFLOW_AUTOMATION_ENABLED: '1' },
+    fetcher,
+    getOwner,
+    log: () => {},
+  });
+  // Exactly one dua_agent_triggers GET served both tickAgentTriggers and maybeMorningBrief;
+  // disabled brief trigger stayed disabled (no dua_morning_briefs read) and disabled schedule trigger was skipped.
+  assert.equal(fetcher.calls.filter(c => c.url.includes('dua_agent_triggers')).length, 1);
+  assert.equal(fetcher.calls.filter(c => c.url.includes('dua_morning_briefs')).length, 0);
+  assert.equal(fetcher.calls.filter(c => c.url.includes('dua_workflow_enqueue')).length, 0);
+
+  // When runScheduleTick and runWorkflowTick are false, only dua_workflow_claim runs.
+  const claimOnlyFetcher = router([
+    [SUPA + '/rest/v1/rpc/dua_workflow_claim', () => Response.json([])],
+  ]);
+  assert.equal(await runWorkerOnce({
+    env: { ...filesEnv, DUA_WORKFLOWS_ENABLED: '1', DUA_WORKFLOW_AUTOMATION_ENABLED: '1' },
+    fetcher: claimOnlyFetcher,
+    getOwner,
+    log: () => {},
+    runWorkflowTick: false,
+    runScheduleTick: false,
+  }), false);
+  assert.equal(claimOnlyFetcher.calls.length, 1);
+  assert.match(claimOnlyFetcher.calls[0].url, /rpc\/dua_workflow_claim$/);
+});
