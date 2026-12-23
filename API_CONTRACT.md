@@ -952,7 +952,7 @@ When an agent is chosen, one event comes before the first `text` or `thinking` (
 - The chosen agent is read again from `dua_agents` with the caller's own token (RLS) and an owner filter; if that finds nothing, Dua AI answers. The client never sends its instructions.
 - The agent answers inside Dua AI's own run: same tools, approvals, `allowedTools`, `skills` and token limits. One agent per message, and an agent cannot call another.
 - Dua AI answers without a model call for the choice when there are no agents, the whole message is a greeting, thanks or goodbye, it holds an `@`, `contextActions` is used, or it is a new coding request. A bare "haan", "ok" or "continue" keeps the previous agent without that call.
-- Otherwise it costs one small JSON model call, counted in the daily token limit and running beside the route decision. After 3 s, or on any error, Dua AI answers.
+- Otherwise it costs one small JSON model call, counted in the daily token limit and running beside the route decision. After 3 s, or when that call fails, the previous agent (`previousAgentId`) keeps the turn with an empty `reason`; without one, or when its row cannot be read, Dua AI answers.
 - A resumed run (`resumeRun`) continues as the agent it started with and sends `agent_selected` again.
 - `DUA_DISABLE_AUTO_AGENT` (engine-only kill switch) makes `agentAuto` do nothing.
 
