@@ -33,7 +33,7 @@ const THUMBNAIL_URL_SECONDS = 3600;
 const SPACE_SOURCES = Object.freeze({ chat: 'chat', agent: 'chat', manual: 'manual', user: 'manual' });
 
 /** The app's shape of one dua_artifacts row. */
-export const presentArtifact = row => ({
+const presentArtifact = row => ({
   id: row.artifact_id,
   title: row.title,
   type: row.type,

@@ -10,8 +10,8 @@
 //                           code_interpreter_call {code, outputs[{type:'logs', logs}]} (container fee per session).
 //   xAI Responses:          tools: [{ type: 'code_interpreter' }] (xAI SDK name: code_execution), same item shape;
 //                           billed per tool call by xAI.
-const off = value => String(value ?? '').trim() === '0';
-const on = value => String(value ?? '').trim() === '1';
+import { isStrictOff, isStrictOn } from './env-config.mjs';
+
 export const MAX_CODE_RUNS = 10;
 export const MAX_CODE_CHARS = 20000;
 export const MAX_OUTPUT_CHARS = 20000;
@@ -22,15 +22,15 @@ export const MAX_OUTPUT_CHARS = 20000;
  * so they need an explicit OPENAI_CODE_EXECUTION=1 / GROK_CODE_EXECUTION=1.
  */
 export function codeExecutionProviders(env = {}, definitions = []) {
-  if (off(env.DUA_CODE_EXECUTION)) return [];
-  return definitions.filter(provider => provider.type === 'gemini' ? !off(env.GEMINI_CODE_EXECUTION)
-    : provider.type === 'responses' && on(env[provider.prefix + '_CODE_EXECUTION'])).map(provider => provider.name);
+  if (isStrictOff(env.DUA_CODE_EXECUTION)) return [];
+  return definitions.filter(provider => provider.type === 'gemini' ? !isStrictOff(env.GEMINI_CODE_EXECUTION)
+    : provider.type === 'responses' && isStrictOn(env[provider.prefix + '_CODE_EXECUTION'])).map(provider => provider.name);
 }
 
 /** Public Run code capability for /api/config (no secrets). `configured`: provider names with a key and model. */
 export function codeExecutionConfiguration(env = {}, definitions = [], configured = new Set()) {
   const providers = codeExecutionProviders(env, definitions).filter(name => configured.has(name));
-  const reason = off(env.DUA_CODE_EXECUTION) ? 'Run code is turned off on this server (DUA_CODE_EXECUTION=0).'
+  const reason = isStrictOff(env.DUA_CODE_EXECUTION) ? 'Run code is turned off on this server (DUA_CODE_EXECUTION=0).'
     : !providers.length ? 'Run code needs GEMINI_API_KEY and GEMINI_MODEL on the server.' : null;
   return { enabled: !reason, ...(reason ? { reason } : {}), providers, language: 'python', maxRuns: MAX_CODE_RUNS, maxChars: MAX_OUTPUT_CHARS };
 }

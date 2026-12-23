@@ -26,7 +26,6 @@ export {
 export {
   prepareWebsiteHtml,
   WEBSITE_HTML_MAX_BYTES,
-  stripOutsideScripts,
 } from './artifact-website.mjs';
 
 export {
@@ -36,7 +35,6 @@ export {
   triggerMemoryAutoExtraction,
 } from './memory-graph.mjs';
 
-export { presentArtifact } from './artifacts-routes.mjs';
 export { presentMemory } from './memories-routes.mjs';
 
 const RESOURCE_META = {
