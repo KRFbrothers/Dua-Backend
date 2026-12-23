@@ -5,22 +5,21 @@
 //   Gemini generateContent: tools: [{ google_search: {} }]  -> candidates[].groundingMetadata.groundingChunks[].web {uri,title}
 //   xAI Responses:          tools: [{ type: 'web_search' }, { type: 'x_search' }] -> output_text annotations (url_citation) + response.citations
 //   OpenAI Responses:       tools: [{ type: 'web_search' }] -> output_text annotations (url_citation {url,title})
+import { isStrictOff, isStrictOn } from './env-config.mjs';
 import { searchConfiguration } from './search.mjs';
 
-const off = value => String(value ?? '').trim() === '0';
-const on = value => String(value ?? '').trim() === '1';
 /** Native search per provider; Claude and Kimi use the Brave fallback. */
 export const NATIVE_SEARCH = Object.freeze({ Dua: 'google_search', Gemini: 'google_search', ChatGPT: 'web_search', Grok: 'web_search' });
 export const MAX_SOURCES = 10;
 
 /** Providers that can search natively with this configuration (DUA_NATIVE_SEARCH=0 turns all off, <PREFIX>_NATIVE_SEARCH=0 one). */
 export function nativeSearchProviders(env = {}, definitions = []) {
-  if (off(env.DUA_NATIVE_SEARCH)) return [];
-  return definitions.filter(provider => NATIVE_SEARCH[provider.name] && !off(env[provider.prefix + '_NATIVE_SEARCH'])).map(provider => provider.name);
+  if (isStrictOff(env.DUA_NATIVE_SEARCH)) return [];
+  return definitions.filter(provider => NATIVE_SEARCH[provider.name] && !isStrictOff(env[provider.prefix + '_NATIVE_SEARCH'])).map(provider => provider.name);
 }
 /** X search (Grok only) is opt-in per message; DUA_X_SEARCH=0 removes it entirely. */
-export const xSearchAvailable = (env = {}) => !off(env.DUA_X_SEARCH);
-export const preferBrave = (env = {}) => on(env.DUA_SEARCH_PREFER_BRAVE) && searchConfiguration(env).configured;
+export const xSearchAvailable = (env = {}) => !isStrictOff(env.DUA_X_SEARCH);
+export const preferBrave = (env = {}) => isStrictOn(env.DUA_SEARCH_PREFER_BRAVE) && searchConfiguration(env).configured;
 
 /**
  * Which search a chat request uses: {native, brave, x}. `native` adds the provider's own search tool,

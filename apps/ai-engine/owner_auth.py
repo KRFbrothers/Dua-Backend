@@ -7,7 +7,13 @@ import uuid
 from email.message import Message
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
+
+from dua_engine.http_config import (
+    DEFAULT_NO_REDIRECT_OPENER,
+    NoRedirectHandler,
+    supabase_public_config,
+)
 
 try:
     import httpx
@@ -28,10 +34,7 @@ class OwnerAuthError(Exception):
         self.status = status
 
 
-class NoAuthRedirects(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Never forward the owner's bearer token to a redirected destination.
-        return None
+NoAuthRedirects = NoRedirectHandler
 
 
 class _PooledResponse:
@@ -137,7 +140,7 @@ class PooledAuthOpener:
         self._client.close()
 
 
-auth_opener = PooledAuthOpener() if httpx is not None else build_opener(NoAuthRedirects())
+auth_opener = PooledAuthOpener() if httpx is not None else DEFAULT_NO_REDIRECT_OPENER
 
 
 def owner_identity():
@@ -182,15 +185,17 @@ def verify_owner(authorization):
     if not match:
         raise OwnerAuthError("Authentication required. Sign in from Profile before using online AI.", 401)
 
-    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-    key = (os.environ.get("SUPABASE_PUBLISHABLE_KEY") or os.environ.get("SUPABASE_ANON_KEY", "")).strip()
+    config = supabase_public_config()
+    if not config:
+        raise OwnerAuthError("Owner authentication setup is required on the Dua AI engine.", 503)
+    url, key = config
     try:
         parsed = urlsplit(url)
     except ValueError:
         raise OwnerAuthError("Owner authentication setup is required on the Dua AI engine.", 503) from None
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or
             parsed.password is not None or parsed.path or parsed.query or parsed.fragment or
-            not key or len(key) > 10000 or re.search(r"\s", key)):
+            len(key) > 10000 or re.search(r"\s", key)):
         raise OwnerAuthError("Owner authentication setup is required on the Dua AI engine.", 503)
     owner = owner_identity()
 

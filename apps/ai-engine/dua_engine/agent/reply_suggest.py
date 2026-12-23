@@ -7,11 +7,15 @@ is called. Fails open: an empty answer, no replies, a reply later than WAIT_SECO
 no event, never a failed answer. DUA_DISABLE_REPLY_SUGGESTIONS stops the call (kill_switches.py).
 """
 import json
+import os
 import threading
 
 MAX_REPLIES = 3
 REPLY_MAX = 40
-WAIT_SECONDS = 2.5
+WAIT_SECONDS = 0.8
+WAIT_MIN_SECONDS = 0.05
+WAIT_MAX_SECONDS = 5.0
+PREFETCH_MIN_CHARS = 160
 SUGGEST_TOKENS = 128
 ANSWER_MAX = 3000
 USER_MAX = 1000
@@ -28,6 +32,18 @@ SUGGEST_PROMPT = (
 SCHEMA = {"type": "OBJECT",
           "properties": {"replies": {"type": "ARRAY", "items": {"type": "STRING"}}},
           "required": ["replies"]}
+
+
+def wait_seconds_default():
+    """Bounded post-answer wait cap in seconds (REPLY_SUGGEST_WAIT_SECONDS, default WAIT_SECONDS)."""
+    raw = os.environ.get("REPLY_SUGGEST_WAIT_SECONDS", "").strip()
+    if not raw:
+        return WAIT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return WAIT_SECONDS
+    return max(WAIT_MIN_SECONDS, min(value, WAIT_MAX_SECONDS))
 
 
 def clean_replies(raw):
@@ -68,45 +84,62 @@ def suggest(user_text, answer, generate):
     return {"type": "reply_suggestions", "replies": replies}
 
 
-def with_reply_suggestions(produce, user_text, generate, text_of, log=None, wait_seconds=WAIT_SECONDS):
-    """Wraps a producer: the answer's text is collected from its chunks ([text_of](chunk) reads one), and the
-    replies are sent just before the first "done"."""
+def with_reply_suggestions(produce, user_text, generate, text_of, log=None, wait_seconds=None,
+                           prefetch_min_chars=PREFETCH_MIN_CHARS):
+    """Wraps a producer: collects streamed answer text (chunks and text SSE events), starts quick-reply
+    generation in parallel once sufficient text arrives (or on done for short answers), and waits at most
+    the bounded post-answer cap before emitting `reply_suggestions` right before the first `done`."""
 
     def wrapped(enqueue):
         parts = []
+        char_count = 0
         sent = []
+        result = {}
+        worker_ref = []
+
+        def start_worker(answer_snapshot):
+            if worker_ref or not answer_snapshot.strip():
+                return
+
+            def work():
+                try:
+                    result["event"] = suggest(user_text, answer_snapshot, generate)
+                except Exception:  # noqa: BLE001 - fails open: the answer is already sent, only the chips are lost
+                    if log is not None:
+                        log("reply suggestions failed")
+
+            worker = threading.Thread(target=work, name="dua-reply-suggest", daemon=True)
+            worker_ref.append(worker)
+            worker.start()
 
         def guarded(kind, chunk=None):
+            nonlocal char_count
+            delta = ""
             if kind == "chunk" and chunk is not None:
                 try:
-                    parts.append(text_of(chunk) or "")
-                except Exception:  # noqa: BLE001, S110 - an unreadable chunk adds no text
-                    pass
+                    delta = text_of(chunk) or ""
+                except Exception:  # noqa: BLE001 - an unreadable chunk adds no text
+                    delta = ""
+            elif kind == "event" and isinstance(chunk, dict) and chunk.get("type") == "text":
+                raw_delta = chunk.get("delta")
+                delta = raw_delta if isinstance(raw_delta, str) else ""
+            if delta:
+                parts.append(delta)
+                char_count += len(delta)
+                if not worker_ref and char_count >= prefetch_min_chars:
+                    start_worker("".join(parts))
             if kind == "done" and not sent:
                 sent.append(True)
-                event = _bounded(user_text, "".join(parts), generate, log, wait_seconds)
-                if event and not enqueue("event", event):
-                    return False
+                if not worker_ref:
+                    start_worker("".join(parts))
+                if worker_ref:
+                    cap = wait_seconds_default() if wait_seconds is None else wait_seconds
+                    worker_ref[0].join(cap)
+                    event = result.get("event")
+                    if event and not enqueue("event", event):
+                        return False
             return enqueue(kind, chunk)
 
         return produce(guarded)
 
     return wrapped
-
-
-def _bounded(user_text, answer, generate, log, wait_seconds):
-    if not answer.strip():
-        return None
-    result = {}
-
-    def work():
-        try:
-            result["event"] = suggest(user_text, answer, generate)
-        except Exception:  # noqa: BLE001 - fails open: the answer is already sent, only the chips are lost
-            if log is not None:
-                log("reply suggestions failed")
-
-    worker = threading.Thread(target=work, name="dua-reply-suggest", daemon=True)
-    worker.start()
-    worker.join(wait_seconds)
-    return result.get("event")

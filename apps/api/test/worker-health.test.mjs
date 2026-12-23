@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { reapOnce, reaperEnabled } from '../src/core/task-reaper.mjs';
-import { heartbeat, staleWorkers, drainWorker, detectDeadWorkers, WORKER_KINDS } from '../src/core/worker-health.mjs';
+import {
+  heartbeat,
+  staleWorkers,
+  drainWorker,
+  detectDeadWorkers,
+  heartbeatIntervalMs,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_STALE_SECONDS,
+  WORKER_KINDS,
+} from '../src/core/worker-health.mjs';
 
 const SUPA = 'https://proj.supabase.co';
 const env = { SUPABASE_URL: SUPA, SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test' };
@@ -90,4 +99,15 @@ test('detectDeadWorkers labels each stale worker with a reason', async () => {
 
 test('the worker kinds match the migration check constraint', () => {
   assert.deepEqual([...WORKER_KINDS].sort(), ['coding', 'tasks', 'workflow']);
+});
+
+test('heartbeatIntervalMs defaults to 30s and stays well inside DEFAULT_STALE_SECONDS', () => {
+  assert.equal(DEFAULT_HEARTBEAT_INTERVAL_MS, 30_000);
+  assert.equal(DEFAULT_STALE_SECONDS, 90);
+  assert.equal(heartbeatIntervalMs({}), 30_000);
+  assert.equal(heartbeatIntervalMs({ DUA_WORKER_HEARTBEAT_INTERVAL_SECONDS: '20' }), 20_000);
+  assert.equal(heartbeatIntervalMs({ DUA_WORKER_HEARTBEAT_INTERVAL_SECONDS: '1' }), 5_000);
+  assert.equal(heartbeatIntervalMs({ DUA_WORKER_HEARTBEAT_INTERVAL_SECONDS: '120' }), 60_000);
+  assert.equal(heartbeatIntervalMs({ DUA_WORKER_HEARTBEAT_INTERVAL_SECONDS: 'not-a-number' }), 30_000);
+  assert.ok(heartbeatIntervalMs({ DUA_WORKER_HEARTBEAT_INTERVAL_SECONDS: '999' }) < DEFAULT_STALE_SECONDS * 1000);
 });

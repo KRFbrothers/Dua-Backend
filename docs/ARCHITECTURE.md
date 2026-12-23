@@ -94,7 +94,7 @@ router library and no route table object. A new route is a new branch in `servic
 | Build and code | `build-chat.mjs`, `build-pr.mjs`, `code-execution.mjs`, `projects.mjs` |
 | Ops | `health.mjs`, `kill-switches.mjs`, `request-logging.mjs`, `setup.mjs`, `limited-json.mjs` |
 
-`src/server/` holds three files: `server.mjs`, `service-handler.mjs`, `static-site.mjs`.
+`src/server/` holds two files: `server.mjs`, `service-handler.mjs`.
 
 `scripts/` holds `README.md`, `generate-function-rollback.mjs`, `imagine-smoke.mjs`, `verify-rls.mjs`, and `verify-rls-cross-tenant.mjs`. The live-DB verification scripts are manual and never run in CI.
 

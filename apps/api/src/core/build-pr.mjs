@@ -6,6 +6,7 @@
 //     separate GITHUB_BUILD_WRITE_TOKEN through github-write.mjs (GET/POST allowlist: no force-push, merge or delete).
 import { randomUUID } from 'node:crypto';
 import { envInteger } from './adapters.mjs';
+import { isStrictOff } from './env-config.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { GITHUB_REPOSITORY_HINT, GITHUB_PATH_HINT } from './github.mjs';
 import { validRepository, normalizeRepositoryReadPath, repositoryWritePathIssue } from './github-validation.mjs';
@@ -16,7 +17,6 @@ import { loggedStage } from './request-logging.mjs';
 
 const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 const json = (value, status = 200) => Response.json(value, { status, headers: noStore });
-const off = value => String(value ?? '').trim() === '0';
 export const DIFF_MAX_CHARS = 60000;
 const MAX_TREE_FETCHES = 60;
 const MAX_TITLE = 120;
@@ -43,11 +43,11 @@ export function prRepositories(env = {}) {
   const list = String(env.DUA_BUILD_PR_REPOS ?? '').split(',').map(item => item.trim()).filter(Boolean);
   return list.length ? list.filter(validRepository).map(item => item.toLowerCase()) : null;
 }
-export const prDraft = (env = {}) => !off(env.DUA_BUILD_PR_DRAFT);
+export const prDraft = (env = {}) => !isStrictOff(env.DUA_BUILD_PR_DRAFT);
 
 /** Public status for /api/config (`build.pr`): never the token or the repository list, always a reason when off. */
 export function buildPrConfiguration(env = {}) {
-  const reason = off(env.DUA_BUILD) ? 'Build mode is turned off on this server (DUA_BUILD=0).'
+  const reason = isStrictOff(env.DUA_BUILD) ? 'Build mode is turned off on this server (DUA_BUILD=0).'
     : String(env.DUA_BUILD_PR ?? '').trim() !== '1' ? 'Pull requests from Build mode are off. To allow them, set DUA_BUILD_PR=1 and GITHUB_BUILD_WRITE_TOKEN in hosting settings.'
     : !writeToken(env) ? 'Build pull requests need GITHUB_BUILD_WRITE_TOKEN: a fine-grained token for selected repositories with Contents and Pull requests set to Read and write.'
     : !String(env.DUA_ALLOWED_EMAIL || '').trim() ? 'Build pull requests are owner-only: set DUA_ALLOWED_EMAIL to your personal account in hosting settings.'

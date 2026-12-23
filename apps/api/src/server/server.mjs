@@ -6,7 +6,7 @@ import { handleService, SECURITY_HEADERS } from './service-handler.mjs';
 import { ownerLockProblem } from '../core/access-policy.mjs';
 
 /** Origin of the incoming request. Cloud Run reports the scheme in X-Forwarded-Proto. */
-function requestOrigin(headers) {
+export function requestOrigin(headers) {
   const proto = String(headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http';
   return proto + '://' + (headers.host || 'localhost');
 }

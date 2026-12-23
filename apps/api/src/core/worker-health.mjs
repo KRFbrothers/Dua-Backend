@@ -9,7 +9,21 @@
 // last heartbeat is older than a threshold. It uses the service role because workers
 // are infrastructure, not user data (dua_workers has no authenticated grant).
 
-const DEFAULT_STALE_SECONDS = 90;
+export const DEFAULT_STALE_SECONDS = 90;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const MIN_HEARTBEAT_INTERVAL_SECONDS = 5;
+const MAX_HEARTBEAT_INTERVAL_SECONDS = 60;
+
+export function heartbeatIntervalMs(env = process.env) {
+  const raw = env?.DUA_WORKER_HEARTBEAT_INTERVAL_SECONDS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_HEARTBEAT_INTERVAL_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const clamped = Math.min(Math.max(MIN_HEARTBEAT_INTERVAL_SECONDS, Math.trunc(parsed)), MAX_HEARTBEAT_INTERVAL_SECONDS);
+  return clamped * 1000;
+}
 
 const noop = () => {};
 
@@ -88,7 +102,8 @@ export async function drainWorker({ env = process.env, fetcher = fetch, signal, 
  * The loop is deliberately quiet: a failed heartbeat is logged and retried, because a
  * registry outage must not stop real work.
  */
-export function startHeartbeat({ env = process.env, fetcher = fetch, workerId, kind, version = '', capacity = 1, intervalMs = 15_000, getActiveJobs = () => 0, log = noop } = {}) {
+export function startHeartbeat({ env = process.env, fetcher = fetch, workerId, kind, version = '', capacity = 1, intervalMs, getActiveJobs = () => 0, log = noop } = {}) {
+  const resolvedIntervalMs = intervalMs ?? heartbeatIntervalMs(env);
   const stop = new AbortController();
   const tick = async () => {
     while (!stop.signal.aborted) {
@@ -96,7 +111,7 @@ export function startHeartbeat({ env = process.env, fetcher = fetch, workerId, k
       if (!row) log('heartbeat_failed', { workerId });
       try {
         await new Promise((resolve, reject) => {
-          const timer = setTimeout(resolve, intervalMs);
+          const timer = setTimeout(resolve, resolvedIntervalMs);
           stop.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('stopped')); }, { once: true });
         });
       } catch { break; }
