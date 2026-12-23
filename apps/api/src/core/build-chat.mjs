@@ -5,6 +5,7 @@
 // validates a proposal and returns it to the app; it has no token and no write path. Nothing in this loop writes to
 // GitHub: only the owner's Create PR tap (POST /api/build/pr) can, with a separate token. No command tool exists.
 import { envInteger, extractReply, historyTurns, maxOutputTokens } from './adapters.mjs';
+import { isStrictOff } from './env-config.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { githubReady, GitHubError, GITHUB_PATH_HINT, repositoryFile, repositoryInfo, repositoryTree, searchRepository } from './github.mjs';
 import { validRepository, normalizeRepositoryReadPath } from './github-validation.mjs';
@@ -19,7 +20,6 @@ const MAX_SEARCHES = 3;
 const MAX_LISTED = 300;
 const TREE_PROMPT_CHARS = 12000;
 const MAX_MODEL_TURN_BYTES = 256 * 1024;
-const off = value => String(value ?? '').trim() === '0';
 
 export class BuildError extends Error {
   constructor(message, status = 502, response) { super(message); this.status = status; this.response = response; }
@@ -37,7 +37,7 @@ export function buildLimits(env = {}) {
 
 /** Public Build mode status for /api/config: never secrets, always a reason when unavailable. */
 export function buildConfiguration(env = {}, configured = new Set()) {
-  const reason = off(env.DUA_BUILD) ? 'Build mode is turned off on this server (DUA_BUILD=0).'
+  const reason = isStrictOff(env.DUA_BUILD) ? 'Build mode is turned off on this server (DUA_BUILD=0).'
     : !githubReady(env) ? 'Build mode needs the GitHub connector: set ENABLE_GITHUB_CONNECTOR=1 and a read-only GITHUB_CONNECTOR_TOKEN in hosting settings.'
     : !String(env.DUA_ALLOWED_EMAIL || '').trim() ? 'Build mode is owner-only: set DUA_ALLOWED_EMAIL to your personal account in hosting settings.'
     : !String(env.SUPABASE_URL || '').trim() || !String(env.SUPABASE_ANON_KEY || '').trim() ? 'Build mode needs sign-in: set SUPABASE_URL and SUPABASE_ANON_KEY in hosting settings.'
