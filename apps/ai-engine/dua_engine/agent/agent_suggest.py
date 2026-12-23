@@ -295,7 +295,8 @@ def pick_report(dataset, generate):
     for case, (outcome, agent_id, _) in zip(dataset["cases"], chosen, strict=True):
         picks[case["id"]], outcomes[case["id"]] = [agent_id] if agent_id else [], outcome
     report = evaluate_routing(dataset, picks, k=1)
-    correct = {c["id"]: picks[c["id"]] == c["expected"] for c in dataset["cases"]}
+    # A failed call is never right, also when "no agent" was the label.
+    correct = {c["id"]: outcomes[c["id"]] != "error" and picks[c["id"]] == c["expected"] for c in dataset["cases"]}
     kinds = sorted({c["type"] for c in dataset["cases"]})
     report.update(
         accuracy=sum(correct.values()) / len(correct),

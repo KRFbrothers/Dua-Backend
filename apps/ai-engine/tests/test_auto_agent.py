@@ -299,4 +299,6 @@ def test_the_shortcuts_agree_with_the_labels_and_the_report_scores_a_scripted_mo
     report = agent_suggest.pick_report(DATA, says("none"))
     assert report["byType"]["none"] == 1 and report["byType"]["new"] == 0
     assert report["modelCalls"] < len(DATA["cases"]) and report["errors"] == []
+    failed = agent_suggest.pick_report(DATA, lambda prompt, schema: "not json")
+    assert failed["byType"]["none"] == 0 and len(failed["errors"]) == failed["modelCalls"]
     assert report["overLimit"] == 0 and len(report["callMs"]) == report["modelCalls"]
