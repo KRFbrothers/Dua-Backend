@@ -32,6 +32,14 @@ service=dua-api
 runtime_account="dua-api@${PROJECT_ID}.iam.gserviceaccount.com"
 build_account="dua-api-build@${PROJECT_ID}.iam.gserviceaccount.com"
 image="${region}-docker.pkg.dev/${PROJECT_ID}/${service}/api:$(date -u +%Y%m%d%H%M%S)"
+# The commit this deploy ships, shown as "version" by /readyz. Set on every deploy: --update-env-vars keeps old
+# values, so a label set once by hand would stay forever. Read here, before the script writes generated files.
+# cd, not git -C: MSYS_NO_PATHCONV=1 above stops Git Bash on Windows from converting the path for git.
+build_version="$(cd -- "$web_dir" && git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+if [[ "$build_version" != unknown ]] && ! (cd -- "$web_dir" && git diff --quiet HEAD -- .) 2>/dev/null; then
+  build_version+="-dirty"
+fi
+echo "dua-api build version: ${build_version}"
 
 # DUA_DEPLOY_SKIP_SETUP=1 (the GitHub Deploy workflow, .github/workflows/deploy.yml): skip the one-time
 # setup below (API enabling, service accounts, IAM and Artifact Registry grants), so the deployer needs no
@@ -175,7 +183,7 @@ gcloud builds submit "$web_dir" --project "$PROJECT_ID" --region "$region" \
 # other variable and secret (including kill switches set with `gcloud run services update`) is kept.
 # Never --set-env-vars, --set-secrets, --clear-env-vars or --clear-secrets here.
 # Optional write/file features stay off unless the matching Secret Manager flag enables them.
-settings=("NODE_ENV=production" "DUA_REQUIRE_LOGIN=1" "DUA_CHAT_DEADLINE_SECONDS=${deadline}")
+settings=("NODE_ENV=production" "DUA_REQUIRE_LOGIN=1" "DUA_CHAT_DEADLINE_SECONDS=${deadline}" "DUA_BUILD_VERSION=${build_version}")
 
 # Workflow execution is opt-in. Omitted inputs preserve the current Cloud Run
 # values because the deployment uses --update-env-vars. Workflow RPCs use the
