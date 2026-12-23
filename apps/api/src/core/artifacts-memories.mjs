@@ -993,6 +993,12 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       // One row past the page tells whether there is a next page.
       filter += paged ? `&order=created_at.desc,${idColumn}.desc&limit=${limit + 1}` : `&order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
 
+      const unreadPromise = paged && resource.table === 'dua_memories'
+        ? unreadCount(db, ownerFilter).then(
+            value => ({ ok: true, value }),
+            error => ({ ok: false, error })
+          )
+        : null;
       const response = await db(`?select=*&${filter}`, { method: 'GET' });
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await response.json();
@@ -1013,7 +1019,11 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
         nextCursor = encodeCursor(last.created_at, last[idColumn]);
       }
       const body = { [parts[1]]: items, has_more: hasMore, next_cursor: nextCursor };
-      if (resource.table === 'dua_memories') body.unread_count = await unreadCount(db, ownerFilter);
+      if (unreadPromise) {
+        const unreadResult = await unreadPromise;
+        if (!unreadResult.ok) throw unreadResult.error;
+        body.unread_count = unreadResult.value;
+      }
       return ok(body);
     }
 
