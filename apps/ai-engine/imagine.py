@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
 
+from dua_engine.http_config import supabase_public_config
 from owner_auth import auth_opener
 
 # Nano Banana 2 Lite: cheapest Gemini image model on Vertex (global), ~$0.034 per 1K image. Override with IMAGINE_MODEL.
@@ -65,11 +66,11 @@ def validate(body):
 
 
 def _supabase():
-    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-    key = (os.environ.get("SUPABASE_PUBLISHABLE_KEY") or os.environ.get("SUPABASE_ANON_KEY", "")).strip()
+    config = supabase_public_config()
     bucket = os.environ.get("DUA_FILES_BUCKET", "dua-files").strip()
-    if not url.startswith("https://") or not key:
+    if not config:
         raise ImagineError("Imagine storage is not set up on the Google Cloud engine.", 503)
+    url, key = config
     return url, key, bucket
 
 
@@ -105,7 +106,7 @@ def consume(user_id, amount=1):
         if status == 404:
             raise ImagineError("Imagine usage caps need the Supabase Imagine migration (see SUPABASE.md).", 503) from None
         raise ImagineError("Imagine usage storage is unavailable. Retry.", 503) from None
-    except Exception:
+    except Exception:  # noqa: BLE001
         raise ImagineError("Imagine usage storage is unavailable. Retry.", 503) from None
     if not isinstance(data, dict) or not isinstance(data.get("allowed"), bool) or not isinstance(data.get("used"), int):
         raise ImagineError("Imagine usage storage returned an invalid response. Retry.", 503)
@@ -125,7 +126,7 @@ def store(token, user_id, data, mime):
         signed = _call(Request(f"{url}/storage/v1/object/sign/{quote(bucket)}/{quote(path)}", method="POST",
                                data=json.dumps({"expiresIn": RESULT_URL_SECONDS}).encode(),
                                headers={"apikey": key, "Authorization": "Bearer " + token, "Content-Type": "application/json"}))
-    except Exception:
+    except Exception:  # noqa: BLE001
         raise ImagineError("The image was created but could not be saved to your storage. Retry.", 502) from None
     relative = (signed or {}).get("signedURL") or (signed or {}).get("signedUrl") or ""
     if not isinstance(relative, str) or "token=" not in relative:

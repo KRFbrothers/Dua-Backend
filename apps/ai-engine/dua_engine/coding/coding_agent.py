@@ -16,8 +16,9 @@ import re
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
+from dua_engine.http_config import build_no_redirect_opener
 from env_config import env_int
 
 API = "https://api.github.com"
@@ -346,7 +347,7 @@ class GitHubClient:
         if not valid_repository(repo):
             raise CodingError("DUA_REPO is not a valid owner/name.")
         self.token, self.repo = token, repo
-        self.opener = opener or build_opener(type("NoRedirect", (HTTPRedirectHandler,), {"redirect_request": lambda *a, **k: None}))
+        self.opener = opener or build_no_redirect_opener()
 
     def request(self, method, path, body=None, query=None):
         reason = allowed(method, path, body, self.repo)

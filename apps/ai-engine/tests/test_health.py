@@ -127,6 +127,29 @@ class HealthTest(unittest.TestCase):
             result = health_module._check_vertex()
         self.assertEqual(result, {"ok": False, "reason": "credentials_unavailable"})
 
+    def test_supabase_check_prefers_publishable_key_trims_and_rejects_secret_key(self):
+        seen = []
+
+        def fake_open(req, timeout=None):
+            seen.append((req.full_url, req.get_header("Apikey")))
+            return _FakeResponse(200)
+
+        env = {
+            "SUPABASE_URL": "  https://proj.supabase.co///  ",
+            "SUPABASE_ANON_KEY": "anon-key",
+            "SUPABASE_PUBLISHABLE_KEY": "  sb_publishable_live  ",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(health_module._OPENER, "open", side_effect=fake_open):
+            self.assertEqual(health_module._check_supabase(), {"ok": True})
+        self.assertEqual(seen, [("https://proj.supabase.co/auth/v1/health", "sb_publishable_live")])
+        with mock.patch.dict(os.environ, {"SUPABASE_URL": "https://proj.supabase.co", "SUPABASE_PUBLISHABLE_KEY": "sb_secret_nope"}, clear=True):
+            self.assertEqual(health_module._check_supabase(), {"ok": False, "reason": "not_configured"})
+
+    def test_health_opener_is_isolated_from_owner_auth_opener(self):
+        import owner_auth
+        self.assertIsNot(health_module._OPENER, owner_auth.auth_opener)
+
 
 if __name__ == "__main__":
     unittest.main()
