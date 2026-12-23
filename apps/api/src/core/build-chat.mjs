@@ -8,7 +8,7 @@ import { envInteger, extractReply, historyTurns, maxOutputTokens } from './adapt
 import { isStrictOff } from './env-config.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { githubReady, GitHubError, GITHUB_PATH_HINT, repositoryFile, repositoryInfo, repositoryTree, searchRepository } from './github.mjs';
-import { validRepository, normalizeRepositoryReadPath } from './github-validation.mjs';
+import { normalizeRepositoryReadPath } from './github-validation.mjs';
 export { validRepository } from './github-validation.mjs';
 import { GEMINI_SYSTEM_PROMPT } from './gemini.mjs';
 import { buildPrConfiguration, prAllowedFor, prLimits, proposeChanges, PROPOSE_DECLARATION } from './build-pr.mjs';
