@@ -5,10 +5,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import {
-  answerRead, cleanRelative, isInside, isSecretName, listShared, readShared, serveReads,
-  MAX_ENTRIES, MAX_TEXT,
+  answerRead, cleanRelative, isInside, isSecretName, listShared, readShared, run, serveReads, share, unshare,
+  MAX_ENTRIES, MAX_STORED_TEXT, MAX_TEXT,
 } from '../../dua-helper/dua-helper.mjs';
 import { MAX_ENTRIES as SERVER_ENTRIES, MAX_TEXT as SERVER_TEXT, cleanResult } from '../src/core/computers.mjs';
 
@@ -204,4 +204,168 @@ test('serveReads answers each waiting read with the computer token, and stops wh
   assert.equal(saves[0].body.result.text, 'hello dua');
   assert.match(saves[1].body.error, /keys or passwords/);
   assert.ok(logs.every(line => !line.includes('hello dua') && !line.includes('API_KEY')), 'file contents are never logged');
+});
+
+// ---- Review of PR 215: private folders reached another way, wider secret names, and robustness ----------
+
+/** Settings on disk for a linked computer, as "pair" leaves them. */
+async function linked(root, folders = []) {
+  const home = join(root, 'settings');
+  await mkdir(home, { recursive: true });
+  await writeFile(join(home, 'config.json'), JSON.stringify({ server: 'https://dua.test', computerId: 'c1', name: 'PC', token: TOKEN, folders }));
+  return home;
+}
+
+/** A folder link that needs no admin rights on Windows (a junction). */
+const linkFolder = (target, path) => symlink(target, path, 'junction');
+
+test('isSecretName hides more credential files and keeps public keys, examples and code', () => {
+  const secret = ['prod.env', '.envrc', '.env-prod', '.env_local', 'id_rsa.bak', 'id_ed25519_sk', 'id_rsa_work', 'server.key.old', '.pgpass', '_netrc',
+    'service-account.json', 'serviceAccountKey.json', 'client_secret.json', 'client_secret_12.apps.json', 'app-firebase-adminsdk-x1.json',
+    'application_default_credentials.json', '.git'];
+  for (const name of secret) assert.equal(isSecretName(name, false), true, name);
+  for (const name of ['id_rsa.pub', 'id_ed25519_sk.pub', '.env-example', '.env.template', 'vite-env.d.ts', 'env.mjs', 'environment.md', 'service-account.md', '.gitignore']) {
+    assert.equal(isSecretName(name, false), false, name);
+  }
+  assert.equal(isSecretName('.dua-helper', true), true, 'the helper settings hold the computer token');
+});
+
+test('the helper settings inside a shared home folder are never listed or read', async t => {
+  const { config, shared } = await fixture(t);
+  await mkdir(join(shared, '.dua-helper'));
+  await writeFile(join(shared, '.dua-helper', 'config.json'), TOKEN);
+  await refusal(readShared(config, 'Projects', '.dua-helper/config.json'), /keys or passwords/);
+  await refusal(listShared(config, 'Projects', '.dua-helper'), /keys or passwords/);
+  assert.ok(!(await listShared(config, 'Projects', '')).entries.some(entry => entry.name === '.dua-helper'));
+});
+
+test('a link to a private folder inside the share is not listed, opened or read', async t => {
+  const { config, shared, links } = await fixture(t);
+  await linkFolder(join(shared, '.ssh'), join(shared, 'keys'));
+  await refusal(listShared(config, 'Projects', 'keys'), /keys or passwords/);
+  await refusal(readShared(config, 'Projects', 'keys/config'), /keys or passwords/);
+  const names = (await listShared(config, 'Projects', '')).entries.map(entry => entry.name);
+  assert.ok(!names.includes('keys'));
+  if (links) assert.ok(!names.includes('env-link.txt'), 'a link to .env is hidden too');
+});
+
+test('a private folder, or a folder inside one, cannot be shared, and an old share of one is refused', async t => {
+  const { root, shared } = await fixture(t);
+  const home = await linked(root);
+  const kube = join(root, '.kube');
+  await mkdir(join(kube, 'cache'), { recursive: true });
+  await writeFile(join(kube, 'config'), 'cluster');
+  for (const path of [kube, join(kube, 'cache'), join(shared, '.ssh')]) {
+    const result = await share(path, { home });
+    assert.equal(result.ok, false, path);
+    assert.match(result.message, /keys or passwords/);
+  }
+  await linkFolder(kube, join(root, 'harmless'));
+  assert.equal((await share(join(root, 'harmless'), { home })).ok, false, 'a link to a private folder');
+  const old = { folders: [{ name: '.kube', path: kube }, { name: 'cache', path: join(kube, 'cache') }] };
+  await refusal(readShared(old, '.kube', 'config'), /keys or passwords/);
+  await refusal(listShared(old, 'cache', ''), /keys or passwords/);
+});
+
+test('share refuses a second folder with the same name, and unshare by full path removes only one', async t => {
+  const { root } = await fixture(t);
+  const [a, b] = [join(root, 'a', 'src'), join(root, 'b', 'src')];
+  await mkdir(a, { recursive: true });
+  await mkdir(b, { recursive: true });
+  const home = await linked(root);
+  assert.equal((await share(a, { home })).ok, true);
+  assert.equal((await share(a, { home })).ok, true, 'the same folder again is fine');
+  const second = await share(b, { home });
+  assert.equal(second.ok, false);
+  assert.match(second.message, /already shared/);
+  await linked(root, [{ name: 'src', path: a }, { name: 'src', path: b }]);
+  assert.equal((await unshare(a, { home })).ok, true);
+  assert.equal((await share(b, { home })).message, '"src" is already shared.', 'the other one is still there');
+});
+
+test('read refuses a file that holds a private key, and a .git file that names a path', async t => {
+  const { config, shared } = await fixture(t);
+  await writeFile(join(shared, 'notes.txt'), 'my key\n-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nabc');
+  await refusal(readShared(config, 'Projects', 'notes.txt'), /keys or passwords/);
+  await mkdir(join(shared, 'worktree'));
+  await writeFile(join(shared, 'worktree', '.git'), 'gitdir: C:/Users/x');
+  await refusal(readShared(config, 'Projects', 'worktree/.git'), /keys or passwords/);
+  assert.deepEqual((await listShared(config, 'Projects', 'worktree')).entries, []);
+});
+
+test('read cuts text that grows when stored as JSON, so the answer fits the database limit', async t => {
+  const { config, shared } = await fixture(t);
+  for (const [name, text] of [['quotes.csv', '"1",'.repeat(60_000)], ['escapes.log', '\u001b[0m'.repeat(50_000)]]) {
+    await writeFile(join(shared, name), text);
+    const result = await readShared(config, 'Projects', name);
+    assert.equal(result.truncated, true, name);
+    assert.ok(result.text.length > 50_000 && text.startsWith(result.text), name);
+    assert.ok(JSON.stringify(result.text).length <= MAX_STORED_TEXT + 2, name);
+    assert.ok(JSON.stringify(cleanResult('read', result)).length <= 262_144, name);
+  }
+});
+
+test('read never cuts an emoji in half', async t => {
+  const { config, shared } = await fixture(t);
+  await writeFile(join(shared, 'emoji.txt'), 'x'.repeat(MAX_TEXT - 1) + '😀 end');
+  const result = await readShared(config, 'Projects', 'emoji.txt');
+  assert.equal(result.text.length, MAX_TEXT - 1);
+  assert.equal(result.text.isWellFormed(), true);
+  assert.equal(result.truncated, true);
+});
+
+test('list says it was cut when a folder has more names than it scans, and still shows the folders', async t => {
+  const { config, shared } = await fixture(t);
+  const huge = join(shared, 'huge');
+  await mkdir(join(huge, 'zfolder'), { recursive: true });
+  for (let start = 0; start < 5001; start += 200) {
+    await Promise.all(Array.from({ length: Math.min(200, 5001 - start) }, (_, i) => writeFile(join(huge, `${start + i}.key`), '')));
+  }
+  assert.deepEqual(await listShared(config, 'Projects', 'huge'), { entries: [{ name: 'zfolder', type: 'folder' }], truncated: true });
+});
+
+test('serveReads does not log a read as answered when the server did not save it', async t => {
+  const { config, root } = await fixture(t);
+  const home = await linked(root, config.folders);
+  const logs = [];
+  let round = 0;
+  await serveReads({
+    home,
+    log: line => logs.push(line),
+    sleep: async () => {},
+    fetcher: async url => {
+      if (!String(url).endsWith('/reads/next')) return Response.json({ error: 'failed' }, { status: 502 });
+      round += 1;
+      return round === 1
+        ? Response.json({ reads: [{ id: READ_ID, kind: 'read', folder: 'Projects', path: 'readme.txt' }] })
+        : Response.json({ error: 'gone' }, { status: 401 });
+    },
+  });
+  assert.match(logs[0], /not delivered \(status 502\)/);
+});
+
+test('run and serveReads wait and try again when the settings file cannot be read for a moment', async t => {
+  for (const loop of [run, serveReads]) {
+    const { root } = await fixture(t);
+    const home = join(root, 'settings');
+    // A folder in place of the file makes readFile fail with a system error, as a lock on Windows does.
+    await mkdir(join(home, 'config.json'), { recursive: true });
+    let waits = 0;
+    const logs = [];
+    const result = await loop({
+      home,
+      log: line => logs.push(line),
+      fetcher: async () => Response.json({ error: 'gone' }, { status: 401 }),
+      sleep: async () => {
+        waits += 1;
+        if (waits < 3) return;
+        await rm(join(home, 'config.json'), { recursive: true });
+        await linked(root);
+      },
+    });
+    assert.equal(waits, 3);
+    assert.match(result.message, /removed in the app/);
+    assert.ok(logs.some(line => /settings/.test(line)));
+    assert.ok(logs.every(line => !line.includes(root + sep)), 'no path in the log');
+  }
 });

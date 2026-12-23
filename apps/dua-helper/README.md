@@ -21,11 +21,16 @@ computer; remove it in the app too).
 
 - Only inside a folder you shared. Every request is checked again on this computer: `..`, absolute paths,
   drives and symbolic links that point outside the folder are refused.
-- Never listed or read: `.env` files (but `.env.example` is fine), keys and certificates (`*.pem`, `*.key`,
-  `*.p12`, `*.pfx`, `*.jks`, `id_rsa`), `.npmrc`, `.netrc`, `credentials` and `secrets` files, and the folders
-  `.ssh`, `.aws`, `.gnupg`, `.git`, `.kube`, `.azure`, `.docker`.
+- Never listed or read: `.env` files such as `.env.local`, `prod.env` and `.envrc` (but `.env.example` is
+  fine), keys and certificates (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `id_rsa`), `.npmrc`, `.netrc`,
+  `.pgpass`, `credentials` and `secrets` files, service account and client secret `.json` files, and the
+  folders `.ssh`, `.aws`, `.gnupg`, `.git`, `.kube`, `.azure`, `.docker` and `.dua-helper`. These folders, and
+  folders inside them, cannot be shared either. A link or a Windows short name to one of them is refused too.
+- A text file that contains a private key (a `BEGIN ... PRIVATE KEY` line) is refused. Any other password or
+  key inside an ordinary file is **not** detected, so share project folders, not your whole home folder.
+- Two shared folders cannot have the same name, because Dua tells them apart by name.
 - Text files only (binary files are refused). A list shows at most 200 entries and a read returns at most
-  200,000 characters; the answer says when it was cut.
+  200,000 characters (fewer when the text has many quotes or new lines); the answer says when it was cut.
 - Files you did not share, and the folder paths on this computer, are never sent. The helper does not log
   file contents.
 

@@ -29,9 +29,11 @@ export const MAX_FOLDERS = 20;
 /** Same caps as MAX_ENTRIES and MAX_TEXT in computers.mjs: a bigger answer would be refused by the server. */
 export const MAX_ENTRIES = 200;
 export const MAX_TEXT = 200_000;
+/** The database keeps an answer as JSON of at most 262,144 characters, where a quote or a new line counts twice. */
+export const MAX_STORED_TEXT = 250_000;
 export const READ_POLL_SECONDS = 2;
 const MAX_PATH = 1000;
-/** A folder with more names than this is only partly listed (and marked truncated by the 200 entry cap). */
+/** A folder with more names than this is only partly listed, folders first, and marked truncated. */
 const MAX_SCANNED = 5000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const TOKEN = /^duapc_[A-Za-z0-9_-]{43}$/;
@@ -137,11 +139,15 @@ export async function share(folderPath, { home = defaultHome() } = {}) {
   let info;
   try { info = await stat(full); } catch { return { ok: false, message: `Folder not found: ${full}` }; }
   if (!info.isDirectory()) return { ok: false, message: `That is a file, not a folder: ${full}` };
+  if (inPrivateFolder(await realpath(full))) return { ok: false, message: 'That folder holds keys or passwords and cannot be shared with Dua.' };
   const name = basename(full);
   if (!name || name.length > 100 || BAD_FOLDER.test(name)) {
     return { ok: false, message: 'Choose a folder with a name of 1 to 100 characters (a whole drive cannot be shared).' };
   }
   if (config.folders.some(entry => entry.path === full)) return { ok: true, message: `"${name}" is already shared.` };
+  if (config.folders.some(entry => entry.name === name)) {
+    return { ok: false, message: `Another folder named "${name}" is already shared, and Dua tells folders apart by name. Unshare that one first, or rename this folder.` };
+  }
   if (config.folders.length >= MAX_FOLDERS) return { ok: false, message: `Dua takes up to ${MAX_FOLDERS} folders. Unshare one first.` };
   config.folders.push({ name, path: full });
   await saveConfig(config, home);
@@ -163,7 +169,11 @@ export async function unshare(nameOrPath, { home = defaultHome() } = {}) {
 
 /** One heartbeat: folder names only. Returns { ok, stop, message }; stop means the link is gone. */
 export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) {
-  const config = await loadConfig(home);
+  let config;
+  try { config = await loadConfig(home); } catch (error) {
+    if (!error.code) throw error;
+    return { ok: false, stop: false, message: `Cannot open the helper settings right now (${error.code}). Trying again in ${HEARTBEAT_SECONDS} seconds.` };
+  }
   if (!config) return { ok: false, stop: true, message: 'Link this computer first with "pair".' };
   const folders = [...new Set(config.folders.map(entry => entry.name))];
   let result;
@@ -211,17 +221,22 @@ export class ReadRefused extends Error {}
 const refuse = text => new ReadRefused(text);
 
 const DEVICE_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-const SECRET_DIRS = new Set(['.ssh', '.aws', '.gnupg', '.git', '.kube', '.azure', '.docker']);
+const SECRET_DIRS = new Set(['.ssh', '.aws', '.gnupg', '.git', '.kube', '.azure', '.docker', '.dua-helper']);
 const SECRET_FILES = [
-  /^\.env(\..*)?$/i, /\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk)$/i, /^id_(rsa|dsa|ecdsa|ed25519)$/i,
-  /^\.(npmrc|netrc|pypirc|git-credentials)$/i, /^(credentials|secrets?)(\.(json|ya?ml|txt|toml))?$/i, /^keystore\.properties$/i,
+  /^\.env(rc|[._-].*)?$/i, /\.env$/i, /\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk)([._-](bak|backup|old|orig))?$/i,
+  /^id_(rsa|dsa|ecdsa|ed25519)(?!.*\.pub$)([._-].*)?$/i, /^[._]netrc$/i, /^\.(npmrc|pypirc|git-credentials|pgpass)$/i,
+  /^(credentials|secrets?)(\.(json|ya?ml|txt|toml))?$/i, /credentials\.json$/i, /^keystore\.properties$/i,
+  /(service[._-]?account|client[._-]?secret|adminsdk).*\.json$/i,
 ];
-const SECRET_OK = /\.(example|sample|template)$/i;
+const SECRET_OK = /[._-](example|sample|template)$/i;
+/** A private key pasted into a file with an ordinary name. */
+const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----/;
 
-/** True for names that hold keys or passwords: a folder like .ssh, or a file like .env or id_rsa. */
+/** True for names that hold keys or passwords: a folder like .ssh, or a file like .env or id_rsa (.git is a file in a worktree). */
 export function isSecretName(name, isFolder) {
   const text = String(name);
-  if (isFolder) return SECRET_DIRS.has(text.toLowerCase());
+  if (SECRET_DIRS.has(text.toLowerCase())) return true;
+  if (isFolder) return false;
   return !SECRET_OK.test(text) && SECRET_FILES.some(pattern => pattern.test(text));
 }
 
@@ -256,14 +271,27 @@ function fsRefusal(error) {
   return refuse('The computer could not read that.');
 }
 
+/** True when a real folder path is a private folder such as .ssh, or lies inside one. */
+const inPrivateFolder = real => real.split(sep).some(part => isSecretName(part, true));
+
+/**
+ * True when `real`, a real path inside `base`, is private. The name Dua asked for is not enough: a link or a
+ * Windows short name (GIT~1) can lead to a private file or folder under another name.
+ */
+function isPrivate(base, real, isFolder) {
+  const parts = relative(base, real).split(sep);
+  return parts.slice(0, -1).some(part => isSecretName(part, true)) || isSecretName(parts.at(-1), isFolder);
+}
+
 /** The shared folder called `name` as { base: real path }, or a refusal. */
 async function sharedBase(config, name) {
   const matches = (config.folders ?? []).filter(entry => entry.name === name);
   if (!matches.length) throw refuse('That folder is not shared from this computer.');
-  if (matches.length > 1) throw refuse('Two shared folders have that name. Unshare one on the computer.');
+  if (matches.length > 1) throw refuse('Two shared folders have that name. Unshare one on the computer by its full path.');
   let base;
   try { base = await realpath(matches[0].path); } catch { throw refuse('The shared folder is not on this computer any more.'); }
   if (!(await stat(base)).isDirectory()) throw refuse('The shared folder is not on this computer any more.');
+  if (inPrivateFolder(base)) throw refuse('That folder holds keys or passwords and is not shared with Dua.');
   return base;
 }
 
@@ -281,24 +309,40 @@ export async function listShared(config, folder, pathText, platform = process.pl
     if (parts.some(part => isSecretName(part, true))) throw refuse('That folder holds keys or passwords and is not shared with Dua.');
     const base = await sharedBase(config, folder);
     const dir = await realInside(base, parts);
+    if (isPrivate(base, dir, true)) throw refuse('That folder holds keys or passwords and is not shared with Dua.');
     if (!(await stat(dir)).isDirectory()) throw refuse('That is a file. Use read for a file.');
-    const names = (await readdir(dir)).sort((a, b) => a.localeCompare(b)).slice(0, MAX_SCANNED);
+    const found = (await readdir(dir, { withFileTypes: true }))
+      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
     const folders = [];
     const files = [];
-    for (const name of names) {
+    for (const { name } of found.slice(0, MAX_SCANNED)) {
       if (!name.trim() || name.length > 255 || /[\u0000-\u001f\u007f/\\]/.test(name)) continue;
       let real;
       let info;
       try { real = await realInside(base, [...parts, name]); info = await stat(real); } catch { continue; }
-      if (info.isDirectory()) { if (!isSecretName(name, true)) folders.push({ name, type: 'folder' }); }
-      else if (info.isFile() && !isSecretName(name, false)) files.push({ name, type: 'file', size: info.size });
+      if (isSecretName(name, info.isDirectory()) || isPrivate(base, real, info.isDirectory())) continue;
+      if (info.isDirectory()) folders.push({ name, type: 'folder' });
+      else if (info.isFile()) files.push({ name, type: 'file', size: info.size });
     }
     const all = [...folders, ...files];
-    return { entries: all.slice(0, MAX_ENTRIES), truncated: all.length > MAX_ENTRIES };
+    return { entries: all.slice(0, MAX_ENTRIES), truncated: all.length > MAX_ENTRIES || found.length > MAX_SCANNED };
   } catch (error) { throw fsRefusal(error); }
 }
 
-/** Reads one text file inside a shared folder: the first MAX_TEXT characters. Binary files are refused. */
+/** How much of the text fits both MAX_TEXT and, once stored as JSON, MAX_STORED_TEXT; never half an emoji. */
+function fittingLength(text) {
+  let end = 0;
+  for (let stored = 0; end < text.length && end < MAX_TEXT; end++) {
+    const code = text.charCodeAt(end);
+    if (code === 34 || code === 92 || (code >= 8 && code <= 13 && code !== 11)) stored += 2;
+    else stored += code < 32 ? 6 : 1;
+    if (stored > MAX_STORED_TEXT) break;
+  }
+  if (end > 0 && end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end -= 1;
+  return end;
+}
+
+/** Reads one text file inside a shared folder: as much as fittingLength allows. Binary files are refused. */
 export async function readShared(config, folder, pathText, platform = process.platform) {
   try {
     const parts = cleanRelative(pathText, platform);
@@ -308,11 +352,7 @@ export async function readShared(config, folder, pathText, platform = process.pl
     }
     const base = await sharedBase(config, folder);
     const file = await realInside(base, parts);
-    // A link may point at a private file inside the folder: check the real name and its folders again.
-    const inner = relative(base, file).split(sep);
-    if (inner.slice(0, -1).some(part => isSecretName(part, true)) || isSecretName(inner.at(-1), false)) {
-      throw refuse('That file holds keys or passwords and is not shared with Dua.');
-    }
+    if (isPrivate(base, file, false)) throw refuse('That file holds keys or passwords and is not shared with Dua.');
     const info = await stat(file);
     if (info.isDirectory()) throw refuse('That is a folder. Use list for a folder.');
     if (!info.isFile()) throw refuse('Only text files can be read.');
@@ -325,8 +365,10 @@ export async function readShared(config, folder, pathText, platform = process.pl
     } finally { await handle.close(); }
     if (bytes.includes(0)) throw refuse('Only text files can be read.');
     let text = bytes.toString('utf8');
-    const cut = bytes.length < info.size || text.length > MAX_TEXT;
-    if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT);
+    if (PRIVATE_KEY.test(text)) throw refuse('That file holds keys or passwords and is not shared with Dua.');
+    const end = fittingLength(text);
+    const cut = bytes.length < info.size || end < text.length;
+    text = text.slice(0, end);
     const broken = (text.slice(0, cut ? -1 : undefined).match(/\uFFFD/g) ?? []).length;
     if (broken > 8 && broken > text.length / 100) throw refuse('Only text files can be read.');
     return { text, size: info.size, truncated: cut };
@@ -345,8 +387,18 @@ export async function answerRead(config, read, platform = process.platform) {
 /** Asks Dua for waiting reads, answers each one, and repeats every READ_POLL_SECONDS until the link is gone. */
 export async function serveReads({ home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, platform = process.platform } = {}) {
   const wait = sleep ?? (ms => new Promise(done => setTimeout(done, ms)));
+  let locked = false;
   while (!signal?.aborted) {
-    const config = await loadConfig(home);
+    let config;
+    try { config = await loadConfig(home); } catch (error) {
+      // Another program can lock the file for a moment (common on Windows). Damaged settings have no code and stop here.
+      if (!error.code) throw error;
+      if (!locked) log(`Cannot open the helper settings right now (${error.code}). Trying again.`);
+      locked = true;
+      await wait(READ_POLL_SECONDS * 1000);
+      continue;
+    }
+    locked = false;
     if (!config) return { ok: false, stop: true, message: 'Link this computer first with "pair".' };
     let next;
     try { next = await post(fetcher, config.server, '/api/computers/reads/next', {}, config.token); } catch { next = null; }
@@ -355,8 +407,10 @@ export async function serveReads({ home = defaultHome(), fetcher = fetch, log = 
     for (const read of reads) {
       if (typeof read?.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(read.id)) continue;
       const answer = await answerRead(config, read, platform);
-      try { await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token); } catch { /* the owner's request ends on its own */ }
-      log(`${new Date().toLocaleTimeString()}  ${read.kind} "${String(read.folder).slice(0, 100)}": ${answer.error ? 'refused' : 'answered'}`);
+      let saved = null;
+      try { saved = await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token); } catch { /* the owner's request ends on its own */ }
+      const outcome = saved?.status !== 200 ? `not delivered (${saved ? `status ${saved.status}` : 'no connection'})` : answer.error ? 'refused' : 'answered';
+      log(`${new Date().toLocaleTimeString()}  ${read.kind} "${String(read.folder).slice(0, 100)}": ${outcome}`);
     }
     await wait(READ_POLL_SECONDS * 1000);
   }
