@@ -83,12 +83,47 @@ def test_a_slow_choice_is_given_up_and_never_used_later():
     def slow(prompt, schema):
         time.sleep(0.3)
         return json.dumps({"agentId": "writer"})
-    logs = []
     pick = agent_suggest.AutoPick(user("Blog likho"), AGENTS, None, slow, lambda i: {"id": i, "name": "W", "prompt": ""})
-    assert pick.wait(lambda *a: logs.append(a), wait_seconds=0.05) is None
+    assert pick.wait(wait_seconds=0.05) is None
     time.sleep(0.4)
     assert pick.agent is None and pick.outcome == "timeout"
-    assert logs[0][1:3] == ("timeout", "none") and logs[0][4] < 250
+    assert pick.added_ms < 250
+
+
+def _row(agent_id):
+    return {"id": agent_id, "name": agent_id.title(), "prompt": ""}
+
+
+def _late(prompt, schema):
+    time.sleep(0.4)
+    return json.dumps({"agentId": "none"})
+
+
+@pytest.mark.parametrize("generate, outcome", [(_late, "timeout"), (lambda p, s: "not json", "error")])
+def test_a_late_or_failed_choice_keeps_the_previous_agent(generate, outcome):
+    pick = agent_suggest.AutoPick(user("thoda chhota karo"), AGENTS, "writer", generate, _row)
+    assert pick.wait(wait_seconds=0.1) == _row("writer")
+    assert (pick.outcome, pick.reason, pick.kept) == (outcome, "", True)
+
+
+@pytest.mark.parametrize("previous, load", [("stranger", _row), ("writer", lambda i: None), ("writer", lambda i: 1 / 0),
+                                            ("writer", lambda i: time.sleep(0.4) or _row(i))])
+def test_without_a_readable_previous_agent_a_late_choice_means_dua(previous, load):
+    pick = agent_suggest.AutoPick(user("thoda chhota karo"), AGENTS, previous, _late, load)
+    assert pick.wait(wait_seconds=0.1) is None and not pick.kept and pick.added_ms < 250
+
+
+def test_a_choice_in_time_always_wins_over_the_previous_agent():
+    reads = []
+
+    def load(agent_id):
+        reads.append(agent_id)
+        return _row(agent_id)
+    none = agent_suggest.AutoPick(user("Mausam kaisa hai aaj?"), AGENTS, "writer", says("none"), load)
+    assert none.wait() is None and none.outcome == "none"
+    reads.clear()
+    kept = agent_suggest.AutoPick(user("thoda chhota karo"), AGENTS, "writer", says("writer"), load)
+    assert kept.wait() == _row("writer") and kept.kept and reads == ["writer"]
 
 
 # ---- the agent's row
@@ -197,6 +232,22 @@ def test_none_or_an_error_means_dua_and_no_suggestion_either(model):
         model.choice = choice
         assert types(send(agentAuto=True)) == ["text", "done"]
         assert "own agent" not in model.systems[-1]
+
+
+def test_a_failed_choice_keeps_the_previous_agent_in_a_reply_and_is_logged_without_text(model, monkeypatch):
+    from dua_engine.agent.agent_observability import Trace
+    rows = []
+    trace = Trace(sink=rows.append)
+    model.choice = None
+    owner = {"id": "o", "token": "t", "agent_mode": "instant", "auto_agent": True, "suggest_agents": AGENTS,
+             "previous_agent": "writer", "trace": trace}
+    sent = []
+    engine._agent_producer(user("Secretword chhota karo"), [], "system", owner)(lambda kind, chunk=None: sent.append((kind, chunk)) or True)
+    assert {"type": "agent_selected", "agentId": "writer", "agentName": "Writer", "reason": ""} in [c for _, c in sent]
+    line = next(r for r in rows if r["action"] == "auto_agent.pick")
+    assert (line["agent"], line["status"], line["route"]) == ("writer", "error", "chat")
+    assert isinstance(line["duration_ms"], int) and isinstance(line["added_ms"], int)
+    assert "Secretword" not in json.dumps(rows)
 
 
 def test_an_agent_that_cannot_be_read_means_dua(model, monkeypatch):

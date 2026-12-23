@@ -1178,13 +1178,17 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
                 else route_agent(messages, attachments, system)))
         chosen, reason, reply_system = None, "", system
         if auto_pick is not None:
-            chosen, reason = auto_pick.wait(app.logger.info), auto_pick.reason
+            chosen, reason = auto_pick.wait(), auto_pick.reason
             if chosen and route == "code":
                 # A coding request stays with Dua AI's coding agent, unless it continues the agent's own reply.
-                if auto_pick.outcome == "kept":
+                if auto_pick.kept:
                     route = "agent"
                 else:
                     chosen = None
+            if trace is not None:
+                # Ids and timing only. app.logger.info lines never reach the Cloud Run log; trace lines do.
+                trace.emit("auto_agent.pick", agent=chosen["id"] if chosen else "dua-ai", status=auto_pick.outcome,
+                           route=route, duration_ms=auto_pick.ms, added_ms=auto_pick.added_ms)
         elif current_owner.get("adk_resume") and current_owner.get("resume_agent"):
             chosen = agent_suggest.load_own_agent(current_owner.get("id"), current_owner.get("token"),
                                                   current_owner["resume_agent"])

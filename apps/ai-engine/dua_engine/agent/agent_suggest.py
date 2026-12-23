@@ -10,7 +10,7 @@ means no event, never a failed reply.
 Auto agent (`agentAuto: true`): the same choice runs BEFORE the reply and the chosen agent answers it, in Dua AI's
 own pipeline (tools, approvals and token limits unchanged). [choose] decides, [load_own_agent] reads the agent again
 with the owner's token under RLS, [AutoPick] runs both beside the route decision and gives up after WAIT_SECONDS.
-One agent per message; an agent never calls another. Anything that fails means Dua AI answers.
+One agent per message; an agent never calls another. A late or failed choice keeps the previous agent, else Dua AI answers.
 DUA_DISABLE_AUTO_AGENT stops it (kill_switches.py).
 
 Paid check of the choice against evals/agent-pick-v1.json (made-up agents):
@@ -244,36 +244,62 @@ def selected_event(agent, reason=""):
 
 
 class AutoPick:
-    """The choice and the agent's row, on their own thread so they overlap Dua AI's route decision."""
+    """The choice and the agent's row, on their own thread so they overlap Dua AI's route decision.
+
+    The previous agent's row is read at the same time: when the choice is late or fails, that agent keeps the turn."""
 
     def __init__(self, messages, agents, previous, generate, load):
         self.outcome, self.reason = "timeout", ""
         self.agent: dict[str, str] | None = None
         self.started = time.monotonic()
         self.ms: int | None = None
+        self.added_ms = 0
         self._result: tuple[str, dict[str, str] | None, str] | None = None
+        self._previous_id = previous if any(a["id"] == previous for a in agents) else None
+        self._previous: dict[str, str] | None = None
+
+        def read_previous():
+            try:
+                self._previous = load(self._previous_id)
+            except Exception:  # noqa: BLE001 - Dua AI answers
+                self._previous = None
 
         def work():
             try:
                 outcome, agent_id, reason = choose(messages, agents, previous, generate)
-                agent = load(agent_id) if agent_id else None
+                if agent_id and self._reader is not None and agent_id == self._previous_id:
+                    self._reader.join()
+                    agent = self._previous
+                else:
+                    agent = load(agent_id) if agent_id else None
                 self._result = ("unavailable" if agent_id and agent is None else outcome, agent, reason)
-            except Exception:  # noqa: BLE001 - Dua AI answers
+            except Exception:  # noqa: BLE001 - see wait()
                 self._result = ("error", None, "")
             self.ms = round((time.monotonic() - self.started) * 1000)
+        self._reader = None
+        if self._previous_id:
+            self._reader = threading.Thread(target=read_previous, name="dua-auto-agent-previous", daemon=True)
+            self._reader.start()
         self._thread = threading.Thread(target=work, name="dua-auto-agent", daemon=True)
         self._thread.start()
 
-    def wait(self, log=None, wait_seconds=WAIT_SECONDS):
-        """The chosen agent or None. Gives up WAIT_SECONDS after the start; a later result is ignored. Logs the
-        outcome, the agent id, the pick's own time and the time this message really waited for it."""
+    @property
+    def kept(self):
+        """True when the agent that wrote the previous reply answers again."""
+        return self.agent is not None and self.agent["id"] == self._previous_id
+
+    def wait(self, wait_seconds=WAIT_SECONDS):
+        """The chosen agent or None. Gives up WAIT_SECONDS after the start; a later result is ignored. After a late
+        or failed choice the previous agent answers, or Dua AI when there is none or its row could not be read."""
         before = time.monotonic()
-        self._thread.join(max(0.0, self.started + wait_seconds - before))
+        deadline = self.started + wait_seconds
+        self._thread.join(max(0.0, deadline - before))
         if self._result is not None:
             self.outcome, self.agent, self.reason = self._result
-        if log is not None:
-            log("auto agent: outcome=%s agent=%s pick_ms=%s added_ms=%d", self.outcome,
-                self.agent["id"] if self.agent else "none", self.ms, round((time.monotonic() - before) * 1000))
+        if self.outcome in ("timeout", "error") and self._reader is not None:
+            self._reader.join(max(0.0, deadline - time.monotonic()))
+            self.agent = self._previous
+        self.added_ms = round((time.monotonic() - before) * 1000)
         return self.agent
 
 
