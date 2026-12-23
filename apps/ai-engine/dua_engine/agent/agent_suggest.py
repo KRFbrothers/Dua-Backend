@@ -319,6 +319,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     import app as engine
+    # Free token count first: loading the SDK and the login takes seconds on a laptop and is not the model's time.
+    engine.get_client().models.count_tokens(model=engine.MODEL_NAME, contents="hi")
     report = pick_report(json.loads(args.cases.read_text(encoding="utf-8")), engine._auto_generate(None))
     args.output.write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(json.dumps({k: report[k] for k in ("accuracy", "byType", "modelCalls", "medianMs", "overLimit", "errors")}))

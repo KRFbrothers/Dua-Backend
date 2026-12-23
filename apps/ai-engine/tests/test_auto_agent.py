@@ -156,7 +156,7 @@ def model(monkeypatch):
     monkeypatch.setattr(engine, "verify_owner", lambda authorization: "verified-owner")
     monkeypatch.setattr(agent_suggest, "load_own_agent",
                         lambda owner_id, token, agent_id: {"id": agent_id, "name": agent_id.title(), "prompt": f"I am {agent_id}."})
-    for name in ("DUA_APP_TOKEN", "DUA_DISABLE_AUTO_AGENT", "AGENT_DAILY_TOKEN_LIMIT", "AGENT_ENGINE"):
+    for name in ("DUA_APP_TOKEN", "DUA_DISABLE_AUTO_AGENT", "AGENT_DAILY_TOKEN_LIMIT", "AGENT_ENGINE", "AUTO_AGENT_MODEL"):
         monkeypatch.delenv(name, raising=False)
     return m
 
@@ -271,6 +271,22 @@ def test_both_choices_count_in_the_daily_token_limit_and_stop_at_it(model, monke
     monkeypatch.setattr(engine, "tokens_used_today", lambda owner: 1000)
     before = model.picks
     assert "agent_selected" not in types(send(agentAuto=True)) and model.picks == before
+
+
+def test_the_choice_can_use_its_own_model_and_replies_never_do(model, monkeypatch):
+    made = []
+
+    def build(system, name=None, fallback=None):
+        made.append((system, name, fallback))
+        return model.bind(system)
+    monkeypatch.setattr(engine, "GenaiModel", build)
+    monkeypatch.setenv("AUTO_AGENT_MODEL", "gemini-small-x")
+    assert types(send(agentAuto=True)) == ["agent_selected", "text", "done"]
+    assert made == [(agent_suggest.AUTO_PROMPT, "gemini-small-x", engine.MODEL_NAME)]
+    for value in ("", "https://evil.example", "other-model", engine.MODEL_NAME):
+        monkeypatch.setenv("AUTO_AGENT_MODEL", value)
+        assert types(send(agentAuto=True)) == ["agent_selected", "text", "done"]
+    assert len(made) == 1
 
 
 # ---- the eval set (labels only: no live model here, so no accuracy claim)

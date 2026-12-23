@@ -1055,11 +1055,20 @@ def _auto_agent_on(owner):
     return bool(owner.get("auto_agent") and owner.get("suggest_agents")) and not kill_switches.auto_agent_disabled()
 
 
+def _auto_model(system):
+    """AUTO_AGENT_MODEL (a smaller, faster Gemini model for the choice only), read per call. Unset or malformed:
+    VERTEX_MODEL. A model missing in this project falls back to VERTEX_MODEL too."""
+    name = os.environ.get("AUTO_AGENT_MODEL", "").strip()
+    if not re.fullmatch(r"gemini-[A-Za-z0-9._-]{1,100}", name) or name == MODEL_NAME:
+        return get_model(system)
+    return GenaiModel(system, name, fallback=MODEL_NAME)
+
+
 def _auto_generate(trace):
     """The auto agent's model call. With a trace its tokens count in the daily limit like every other call."""
     def generate(prompt, schema):
         from dua_engine.agent import agent_suggest
-        model = get_model(agent_suggest.AUTO_PROMPT)
+        model = _auto_model(agent_suggest.AUTO_PROMPT)
         if trace is not None:
             from dua_engine.agent.agent_observability import ObservedModel
             model = ObservedModel(model, trace)
