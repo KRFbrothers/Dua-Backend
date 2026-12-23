@@ -1017,6 +1017,9 @@ def agent_producer(messages, attachments, system, owner=None, cancelled=None):
     limit = daily_token_limit()
     owner_id = (owner or {}).get("id")
     inner = _agent_producer(messages, attachments, system, owner, cancelled, observe=limit > 0 and bool(owner_id))
+    if _auto_agent_on(owner):
+        # The choice already ran before the reply (agent_selected), so the same reply never also suggests an agent.
+        owner = {**(owner or {}), "suggest_agents": []}
     if limit <= 0 or not owner_id:
         return _with_agent_suggestion(_with_reply_suggestions(inner, messages, owner), messages, owner)
 
@@ -1033,13 +1036,56 @@ def agent_producer(messages, attachments, system, owner=None, cancelled=None):
     return _with_agent_suggestion(_with_reply_suggestions(produce, messages, owner), messages, owner)
 
 
-def _suggest_generate(prompt, schema):
+def _suggest_generate(prompt, schema, owner_id=None):
     from dua_engine.agent import agent_suggest
     response = get_model(agent_suggest.SUGGEST_PROMPT).generate_content(
         build_contents([{"role": "user", "text": prompt}], []),
         generation_config={"max_output_tokens": agent_suggest.SUGGEST_TOKENS, "temperature": 0.0, "thinking_level": "low",
                            "response_mime_type": "application/json", "response_schema": schema})
+    if owner_id and daily_token_limit() > 0:
+        total = getattr(getattr(response, "usage_metadata", None), "total_token_count", None)
+        add_tokens(owner_id, total if isinstance(total, int) else 0)
     return chunk_text(response)
+
+
+def _auto_agent_on(owner):
+    """`agentAuto: true` with at least one agent to choose from, and DUA_DISABLE_AUTO_AGENT off."""
+    import kill_switches
+    owner = owner or {}
+    return bool(owner.get("auto_agent") and owner.get("suggest_agents")) and not kill_switches.auto_agent_disabled()
+
+
+def _auto_generate(trace):
+    """The auto agent's model call. With a trace its tokens count in the daily limit like every other call."""
+    def generate(prompt, schema):
+        from dua_engine.agent import agent_suggest
+        model = get_model(agent_suggest.AUTO_PROMPT)
+        if trace is not None:
+            from dua_engine.agent.agent_observability import ObservedModel
+            model = ObservedModel(model, trace)
+        return chunk_text(model.generate_content(
+            build_contents([{"role": "user", "text": prompt}], []),
+            generation_config={"max_output_tokens": agent_suggest.SUGGEST_TOKENS, "temperature": 0.0, "thinking_level": "low",
+                               "response_mime_type": "application/json", "response_schema": schema}))
+    return generate
+
+
+def _start_auto_pick(messages, owner, trace):
+    """The running choice for this turn, or None when it is clearly not needed (Dua AI answers, no wait).
+
+    A Memory/Recall chip always stays with Dua AI. So does a new coding request; after an agent's reply the same
+    words ("isko fix karo") may be about that reply, so then the choice still runs."""
+    if owner.get("adk_resume") or not _auto_agent_on(owner) or owner.get("context_actions"):
+        return None
+    from dua_engine.agent import agent_suggest
+    text, previous = last_user_text(messages), owner.get("previous_agent")
+    if not any(a["id"] == previous for a in owner["suggest_agents"]):
+        previous = None
+    quick = agent_suggest.shortcut(text, previous)
+    if (quick is not None and quick[1] is None) or (previous is None and _CODING_WORDS.search(text)):
+        return None
+    return agent_suggest.AutoPick(messages, owner["suggest_agents"], previous, _auto_generate(trace),
+                                  lambda agent_id: agent_suggest.load_own_agent(owner.get("id"), owner.get("token"), agent_id))
 
 
 def _with_agent_suggestion(produce, messages, owner):
@@ -1048,7 +1094,8 @@ def _with_agent_suggestion(produce, messages, owner):
     if owner.get("adk_resume") or not owner.get("suggest_agents"):
         return produce
     from dua_engine.agent import agent_suggest
-    return agent_suggest.with_suggestion(produce, last_user_text(messages), owner["suggest_agents"], _suggest_generate,
+    return agent_suggest.with_suggestion(produce, last_user_text(messages), owner["suggest_agents"],
+                                         lambda prompt, schema: _suggest_generate(prompt, schema, owner.get("id")),
                                          log=app.logger.warning)
 
 
@@ -1086,7 +1133,7 @@ def incoming_trace_context():
 
 def _agent_producer(messages, attachments, system, owner=None, cancelled=None, observe=False):
     def produce(enqueue):
-        from dua_engine.agent import agent_adk, agent_models
+        from dua_engine.agent import agent_adk, agent_models, agent_suggest
         current_owner = dict(owner or {})
         trace = current_owner.get("trace")
         trace_context = current_owner.get("trace_context") or {}
@@ -1110,6 +1157,8 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
                 shadow_trace = current_owner.get("trace")
                 skill_router.shadow(shadow_trace, last_user_text(messages), current_owner.get("requested_skills"),
                                     lambda: agent_documents.VertexEmbeddings(get_adc_client(), shadow_trace))
+        # Started before the route decision so the two overlap: the message waits only for what is left of the choice.
+        auto_pick = _start_auto_pick(messages, current_owner, trace)
         if current_owner.get("adk_resume"):
             route = "agent"
         elif agent_adk.enabled() and agent_models.routes():
@@ -1118,6 +1167,24 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             route = agent_route(current_owner.get("agent_mode"), lambda: (
                 route_agent(messages, attachments, system, observer=trace) if trace
                 else route_agent(messages, attachments, system)))
+        chosen, reason, reply_system = None, "", system
+        if auto_pick is not None:
+            chosen, reason = auto_pick.wait(app.logger.info), auto_pick.reason
+            if chosen and route == "code":
+                # A coding request stays with Dua AI's coding agent, unless it continues the agent's own reply.
+                if auto_pick.outcome == "kept":
+                    route = "agent"
+                else:
+                    chosen = None
+        elif current_owner.get("adk_resume") and current_owner.get("resume_agent"):
+            chosen = agent_suggest.load_own_agent(current_owner.get("id"), current_owner.get("token"),
+                                                  current_owner["resume_agent"])
+        if chosen:
+            reply_system += agent_suggest.agent_block(chosen)
+            # A durable run that is resumed later must continue as the same agent.
+            current_owner["adk_request"] = {**(current_owner.get("adk_request") or {}), "autoAgentId": chosen["id"]}
+            if not enqueue("event", agent_suggest.selected_event(chosen, reason)):
+                return
         turn = messages
         if not current_owner.get("adk_resume"):
             route, turn = with_context_actions(route, messages, current_owner.get("context_actions"))
@@ -1131,7 +1198,7 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             # Casual message: one streamed reply with full history, no Search/tools.
             # Casual replies keep identity and scoped memory, without the full skill bodies.
             from dua_engine.agent.dua_agent_skills import without_skill_instruction
-            casual_system = without_skill_instruction(system)
+            casual_system = without_skill_instruction(reply_system)
             casual = get_model(casual_system)
             if trace:
                 from dua_engine.agent.agent_observability import ObservedModel
@@ -1158,7 +1225,7 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             return
         if cancelled is not None and cancelled():
             return
-        tool_loop(turn, attachments, system, enqueue, current_owner, coding=route == "code", cancelled=cancelled)
+        tool_loop(turn, attachments, reply_system, enqueue, current_owner, coding=route == "code", cancelled=cancelled)
     return produce
 
 

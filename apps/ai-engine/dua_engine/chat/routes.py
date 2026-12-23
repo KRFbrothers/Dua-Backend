@@ -225,6 +225,11 @@ def register_chat_routes(app):
                  "thinking_level": thinking_hint if agent else None,
                  # #3: the caller's own agents Dua AI may suggest, added by dua-api's gateway (agent_suggest.py).
                  "suggest_agents": agent_suggest.clean_agents(data.get("agents")) if agent else [],
+                 # Auto agent: only for a client that asks (`agentAuto: true`); one of `agents` may answer this message.
+                 "auto_agent": bool(agent) and data.get("agentAuto") is True,
+                 "previous_agent": data.get("previousAgentId") if agent else None,
+                 # Set by the engine in a saved run (app._agent_producer), never read from a normal request.
+                 "resume_agent": data.get("autoAgentId") if resume_id is not None else None,
                  # Duet quick replies, only for a client that asks (`replySuggestions: true`, reply_suggest.py).
                  "reply_suggestions": bool(agent) and data.get("replySuggestions") is True,
                  # Duet inline canvas links, only for a client that opens `dua://canvas/<id>` (`canvasLinks: true`).
@@ -243,6 +248,7 @@ def register_chat_routes(app):
         # the user turn now, the reply after "done", like Node's /api/chat. Fails open (a storage problem
         # never breaks chat), needs the owner's token (RLS), and a resumed run is not saved twice.
         save_reply = None  # pyright: ignore[reportAssignmentType]
+        auto_agent = []  # events() puts the id of the agent that answers here (agent_selected), else the reply is Dua AI's
         space_artifact_saved = []  # events() marks it when save_space_artifact already saved this reply's artifact
         if conversation_id and resume_id is None and getattr(g, "owner_id", None) and getattr(g, "owner_token", ""):
             from dua_engine.agent import agent_context
@@ -254,13 +260,14 @@ def register_chat_routes(app):
                 save_user_text = agent_context.last_user_text(data.get("messages"))
 
                 def save_reply(text):
+                    author = auto_agent[0] if auto_agent else reply_agent
                     if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
-                                                               "assistant", text, agent_id=reply_agent,
+                                                               "assistant", text, agent_id=author,
                                                                trace_id=reply_trace) and not space_artifact_saved:
                         # Artifacts v2: a page, image or long document in the reply goes into the library,
                         # unless save_space_artifact already saved it in this request (no second copy).
                         agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
-                                                         save_user_text, agent_id=reply_agent)
+                                                         save_user_text, agent_id=author)
 
         def events():
             chunks = engine.queue.Queue(maxsize=16)
@@ -354,6 +361,8 @@ def register_chat_routes(app):
                         break
                     if kind == "event":
                         sent = sent or chunk.get("type") == "text"
+                        if chunk.get("type") == "agent_selected":
+                            auto_agent.append(chunk["agentId"])
                         if chunk.get("type") == "space_artifact_saved":
                             space_artifact_saved.append(True)
                         if chunk.get("type") == "text" and isinstance(chunk.get("delta"), str):
