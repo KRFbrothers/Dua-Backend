@@ -16,15 +16,16 @@ const COMPUTER_ID = '00000000-0000-4000-8000-0000000000c1';
 const TOKEN = 'duapc_' + 'a'.repeat(43);
 const env = { ...filesEnv, DUA_FRIEND_EMAILS: 'friend@example.com' };
 
-function supabase({ online = true } = {}) {
+function supabase({ online = true, ownerId = OWNER_ID, onBroadcast } = {}) {
   const tables = {
-    dua_computers: [{ id: COMPUTER_ID, owner_id: OWNER_ID, name: 'Fareed PC', platform: 'windows', folders: ['Projects'],
+    dua_computers: [{ id: COMPUTER_ID, owner_id: ownerId, name: 'Fareed PC', platform: 'windows', folders: ['Projects'],
       token_hash: tokenHash(TOKEN), paired_at: '2026-12-14T00:00:00Z',
       last_seen_at: new Date(Date.now() - (online ? 10 : 600) * 1000).toISOString() }],
     dua_computer_reads: [],
   };
   const calls = [];
-  const accounts = { 'owner-token': { id: OWNER_ID, email: 'owner@example.com' }, 'friend-token': { id: FRIEND_ID, email: 'friend@example.com' } };
+  const broadcasts = [];
+  const accounts = { 'owner-token': { id: ownerId, email: 'owner@example.com' }, 'friend-token': { id: FRIEND_ID, email: 'friend@example.com' } };
   const json = (value, status = 200) => Response.json(value, { status });
   let nextId = 1;
   const fetcher = async (input, init = {}) => {
@@ -36,6 +37,14 @@ function supabase({ online = true } = {}) {
     if (url.pathname === '/auth/v1/user') {
       const account = accounts[headers.get('authorization')?.slice(7)];
       return account ? json({ ...account, email_confirmed_at: '2026-12-01T00:00:00Z', user_metadata: {} }) : json({ msg: 'bad jwt' }, 401);
+    }
+    if (url.pathname === '/realtime/v1/api/broadcast') {
+      assert.equal(method, 'POST');
+      assert.equal(headers.get('authorization'), 'Bearer ' + SERVICE, 'realtime broadcast uses the service key only');
+      assert.equal(headers.get('apikey'), SERVICE);
+      broadcasts.push(body);
+      onBroadcast?.(body);
+      return json({}, 202);
     }
     const table = url.pathname.replace('/rest/v1/', '');
     assert.ok(table in tables, 'only the computer tables are touched: ' + table);
@@ -65,7 +74,7 @@ function supabase({ online = true } = {}) {
     if (method === 'DELETE') { const hit = rows.filter(match); for (const row of hit) rows.splice(rows.indexOf(row), 1); return json(hit); }
     throw Error('Unexpected method ' + method);
   };
-  return { fetcher, tables, calls };
+  return { fetcher, tables, calls, broadcasts };
 }
 
 const request = (path, { method = 'GET', token, body, signal } = {}) => new Request('https://dua.test' + path, {
@@ -203,4 +212,93 @@ test('202701030001 keeps dua_computer_reads service_role only, follows its compu
   const rollback = await readFile(MIGRATIONS + '../rollbacks/202701030001_dua_computer_reads.rollback.sql', 'utf8');
   assert.match(rollback, /drop table if exists public\.dua_computer_reads;/);
   assert.doesNotMatch(rollback, /dua_computers;/);
+});
+
+test('heartbeat returns optional Realtime wakeup config with high-entropy topic and never leaks service_role', async () => {
+  const fake = supabase();
+  const beat = await send(fake, '/api/computers/heartbeat', { method: 'POST', token: TOKEN, body: { folders: ['Projects'] } });
+  assert.equal(beat.status, 200);
+  const body = await beat.json();
+  assert.equal(body.wakeup.url, 'wss://proj.supabase.co/realtime/v1/websocket');
+  assert.equal(body.wakeup.anonKey, env.SUPABASE_ANON_KEY);
+  assert.match(body.wakeup.topic, /^dua-wakeup-[A-Za-z0-9_-]{43}$/);
+  const serialized = JSON.stringify(body);
+  assert.ok(!serialized.includes(SERVICE), 'service_role key never leaves the server');
+  assert.ok(!serialized.includes(tokenHash(TOKEN)), 'token_hash never leaves the server');
+
+  const noAnon = await handleService(
+    request('/api/computers/heartbeat', { method: 'POST', token: TOKEN, body: { folders: ['Projects'] } }),
+    { env: { ...env, SUPABASE_ANON_KEY: '' }, fetcher: fake.fetcher },
+  );
+  assert.equal(noAnon.status, 200);
+  assert.equal((await noAnon.json()).wakeup, undefined, 'wakeup is omitted when anon key is not configured');
+});
+
+test('readFiles broadcasts an empty wakeup, resolves via in-process saveRead notification without DB polling, and throttles cleanup', async () => {
+  const freshOwner = '33333333-3333-4333-8333-333333333333';
+  const fake = supabase({
+    ownerId: freshOwner,
+    onBroadcast: payload => {
+      if (payload.messages?.[0]?.event !== 'wakeup') return;
+      queueMicrotask(async () => {
+        const next = await send(fake, '/api/computers/reads/next', { method: 'POST', token: TOKEN, body: {} });
+        const { reads } = await next.json();
+        for (const read of reads) {
+          await send(fake, `/api/computers/reads/${read.id}`, {
+            method: 'POST', token: TOKEN, body: { result: { text: 'fast wakeup', size: 11, truncated: false } },
+          });
+        }
+      });
+    },
+  });
+
+  const first = await files(fake, { action: 'read', folder: 'Projects', path: 'plan.txt' });
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).text, 'fast wakeup');
+  assert.equal(fake.broadcasts.length, 1);
+  assert.equal(fake.broadcasts[0].messages[0].event, 'wakeup');
+  assert.deepEqual(fake.broadcasts[0].messages[0].payload, {}, 'wakeup broadcast carries empty payload only');
+  assert.equal(fake.tables.dua_computer_reads.length, 0, 'read row deleted after returning');
+
+  const pollingGets = fake.calls.filter(c => c.method === 'GET' && c.path.startsWith('/rest/v1/dua_computer_reads?select=status'));
+  assert.equal(pollingGets.length, 0, 'in-process saveRead notification avoids DB polling GETs');
+
+  const second = await files(fake, { action: 'read', folder: 'Projects', path: 'plan.txt' });
+  assert.equal(second.status, 200);
+  const staleDeletes = fake.calls.filter(c => c.method === 'DELETE' && c.path.includes('created_at=lt.'));
+  assert.equal(staleDeletes.length, 1, 'stale-row DELETE is throttled across repeated readFiles calls');
+});
+
+test('presence probe wakes an idle computer for GET /api/computers and POST /api/computers/:id/files', async () => {
+  const fake = supabase({
+    online: false,
+    onBroadcast: payload => {
+      const event = payload.messages?.[0]?.event;
+      if (event === 'probe') {
+        assert.deepEqual(payload.messages[0].payload, {}, 'probe broadcast carries empty payload only');
+        queueMicrotask(() => send(fake, '/api/computers/heartbeat', { method: 'POST', token: TOKEN, body: { folders: ['Projects'] } }));
+      } else if (event === 'wakeup') {
+        queueMicrotask(async () => {
+          const next = await send(fake, '/api/computers/reads/next', { method: 'POST', token: TOKEN, body: {} });
+          const { reads } = await next.json();
+          for (const read of reads) {
+            await send(fake, `/api/computers/reads/${read.id}`, {
+              method: 'POST', token: TOKEN, body: { result: { entries: [{ name: 'a.txt', type: 'file', size: 1 }], truncated: false } },
+            });
+          }
+        });
+      }
+    },
+  });
+
+  const listed = await (await send(fake, '/api/computers', { token: 'owner-token' })).json();
+  assert.equal(listed.computers.length, 1);
+  assert.equal(listed.computers[0].online, true, 'idle computer woke up on presence probe');
+
+  // Simulate another idle period past ONLINE_SECONDS, then verify readFiles probes before queuing.
+  fake.tables.dua_computers[0].last_seen_at = new Date(Date.now() - 600_000).toISOString();
+  const res = await files(fake, { action: 'list', folder: 'Projects', path: '' });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).entries, [{ name: 'a.txt', type: 'file', size: 1 }]);
+  assert.equal(fake.tables.dua_computer_reads.length, 0);
 });

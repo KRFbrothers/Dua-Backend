@@ -32,6 +32,15 @@ export const MAX_TEXT = 200_000;
 /** The database keeps an answer as JSON of at most 262,144 characters, where a quote or a new line counts twice. */
 export const MAX_STORED_TEXT = 250_000;
 export const READ_POLL_SECONDS = 2;
+/** After a Realtime wakeup, keep checking briefly for follow-up reads before returning to idle. */
+export const READ_BURST_MS = 2_000;
+export const READ_BURST_POLL_MS = 500;
+/** Adaptive HTTP polling schedule while Realtime is disconnected. */
+export const FALLBACK_POLL_SCHEDULE_MS = [2_000, 4_000, 8_000, 15_000, 30_000];
+/** Exponential backoff schedule for Realtime WebSocket reconnects. */
+export const REALTIME_RECONNECT_SCHEDULE_MS = [2_000, 4_000, 8_000, 16_000, 30_000, 60_000];
+const REALTIME_HEARTBEAT_MS = 30_000;
+const REALTIME_JOIN_TIMEOUT_MS = 10_000;
 const MAX_PATH = 1000;
 /** A folder with more names than this is only partly listed, folders first, and marked truncated. */
 const MAX_SCANNED = 5000;
@@ -72,18 +81,58 @@ export function checkServer(value) {
   return url.origin;
 }
 
-export async function loadConfig(home = defaultHome()) {
-  let text;
-  try { text = await readFile(configPath(home), 'utf8'); } catch (error) {
+const configCache = new Map();
+const cloneConfig = config => ({ ...config, folders: config.folders.map(entry => ({ ...entry })) });
+
+export function clearConfigCache(home) {
+  if (home) configCache.delete(configPath(home));
+  else configCache.clear();
+}
+
+/** Validates a Realtime wakeup config returned by POST /api/computers/heartbeat, or null. */
+export function checkWakeup(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  let url;
+  try { url = new URL(String(value.url ?? '')); } catch { return null; }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'wss:' && !(url.protocol === 'ws:' && local)) return null;
+  if (url.username || url.password || url.hash) return null;
+  const anonKey = typeof value.anonKey === 'string' ? value.anonKey.trim() : '';
+  const topic = typeof value.topic === 'string' ? value.topic.trim() : '';
+  if (!anonKey || /\s/.test(anonKey) || !/^[A-Za-z0-9_.:-]{16,200}$/.test(topic)) return null;
+  return { url: url.toString(), anonKey, topic };
+}
+
+export async function loadConfig(home = defaultHome(), { readFile: read = readFile, stat: statFile = stat } = {}) {
+  const file = configPath(home);
+  let info;
+  try { info = await statFile(file); } catch (error) {
+    configCache.delete(file);
     if (error.code === 'ENOENT') return null;
     throw error;
   }
-  const config = JSON.parse(text);
+  const cached = configCache.get(file);
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    return cloneConfig(cached.config);
+  }
+  let text;
+  try { text = await read(file, 'utf8'); } catch (error) {
+    configCache.delete(file);
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  let config;
+  try { config = JSON.parse(text); } catch {
+    configCache.delete(file);
+    throw new Error(`The helper settings in ${file} are damaged. Run "forget", then pair again.`);
+  }
   if (!config || typeof config !== 'object' || !TOKEN.test(config.token) || !checkServer(config.server)) {
-    throw new Error(`The helper settings in ${configPath(home)} are damaged. Run "forget", then pair again.`);
+    configCache.delete(file);
+    throw new Error(`The helper settings in ${file} are damaged. Run "forget", then pair again.`);
   }
   config.folders = Array.isArray(config.folders) ? config.folders : [];
-  return config;
+  configCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, config: cloneConfig(config) });
+  return cloneConfig(config);
 }
 
 /** Writes the settings readable by this user only (mode 0600; Windows keeps its own folder permissions). */
@@ -94,6 +143,7 @@ export async function saveConfig(config, home = defaultHome()) {
   await writeFile(temp, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
   await chmod(temp, 0o600);
   await rename(temp, file);
+  configCache.delete(file);
 }
 
 async function post(fetcher, server, path, body, token) {
@@ -167,7 +217,7 @@ export async function unshare(nameOrPath, { home = defaultHome() } = {}) {
   return { ok: true, message: `Stopped sharing "${wanted}".` };
 }
 
-/** One heartbeat: folder names only. Returns { ok, stop, message }; stop means the link is gone. */
+/** One heartbeat: folder names only. Returns { ok, stop, message, wakeup? }; stop means the link is gone. */
 export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) {
   let config;
   try { config = await loadConfig(home); } catch (error) {
@@ -180,7 +230,10 @@ export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) 
   try { result = await post(fetcher, config.server, '/api/computers/heartbeat', { folders }, config.token); } catch {
     return { ok: false, stop: false, message: `Cannot reach Dua right now. Trying again in ${HEARTBEAT_SECONDS} seconds.` };
   }
-  if (result.status === 200) return { ok: true, stop: false, message: `Dua sees this computer as on (${folders.length} folders shared).` };
+  if (result.status === 200) {
+    const wakeup = checkWakeup(result.data?.wakeup);
+    return { ok: true, stop: false, message: `Dua sees this computer as on (${folders.length} folders shared).`, ...(wakeup ? { wakeup } : {}) };
+  }
   if (result.status === 401) {
     return { ok: false, stop: true, message: 'This computer was removed in the app. Run "forget", then pair again.' };
   }
@@ -188,14 +241,296 @@ export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) 
   return { ok: false, stop: false, message: `Dua had a problem (status ${result.status}). Trying again in ${HEARTBEAT_SECONDS} seconds.` };
 }
 
-/** Sends a heartbeat now and every 60 seconds until the link is gone or the window is closed. */
-export async function run({ home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal } = {}) {
-  const wait = sleep ?? (ms => new Promise(done => setTimeout(done, ms)));
+function abortableSleep(ms, signal, sleep) {
+  if (sleep) return sleep(ms);
+  return new Promise(done => {
+    if (signal?.aborted) { done(); return; }
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); done(); }, ms);
+    const onAbort = () => { clearTimeout(timer); done(); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Connects to Supabase Realtime Broadcast over Node's built-in WebSocket (Phoenix v1.0.0 protocol).
+ * Reconnects with exponential backoff on close/error and never logs keys or topic names.
+ */
+export function createRealtimeClient({
+  wakeup, WebSocketImpl = globalThis.WebSocket, signal, onWakeup, onProbe, onStateChange,
+  reconnectSchedule = REALTIME_RECONNECT_SCHEDULE_MS, heartbeatMs = REALTIME_HEARTBEAT_MS, joinTimeoutMs = REALTIME_JOIN_TIMEOUT_MS,
+} = {}) {
+  const valid = checkWakeup(wakeup);
+  if (!valid || typeof WebSocketImpl !== 'function') {
+    return { isHealthy: () => false, close: () => {} };
+  }
+  const channel = `realtime:${valid.topic}`;
+  const socketUrl = `${valid.url}${valid.url.includes('?') ? '&' : '?'}apikey=${encodeURIComponent(valid.anonKey)}&vsn=1.0.0`;
+  let socket = null;
+  let healthy = false;
+  let closed = false;
+  let refCounter = 0;
+  let joinRef = null;
+  let reconnectAttempt = 0;
+  let reconnectTimer = null;
+  let heartbeatTimer = null;
+  let joinTimer = null;
+
+  const setHealthy = next => {
+    if (healthy === next) return;
+    healthy = next;
+    onStateChange?.(next);
+  };
+
+  const clearTimers = () => {
+    clearTimeout(reconnectTimer);
+    clearTimeout(joinTimer);
+    clearInterval(heartbeatTimer);
+    reconnectTimer = null;
+    joinTimer = null;
+    heartbeatTimer = null;
+  };
+
+  const scheduleReconnect = () => {
+    if (closed || signal?.aborted || reconnectTimer) return;
+    const delay = reconnectSchedule[Math.min(reconnectAttempt, reconnectSchedule.length - 1)];
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  };
+
+  const handleDisconnect = current => {
+    if (socket !== current) return;
+    socket = null;
+    clearTimeout(joinTimer);
+    clearInterval(heartbeatTimer);
+    joinTimer = null;
+    heartbeatTimer = null;
+    const wasHealthy = healthy;
+    setHealthy(false);
+    if (!wasHealthy) onStateChange?.(false);
+    scheduleReconnect();
+  };
+
+  const sendJson = (ws, payload) => {
+    try { ws.send(JSON.stringify(payload)); } catch { /* close handler will reconnect */ }
+  };
+
+  const connect = () => {
+    if (closed || signal?.aborted) return;
+    let ws;
+    try { ws = new WebSocketImpl(socketUrl); } catch {
+      onStateChange?.(false);
+      scheduleReconnect();
+      return;
+    }
+    socket = ws;
+    ws.addEventListener('open', () => {
+      if (socket !== ws || closed || signal?.aborted) { try { ws.close(); } catch {} return; }
+      joinRef = String(++refCounter);
+      sendJson(ws, {
+        topic: channel,
+        event: 'phx_join',
+        payload: { config: { broadcast: { ack: false, self: false }, presence: { key: '' } } },
+        ref: joinRef,
+      });
+      clearTimeout(joinTimer);
+      joinTimer = setTimeout(() => {
+        if (socket === ws && !healthy) { try { ws.close(); } catch {} handleDisconnect(ws); }
+      }, joinTimeoutMs);
+    });
+    ws.addEventListener('message', event => {
+      if (socket !== ws || closed) return;
+      let msg;
+      try { msg = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data)); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.event === 'phx_reply' && msg.ref === joinRef) {
+        clearTimeout(joinTimer);
+        joinTimer = null;
+        if (msg.payload?.status === 'ok') {
+          reconnectAttempt = 0;
+          setHealthy(true);
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = setInterval(() => {
+            if (socket === ws && !closed) sendJson(ws, { topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(++refCounter) });
+          }, heartbeatMs);
+        } else {
+          try { ws.close(); } catch {}
+          handleDisconnect(ws);
+        }
+        return;
+      }
+      if (msg.event === 'broadcast' && msg.topic === channel) {
+        const name = msg.payload?.event;
+        if (name === 'wakeup') onWakeup?.();
+        else if (name === 'probe') onProbe?.();
+        return;
+      }
+      if (msg.topic === channel && (msg.event === 'phx_close' || msg.event === 'phx_error')) {
+        try { ws.close(); } catch {}
+        handleDisconnect(ws);
+      }
+    });
+    ws.addEventListener('error', () => handleDisconnect(ws));
+    ws.addEventListener('close', () => handleDisconnect(ws));
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearTimers();
+    const current = socket;
+    socket = null;
+    healthy = false;
+    if (current) { try { current.close(); } catch {} }
+  };
+
+  signal?.addEventListener('abort', close, { once: true });
+  connect();
+  return { isHealthy: () => healthy, close };
+}
+
+/** Coordinates Realtime wakeup/probe events and health state between run() and serveReads(). */
+export function createWakeupCoordinator({
+  WebSocketImpl = globalThis.WebSocket, signal, reconnectSchedule, heartbeatMs, joinTimeoutMs,
+} = {}) {
+  let initialized = false;
+  let configured = null;
+  let client = null;
+  let healthy = false;
+  let connecting = false;
+  let pendingWakeup = false;
+  let pendingProbe = false;
+  const initWaiters = new Set();
+  const readWaiters = new Set();
+  const beatWaiters = new Set();
+
+  const flush = (set, reason) => {
+    for (const resolve of [...set]) { set.delete(resolve); resolve(reason); }
+  };
+
+  const configure = wakeup => {
+    const valid = checkWakeup(wakeup);
+    if (!initialized) {
+      initialized = true;
+      flush(initWaiters, 'init');
+    }
+    if (!valid) return;
+    if (configured && configured.url === valid.url && configured.topic === valid.topic && configured.anonKey === valid.anonKey) return;
+    if (client) client.close();
+    configured = valid;
+    healthy = false;
+    connecting = true;
+    client = createRealtimeClient({
+      wakeup: valid,
+      WebSocketImpl,
+      signal,
+      reconnectSchedule,
+      heartbeatMs,
+      joinTimeoutMs,
+      onWakeup: () => {
+        if (readWaiters.size > 0) flush(readWaiters, 'wakeup');
+        else pendingWakeup = true;
+      },
+      onProbe: () => {
+        if (beatWaiters.size > 0) flush(beatWaiters, 'probe');
+        else pendingProbe = true;
+      },
+      onStateChange: isHealthy => {
+        connecting = false;
+        healthy = isHealthy;
+        const reason = isHealthy ? 'healthy' : 'disconnected';
+        flush(readWaiters, reason);
+        flush(beatWaiters, reason);
+      },
+    });
+  };
+
+  const waitWithSet = (set, waitSignal) => new Promise(resolve => {
+    if (waitSignal?.aborted || signal?.aborted) { resolve('abort'); return; }
+    const finish = reason => {
+      set.delete(finish);
+      waitSignal?.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(reason);
+    };
+    const onAbort = () => finish('abort');
+    set.add(finish);
+    waitSignal?.addEventListener('abort', onAbort, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+  const waitForInit = waitSignal => (initialized ? Promise.resolve('init') : waitWithSet(initWaiters, waitSignal));
+  const waitForReadEvent = waitSignal => {
+    if (pendingWakeup) { pendingWakeup = false; return Promise.resolve('wakeup'); }
+    return waitWithSet(readWaiters, waitSignal);
+  };
+  const waitForBeatEvent = waitSignal => {
+    if (pendingProbe) { pendingProbe = false; return Promise.resolve('probe'); }
+    return waitWithSet(beatWaiters, waitSignal);
+  };
+  const consumePendingWakeup = () => {
+    if (!pendingWakeup) return false;
+    pendingWakeup = false;
+    return true;
+  };
+  const close = () => {
+    if (client) client.close();
+    client = null;
+    healthy = false;
+    connecting = false;
+    flush(initWaiters, 'abort');
+    flush(readWaiters, 'abort');
+    flush(beatWaiters, 'abort');
+  };
+
+  signal?.addEventListener('abort', close, { once: true });
+  return {
+    configure,
+    isConfigured: () => Boolean(configured),
+    isConnecting: () => connecting,
+    isHealthy: () => healthy,
+    waitForInit,
+    waitForReadEvent,
+    waitForBeatEvent,
+    consumePendingWakeup,
+    close,
+  };
+}
+
+/** Sends a startup heartbeat, then stays silent while Realtime is healthy (waking on probes) or beats every 60 s. */
+export async function run({ home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, coordinator } = {}) {
   while (!signal?.aborted) {
     const beat = await heartbeat({ home, fetcher });
     log(`${new Date().toLocaleTimeString()}  ${beat.message}`);
-    if (beat.stop) return beat;
-    await wait(HEARTBEAT_SECONDS * 1000);
+    if (beat.stop) {
+      coordinator?.close();
+      return beat;
+    }
+    if (coordinator) {
+      coordinator.configure(beat.ok ? (beat.wakeup ?? null) : null);
+      if (coordinator.isConfigured()) {
+        // Wait while Realtime is healthy (or connecting); wake immediately on probe, or fall back to 60s beats.
+        let needBeat = false;
+        while (!needBeat && !signal?.aborted) {
+          if (coordinator.isHealthy()) {
+            const event = await coordinator.waitForBeatEvent(signal);
+            if (event === 'abort') break;
+            if (event === 'probe') needBeat = true;
+          } else {
+            const event = await Promise.race([
+              coordinator.waitForBeatEvent(signal),
+              abortableSleep(HEARTBEAT_SECONDS * 1000, signal, sleep).then(() => 'timeout'),
+            ]);
+            if (event === 'abort') break;
+            if (event === 'probe' || event === 'timeout') needBeat = true;
+          }
+        }
+        continue;
+      }
+    }
+    await abortableSleep(HEARTBEAT_SECONDS * 1000, signal, sleep);
   }
   return { ok: true, stop: true, message: 'Stopped.' };
 }
@@ -211,6 +546,7 @@ export async function status({ home = defaultHome() } = {}) {
 /** Deletes the local link only. The computer stays listed in the app until it is removed there. */
 export async function forget({ home = defaultHome() } = {}) {
   await rm(configPath(home), { force: true });
+  configCache.delete(configPath(home));
   return { ok: true, message: 'This computer is no longer linked here. Remove it in the app too, if it is still listed.' };
 }
 
@@ -384,37 +720,127 @@ export async function answerRead(config, read, platform = process.platform) {
   } catch (error) { return { error: error instanceof ReadRefused ? error.message : 'The computer could not do that.' }; }
 }
 
-/** Asks Dua for waiting reads, answers each one, and repeats every READ_POLL_SECONDS until the link is gone. */
-export async function serveReads({ home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, platform = process.platform } = {}) {
-  const wait = sleep ?? (ms => new Promise(done => setTimeout(done, ms)));
-  let locked = false;
-  while (!signal?.aborted) {
-    let config;
-    try { config = await loadConfig(home); } catch (error) {
-      // Another program can lock the file for a moment (common on Windows). Damaged settings have no code and stop here.
-      if (!error.code) throw error;
-      if (!locked) log(`Cannot open the helper settings right now (${error.code}). Trying again.`);
-      locked = true;
-      await wait(READ_POLL_SECONDS * 1000);
-      continue;
-    }
-    locked = false;
-    if (!config) return { ok: false, stop: true, message: 'Link this computer first with "pair".' };
-    let next;
-    try { next = await post(fetcher, config.server, '/api/computers/reads/next', {}, config.token); } catch { next = null; }
-    if (next?.status === 401) return { ok: false, stop: true, message: 'This computer was removed in the app. Run "forget", then pair again.' };
-    const reads = next?.status === 200 && Array.isArray(next.data?.reads) ? next.data.reads : [];
-    for (const read of reads) {
-      if (typeof read?.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(read.id)) continue;
-      const answer = await answerRead(config, read, platform);
-      let saved = null;
-      try { saved = await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token); } catch { /* the owner's request ends on its own */ }
-      const outcome = saved?.status !== 200 ? `not delivered (${saved ? `status ${saved.status}` : 'no connection'})` : answer.error ? 'refused' : 'answered';
-      log(`${new Date().toLocaleTimeString()}  ${read.kind} "${String(read.folder).slice(0, 100)}": ${outcome}`);
-    }
-    await wait(READ_POLL_SECONDS * 1000);
+async function fetchAndAnswerReads({ home, fetcher, log, platform, state }) {
+  let config;
+  try { config = await loadConfig(home); } catch (error) {
+    // Another program can lock the file for a moment (common on Windows). Damaged settings have no code and stop here.
+    if (!error.code) throw error;
+    if (!state.locked) log(`Cannot open the helper settings right now (${error.code}). Trying again.`);
+    state.locked = true;
+    return { locked: true, count: 0 };
   }
-  return { ok: true, stop: true, message: 'Stopped.' };
+  state.locked = false;
+  if (!config) return { stop: { ok: false, stop: true, message: 'Link this computer first with "pair".' } };
+  let next;
+  try { next = await post(fetcher, config.server, '/api/computers/reads/next', {}, config.token); } catch { next = null; }
+  if (next?.status === 401) {
+    return { stop: { ok: false, stop: true, message: 'This computer was removed in the app. Run "forget", then pair again.' } };
+  }
+  const reads = next?.status === 200 && Array.isArray(next.data?.reads) ? next.data.reads : [];
+  for (const read of reads) {
+    if (typeof read?.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(read.id)) continue;
+    const answer = await answerRead(config, read, platform);
+    let saved = null;
+    try { saved = await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token); } catch { /* the owner's request ends on its own */ }
+    const outcome = saved?.status !== 200 ? `not delivered (${saved ? `status ${saved.status}` : 'no connection'})` : answer.error ? 'refused' : 'answered';
+    log(`${new Date().toLocaleTimeString()}  ${read.kind} "${String(read.folder).slice(0, 100)}": ${outcome}`);
+  }
+  return { locked: false, count: reads.length };
+}
+
+/**
+ * Answers waiting reads from Dua. When Realtime wakeup is configured and healthy, pauses HTTP polling
+ * completely until a wakeup arrives, then runs a 2-second burst window before returning to idle. Falls
+ * back to adaptive HTTP polling while Realtime is disconnected.
+ */
+export async function serveReads({
+  home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, platform = process.platform,
+  coordinator, wakeup, WebSocket: WebSocketImpl = globalThis.WebSocket,
+  fallbackSchedule = FALLBACK_POLL_SCHEDULE_MS, reconnectSchedule,
+} = {}) {
+  let ownedCoordinator = null;
+  let activeCoordinator = coordinator ?? null;
+  if (!activeCoordinator && wakeup) {
+    ownedCoordinator = createWakeupCoordinator({ WebSocketImpl, signal, reconnectSchedule });
+    ownedCoordinator.configure(wakeup);
+    activeCoordinator = ownedCoordinator;
+  }
+  const state = { locked: false };
+  let fallbackIndex = 0;
+
+  try {
+    if (activeCoordinator) {
+      const init = await activeCoordinator.waitForInit(signal);
+      if (init === 'abort') return { ok: true, stop: true, message: 'Stopped.' };
+    }
+    while (!signal?.aborted) {
+      if (activeCoordinator?.isConfigured()) {
+        if (activeCoordinator.isConnecting()) {
+          const event = await activeCoordinator.waitForReadEvent(signal);
+          if (event === 'abort') break;
+          if (event === 'healthy') continue;
+          if (event === 'disconnected') {
+            fallbackIndex = 0;
+            continue;
+          }
+          // If a wakeup arrived right as it connected, fall through to healthy/wakeup handling below.
+        }
+        if (activeCoordinator.isHealthy()) {
+          const event = await activeCoordinator.waitForReadEvent(signal);
+          if (event === 'abort') break;
+          if (event === 'disconnected') {
+            fallbackIndex = 0;
+            continue;
+          }
+          if (event === 'wakeup' || event === 'healthy') {
+            const first = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+            if (first.stop) return first.stop;
+            let remainingBurstMs = event === 'wakeup' || first.count > 0 ? READ_BURST_MS : 0;
+            while (remainingBurstMs > 0 && !signal?.aborted && activeCoordinator.isHealthy()) {
+              const burstEvent = await Promise.race([
+                activeCoordinator.waitForReadEvent(signal),
+                abortableSleep(READ_BURST_POLL_MS, signal, sleep).then(() => 'timeout'),
+              ]);
+              if (burstEvent === 'abort' || burstEvent === 'disconnected') break;
+              const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+              if (step.stop) return step.stop;
+              if (step.count > 0 || burstEvent === 'wakeup' || activeCoordinator.consumePendingWakeup()) {
+                remainingBurstMs = READ_BURST_MS;
+              } else {
+                remainingBurstMs -= READ_BURST_POLL_MS;
+              }
+            }
+          }
+          continue;
+        }
+        // Realtime is configured but currently disconnected: adaptive HTTP fallback polling.
+        const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+        if (step.stop) return step.stop;
+        if (step.count > 0) fallbackIndex = 0;
+        const delay = fallbackSchedule[Math.min(fallbackIndex, fallbackSchedule.length - 1)];
+        if (step.count === 0) fallbackIndex = Math.min(fallbackIndex + 1, fallbackSchedule.length - 1);
+        const event = await Promise.race([
+          activeCoordinator.waitForReadEvent(signal),
+          abortableSleep(delay, signal, sleep).then(() => 'timeout'),
+        ]);
+        if (event === 'abort') break;
+        if (event === 'healthy') {
+          fallbackIndex = 0;
+          const catchup = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+          if (catchup.stop) return catchup.stop;
+        }
+        continue;
+      }
+
+      // Legacy polling mode (when server has no Realtime wakeup configured).
+      const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+      if (step.stop) return step.stop;
+      await abortableSleep(READ_POLL_SECONDS * 1000, signal, sleep);
+    }
+    return { ok: true, stop: true, message: 'Stopped.' };
+  } finally {
+    ownedCoordinator?.close();
+  }
 }
 
 const HELP = `Dua helper (tells Dua this computer is on; while "run" is open Dua AI can list and read text files in shared folders, read only)
@@ -423,10 +849,10 @@ const HELP = `Dua helper (tells Dua this computer is on; while "run" is open Dua
   share FOLDER                             share a folder (Dua sees its name; while run is open it can list and read text files in it)
   unshare NAME_OR_FOLDER                   stop sharing a folder
   status                                   show the link and the shared folders
-  run                                      keep Dua updated every ${HEARTBEAT_SECONDS} seconds (Ctrl+C stops)
+  run                                      keep Dua ready via Realtime wakeup (falls back to polling; Ctrl+C stops)
   forget                                   delete the link on this computer`;
 
-export async function main(argv = process.argv.slice(2), { log = console.log, home = defaultHome(), fetcher = fetch } = {}) {
+export async function main(argv = process.argv.slice(2), { log = console.log, home = defaultHome(), fetcher = fetch, WebSocket: WebSocketImpl = globalThis.WebSocket, signal } = {}) {
   const { positionals, values } = parseArgs({
     args: argv, allowPositionals: true, strict: true,
     options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
@@ -440,14 +866,24 @@ export async function main(argv = process.argv.slice(2), { log = console.log, ho
   else if (command === 'forget') result = await forget({ home });
   else if (command === 'run') {
     const controller = new AbortController();
-    process.once('SIGINT', () => { controller.abort(); log('Stopped. Dua will show this computer as off in a few minutes.'); process.exit(0); });
-    // The heartbeat keeps Dua showing the computer as on; serveReads answers Dua AI's read-only file requests.
-    const [beat, reads] = await Promise.all([
-      run({ home, fetcher, log, signal: controller.signal }).finally(() => controller.abort()),
-      serveReads({ home, fetcher, log, signal: controller.signal }).finally(() => controller.abort()),
-    ]);
-    if (!reads.ok && reads.message) log(reads.message);
-    return beat.ok && reads.ok ? 0 : 1;
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const onSigint = () => { controller.abort(); log('Stopped. Dua will show this computer as off in a few minutes.'); process.exit(0); };
+    process.once('SIGINT', onSigint);
+    const coordinator = createWakeupCoordinator({ WebSocketImpl, signal: controller.signal });
+    // Startup heartbeat registers folders and fetches Realtime wakeup config; serveReads answers read-only file requests.
+    try {
+      const [beat, reads] = await Promise.all([
+        run({ home, fetcher, log, signal: controller.signal, coordinator }).finally(() => controller.abort()),
+        serveReads({ home, fetcher, log, signal: controller.signal, coordinator }).finally(() => controller.abort()),
+      ]);
+      if (!reads.ok && reads.message) log(reads.message);
+      return beat.ok && reads.ok ? 0 : 1;
+    } finally {
+      coordinator.close();
+      process.off('SIGINT', onSigint);
+      signal?.removeEventListener('abort', onExternalAbort);
+    }
   } else { log(HELP); return command && !values.help ? 1 : 0; }
   log(result.message);
   return result.ok ? 0 : 1;

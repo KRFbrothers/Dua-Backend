@@ -21,7 +21,7 @@
 // needs a live code the owner created, heartbeat needs a token whose hash is stored. dua_computers is
 // service_role only, so every database call here uses SUPABASE_SERVICE_ROLE_KEY and always filters by
 // the verified owner id or by a hash.
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { isAiOwner } from './account.mjs';
@@ -30,12 +30,19 @@ import { memberStore, newInviteCode, normalizeInviteCode, storeCall } from './me
 export const PAIR_MINUTES = 10;
 export const MAX_COMPUTERS = 10;
 export const MAX_FOLDERS = 20;
-/** A computer counts as on when its last heartbeat is newer than this. The helper beats every 60 s. */
+/** A computer counts as on when its last heartbeat is newer than this. */
 export const ONLINE_SECONDS = 150;
 const MAX_BODY = 8 * 1024;
-/** How long Dua AI waits for the helper. The helper asks for new reads every few seconds. */
+/** How long Dua AI waits for the helper. */
 export const READ_WAIT_MS = 20_000;
-const READ_POLL_MS = 700;
+/** Fallback DB poll interval when saveRead lands on another instance instead of notifying in-process. */
+export const READ_FALLBACK_POLL_MS = 3_000;
+/** Minimum interval between stale-row cleanup sweeps per owner. */
+export const READ_CLEANUP_INTERVAL_MS = 5 * 60_000;
+/** How long GET /api/computers or readFiles waits for a Realtime presence probe heartbeat. */
+export const PROBE_WAIT_MS = 1_500;
+export const WAKEUP_EVENT = 'wakeup';
+export const PROBE_EVENT = 'probe';
 /** A queued read older than this is not handed to the helper: nobody is waiting for it any more. */
 const READ_PICKUP_SECONDS = 60;
 export const READ_KEEP_MINUTES = 10;
@@ -138,6 +145,165 @@ async function readBody(request, limit = MAX_BODY) {
 
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const COLUMNS = 'id,name,platform,folders,paired_at,last_seen_at';
+const INTERNAL_COLUMNS = `${COLUMNS},token_hash`;
+
+// In-process waiters avoid tight DB polling when readFiles/GET and saveRead/heartbeat share an instance.
+const readWaiters = new Map();
+const heartbeatWaiters = new Map();
+const lastCleanupAt = new Map();
+
+/** Converts a Supabase project URL into its Realtime WebSocket endpoint, or null when invalid. */
+export function realtimeWebsocketUrl(supabaseUrl) {
+  if (typeof supabaseUrl !== 'string' || !supabaseUrl.trim()) return null;
+  let url;
+  try { url = new URL(supabaseUrl.trim()); } catch { return null; }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.pathname = '/realtime/v1/websocket';
+  url.search = '';
+  url.hash = '';
+  return url.toString();
+}
+
+/** Private, deterministic high-entropy broadcast topic derived server-side without a schema change. */
+export function wakeupTopic(computerId, tokenHashValue, serviceRoleKey) {
+  return 'dua-wakeup-' + createHmac('sha256', serviceRoleKey)
+    .update(`dua-computer-wakeup:${computerId}:${tokenHashValue}`)
+    .digest('base64url');
+}
+
+/** Optional Realtime wakeup config returned to the helper on heartbeat; never exposes service_role. */
+export function buildWakeupConfig(row, env, fallbackTokenHash = null) {
+  const url = realtimeWebsocketUrl(env?.SUPABASE_URL);
+  const anonKey = typeof env?.SUPABASE_ANON_KEY === 'string' ? env.SUPABASE_ANON_KEY.trim() : '';
+  const serviceKey = typeof env?.SUPABASE_SERVICE_ROLE_KEY === 'string' ? env.SUPABASE_SERVICE_ROLE_KEY.trim() : '';
+  const hash = row?.token_hash || fallbackTokenHash;
+  if (!url || !anonKey || !serviceKey || !row?.id || !hash) return null;
+  return { url, anonKey, topic: wakeupTopic(row.id, hash, serviceKey) };
+}
+
+/** Publishes an empty wakeup or presence probe signal via Supabase Realtime HTTP Broadcast. Best-effort. */
+async function publishWakeup(env, fetcher, topic, event) {
+  const base = typeof env?.SUPABASE_URL === 'string' ? env.SUPABASE_URL.trim().replace(/\/+$/, '') : '';
+  const serviceKey = typeof env?.SUPABASE_SERVICE_ROLE_KEY === 'string' ? env.SUPABASE_SERVICE_ROLE_KEY.trim() : '';
+  if (!base || !serviceKey || !topic) return false;
+  try {
+    const response = await fetcher(`${base}/realtime/v1/api/broadcast`, {
+      method: 'POST',
+      headers: {
+        apikey: serviceKey,
+        authorization: `Bearer ${serviceKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ messages: [{ topic, event, payload: {} }] }),
+      signal: AbortSignal.timeout(3000),
+    });
+    return Boolean(response?.ok);
+  } catch {
+    return false;
+  }
+}
+
+function registerHeartbeatWaiter(computerId, timeoutMs, signal) {
+  let done;
+  let timer;
+  let settled = false;
+  const finish = value => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    const set = heartbeatWaiters.get(computerId);
+    if (set) {
+      set.delete(finish);
+      if (!set.size) heartbeatWaiters.delete(computerId);
+    }
+    done(value);
+  };
+  const promise = new Promise(resolve => {
+    done = resolve;
+    if (signal?.aborted) { settled = true; resolve(null); return; }
+    let set = heartbeatWaiters.get(computerId);
+    if (!set) { set = new Set(); heartbeatWaiters.set(computerId, set); }
+    set.add(finish);
+    timer = setTimeout(() => finish(null), timeoutMs);
+    signal?.addEventListener('abort', () => finish(null), { once: true });
+  });
+  return { promise, cancel: () => finish(null) };
+}
+
+function notifyHeartbeatWaiters(computerId, computer) {
+  const set = heartbeatWaiters.get(computerId);
+  if (!set) return;
+  for (const finish of [...set]) finish(computer);
+}
+
+function registerReadWaiter(readId, computerId) {
+  let done;
+  let settled = false;
+  const finish = value => {
+    if (settled) return;
+    settled = true;
+    const current = readWaiters.get(readId);
+    if (current?.resolve === finish) readWaiters.delete(readId);
+    done(value);
+  };
+  const promise = new Promise(resolve => {
+    done = resolve;
+    readWaiters.set(readId, { computerId, resolve: finish });
+  });
+  return { promise, cancel: () => finish(null) };
+}
+
+function notifyReadWaiter(readId, computerId, outcome) {
+  const waiter = readWaiters.get(readId);
+  if (!waiter || waiter.computerId !== computerId) return;
+  readWaiters.delete(readId);
+  waiter.resolve(outcome);
+}
+
+/**
+ * Probes computers whose last_seen_at is older than ONLINE_SECONDS by broadcasting an empty Realtime
+ * probe event and briefly awaiting a helper heartbeat. Avoids 60-second idle Cloud Run heartbeats.
+ */
+async function probeOfflineComputers(rows, { env, fetcher, call, ownerId, signal }) {
+  const now = Date.now();
+  const presented = rows.map(row => presentComputer(row, now));
+  const offlineIndices = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (!presented[i].online && buildWakeupConfig(rows[i], env)) offlineIndices.push(i);
+  }
+  if (!offlineIndices.length || signal?.aborted) return presented;
+
+  const timedOutIndices = [];
+  await Promise.all(offlineIndices.map(async index => {
+    const row = rows[index];
+    const wakeup = buildWakeupConfig(row, env);
+    const waiter = registerHeartbeatWaiter(row.id, PROBE_WAIT_MS, signal);
+    try {
+      const sent = await publishWakeup(env, fetcher, wakeup.topic, PROBE_EVENT);
+      if (!sent) { waiter.cancel(); return; }
+      const refreshed = await waiter.promise;
+      if (refreshed) presented[index] = refreshed;
+      else if (!signal?.aborted) timedOutIndices.push(index);
+    } finally {
+      waiter.cancel();
+    }
+  }));
+
+  // Cross-instance fallback: if the helper's heartbeat landed on another instance, re-read once.
+  if (timedOutIndices.length && !signal?.aborted) {
+    const { response, data } = await call(`/rest/v1/dua_computers?select=${COLUMNS}&owner_id=eq.${ownerId}&token_hash=not.is.null&limit=${MAX_COMPUTERS}`);
+    if (response.ok && Array.isArray(data)) {
+      const checkNow = Date.now();
+      const byId = new Map(data.map(row => [row.id, presentComputer(row, checkNow)]));
+      for (const index of timedOutIndices) {
+        const fresh = byId.get(rows[index].id);
+        if (fresh) presented[index] = fresh;
+      }
+    }
+  }
+  return presented;
+}
 
 export async function handleComputers(request, { env = process.env, fetcher = fetch } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean); // ['api', 'computers', action|id?]
@@ -151,7 +317,7 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
   if (action === 'pair' || action === 'heartbeat') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
     if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
-    return action === 'pair' ? pair(request, call) : heartbeat(request, call);
+    return action === 'pair' ? pair(request, call) : heartbeat(request, call, env);
   }
   if (action === 'reads') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
@@ -174,10 +340,10 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
 
   if (!action) {
     if (request.method !== 'GET') return reply({ error: 'Method not allowed.' }, 405);
-    const { response, data } = await call(`/rest/v1/dua_computers?select=${COLUMNS}&owner_id=eq.${ownerId}&token_hash=not.is.null&order=paired_at.asc&limit=${MAX_COMPUTERS}`);
+    const { response, data } = await call(`/rest/v1/dua_computers?select=${INTERNAL_COLUMNS}&owner_id=eq.${ownerId}&token_hash=not.is.null&order=paired_at.asc&limit=${MAX_COMPUTERS}`);
     if (!response.ok || !Array.isArray(data)) return failed();
-    const now = Date.now();
-    return reply({ computers: data.map(row => presentComputer(row, now)), checkedAt: new Date(now).toISOString() });
+    const computers = await probeOfflineComputers(data, { env, fetcher, call, ownerId, signal: request.signal });
+    return reply({ computers, checkedAt: new Date().toISOString() });
   }
 
   if (action === 'pair-code') {
@@ -203,7 +369,7 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
   if (parts[3] === 'files') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
     if (!UUID.test(action)) return reply({ error: 'Choose a valid computer.' }, 400);
-    return readFiles(request, call, ownerId, action.toLowerCase());
+    return readFiles(request, call, ownerId, action.toLowerCase(), env, fetcher);
   }
 
   if (request.method !== 'DELETE') return reply({ error: 'Method not allowed.' }, 405);
@@ -239,7 +405,7 @@ async function pair(request, call) {
   return reply({ computer: { id: rows[0].id, name: rows[0].name, platform: rows[0].platform }, token }, 201);
 }
 
-async function heartbeat(request, call) {
+async function heartbeat(request, call, env) {
   const header = request.headers.get('authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
   if (!TOKEN.test(token)) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
@@ -248,12 +414,16 @@ async function heartbeat(request, call) {
   if (!isObject(data)) return reply({ error: 'Invalid request.' }, 400);
   const folders = cleanFolders(data.folders ?? []);
   if (!folders) return reply({ error: `Send up to ${MAX_FOLDERS} folder names (not paths), each up to 100 characters.` }, 400);
-  const { response, data: rows } = await call(`/rest/v1/dua_computers?token_hash=eq.${tokenHash(token)}&select=${COLUMNS}`, {
+  const hash = tokenHash(token);
+  const { response, data: rows } = await call(`/rest/v1/dua_computers?token_hash=eq.${hash}&select=${INTERNAL_COLUMNS}`, {
     method: 'PATCH', prefer: 'return=representation', body: { last_seen_at: new Date().toISOString(), folders },
   });
   if (!response.ok || !Array.isArray(rows)) return failed();
   if (!rows.length) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
-  return reply({ computer: presentComputer(rows[0]) });
+  const computer = presentComputer(rows[0]);
+  notifyHeartbeatWaiters(computer.id, computer);
+  const wakeup = buildWakeupConfig(rows[0], env, hash);
+  return reply({ computer, ...(wakeup ? { wakeup } : {}) });
 }
 
 /** The linked computer this helper token belongs to ({ id, owner_id }), or a 401/502 reply. */
@@ -274,9 +444,10 @@ const wait = (ms, signal) => new Promise(done => {
 
 /**
  * Owner: list a shared folder or read one text file in it, on one linked computer that is on.
- * Queues one dua_computer_reads row, waits for the helper's answer and deletes the row again.
+ * Queues one dua_computer_reads row, broadcasts an empty Realtime wakeup, waits for the helper's
+ * answer (via in-process notification or slower fallback DB check) and deletes the row again.
  */
-async function readFiles(request, call, ownerId, computerId) {
+async function readFiles(request, call, ownerId, computerId, env, fetcher) {
   const { data, response: invalid } = await readBody(request);
   if (invalid) return invalid;
   if (!isObject(data)) return reply({ error: 'Invalid request.' }, 400);
@@ -288,10 +459,13 @@ async function readFiles(request, call, ownerId, computerId) {
   if (path === null) return reply({ error: 'Give a path inside the shared folder, like notes/plan.txt (no .. and no drive).' }, 400);
   if (kind === 'read' && !path) return reply({ error: 'Name the file to read inside the folder.' }, 400);
 
-  const found = await call(`/rest/v1/dua_computers?select=${COLUMNS}&id=eq.${computerId}&owner_id=eq.${ownerId}&token_hash=not.is.null&limit=1`);
+  const found = await call(`/rest/v1/dua_computers?select=${INTERNAL_COLUMNS}&id=eq.${computerId}&owner_id=eq.${ownerId}&token_hash=not.is.null&limit=1`);
   if (!found.response.ok || !Array.isArray(found.data)) return failed();
   if (!found.data.length) return reply({ error: 'Computer not found.' }, 404);
-  const computer = presentComputer(found.data[0]);
+  let computer = presentComputer(found.data[0]);
+  if (!computer.online) {
+    [computer] = await probeOfflineComputers([found.data[0]], { env, fetcher, call, ownerId, signal: request.signal });
+  }
   const label = { id: computer.id, name: computer.name };
   if (!computer.online) {
     return reply({ error: `${computer.name || 'This computer'} is off. Start the Dua helper on it (node dua-helper.mjs run).`, offline: true, computer: label }, 409);
@@ -300,8 +474,14 @@ async function readFiles(request, call, ownerId, computerId) {
     return reply({ error: `"${folder}" is not shared from ${computer.name || 'this computer'}.`, folders: computer.folders, computer: label }, 404);
   }
 
-  const old = new Date(Date.now() - READ_KEEP_MINUTES * 60000).toISOString();
-  await call(`/rest/v1/dua_computer_reads?owner_id=eq.${ownerId}&created_at=lt.${encodeURIComponent(old)}`, { method: 'DELETE' });
+  const now = Date.now();
+  if (now - (lastCleanupAt.get(ownerId) ?? 0) >= READ_CLEANUP_INTERVAL_MS) {
+    if (lastCleanupAt.size >= 100) lastCleanupAt.clear();
+    lastCleanupAt.set(ownerId, now);
+    const old = new Date(now - READ_KEEP_MINUTES * 60000).toISOString();
+    await call(`/rest/v1/dua_computer_reads?owner_id=eq.${ownerId}&created_at=lt.${encodeURIComponent(old)}`, { method: 'DELETE' });
+  }
+
   const queued = await call('/rest/v1/dua_computer_reads', {
     method: 'POST', prefer: 'return=representation',
     body: { owner_id: ownerId, computer_id: computer.id, kind, folder, path },
@@ -309,10 +489,24 @@ async function readFiles(request, call, ownerId, computerId) {
   const id = Array.isArray(queued.data) ? queued.data[0]?.id : null;
   if (!queued.response.ok || !UUID.test(String(id || ''))) return failed();
 
+  const waiter = registerReadWaiter(id, computer.id);
+  const wakeup = buildWakeupConfig(found.data[0], env);
   try {
+    if (wakeup) await publishWakeup(env, fetcher, wakeup.topic, WAKEUP_EVENT);
+
     const deadline = Date.now() + READ_WAIT_MS;
+    const notified = waiter.promise.then(outcome => ({ source: 'memory', outcome }));
     while (Date.now() < deadline && !request.signal?.aborted) {
-      await wait(READ_POLL_MS, request.signal);
+      const remaining = Math.max(0, deadline - Date.now());
+      const step = await Promise.race([
+        notified,
+        wait(Math.min(READ_FALLBACK_POLL_MS, remaining), request.signal).then(() => ({ source: 'timer' })),
+      ]);
+      if (step.source === 'memory' && step.outcome) {
+        if (step.outcome.status === 'failed') return reply({ error: cleanError(step.outcome.error), computer: label, folder, path }, 422);
+        if (step.outcome.status === 'done') return reply({ computer: label, folder, path, ...step.outcome.result });
+      }
+      if (request.signal?.aborted) break;
       const { response, data: rows } = await call(`/rest/v1/dua_computer_reads?select=status,result,error&id=eq.${id}&owner_id=eq.${ownerId}`);
       if (!response.ok || !Array.isArray(rows)) return failed();
       const row = rows[0];
@@ -327,6 +521,7 @@ async function readFiles(request, call, ownerId, computerId) {
     }
     return reply({ error: `${computer.name || 'The computer'} did not answer in ${READ_WAIT_MS / 1000} seconds. Check that the Dua helper is running.`, computer: label }, 504);
   } finally {
+    waiter.cancel();
     await call(`/rest/v1/dua_computer_reads?id=eq.${id}&owner_id=eq.${ownerId}`, { method: 'DELETE' }).catch(() => {});
   }
 }
@@ -354,16 +549,21 @@ async function saveRead(request, call, id) {
   if (!found.response.ok || !Array.isArray(found.data)) return failed();
   if (!found.data.length) return reply({ error: 'Nobody is waiting for this read any more.' }, 404);
   let body;
+  let outcome;
   if (data.error !== undefined) {
-    body = { status: 'failed', error: cleanError(data.error), done_at: new Date().toISOString() };
+    const error = cleanError(data.error);
+    body = { status: 'failed', error, done_at: new Date().toISOString() };
+    outcome = { status: 'failed', error };
   } else {
     const result = cleanResult(found.data[0].kind, data.result);
     if (!result) return reply({ error: 'This answer does not fit the read.' }, 400);
     body = { status: 'done', result: JSON.stringify(result), done_at: new Date().toISOString() };
+    outcome = { status: 'done', result };
   }
   const { response, data: rows } = await call(`/rest/v1/dua_computer_reads?id=eq.${id}&computer_id=eq.${computer.id}&status=eq.sent`,
     { method: 'PATCH', prefer: 'return=representation', body });
   if (!response.ok || !Array.isArray(rows)) return failed();
   if (!rows.length) return reply({ error: 'Nobody is waiting for this read any more.' }, 404);
+  notifyReadWaiter(id, computer.id, outcome);
   return reply({ saved: true });
 }
