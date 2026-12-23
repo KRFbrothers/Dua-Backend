@@ -4,9 +4,11 @@ ADK_SESSION_DB_URL is server-only. SQLite is for local persisted tests; producti
 uses a dedicated PostgreSQL database/role, never Cloud Run's temporary disk.
 Atomic claims are consumed before side effects; uncertain writes are not retried.
 """
+import atexit
 import hashlib
 import os
 import secrets
+import threading
 import time
 
 
@@ -15,6 +17,55 @@ def database_url():
 
 
 SEARCH_PATH_SQL = 'SET SESSION search_path TO dua_adk, extensions'
+SYNC_POOL_SIZE = 2
+SYNC_MAX_OVERFLOW = 3
+SYNC_POOL_RECYCLE = 300
+SYNC_POOL_TIMEOUT = 10
+ASYNC_POOL_SIZE = 1
+ASYNC_MAX_OVERFLOW = 1
+ASYNC_POOL_RECYCLE = 300
+
+_ENGINE_LOCK = threading.Lock()
+_ENGINES = {}
+
+
+def _use_null_pool(url):
+    mode = os.environ.get('ADK_DB_POOL_MODE', '').strip().lower()
+    if mode == 'null':
+        return True
+    if url.get_backend_name() != 'postgresql':
+        return True
+    # Supabase transaction pooler (port 6543) multiplexes statements across
+    # backend sessions; never inherit session-level pooling state there.
+    return url.port == 6543
+
+
+def _clear_engines_after_fork():
+    """Drop inherited engine references in a forked child without closing parent sockets."""
+    global _ENGINE_LOCK
+    _ENGINE_LOCK = threading.Lock()
+    _ENGINES.clear()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_clear_engines_after_fork)
+
+
+def dispose_engines():
+    """Dispose and clear cached sync engines owned by the current process."""
+    pid = os.getpid()
+    with _ENGINE_LOCK:
+        items = list(_ENGINES.items())
+        _ENGINES.clear()
+    for key, db in items:
+        if key[0] == pid:
+            try:
+                db.dispose()
+            except Exception:  # noqa: BLE001, S110 - best-effort process shutdown cleanup
+                pass
+
+
+atexit.register(dispose_engines)
 
 
 def _pin_search_path(dbapi_connection, _record):
@@ -45,18 +96,27 @@ def _attach_search_path(sync_engine):
 
 def service():
     from google.adk.sessions import DatabaseSessionService
-    from sqlalchemy.pool import NullPool
-    options = {'poolclass':NullPool,'hide_parameters':True}
     from sqlalchemy.engine import make_url
+    from sqlalchemy.pool import NullPool
     url = make_url(database_url())
+    if _use_null_pool(url):
+        options = {'poolclass': NullPool, 'hide_parameters': True}
+    else:
+        options = {
+            'pool_size': ASYNC_POOL_SIZE,
+            'max_overflow': ASYNC_MAX_OVERFLOW,
+            'pool_pre_ping': True,
+            'pool_recycle': ASYNC_POOL_RECYCLE,
+            'hide_parameters': True,
+        }
     if url.get_backend_name() == 'sqlite':
-        url=url.set(drivername='sqlite+aiosqlite')
+        url = url.set(drivername='sqlite+aiosqlite')
     if url.get_backend_name() == 'postgresql':
-        url=url.set(drivername='postgresql+asyncpg')
+        url = url.set(drivername='postgresql+asyncpg')
         import ssl
-        local = url.host in ('localhost','127.0.0.1','::1') and os.environ.get('ADK_DB_LOCAL') == '1'
-        options['connect_args'] = {'server_settings':{'search_path':'dua_adk,extensions'},
-                                   'ssl':False if local else ssl.create_default_context(), 'timeout':10}
+        local = url.host in ('localhost', '127.0.0.1', '::1') and os.environ.get('ADK_DB_LOCAL') == '1'
+        options['connect_args'] = {'server_settings': {'search_path': 'dua_adk,extensions'},
+                                   'ssl': False if local else ssl.create_default_context(), 'timeout': 10}
     sessions = DatabaseSessionService(db_url=url.render_as_string(hide_password=False), **options)
     _attach_search_path(sessions.db_engine.sync_engine)
     return sessions
@@ -65,19 +125,45 @@ def service():
 def engine():
     from sqlalchemy import create_engine
     from sqlalchemy.engine import make_url
-    from sqlalchemy.pool import NullPool
-    url = make_url(database_url())
+    from sqlalchemy.pool import NullPool, QueuePool
+    raw_url = database_url()
+    url = make_url(raw_url)
     if url.get_backend_name() == 'sqlite':
         url = url.set(drivername='sqlite')
     elif url.get_backend_name() == 'postgresql':
         url = url.set(drivername='postgresql+psycopg')
     else:
         raise ValueError('ADK sessions support only SQLite locally or PostgreSQL in production')
-    options = {}
-    if url.get_backend_name() == 'postgresql':
-        local = url.host in ('localhost','127.0.0.1','::1') and os.environ.get('ADK_DB_LOCAL') == '1'
-        options['connect_args'] = {'options':'-csearch_path=dua_adk,extensions', 'sslmode':'disable' if local else 'verify-full', 'connect_timeout':5}
-    return _attach_search_path(create_engine(url, poolclass=NullPool, hide_parameters=True, **options))
+    null_pool = _use_null_pool(url)
+    local = (url.get_backend_name() == 'postgresql'
+             and url.host in ('localhost', '127.0.0.1', '::1')
+             and os.environ.get('ADK_DB_LOCAL') == '1')
+    key = (os.getpid(), raw_url, null_pool, local)
+    with _ENGINE_LOCK:
+        cached = _ENGINES.get(key)
+        if cached is not None:
+            return cached
+        options = {'hide_parameters': True}
+        if null_pool:
+            options['poolclass'] = NullPool
+        else:
+            options.update({
+                'poolclass': QueuePool,
+                'pool_size': SYNC_POOL_SIZE,
+                'max_overflow': SYNC_MAX_OVERFLOW,
+                'pool_pre_ping': True,
+                'pool_recycle': SYNC_POOL_RECYCLE,
+                'pool_timeout': SYNC_POOL_TIMEOUT,
+            })
+        if url.get_backend_name() == 'postgresql':
+            options['connect_args'] = {
+                'options': '-csearch_path=dua_adk,extensions',
+                'sslmode': 'disable' if local else 'verify-full',
+                'connect_timeout': 5,
+            }
+        created = _attach_search_path(create_engine(url, **options))
+        _ENGINES[key] = created
+        return created
 
 
 def tables():
@@ -121,7 +207,7 @@ def initialize():
                 # access is additionally owner-scoped. No API-role policies.
                 con.execute(text('ALTER TABLE dua_coding_workspaces ENABLE ROW LEVEL SECURITY'))
     finally:
-        db.dispose()
+        dispose_engines()
 
 
 class SqlPendingStore:
@@ -169,8 +255,6 @@ class SqlPendingStore:
             if row and row['state'] == 'pending' and row['expires'] > now:
                 return row['payload']
             raise agent_safety.ApprovalError('This action was already claimed.', 409) from None
-        finally:
-            db.dispose()
 
     def take(self, action_id, owner):
         from sqlalchemy import update
@@ -180,17 +264,14 @@ class SqlPendingStore:
             raise agent_safety.ApprovalError('Approval not found.', 404)
         _, table = tables()
         db = engine()
-        try:
-            with db.begin() as con:
-                row = con.execute(update(table).where(table.c.id == action_id, table.c.owner == owner,
-                    table.c.state == 'pending').values(state='claimed').returning(table.c.expires, table.c.payload)).first()
-            if row is None:
-                raise agent_safety.ApprovalError('Approval not found or already used.', 404)
-            if row.expires <= time.time():
-                raise agent_safety.ApprovalError('Approval expired. Ask the agent again.', 410)
-            return row.payload
-        finally:
-            db.dispose()
+        with db.begin() as con:
+            row = con.execute(update(table).where(table.c.id == action_id, table.c.owner == owner,
+                table.c.state == 'pending').values(state='claimed').returning(table.c.expires, table.c.payload)).first()
+        if row is None:
+            raise agent_safety.ApprovalError('Approval not found or already used.', 404)
+        if row.expires <= time.time():
+            raise agent_safety.ApprovalError('Approval expired. Ask the agent again.', 410)
+        return row.payload
 
 
 def approvals():
@@ -230,8 +311,6 @@ def status():
                 'durableAcrossInstances':db.url.get_backend_name()=='postgresql'}
     except Exception:  # noqa: BLE001 - a diagnostic: any DB failure is the same safe answer
         return {'configured':True,'ready':False,'reason':'unavailable','durableAcrossInstances':False}
-    finally:
-        db.dispose()
 
 
 class TaskBusy(Exception):
@@ -247,17 +326,15 @@ def acquire(owner,task_id,seconds=960):
     table=metadata.tables['dua_agent_leases']
     holder=str(uuid.uuid4())
     db=engine()
-    try:
-        with db.begin() as con:
-            result=con.execute(update(table).where(table.c.id==task_id,table.c.owner==owner,
-                table.c.expires<=time.time()).values(holder=holder,expires=time.time()+seconds))
-            if result.rowcount:return holder
-            try:
-                con.execute(insert(table).values(id=task_id,owner=owner,holder=holder,expires=time.time()+seconds))
-            except IntegrityError:
-                raise TaskBusy('This task is already running. Resume after it stops.') from None
-        return holder
-    finally:db.dispose()
+    with db.begin() as con:
+        result=con.execute(update(table).where(table.c.id==task_id,table.c.owner==owner,
+            table.c.expires<=time.time()).values(holder=holder,expires=time.time()+seconds))
+        if result.rowcount:return holder
+        try:
+            con.execute(insert(table).values(id=task_id,owner=owner,holder=holder,expires=time.time()+seconds))
+        except IntegrityError:
+            raise TaskBusy('This task is already running. Resume after it stops.') from None
+    return holder
 
 
 def release(owner,task_id,holder):
@@ -265,10 +342,8 @@ def release(owner,task_id,holder):
     metadata,_=tables()
     table=metadata.tables['dua_agent_leases']
     db=engine()
-    try:
-        with db.begin() as con:
-            con.execute(delete(table).where(table.c.id==task_id,table.c.owner==owner,table.c.holder==holder))
-    finally:db.dispose()
+    with db.begin() as con:
+        con.execute(delete(table).where(table.c.id==task_id,table.c.owner==owner,table.c.holder==holder))
 
 
 def lock_owner(connection,owner,scope):
