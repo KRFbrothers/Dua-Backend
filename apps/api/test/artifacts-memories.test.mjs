@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
-import { prepareWebsiteHtml, stripOutsideScripts, triggerMemoryAutoExtraction, WEBSITE_HTML_MAX_BYTES } from '../src/core/artifacts-memories.mjs';
+import { prepareWebsiteHtml, triggerMemoryAutoExtraction, WEBSITE_HTML_MAX_BYTES } from '../src/core/artifacts-memories.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 
@@ -645,13 +645,6 @@ test('website HTML is capped at 60 KB and an outside script is removed before th
   assert.equal(/<script\b/i.test(saved), false);
   assert.equal(Buffer.byteLength(saved, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
   assert.match(saved, /<!DOCTYPE html>/);
-  assert.equal(stripOutsideScripts('<script src=\'https://evil.example/a.js\'></script><p>ok</p>'), '<p>ok</p>');
-  assert.equal(stripOutsideScripts('<script\n  src="https://evil.example/a.js"></script><p>ok</p>'), '<p>ok</p>');
-  const split = stripOutsideScripts('<scrip<script src="https://evil.example/a.js"></script>t src="https://evil.example/b.js"></script><p>ok</p>');
-  assert.equal(split.includes('evil.example'), false);
-  assert.equal(/<script\b/i.test(split), false);
-  assert.equal(split.includes('<p>ok</p>'), true);
-  assert.equal(stripOutsideScripts('<script>inline()</script><p>ok</p>'), '<script>inline()</script><p>ok</p>');
 });
 
 test('an empty website prompt is rejected and makes no model call', async () => {

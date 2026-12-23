@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { guardChatAccess } from './access-policy.mjs';
 import { executionConfig, executionDb, requireEnabled, WorkflowError, WORKFLOW_TOOLS } from './workflow-execution.mjs';
-import { tickAgentTriggers } from './workflow-automation.mjs';
+import { fetchScheduleTriggers, tickAgentTriggers } from './workflow-automation.mjs';
 import { maybeNightlyReorganize } from './memory-reorganize.mjs';
 import { maybeMorningBrief } from './morning-brief.mjs';
 import { dispatchPushNotification } from './notifications.mjs';
@@ -188,20 +188,55 @@ async function finishTriggerRun(run, steps, owner, { env, fetcher, log, failed, 
   } catch { log('trigger_completion_failed', { runId: run.id }); }
 }
 
-export async function runWorkerOnce({ env = process.env, fetcher = fetch, signal = new AbortController().signal, getOwner = createWorkflowIdentity({ env, fetcher }).getOwner, log = defaultLog } = {}) {
+export async function runWorkerOnce({
+  env = process.env,
+  fetcher = fetch,
+  signal = new AbortController().signal,
+  getOwner = createWorkflowIdentity({ env, fetcher }).getOwner,
+  log = defaultLog,
+  runWorkflowTick = true,
+  runScheduleTick = true,
+  onAuthError,
+} = {}) {
   requireEnabled(env);
   let owner = await getOwner(env, fetcher, signal);
-  const db = (path, extra = {}) => executionDb(path, { env, fetcher, signal, token: owner.token, ...extra });
+  const db = async (path, extra = {}) => {
+    try {
+      return await executionDb(path, { env, fetcher, signal, token: owner.token, ...extra });
+    } catch (error) {
+      if (error?.status === 401 || error?.status === 403) onAuthError?.();
+      throw error;
+    }
+  };
   if (env.DUA_WORKFLOW_AUTOMATION_ENABLED === '1') {
-    await db('rpc/dua_workflow_tick', { body: { p_owner: owner.user.id } });
-    // K6: PR H schedule triggers (IST cron). A failure here never blocks already queued runs.
-    try { await tickAgentTriggers({ owner, env, fetcher, signal, log }); }
-    catch { log('trigger_tick_unavailable'); }
-    // Step 5: the owner's memory is reorganized once a night (03:00 IST); it never blocks runs.
-    await maybeNightlyReorganize({ owner, env, fetcher, signal, log });
-    // Real Morning brief: runs at the owner's brief schedule (default 11:00 AM IST); never blocks runs.
-    try { await maybeMorningBrief({ owner, env, fetcher, signal, log }); }
-    catch { log('morning_brief_unavailable'); }
+    if (runWorkflowTick) {
+      await db('rpc/dua_workflow_tick', { body: { p_owner: owner.user.id } });
+    }
+    if (runScheduleTick) {
+      // Share one dua_agent_triggers read between schedule triggers and Morning brief.
+      let scheduleTriggers = null;
+      try {
+        scheduleTriggers = await fetchScheduleTriggers({ owner, env, fetcher, signal });
+      } catch (error) {
+        if (error?.status === 401 || error?.status === 403) onAuthError?.();
+        log('trigger_tick_unavailable');
+      }
+      if (scheduleTriggers !== null) {
+        // K6: PR H schedule triggers (IST cron). A failure here never blocks already queued runs.
+        try { await tickAgentTriggers({ owner, env, fetcher, signal, log, triggers: scheduleTriggers }); }
+        catch (error) {
+          if (error?.status === 401 || error?.status === 403) onAuthError?.();
+          log('trigger_tick_unavailable');
+        }
+      }
+      // Step 5: the owner's memory is reorganized once a night (03:00 IST); it never blocks runs.
+      await maybeNightlyReorganize({ owner, env, fetcher, signal, log });
+      // Real Morning brief: runs at the owner's brief schedule (default 11:00 AM IST); never blocks runs.
+      if (scheduleTriggers !== null) {
+        try { await maybeMorningBrief({ owner, env, fetcher, signal, log, triggers: scheduleTriggers }); }
+        catch { log('morning_brief_unavailable'); }
+      }
+    }
   }
   const worker = randomUUID();
   const rows = await db('rpc/dua_workflow_claim', { body: { p_worker: worker, p_owner: owner.user.id } });

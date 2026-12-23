@@ -46,7 +46,6 @@ const ALLOWLIST = [
   { check: 'same-name', name: 'routes.py', severity: 'ok', reason: 'one router per engine sub-package (agent, chat, tasks)' },
   { check: 'same-name', name: 'LICENSE', severity: 'ok', reason: 'root project licence plus a vendored third-party licence' },
   { check: 'same-name', name: 'README.md', severity: 'ok', reason: 'root project README plus apps/api/scripts/README.md for the scripts folder' },
-  { check: 'same-name', name: 'agent_automation.py', severity: 'ok', reason: 'dua_engine/agent copy is a 230 B re-export shim, not a second implementation' },
   { check: 'same-name', name: 'automation_companion.py', severity: 'ok', reason: 'apps/ai-engine copy is a 347 B re-export shim' },
   { check: 'same-name', name: 'coding_runner_server.py', severity: 'ok', reason: 'apps/ai-engine copy is a 230 B re-export shim' },
 

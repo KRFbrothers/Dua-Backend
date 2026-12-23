@@ -136,16 +136,15 @@ REVISE_PROMPT = (
 
 
 def helpers_sequential():
-    """ADK_HELPERS_SEQUENTIAL=1 (default) runs helpers one after another so they do not burst the shared
-    per-minute Vertex quota (429 RESOURCE_EXHAUSTED). 0 = old parallel helpers (rollback)."""
-    return os.environ.get("ADK_HELPERS_SEQUENTIAL", "1").strip() != "0"
+    """ADK_HELPERS_SEQUENTIAL=0 (default) runs independent Wave-0 helpers concurrently via workflow_root,
+    relying on ADK_GEMINI_RETRY backoff for quota spikes. 1 = sequential helpers (rollback)."""
+    return os.environ.get("ADK_HELPERS_SEQUENTIAL", "0").strip() == "1"
 
 
 def context_cache_enabled():
-    """ADK_CONTEXT_CACHE=1 turns on ADK's Gemini context cache (system prompt + tool schemas prefix) for real
-    ADK runs. Off by default: explicit caches have a storage cost, and ADK only caches once a previous
-    request in the session reached CONTEXT_CACHE_MIN_TOKENS (tool loops, not one-shot answers)."""
-    return os.environ.get("ADK_CONTEXT_CACHE", "0").strip() == "1"
+    """ADK_CONTEXT_CACHE=1 (default) turns on ADK's Gemini context cache (system prompt + tool schemas prefix)
+    for real ADK runs once a request reaches CONTEXT_CACHE_MIN_TOKENS. 0 = explicit opt-out."""
+    return os.environ.get("ADK_CONTEXT_CACHE", "1").strip() != "0"
 
 
 def context_cache_config(adk):
@@ -205,6 +204,55 @@ def parse_review(text):
     issues = [" ".join(str(i).split())[:300] for i in data.get("issues") or [] if str(i).strip()][:5]
     verdict = data["verdict"] if data["verdict"] != "needs_fix" or issues else "ok"
     return {"verdict": verdict, "issues": issues}
+
+
+_SIMPLE_GREETING = re.compile(
+    r"^(?:hi+|hii+|hello+|hey+|hola|yo|salam|assalam[ou]?\s*alaikum|namaste|good\s+(?:morning|afternoon|evening|night)|"
+    r"thanks?|thank\s+you|thx|ok(?:ay)?|cool|nice|great|bye|kaise\s+ho|kya\s+haal\s+hai|how\s+are\s+you)\b"
+    r"[\s!.?,]*\w{0,12}[\s!.?]*$",
+    re.IGNORECASE,
+)
+_SIMPLE_IDENTITY = re.compile(
+    r"^(?:(?:mera|meri)\s+naam\s+kya(?:\s+hai[n]?)?|what(?:'s|\s+is)\s+my\s+name(?:\s+again)?|"
+    r"who\s+am\s+i|mera\s+naam\s+(?:batao|bataiye|kya\s+tha))\s*[?!.]*$",
+    re.IGNORECASE,
+)
+_MULTI_PART_CUE = re.compile(
+    r"(?:\b(?:and|also|plus|then|as\s+well\s+as|along\s+with|aur|phir|saath\s+hi)\b|;|^\s*(?:\d+\.|[-*])\s)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_DOMAIN_CUES = {
+    "research": re.compile(
+        r"\b(news|latest|search|google|weather|price|explain|what(?:'s|\s+is)|who(?:'s|\s+is)|"
+        r"how\s+does|compare|vs|calculate|time|date|today|summarize)\b",
+        re.IGNORECASE,
+    ),
+    "actions": re.compile(
+        r"\b(remember|recall|yaad\w*|preferences?|prefer|memory|generate\s+(?:an?\s+)?image|"
+        r"draw|picture|save\s+(?:this|it|that|a\s+rule|to\s+space))\b",
+        re.IGNORECASE,
+    ),
+    "code": re.compile(
+        r"\b(repo|repository|github|pull\s+request|pr|commit|branch|codebase|workspace|"
+        r"bug|refactor|diff|ci)\b",
+        re.IGNORECASE,
+    ),
+    "connectors": re.compile(
+        r"\b(mcp|notion|slack|jira|linear|calendar|gmail|email|drive|sheets?|connector)\b",
+        re.IGNORECASE,
+    ),
+}
+
+
+def is_simple_direct_prompt(request_text, allowed):
+    """True for greetings, identity follow-ups, or clear single-helper prompts that do not need controller splitting."""
+    text = (request_text or "").strip() if isinstance(request_text, str) else ""
+    if not text or _SIMPLE_GREETING.match(text) or _SIMPLE_IDENTITY.match(text):
+        return True
+    if len(text.split()) > 25 or _MULTI_PART_CUE.search(text):
+        return False
+    hits = {kind for kind, pattern in _DOMAIN_CUES.items() if pattern.search(text)}
+    return len(hits) == 1 and next(iter(hits)) in set(allowed or ())
 
 
 def enabled():
@@ -1013,16 +1061,17 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
                             pass
         if direct_only and saved is None:
             return direct()
-        cfg_plan = config_for(agent_models.tier_model("controller", agent_model), PLAN_TOKENS, json_out=True)
-        planner = adk.LlmAgent(name="controller", model=model_for("controller", agent_model), generate_content_config=cfg_plan, **extra,
-                               instruction=lambda ctx: PLAN_PROMPT.format(
-                                   code_note="" if "code" in allowed else "; NOT available now",
-                                   connectors_note="" if "connectors" in allowed else "; NOT available now"))
         if saved is not None:
             subtasks = saved.state["dua_plan"]
-        elif len([k for k in allowed if k != "actions"]) < 2:
+        elif len([k for k in allowed if k != "actions"]) < 2 or is_simple_direct_prompt(request_text, allowed):
             subtasks = []
         else:
+            cfg_plan = config_for(agent_models.tier_model("controller", agent_model), PLAN_TOKENS, json_out=True)
+            planner = adk.LlmAgent(name="controller", model=model_for("controller", agent_model),
+                                   generate_content_config=cfg_plan, **extra,
+                                   instruction=lambda ctx: PLAN_PROMPT.format(
+                                       code_note="" if "code" in allowed else "; NOT available now",
+                                       connectors_note="" if "connectors" in allowed else "; NOT available now"))
             plan_started = time.monotonic()
             subtasks = parse_plan(final_text(run_agent(adk, planner, request_text, 2,
                 on_thought=lambda t: thinking(f"[Plan] {t}"), cancelled=cancelled, observer=shared.trace), "controller"), allowed)

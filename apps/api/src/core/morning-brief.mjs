@@ -227,7 +227,7 @@ async function callEngineBrief(summary, ownerToken, { env, fetcher, signal }) {
  * at most one brief per IST day (0 model calls if empty; at most 1 call to /api/brief otherwise),
  * and stores status='failed' without retrying until tomorrow if anything fails.
  */
-export async function maybeMorningBrief({ owner, env = process.env, fetcher = fetch, signal, now = new Date(), log = () => {} } = {}) {
+export async function maybeMorningBrief({ owner, env = process.env, fetcher = fetch, signal, now = new Date(), log = () => {}, triggers: providedTriggers } = {}) {
   if (!owner?.user?.id || !owner?.token) return { skipped: true, reason: 'no_owner' };
   const ownerId = owner.user.id;
   const encodedOwner = encodeURIComponent(ownerId);
@@ -243,18 +243,23 @@ export async function maybeMorningBrief({ owner, env = process.env, fetcher = fe
     return { skipped: true, reason: 'not_configured' };
   }
 
-  // 1. Read Dua AI schedule triggers (to find brief time and today's schedule items).
-  const trigRes = await restGet(
-    base, key, owner.token,
-    `dua_agent_triggers?select=id,agent_id,trigger_type,cron_expr,prompt,enabled,last_run_at,created_at&owner_id=eq.${encodedOwner}&trigger_type=eq.schedule&order=created_at.asc&limit=100`,
-    { fetcher, signal },
-  );
-  if (!trigRes.ok) {
-    log('morning_brief_triggers_unavailable', { status: trigRes.status });
-    return { skipped: true, reason: 'triggers_unavailable' };
+  // 1. Read Dua AI schedule triggers (or reuse the shared schedule tick query).
+  let triggers;
+  if (Array.isArray(providedTriggers)) {
+    triggers = providedTriggers;
+  } else {
+    const trigRes = await restGet(
+      base, key, owner.token,
+      `dua_agent_triggers?select=id,agent_id,trigger_type,cron_expr,prompt,enabled,last_run_at,created_at&owner_id=eq.${encodedOwner}&trigger_type=eq.schedule&order=created_at.asc&limit=100`,
+      { fetcher, signal },
+    );
+    if (!trigRes.ok) {
+      log('morning_brief_triggers_unavailable', { status: trigRes.status });
+      return { skipped: true, reason: 'triggers_unavailable' };
+    }
+    triggers = await trigRes.json().catch(() => null);
+    if (!Array.isArray(triggers)) return { skipped: true, reason: 'triggers_invalid' };
   }
-  const triggers = await trigRes.json().catch(() => null);
-  if (!Array.isArray(triggers)) return { skipped: true, reason: 'triggers_invalid' };
 
   const schedule = resolveBriefSchedule(triggers);
   if (!schedule.enabled) return { skipped: true, reason: 'disabled' };

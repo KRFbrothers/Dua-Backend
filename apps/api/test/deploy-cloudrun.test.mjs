@@ -149,34 +149,6 @@ testPosix('a failed container build cannot deploy a stale image', () => {
   assert.ok(!result.calls.some(args => args[0] === 'run'));
 });
 
-testPosix('deployment builds the website into apps/api/site before the container build, and fails closed if it breaks', () => {
-  const site = mkdtempSync(join(tmpdir(), 'dua-website-'));
-  try {
-    // Fake npm: `npm run build -- --outDir X` writes X/index.html unless MOCK_SITE_FAIL=1.
-    writeFileSync(join(site, 'npm'), `#!/usr/bin/env node
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
-const args = process.argv.slice(2);
-appendFileSync(process.env.GCLOUD_CALLS, JSON.stringify(['npm', ...args]) + '\\n');
-const out = args.indexOf('--outDir');
-if (out > 0 && process.env.MOCK_SITE_FAIL !== '1') { mkdirSync(args[out + 1], { recursive: true }); writeFileSync(args[out + 1] + '/index.html', 'ok'); }
-`, { mode: 0o755 });
-    const env = { DUA_WEBSITE_DIR: site, PATH: site + ':' + process.env.PATH };
-    // The npm stub is ESM; mark the folder as a module package.
-    writeFileSync(join(site, 'package.json'), '{"type":"module"}');
-    const ok = deployment({ settings: env });
-    assert.equal(ok.status, 0, ok.stderr);
-    const npmAt = ok.calls.findIndex(args => args[0] === 'npm' && args.includes('build'));
-    const buildAt = ok.calls.findIndex(args => args[0] === 'builds');
-    assert.ok(ok.calls.some(args => args[0] === 'npm' && args[1] === 'ci'));
-    assert.ok(npmAt >= 0 && npmAt < buildAt, 'website builds before the container');
-    assert.match(ok.calls[npmAt].join(' '), /--outDir \S+\/site --emptyOutDir/);
-    const broken = deployment({ settings: { ...env, MOCK_SITE_FAIL: '1' } });
-    assert.notEqual(broken.status, 0);
-    assert.match(broken.stderr, /did not produce apps\/api\/site\/index.html/);
-    assert.ok(!broken.calls.some(args => ['iam', 'builds', 'run'].includes(args[0])));
-  } finally { rmSync(site, { recursive: true, force: true }); }
-});
-
 const KILL_SWITCHES = ['DUA_DISABLE_AGENT', 'DUA_DISABLE_IMAGINE', 'DUA_DISABLE_VOICE', 'DUA_MAINTENANCE', 'DUA_MAINTENANCE_MESSAGE'];
 const deployCall = result => result.calls.find(args => args[0] === 'run' && args[1] === 'deploy');
 const replacing = /^--(set|clear)-(env-vars|secrets)\b|^--clear-/;

@@ -134,23 +134,6 @@ if [[ -f "$web_dir/../ai-engine/dua_engine/agent/dua_agent_prompts.json" ]]; the
   cp "$web_dir/../ai-engine/dua_engine/agent/dua_agent_prompts.json" "$web_dir/src/core/dua_agent_prompts.json"
 fi
 
-# Build the Dua AI website (apps/web/) into apps/api/site so dua-api serves it at /. The folder is
-# always recreated, so the image never carries a stale site; without apps/web/ the API deploys alone.
-site_src="${DUA_WEBSITE_DIR:-$web_dir/../web}"
-rm -rf "$web_dir/site"
-mkdir -p "$web_dir/site"
-if [[ -f "$site_src/package.json" ]]; then
-  command -v npm >/dev/null || { echo "Install Node.js (npm) or run this script in Cloud Shell to build the website." >&2; exit 1; }
-  echo "Building the Dua AI website..."
-  (cd "$site_src" && npm ci --no-audit --no-fund && npm run build -- --outDir "$web_dir/site" --emptyOutDir)
-  if [[ ! -f "$web_dir/site/index.html" ]]; then
-    echo "Website build did not produce apps/api/site/index.html." >&2
-    exit 1
-  fi
-else
-  echo "apps/web/ not found; deploying the API without the website."
-fi
-
 if [[ "$skip_setup" != 1 ]]; then
   echo "Preparing separate build and runtime service accounts..."
   for account in dua-api dua-api-build; do

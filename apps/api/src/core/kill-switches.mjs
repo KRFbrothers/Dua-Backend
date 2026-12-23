@@ -10,7 +10,8 @@
  * All switches default off. Each service reads its own Cloud Run environment;
  * matching names do not synchronize configuration. Published in /api/config as `switches`.
  */
-const on = value => ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
+import { isKillSwitchOn } from './env-config.mjs';
+
 export const DEFAULT_MAINTENANCE_MESSAGE = 'Dua is taking a short break for maintenance. Please check back soon.';
 export const PAUSED = {
   agent: 'Agent mode is paused right now. Normal chat still works; try Agent again later.',
@@ -28,12 +29,12 @@ export function mentionsDisabled(env = {}) {
 }
 
 export function killSwitches(env = {}) {
-  const maintenance = on(env.DUA_MAINTENANCE);
+  const maintenance = isKillSwitchOn(env.DUA_MAINTENANCE);
   return {
-    agent: on(env.DUA_DISABLE_AGENT),
-    imagine: on(env.DUA_DISABLE_IMAGINE),
-    voice: on(env.DUA_DISABLE_VOICE),
-    channelRules: on(env.DUA_DISABLE_CHANNEL_RULES),
+    agent: isKillSwitchOn(env.DUA_DISABLE_AGENT),
+    imagine: isKillSwitchOn(env.DUA_DISABLE_IMAGINE),
+    voice: isKillSwitchOn(env.DUA_DISABLE_VOICE),
+    channelRules: isKillSwitchOn(env.DUA_DISABLE_CHANNEL_RULES),
     maintenance: { enabled: maintenance, ...(maintenance ? { message: maintenanceMessage(env) } : {}) },
   };
 }
