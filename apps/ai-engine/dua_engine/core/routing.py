@@ -193,27 +193,103 @@ def sources_footer(sources):
     return "\n\nSources:\n" + "\n\n".join(f"[{item['id']}] {clean(item['title'])}\n{item['url']}" for item in sources)
 
 
-def grounding_sources(response, limit=None):
-    """Web sources from Vertex grounding metadata in the app's `sources` event shape."""
+MAX_GROUNDING_QUERIES = 5
+MAX_GROUNDING_CITATIONS = 50
+MAX_CITATION_TEXT_CHARS = 300
+
+
+def _clean_text(value, limit):
+    if not isinstance(value, str):
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", value)
+    return " ".join(cleaned.split())[:limit]
+
+
+def _int_value(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def grounding_metadata(response, limit=None):
+    """Extract normalized `{sources, queries, citations}` from Vertex grounding metadata."""
     if limit is None:
         limit = _engine().AGENT_MAX_SOURCES
-    sources, seen = [], set()
+    sources = []
+    queries = []
+    citations = []
+    seen_urls = {}
+    chunk_urls = []
     try:
-        chunks = response.candidates[0].grounding_metadata.grounding_chunks
+        metadata = response.candidates[0].grounding_metadata
     except (AttributeError, IndexError, TypeError):
-        return sources
-    for chunk in chunks or []:
+        return {"sources": sources, "queries": queries, "citations": citations}
+    if metadata is None:
+        return {"sources": sources, "queries": queries, "citations": citations}
+
+    for chunk in getattr(metadata, "grounding_chunks", None) or []:
         web = getattr(chunk, "web", None)
         url = str(getattr(web, "uri", "") or "")
-        if not url.startswith("https://") or url in seen:
+        if not url.startswith("https://"):
+            chunk_urls.append(None)
             continue
-        seen.add(url)
+        chunk_urls.append(url)
+        if url in seen_urls or len(sources) >= limit:
+            continue
         title = str(getattr(web, "title", "") or "")[:200]
         domain = str(getattr(web, "domain", "") or "") or (title if "." in title and " " not in title else _domain(url))
-        sources.append({"id": len(sources) + 1, "title": title or domain or "Source", "url": url, "domain": domain[:253]})
-        if len(sources) >= limit:
-            break
-    return sources
+        source_id = len(sources) + 1
+        seen_urls[url] = source_id
+        sources.append({"id": source_id, "title": title or domain or "Source", "url": url, "domain": domain[:253]})
+
+    for raw_query in getattr(metadata, "web_search_queries", None) or []:
+        cleaned = _clean_text(raw_query, 200)
+        if cleaned and cleaned not in queries and len(queries) < MAX_GROUNDING_QUERIES:
+            queries.append(cleaned)
+
+    span_map = {}
+    for support in getattr(metadata, "grounding_supports", None) or []:
+        segment = getattr(support, "segment", None)
+        if segment is None:
+            continue
+        end_idx = _int_value(getattr(segment, "end_index", None))
+        start_raw = getattr(segment, "start_index", None)
+        start_idx = 0 if start_raw is None else _int_value(start_raw)
+        if start_idx is None or end_idx is None or start_idx < 0 or end_idx < start_idx:
+            continue
+        indices = getattr(support, "grounding_chunk_indices", None) or []
+        source_ids = []
+        for idx in indices:
+            idx_val = _int_value(idx)
+            if idx_val is None or idx_val < 0 or idx_val >= len(chunk_urls):
+                continue
+            url = chunk_urls[idx_val]
+            source_id = seen_urls.get(url) if url else None
+            if source_id is not None and source_id not in source_ids:
+                source_ids.append(source_id)
+        if not source_ids:
+            continue
+        text = _clean_text(getattr(segment, "text", None), MAX_CITATION_TEXT_CHARS)
+        key = (start_idx, end_idx)
+        existing = span_map.get(key)
+        if existing is not None:
+            merged_ids = sorted(set(existing["sourceIds"]) | set(source_ids))
+            existing["sourceIds"] = merged_ids
+            if not existing.get("text") and text:
+                existing["text"] = text
+            continue
+        if len(citations) >= MAX_GROUNDING_CITATIONS:
+            continue
+        span = {"start": start_idx, "end": end_idx, "sourceIds": sorted(source_ids)}
+        if text:
+            span["text"] = text
+        span_map[key] = span
+        citations.append(span)
+
+    return {"sources": sources, "queries": queries, "citations": citations}
+
+
+def grounding_sources(response, limit=None):
+    """Web sources from Vertex grounding metadata in the app's `sources` event shape."""
+    return grounding_metadata(response, limit=limit)["sources"]
 
 
 def last_user_text(messages):

@@ -1,7 +1,7 @@
 // Provider request builders and response/stream parsers. Pure functions so they can be tested
 // without network access; providers.mjs does validation, fetching and the HTTP response.
 import { isTextType } from './attachments.mjs';
-import { addCitation, addGroundingCitations, addOutputCitations } from './native-search.mjs';
+import { addCitation, addGroundingCitations, addOutputCitations, addUrlCitation } from './native-search.mjs';
 import { addCodeCall, addCodeResult, addInterpreterItem, codeRuns } from './code-execution.mjs';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
@@ -179,6 +179,7 @@ export function extractReply(type, result) {
     for (const part of parts) geminiCodeEvents(part, cited);
     return {
       ...(cited.citations ? { citations: cited.citations } : {}), ...(cited.queries ? { queries: cited.queries } : {}),
+      ...(cited.citationSpans?.length ? { citationSpans: cited.citationSpans } : {}),
       ...(cited.code?.length ? { code: codeRuns(cited) } : {}), ...(cited.codeImages ? { codeImages: cited.codeImages } : {}),
       text: geminiText(parts),
       thinking: parts.filter(p => p?.thought && typeof p.text === 'string').map(p => p.text).join('\n\n'),
@@ -191,7 +192,9 @@ export function extractReply(type, result) {
     responseCitations(cited, result);
     for (const item of output) addInterpreterItem(cited, item);
     return {
-      ...(cited.citations ? { citations: cited.citations } : {}), ...(cited.code?.length ? { code: codeRuns(cited) } : {}),
+      ...(cited.citations ? { citations: cited.citations } : {}), ...(cited.queries ? { queries: cited.queries } : {}),
+      ...(cited.citationSpans?.length ? { citationSpans: cited.citationSpans } : {}),
+      ...(cited.code?.length ? { code: codeRuns(cited) } : {}),
       text: output.filter(item => item?.type === 'message' && item.role === 'assistant').flatMap(item => Array.isArray(item.content) ? item.content : []).filter(part => part?.type === 'output_text' && typeof part.text === 'string').map(part => part.text).join('\n'),
       thinking: output.filter(item => item?.type === 'reasoning').flatMap(item => Array.isArray(item.summary) ? item.summary : []).map(part => textOf(part?.text)).filter(Boolean).join('\n\n'),
       truncated: result?.status === 'incomplete' && result?.incomplete_details?.reason === 'max_output_tokens', usage: usageOf(type, result?.usage)
@@ -238,7 +241,7 @@ export function parseStreamRecord(type, record, state) {
     if (kind === 'response.output_text.delta') push('text', data.delta);
     else if (kind === 'response.reasoning_summary_text.delta' || kind === 'response.reasoning_text.delta') push('thinking', data.delta);
     else if (kind === 'response.reasoning_summary_part.added' && data.summary_index > 0) push('thinking', '\n\n');
-    else if (kind === 'response.output_text.annotation.added') { if (data.annotation?.type === 'url_citation') addCitation(state, data.annotation.url, data.annotation.title); }
+    else if (kind === 'response.output_text.annotation.added') { addUrlCitation(state, data.annotation); }
     else if (kind === 'response.output_item.done') events.push(...addInterpreterItem(state, data.item));
     else if (kind === 'response.completed' || kind === 'response.incomplete') {
       state.done = true;

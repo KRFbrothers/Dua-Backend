@@ -33,6 +33,10 @@ does not update or configure the other. There is no cross-service flag polling.
       "kind": "exact-switch", "default": false,
       "implementedBy": ["api"]
     },
+    "DUA_DISABLE_QUERY_REWRITE": {
+      "kind": "exact-switch", "default": false,
+      "implementedBy": ["api"]
+    },
     "DUA_MAINTENANCE": {
       "kind": "switch", "default": false,
       "implementedBy": ["api", "engine"], "apiField": "maintenance.enabled"
@@ -81,7 +85,7 @@ does not update or configure the other. There is no cross-service flag polling.
 ```
 
 Shared: Agent, Imagine, maintenance, the optional maintenance message and channel rules.
-API-only: Voice and mention parsing. `DUA_DISABLE_MENTIONS` is on only when its value is exactly `1`; unset or any other value leaves mention parsing on. It is not published in `/api/config`.
+API-only: Voice, mention parsing, and follow-up search query rewriting. `DUA_DISABLE_MENTIONS` and `DUA_DISABLE_QUERY_REWRITE` are on only when their value is exactly `1`; unset or any other value leaves them enabled. Neither is published in `/api/config`. When `DUA_DISABLE_QUERY_REWRITE=1`, multi-turn Brave search skips the fast-model rewrite call and searches with the raw last user turn.
 Engine-only: MCP, the legacy loop, the skill router shadow, reply suggestions, computer reads and the auto agent. The engine header
 documents its complete set and identifies both API-only switches; the API does
 not implement the engine-only switches.
