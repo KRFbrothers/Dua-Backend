@@ -136,7 +136,7 @@ Three actions need an explicit owner yes, every time, in the pull request thread
 Deploys are manual: each one is started by a person, never by a merge or a push. Apply the migration before
 the deploy that reads it. Two equal ways run the same scripts:
 
-- Cloud Shell: `apps/ai-engine/deploy-adk.sh plan|deploy|promote|rollback` and `apps/api/deploy-cloudrun.sh`.
+- Cloud Shell: `apps/ai-engine/deploy-adk.sh plan|deploy|promote|rollback|create` and `apps/api/deploy-cloudrun.sh`.
 - GitHub: Actions > **Deploy** (`.github/workflows/deploy.yml`) > Run workflow, from `main` only, with
   `service` (`engine` or `api`) and `action`. Pressing Run workflow is the owner's yes for that one run; an
   agent may dispatch it only after the owner says yes in chat to that exact run. Sign-in is keyless (Workload
@@ -146,12 +146,22 @@ the deploy that reads it. Two equal ways run the same scripts:
   one plain Cloud Shell run to grant runtime access. Engine `deploy` stages at 0% and writes the candidate and
   the pre-deploy traffic (the `rollback_traffic` value) to the run summary.
 
+### Engine region
+
+The database is in Mumbai, so the engine can also run there. In the Deploy workflow `engine_region` picks
+`us-central1` (default) or `asia-south1`; in Cloud Shell it is `REGION`. The two are separate services with the
+same name: a deploy, promote or rollback in one never touches the other. `dua-api` runs in `us-central1` only.
+
+`create` makes the first service in a new region (`create` in `deploy-adk.sh`). It copies the revision that
+serves 100% in `us-central1`, stops if the service already exists, and leaves the new one closed: no
+`roles/run.invoker` for the public. Opening it, and pointing the app at it, are separate owner decisions.
+
 ### Deploy gates
 
 The deploy job of `deploy.yml` runs two gates before it changes Cloud Run:
 
 1. **CI green (free, always on).** Step "Require Project checks green on this commit", `scripts/require-green-checks.mjs`: every `Project checks` job
-   must have passed on the exact `main` commit, for `deploy` and `promote` of both services. A red, missing or still
+   must have passed on the exact `main` commit, for `deploy` and `promote` of both services and for `create`. A red, missing or still
    running job stops the run; wait for the checks or re-run them, then run Deploy again. `plan` and `rollback` skip
    it, so an emergency rollback never waits on CI. The 24-case offline eval gate (`tests/test_evals_gate.py`) runs
    inside `Project checks`, so it now guards every deploy too.

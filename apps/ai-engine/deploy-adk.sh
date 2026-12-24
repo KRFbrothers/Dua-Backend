@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Plan is read-only. Deploy stages at 0% traffic; promotion/rollback are explicit.
+# Create copies the serving engine from us-central1 into another REGION once; it never changes an existing service.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 adk_project="${PROJECT_ID:-global-healer-m6shk}"
 adk_region="${REGION:-us-central1}"
+adk_home_region=us-central1
 adk_service="${SERVICE:-dua-ai-engine}"
 adk_action="${1:-plan}"
 adk_snapshot="${ADK_SNAPSHOT:-/tmp/dua-adk-rollout.json}"
@@ -94,7 +96,7 @@ engine_security_opts=()
 [[ "$engine_require_iam" == 1 ]] && engine_security_opts+=(--no-allow-unauthenticated)
 [[ -n "$engine_update_secrets" ]] && engine_security_opts+=(--update-secrets "$engine_update_secrets")
 case "$adk_action" in
-  plan|deploy|promote) engine_validate_settings ;;
+  plan|deploy|promote|create) engine_validate_settings ;;
 esac
 
 # Read-only view of the caps now on the service.
@@ -242,5 +244,40 @@ PY
     gcloud run services update-traffic "$adk_service" --project "$adk_project" --region "$adk_region" --to-revisions "$adk_traffic"
     engine_check_rollback_concurrency "$adk_traffic"
     ;;
-  *) echo 'Usage: deploy-adk.sh plan|deploy|promote|rollback' >&2; exit 2 ;;
+  create)
+    # First service in a new region. deploy cannot do this: --no-traffic and "keep the current settings" both need
+    # a service that already exists. The copy has the image, env, secret bindings and service account now serving.
+    test "$adk_region" != "$adk_home_region" || { echo "create needs REGION other than ${adk_home_region}, e.g. asia-south1." >&2; exit 2; }
+    # list, not describe: a failed read stops here instead of looking like "no such service" and overwriting it.
+    adk_existing="$(gcloud run services list --project "$adk_project" --region "$adk_region" \
+      --filter "metadata.name=$adk_service" --format='value(metadata.name)')"
+    test -z "$adk_existing" || { echo "$adk_service already exists in $adk_region; use deploy." >&2; exit 2; }
+    umask 077
+    adk_copy="$(mktemp -d)"
+    trap 'rm -rf "$adk_copy"' EXIT
+    gcloud run services describe "$adk_service" --project "$adk_project" --region "$adk_home_region" --format=json > "$adk_copy/source.json"
+    python3 - "$adk_copy/source.json" "$adk_copy/service.json" "$engine_max" <<'PY'
+import json,sys
+source,target,maximum=sys.argv[1:]
+with open(source) as f:d=json.load(f)
+status=d['status']
+serving=[(t.get('revisionName'),t['percent']) for t in status.get('traffic',[]) if t.get('percent',0)>0]
+if serving!=[(status.get('latestCreatedRevisionName'),100)]:
+    raise SystemExit('The newest revision does not serve 100% of traffic, so its settings are not the live ones. Promote or replace it first.')
+template=d['spec']['template']
+annotations={k:v for k,v in (template.get('metadata',{}).get('annotations') or {}).items() if not k.startswith('run.googleapis.com/client-')}
+ingress=(d['metadata'].get('annotations') or {}).get('run.googleapis.com/ingress','all')
+# IAM is not copied: the new service starts closed and is opened as a separate, explicit step.
+service={'apiVersion':'serving.knative.dev/v1','kind':'Service',
+         'metadata':{'name':d['metadata']['name'],'namespace':d['metadata']['namespace'],
+                     'annotations':{'run.googleapis.com/ingress':ingress,'run.googleapis.com/maxScale':maximum}},
+         'spec':{'template':{'metadata':{'annotations':annotations},'spec':template['spec']},
+                 'traffic':[{'percent':100,'latestRevision':True}]}}
+with open(target,'w') as f:json.dump(service,f)
+PY
+    gcloud run services replace "$adk_copy/service.json" --project "$adk_project" --region "$adk_region"
+    echo "$adk_service created in $adk_region from the revision serving in $adk_home_region (max instances ${engine_max}). $adk_home_region is unchanged."
+    echo "It is closed: callers need roles/run.invoker until the owner opens it. The app still uses $adk_home_region."
+    ;;
+  *) echo 'Usage: deploy-adk.sh plan|deploy|promote|rollback|create' >&2; exit 2 ;;
 esac
