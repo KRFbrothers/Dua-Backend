@@ -1,11 +1,21 @@
 // Website/slides artifact generation via the page engine.
 import { ARTIFACT_KINDS, kindFromType } from './artifact-autosave.mjs';
 import { prepareSlidesHtml } from './slides-html.mjs';
-import { prepareWebsiteHtml, WEBSITE_HTML_MAX_BYTES } from './website-html.mjs';
+import {
+  prepareWebsiteHtml,
+  prepareWebsiteHtmlResult,
+  WEBSITE_HTML_MAX_BYTES,
+  WEBSITE_HTML_TOO_LARGE_ERROR,
+} from './website-html.mjs';
 import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 import { noStore } from './memory-safety.mjs';
 
-export { prepareWebsiteHtml, WEBSITE_HTML_MAX_BYTES };
+export {
+  prepareWebsiteHtml,
+  prepareWebsiteHtmlResult,
+  WEBSITE_HTML_MAX_BYTES,
+  WEBSITE_HTML_TOO_LARGE_ERROR,
+};
 
 const PAGE_ERROR = 'The page could not be made. Nothing was saved.';
 
@@ -53,9 +63,19 @@ export async function generateWebsitePage(topic, ownerToken, { env, fetcher, sig
     const message = typeof body.error === 'string' && body.error.trim() ? body.error : 'Daily agent token limit reached.';
     return { error: noStore(message, 429) };
   }
-  const prepare = kind === 'slides' ? prepareSlidesHtml : prepareWebsiteHtml;
-  const html = response.ok && typeof body?.html === 'string' ? prepare(body.html) : '';
+  let html = '';
+  let oversized = false;
+  if (response.ok && typeof body?.html === 'string') {
+    if (kind === 'slides') {
+      html = prepareSlidesHtml(body.html);
+    } else {
+      const prepared = prepareWebsiteHtmlResult(body.html);
+      html = prepared.html;
+      oversized = prepared.oversized;
+    }
+  }
   if (!response.ok || !html) {
+    if (oversized) return { error: noStore(WEBSITE_HTML_TOO_LARGE_ERROR, 502) };
     if (response.status === 503 && typeof body?.error === 'string' && body.error.trim() && body.error.length <= 300) {
       return { error: noStore(body.error, 503) };
     }

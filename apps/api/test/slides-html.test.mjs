@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sanitizeSlidesHtml, sanitizeWebsiteHtml } from '../src/core/slides-html.mjs';
+import { prepareSlidesHtml, sanitizeSlidesHtml, sanitizeWebsiteHtml } from '../src/core/slides-html.mjs';
+import { prepareWebsiteHtml, WEBSITE_HTML_MAX_BYTES } from '../src/core/website-html.mjs';
 
 const wrap = (body, head = '') => `<!DOCTYPE html><html><head>${head}</head><body>${body}</body></html>`;
+const deck = (extraBody = '', head = '') => wrap(`${'<section><p>slide</p></section>'.repeat(5)}${extraBody}`, head);
 
 test('every script element is removed, inline or not, even when assembled from pieces', () => {
   const out = sanitizeSlidesHtml(wrap('<section>a</section><script>alert(1)</script><SCRIPT src="https://evil.example/a.js"></SCRIPT><scrip<script></script>t>b()</script>'));
@@ -62,3 +64,147 @@ test('website HTML drops active content and keeps only safe anchor links', () =>
   assert.match(out, /Body text https:\/\/example\.com\/visible/);
   assert.doesNotMatch(out, /@import|url\s*\(|expression|alert\(1\)/i);
 });
+
+test('RCDATA title and textarea breakouts are neutralized in website and slides HTML', () => {
+  const rcdata = '<!DOCTYPE html><html><head><title><a title="</title><div data-marker=1>"></title></head><body><p>ok</p></body></html>';
+  const websiteOut = prepareWebsiteHtml(rcdata);
+  assert.notEqual(websiteOut, '');
+  assert.equal(websiteOut.includes('</title><div data-marker=1>'), false);
+
+  const scriptBreakoutHead = '<title><a title="</title><script>alert(1)</script>"></title>';
+  const textareaBreakout = '<textarea><a title="</textarea><script>alert(2)</script>"></textarea>';
+  const webScriptOut = prepareWebsiteHtml(wrap(textareaBreakout, scriptBreakoutHead));
+  assert.notEqual(webScriptOut, '');
+  assert.equal(/<script\b/i.test(webScriptOut), false);
+  assert.equal(webScriptOut.includes('alert('), false);
+  assert.match(webScriptOut, /<title>&lt;a title="<\/title>/);
+  assert.match(webScriptOut, /<textarea>&lt;a title="<\/textarea>/);
+
+  const slidesOut = prepareSlidesHtml(deck(textareaBreakout, scriptBreakoutHead));
+  assert.notEqual(slidesOut, '');
+  assert.equal(/<script\b/i.test(slidesOut), false);
+  assert.equal(slidesOut.includes('alert('), false);
+  assert.match(slidesOut, /<title>&lt;a title="<\/title>/);
+  assert.match(slidesOut, /<textarea>&lt;a title="<\/textarea>/);
+});
+
+test('rawtext elements xmp, noembed, noframes, plaintext, and iframe are dropped with content', () => {
+  const payload = '<xmp><img src=x onerror=alert(1)></xmp><noembed><script>a()</script></noembed><noframes><script>b()</script></noframes><iframe><script>c()</script></iframe><p>safe</p><plaintext><script>d()</script>';
+  for (const out of [prepareWebsiteHtml(wrap(payload)), prepareSlidesHtml(deck(payload))]) {
+    assert.notEqual(out, '');
+    assert.equal(/<(xmp|noembed|noframes|iframe|plaintext|script)\b/i.test(out), false);
+    assert.equal(out.includes('alert('), false);
+    assert.match(out, /<p>safe<\/p>/);
+  }
+});
+
+test('attribute values escape <, >, ", and bare & while settling cleanly', () => {
+  const html = wrap('<p title="</title><div data-marker=1> &amp; a & b">ok</p>');
+  const webOut = prepareWebsiteHtml(html);
+  assert.match(webOut, /title="&lt;\/title&gt;&lt;div data-marker=1&gt; &amp; a &amp; b"/);
+  assert.equal(webOut.includes('</title><div data-marker=1>'), false);
+
+  const slidesOut = prepareSlidesHtml(deck('<p title="1 < 2 > 0 &amp; ok">x</p>'));
+  assert.match(slidesOut, /title="1 &lt; 2 &gt; 0 &amp; ok"/);
+});
+
+test('SVG data URLs and SVG animation/foreign-content elements are blocked', () => {
+  const svgSmil = '<!DOCTYPE html><html><head></head><body><svg><set attributeName="href" to="data:image/svg+xml,inert-marker"></set></svg><img src="data:image/svg+xml,inert-marker"></body></html>';
+  assert.equal(/<set\b|data:image\/svg\+xml/i.test(prepareWebsiteHtml(svgSmil)), false);
+
+  const fullSvg = '<svg>' +
+    '<animate attributeName="href" to="javascript:alert(1)"/>' +
+    '<animateMotion path="M0,0 L1,1"/>' +
+    '<animateTransform attributeName="transform" type="rotate"/>' +
+    '<set attributeName="onmouseover" to="alert(1)"></set>' +
+    '<mpath xlink:href="#p"/>' +
+    '<foreignObject><script>alert(1)</script></foreignObject>' +
+    '<use href="data:image/svg+xml;base64,AAAA#x"/>' +
+    '<handler>alert(1)</handler>' +
+    '<circle cx="10" cy="10" r="5"></circle>' +
+    '</svg>' +
+    '<img src="data:image/svg+xml;base64,PHN2Zz4=">' +
+    '<img src="data:image/png;base64,AAAA">';
+  const cssSvg = '<style>.a{background:url(data:image/svg+xml;base64,PHN2Zz4=)}.b{background:url(data:image/webp;base64,BBBB)}</style>';
+
+  for (const out of [prepareWebsiteHtml(wrap(fullSvg, cssSvg)), prepareSlidesHtml(deck(fullSvg, cssSvg))]) {
+    assert.notEqual(out, '');
+    assert.equal(/<(animate|animatemotion|animatetransform|set|mpath|foreignobject|use|handler|script)\b/i.test(out), false);
+    assert.equal(/data:image\/svg\+xml/i.test(out), false);
+    assert.match(out, /src="data:image\/png;base64,AAAA"/);
+    assert.match(out, /url\(data:image\/webp;base64,BBBB\)/);
+    assert.match(out, /<circle cx="10" cy="10" r="5"><\/circle>/);
+  }
+});
+
+test('valid title and style are preserved while nested closing tags and SVG style injection are neutralized', () => {
+  const cleanHead = '<title>My Cafe &amp; Menu</title><style>ul > li { color: red; }</style>';
+  const cleanWeb = prepareWebsiteHtml(wrap('<ul><li>Coffee</li></ul>', cleanHead));
+  assert.match(cleanWeb, /<title>My Cafe &amp; Menu<\/title>/);
+  assert.match(cleanWeb, /<style>ul > li \{ color: red; \}<\/style>/);
+
+  const trickyHead = '<style>body{content:"</sty\\le><img onerror=alert(1)>"}</style>';
+  const trickyBody = '<svg><style><img src=x onerror=alert(1)></style></svg><div style="background:&#117;rl(https://evil.example/a.png)">x</div>';
+  const webOut = prepareWebsiteHtml(wrap(trickyBody, trickyHead));
+  assert.notEqual(webOut, '');
+  assert.equal(/<img\b/i.test(webOut), false);
+  assert.equal((webOut.match(/<\/style>/gi) || []).length, 2);
+  assert.equal(webOut.includes('evil.example'), false);
+  assert.match(webOut, /<svg><style>&lt;img /);
+});
+
+test('prepareWebsiteHtml rejects oversized title or style blocks without slicing them open', () => {
+  const hugeStyle = `<!DOCTYPE html><html><head><style>ul > li { color: red; } /* ${'a'.repeat(WEBSITE_HTML_MAX_BYTES)} */</style></head><body><p>ok</p></body></html>`;
+  assert.equal(prepareWebsiteHtml(hugeStyle), '');
+
+  const hugeTitle = `<!DOCTYPE html><html><head><title>${'T'.repeat(WEBSITE_HTML_MAX_BYTES)}</title></head><body><p>ok</p></body></html>`;
+  assert.equal(prepareWebsiteHtml(hugeTitle), '');
+});
+
+test('viewport meta strips zoom-locking directives in slides and website HTML', () => {
+  const cases = [
+    [
+      '<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, maximum-scale=1">',
+      '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    ],
+    [
+      '<meta name="viewport" content="width=device-width; initial-scale=1; user-scalable=0; maximum-scale=1.5">',
+      '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    ],
+    [
+      '<meta NAME="Viewport" CONTENT="WIDTH=device-width, USER-SCALABLE=NO, Maximum-Scale=1, user-scalable=false, user-scalable=0.5, maximum-scale=abc, viewport-fit=cover">',
+      '<meta name="Viewport" content="WIDTH=device-width, viewport-fit=cover">',
+    ],
+    [
+      '<meta content="user-scalable=no, width=device-width, maximum-scale=1.99" name="viewport">',
+      '<meta content="width=device-width" name="viewport">',
+    ],
+    [
+      '<meta name="viewport" content="user-scalable=no, maximum-scale=1">',
+      '<meta name="viewport">',
+    ],
+    [
+      '<meta name="viewport" content="user-scalable=no" content="width=device-width, maximum-scale=1">',
+      '<meta name="viewport" content="width=device-width">',
+    ],
+  ];
+
+  for (const sanitize of [sanitizeSlidesHtml, sanitizeWebsiteHtml]) {
+    for (const [inputHead, expectedHead] of cases) {
+      const out = sanitize(wrap('<section>ok</section>', inputHead));
+      assert.equal(out, wrap('<section>ok</section>', expectedHead));
+      assert.equal(sanitize(out), out);
+    }
+  }
+});
+
+test('safe viewport directives and non-viewport meta tags pass through intact', () => {
+  const head = '<meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2, user-scalable=yes, viewport-fit=cover">'
+    + '<meta name="description" content="maximum-scale=1, user-scalable=no">';
+  const html = wrap('<section>ok</section>', head);
+
+  assert.equal(sanitizeSlidesHtml(html), html);
+  assert.equal(sanitizeWebsiteHtml(html), html);
+});
+

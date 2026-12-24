@@ -4,7 +4,7 @@ import { request } from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { makeServer, listenOptions, requestOrigin } from '../src/server/server.mjs';
+import { makeServer, listenOptions, requestOrigin, configuredPublicOrigin, publicOriginProblem } from '../src/server/server.mjs';
 import { ownerLockProblem, guardChatAccess } from '../src/core/access-policy.mjs';
 import { mockFetch, sseResponse, sse, env, chatRequest, readEvents } from './helpers.mjs';
 
@@ -21,12 +21,42 @@ test('local development keeps loopback:3000; production/Cloud Run bind all inter
   for (const port of ['bad', '-1', '65536', '1.5']) assert.throws(() => listenOptions({ PORT: port }), /PORT must be an integer/);
 });
 
-test('request origin honors Cloud Run X-Forwarded-Proto so same-origin browser checks pass', () => {
-  assert.equal(requestOrigin({ host: 'dua-api.example.run.app', 'x-forwarded-proto': 'https' }), 'https://dua-api.example.run.app');
-  assert.equal(requestOrigin({ host: 'dua-api.example.run.app', 'x-forwarded-proto': 'https,http' }), 'https://dua-api.example.run.app');
-  assert.equal(requestOrigin({ host: '127.0.0.1:3000' }), 'http://127.0.0.1:3000');
-  assert.equal(requestOrigin({ host: 'x', 'x-forwarded-proto': 'gopher' }), 'http://x');
-  assert.equal(requestOrigin({}), 'http://localhost');
+test('request origin validates Host against DUA_PUBLIC_ORIGIN or loopback and never trusts spoofed Host/proto', () => {
+  const prod = { NODE_ENV: 'production', DUA_PUBLIC_ORIGIN: 'https://dua-api.example.run.app' };
+  assert.equal(requestOrigin({ host: 'dua-api.example.run.app', 'x-forwarded-proto': 'https' }, prod), 'https://dua-api.example.run.app');
+  assert.equal(requestOrigin({ host: 'dua-api.example.run.app', 'x-forwarded-proto': 'http' }, prod), 'https://dua-api.example.run.app');
+  assert.equal(requestOrigin({ host: 'DUA-API.EXAMPLE.RUN.APP:443' }, prod), 'https://dua-api.example.run.app');
+  assert.equal(requestOrigin({ host: 'dua-api.example.run.app:8443' }, prod), null);
+  assert.equal(requestOrigin({ host: 'marker.example', 'x-forwarded-proto': 'https' }, prod), null);
+  assert.equal(requestOrigin({ host: '127.0.0.1:3000' }, prod), null);
+
+  // Local non-production mode allows loopback hosts without extra env vars, and ignores X-Forwarded-Proto.
+  assert.equal(requestOrigin({ host: '127.0.0.1:3000' }, {}), 'http://127.0.0.1:3000');
+  assert.equal(requestOrigin({ host: '127.0.0.1:3000', 'x-forwarded-proto': 'https' }, {}), 'http://127.0.0.1:3000');
+  assert.equal(requestOrigin({ host: 'localhost:3000' }, {}), 'http://localhost:3000');
+  assert.equal(requestOrigin({ host: 'localhost' }, {}), 'http://localhost');
+  assert.equal(requestOrigin({ host: '[::1]:3000' }, {}), 'http://[::1]:3000');
+  assert.equal(requestOrigin({ host: '127.0.0.1:3000' }, { DUA_PUBLIC_ORIGIN: 'https://dua-api.example.run.app' }), 'http://127.0.0.1:3000');
+
+  // Untrusted, malformed or missing Host headers are rejected.
+  for (const headers of [
+    { host: 'marker.example', 'x-forwarded-proto': 'https' },
+    { host: 'x', 'x-forwarded-proto': 'gopher' },
+    { host: 'localhost.evil.example' },
+    { host: 'dua-api.example.run.app@marker.example' },
+    {},
+  ]) {
+    assert.equal(requestOrigin(headers, {}), null, JSON.stringify(headers));
+  }
+
+  // Malformed or wildcard DUA_PUBLIC_ORIGIN fails closed and never echoes the raw value.
+  for (const bad of ['*', 'https://*.example.com', 'not-a-url', 'ftp://dua.example', 'https://dua.example/path', 'https://user:pass@dua.example', 'https://dua.example?q=1']) {
+    const badEnv = { DUA_PUBLIC_ORIGIN: bad };
+    assert.equal(configuredPublicOrigin(badEnv), null, bad);
+    assert.match(publicOriginProblem(badEnv), /DUA_PUBLIC_ORIGIN must be one exact/);
+    assert.equal(publicOriginProblem(badEnv).includes(bad), false, bad);
+    assert.equal(requestOrigin({ host: '127.0.0.1:3000' }, badEnv), null, bad);
+  }
 });
 
 test('server entry point honors container binding and serves unauthenticated configuration smoke tests', { timeout: 15000 }, async () => {
@@ -165,3 +195,118 @@ test('413 messages match the limit that was hit (audit M-5)', async () => {
   assert.equal(requestTooLargeMessage('/api/chat'), 'Message history is too large.');
   assert.ok(requestLimit('/api/cloud') > requestLimit('/api/chat'));
 });
+
+function sendRawHttp(port, { method, path, headers = {}, body = '' }) {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, method, path, headers }, res => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+test('makeServer rejects spoofed Host on preflight and password reset with WEB_ORIGINS=off', async () => {
+  const fetcher = mockFetch(Response.json({}));
+  const server = makeServer({
+    env: {
+      WEB_ORIGINS: 'off',
+      DUA_ALLOWED_EMAIL: 'owner@example.com',
+      DUA_PUBLIC_ORIGIN: 'https://dua-api.example.run.app',
+      SUPABASE_URL: 'https://project.supabase.co',
+      SUPABASE_ANON_KEY: 'public-anon-key',
+    },
+    supabaseUrl: 'https://project.supabase.co',
+    supabaseKey: 'public-anon-key',
+    fetcher,
+  }).listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  try {
+    const port = server.address().port;
+
+    // Spoofed CORS preflight must be rejected without reflecting Access-Control-Allow-Origin.
+    const preflight = await sendRawHttp(port, {
+      method: 'OPTIONS',
+      path: '/api/account/reset-password',
+      headers: {
+        Host: 'marker.example',
+        'X-Forwarded-Proto': 'https',
+        Origin: 'https://marker.example',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(preflight.status, 400);
+    assert.equal(preflight.headers['access-control-allow-origin'], undefined);
+    assert.equal(fetcher.calls.length, 0);
+
+    // Spoofed POST /api/account/reset-password must be rejected and never call /auth/v1/recover.
+    const reset = await sendRawHttp(port, {
+      method: 'POST',
+      path: '/api/account/reset-password',
+      headers: {
+        Host: 'marker.example',
+        'X-Forwarded-Proto': 'https',
+        Origin: 'https://marker.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ email: 'owner@example.com', redirectTo: 'https://marker.example/callback' }),
+    });
+    assert.equal(reset.status, 400);
+    assert.equal(reset.headers['access-control-allow-origin'], undefined);
+    assert.equal(fetcher.calls.length, 0);
+
+    // Canonical Host succeeds and allows redirectTo on the canonical origin.
+    const validReset = await sendRawHttp(port, {
+      method: 'POST',
+      path: '/api/account/reset-password',
+      headers: {
+        Host: 'dua-api.example.run.app',
+        Origin: 'https://dua-api.example.run.app',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ email: 'owner@example.com', redirectTo: 'https://dua-api.example.run.app/callback' }),
+    });
+    assert.equal(validReset.status, 200);
+    assert.equal(fetcher.calls.length, 1);
+    assert.match(fetcher.calls[0].url, /\/auth\/v1\/recover\?redirect_to=https%3A%2F%2Fdua-api\.example\.run\.app%2Fcallback$/);
+  } finally { server.close(); }
+});
+
+test('health probes stay reachable with internal/platform Host headers even when DUA_PUBLIC_ORIGIN is configured', async () => {
+  const server = makeServer({
+    env: { NODE_ENV: 'production', DUA_PUBLIC_ORIGIN: 'https://dua-api.example.run.app' },
+    supabaseUrl: '',
+    supabaseKey: '',
+    fetcher: () => { throw new Error('no network expected'); },
+  }).listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  try {
+    const port = server.address().port;
+    const health = await sendRawHttp(port, { method: 'GET', path: '/healthz', headers: { Host: '10.0.0.5:8080' } });
+    assert.equal(health.status, 200);
+    assert.equal(JSON.parse(health.body).status, 'ok');
+
+    const ready = await sendRawHttp(port, { method: 'GET', path: '/readyz', headers: { Host: 'internal-probe.run.app' } });
+    assert.equal(ready.status, 503);
+    assert.equal(JSON.parse(ready.body).status, 'not_ready');
+  } finally { server.close(); }
+});
+
+for (const [label, origin] of [['wildcard', '*'], ['subdomain wildcard', 'https://*.example.com'], ['invalid url', 'not-a-url'], ['with path', 'https://dua.example/api']]) {
+  test(`production server refuses to start when DUA_PUBLIC_ORIGIN is ${label}`, { timeout: 15000 }, async () => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../src/server/server.mjs', import.meta.url))], {
+      env: { PATH: process.env.PATH, NODE_ENV: 'production', PORT: '0', DUA_ALLOWED_EMAIL: 'owner@example.invalid', DUA_PUBLIC_ORIGIN: origin },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 1);
+    assert.match(stderr, /Refusing to start: DUA_PUBLIC_ORIGIN/);
+    assert.doesNotMatch(stdout, /Dua API ready/);
+  });
+}

@@ -5,11 +5,62 @@ import { MAX_REQUEST_BYTES } from '../core/attachments.mjs';
 import { handleService, SECURITY_HEADERS } from './service-handler.mjs';
 import { ownerLockProblem } from '../core/access-policy.mjs';
 import { API_ERRORS } from '../core/error-catalog.mjs';
+import { configuredPublicOrigin, publicOriginProblem } from '../core/cors.mjs';
 
-/** Origin of the incoming request. Cloud Run reports the scheme in X-Forwarded-Proto. */
-export function requestOrigin(headers) {
-  const proto = String(headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http';
-  return proto + '://' + (headers.host || 'localhost');
+export { configuredPublicOrigin, publicOriginProblem };
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const isProduction = env => String(env?.NODE_ENV || '').trim().toLowerCase() === 'production' || Boolean(env?.K_SERVICE);
+
+function parseHostHeader(rawHost) {
+  if (typeof rawHost !== 'string') return null;
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[\s/\\@?,#]/.test(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL('http://' + trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash || !parsed.hostname) return null;
+  const portMatch = trimmed.match(/:(\d+)$/);
+  let port = '';
+  if (portMatch) {
+    const portNum = Number(portMatch[1]);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+    port = String(portNum);
+  }
+  return { hostname: parsed.hostname.toLowerCase(), port, origin: parsed.origin };
+}
+
+/**
+ * Validated origin for an incoming API request.
+ * Uses DUA_PUBLIC_ORIGIN when configured (matching Host against it), or loopback hosts
+ * (localhost, 127.0.0.1, [::1]) in local/unconfigured mode. Never trusts arbitrary Host or X-Forwarded-Proto.
+ * Returns null when the Host header is not trusted or DUA_PUBLIC_ORIGIN is malformed.
+ */
+export function requestOrigin(headers, env = process.env) {
+  const canonical = configuredPublicOrigin(env);
+  if (canonical === null) return null;
+  const parsedHost = parseHostHeader(headers?.host);
+  if (!parsedHost) return null;
+  if (canonical) {
+    const canonicalUrl = new URL(canonical);
+    const defaultPort = canonicalUrl.protocol === 'https:' ? '443' : '80';
+    const canonicalPort = canonicalUrl.port || defaultPort;
+    const hostPort = parsedHost.port || defaultPort;
+    if (parsedHost.hostname === canonicalUrl.hostname.toLowerCase() && hostPort === canonicalPort) {
+      return canonicalUrl.origin;
+    }
+    if (!isProduction(env) && LOOPBACK_HOSTS.has(parsedHost.hostname)) {
+      return parsedHost.origin;
+    }
+    return null;
+  }
+  if (LOOPBACK_HOSTS.has(parsedHost.hostname)) {
+    return parsedHost.origin;
+  }
+  return null;
 }
 
 /** Body size limit for a path: the cloud snapshot, small JSON routes, or the chat default. */
@@ -47,7 +98,16 @@ export function makeServer({ key = process.env.GEMINI_API_KEY, model = process.e
     res.on?.('close', onDisconnect);
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (url.pathname.startsWith('/api/') || url.pathname === '/healthz' || url.pathname === '/readyz') {
+      const isHealth = url.pathname === '/healthz' || url.pathname === '/readyz';
+      if (url.pathname.startsWith('/api/') || isHealth) {
+        let origin;
+        if (isHealth) {
+          origin = configuredPublicOrigin(env) || 'http://localhost';
+        } else {
+          if (publicOriginProblem(env)) return json(res, 503, { error: 'Public origin setup is invalid.' });
+          origin = requestOrigin(req.headers, env);
+          if (!origin) return json(res, 400, { error: 'Invalid Host header.' });
+        }
         const chunks = []; let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
@@ -55,7 +115,7 @@ export function makeServer({ key = process.env.GEMINI_API_KEY, model = process.e
           chunks.push(chunk);
         }
         const body = Buffer.concat(chunks).toString('utf8');
-        const request = new Request(requestOrigin(req.headers) + req.url, {
+        const request = new Request(origin + url.pathname + url.search, {
           method: req.method,
           headers: req.headers,
           signal: controller.signal,
@@ -90,8 +150,8 @@ export function makeServer({ key = process.env.GEMINI_API_KEY, model = process.e
   });
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  // Fail fast: a production container without the single-owner lock must not start at all.
-  const problem = ownerLockProblem(process.env);
+  // Fail fast: a production container without the single-owner lock or with an invalid public origin must not start.
+  const problem = ownerLockProblem(process.env) || publicOriginProblem(process.env);
   if (problem) {
     console.error(`[dua-startup] Refusing to start: ${problem}`);
     process.exit(1);

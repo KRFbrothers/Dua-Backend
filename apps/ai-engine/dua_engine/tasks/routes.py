@@ -4,7 +4,16 @@ import os
 
 from flask import jsonify, request
 
-from dua_engine.tasks.coordinator import RESEARCH_SYSTEM, StepFailure, default_plan, run_agent_step
+from dua_engine.tasks.coordinator import (
+    AGENTS,
+    MAX_STEPS,
+    RESEARCH_SYSTEM,
+    RESERVED_INPUT_KEYS,
+    StepFailure,
+    clip,
+    default_plan,
+    run_agent_step,
+)
 
 
 def register_task_routes(app):
@@ -25,7 +34,11 @@ def register_task_routes(app):
         if len(prompt) > 4000:
             return engine.no_store(jsonify({"error": "The job is too long."}), 413)
         team = data.get("team") if isinstance(data, dict) and isinstance(data.get("team"), list) else None
-        return engine.no_store(jsonify(default_plan(prompt, team=team)))
+        try:
+            plan = default_plan(prompt, team=team)
+        except StepFailure as error:
+            return engine.no_store(jsonify({"error": error.message}), 400)
+        return engine.no_store(jsonify(plan))
 
     @app.route("/api/tasks/step", methods=["POST"])
     def task_step():
@@ -44,12 +57,28 @@ def register_task_routes(app):
         prompt = data.get("prompt")
         raw_inputs = data.get("inputs")
         inputs = raw_inputs if isinstance(raw_inputs, dict) else {}
+        raw_spec = data.get("agentSpec")
+        agent_spec = raw_spec if isinstance(raw_spec, dict) else None
         if not isinstance(agent, str) or not isinstance(prompt, str):
             return engine.no_store(jsonify({"error": "Invalid request."}), 400)
         if len(prompt) > 4000:
             return engine.no_store(jsonify({"error": "The job is too long."}), 413)
         # Only the named prior results are forwarded. Memory and files are not on this call.
-        limited = {key: inputs.get(key) for key in ("research", "check") if key in inputs}
+        if agent in AGENTS:
+            limited = {key: inputs.get(key) for key in ("research", "check") if key in inputs}
+        else:
+            limited = {}
+            for key, value in inputs.items():
+                if len(limited) >= MAX_STEPS:
+                    break
+                if not isinstance(key, str) or not isinstance(value, str):
+                    continue
+                clean_key = clip(key, 40)
+                if not clean_key or clean_key.lower() in RESERVED_INPUT_KEYS:
+                    continue
+                limited[clean_key] = value
+
+        search_enabled = os.environ.get("CHAT_WEB_SEARCH", "1") != "0"
 
         def complete(system, user):
             response = engine.get_model(system).generate_content(
@@ -59,7 +88,7 @@ def register_task_routes(app):
             return engine.chunk_text(response)
 
         def search(job):
-            if os.environ.get("CHAT_WEB_SEARCH", "1") == "0":
+            if not search_enabled:
                 return None
             response = engine.get_model(RESEARCH_SYSTEM).generate_content(
                 job,
@@ -68,8 +97,26 @@ def register_task_routes(app):
             )
             return engine.chunk_text(response)
 
+        def search_complete(system, user):
+            if not search_enabled:
+                return None
+            response = engine.get_model(system).generate_content(
+                user,
+                generation_config={"max_output_tokens": 4096, "temperature": 0.2, "thinking_level": "low", "timeout_seconds": 25},
+                tools=[engine.google_search_tool()],
+            )
+            return engine.chunk_text(response)
+
         try:
-            output = run_agent_step(agent, prompt, limited, complete, None if os.environ.get("CHAT_WEB_SEARCH", "1") == "0" else search)
+            output = run_agent_step(
+                agent,
+                prompt,
+                limited,
+                complete,
+                search if search_enabled else None,
+                agent_spec=agent_spec,
+                search_complete=search_complete if search_enabled else None,
+            )
         except StepFailure as error:
             return engine.no_store(jsonify({"status": "failed", "error": error.message}))
         except Exception:  # noqa: BLE001 - HTTP route boundary: any provider failure returns a generic 502
