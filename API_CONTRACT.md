@@ -726,11 +726,11 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 
 | Method and path | Auth | Request | Response |
 |---|---|---|---|
-| `GET /api/computers` | owner session | none | `{ "computers": [ computer ], "checkedAt": "ISO" }`, oldest link first, at most 10. Unused pair codes are not listed |
+| `GET /api/computers` | owner session | none | `{ "computers": [ computer ], "checkedAt": "ISO" }`, oldest link first, at most 10. Unused pair codes are not listed. When Realtime is configured and a computer's `lastSeenAt` is older than 150 seconds, the server broadcasts an empty Realtime `probe` event and briefly waits (up to 1.5 seconds) for a helper heartbeat so idle helpers stay online without 60-second Cloud Run heartbeats |
 | `POST /api/computers/pair-code` | owner session | none | `201` `{ "code": "DUA-7K3P-QX9M", "expiresAt": "ISO" }`, valid 10 minutes and shown once (only its SHA-256 is stored). Drops the owner's earlier unused code. `409` when 10 computers are linked |
 | `DELETE /api/computers/:id` | owner session | none | `{ "removed": true, "id": "uuid" }`; the helper's token stops working at once. `404` for an unknown id |
 | `POST /api/computers/pair` | none (the code) | `{ "code": "DUA-7K3P-QX9M", "name": "Fareed PC", "platform": "windows"\|"macos"\|"linux" }` | `201` `{ "computer": { "id", "name", "platform" }, "token": "duapc_..." }`. The token is shown once and only its SHA-256 is stored. `403` for a used or expired code, `400` for a malformed code, name (1 to 80 characters, no slashes or control characters) or platform |
-| `POST /api/computers/heartbeat` | `Authorization: Bearer duapc_...` | `{ "folders": ["Projects", "Notes"] }` (up to 20 folder names, not paths, 1 to 100 characters each, no slashes) | `{ "computer": computer }`; sets `lastSeenAt`. `401` when the token is unknown or the computer was removed (the helper then stops) |
+| `POST /api/computers/heartbeat` | `Authorization: Bearer duapc_...` | `{ "folders": ["Projects", "Notes"] }` (up to 20 folder names, not paths, 1 to 100 characters each, no slashes) | `{ "computer": computer, "wakeup"?: { "url", "anonKey", "topic" } }`; sets `lastSeenAt`. `wakeup` is additive and included when `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured so the helper can listen for empty Realtime Broadcast wakeups and probes. `401` when the token is unknown or the computer was removed (the helper then stops) |
 
 ```json
 {
@@ -743,17 +743,22 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
     "folderCount": 1,
     "lastSeenAt": "2026-12-14T07:30:00Z",
     "pairedAt": "2026-12-14T07:20:00Z"
+  },
+  "wakeup": {
+    "url": "wss://project.supabase.co/realtime/v1/websocket",
+    "anonKey": "sb_publishable_...",
+    "topic": "dua-wakeup-..."
   }
 }
 ```
 
-`online` is `true` when the last heartbeat is at most 150 seconds old; the helper sends one every 60 seconds.
+`online` is `true` when the last heartbeat is at most 150 seconds old, or when an idle helper connected to Supabase Realtime answers a lightweight empty `probe` broadcast with a fresh heartbeat.
 
-The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`) and sends only folder names. It stops on `401` or `400` and retries every 60 seconds on a network error or `5xx`.
+The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`), caches `config.json` in memory by modification time, and sends only folder names. When `wakeup` is returned on startup heartbeat, `run` connects to Supabase Realtime Broadcast via Node's built-in `WebSocket` and stays silent on HTTP while idle (zero periodic `/api/computers/heartbeat` or `/api/computers/reads/next` requests), waking immediately on `probe` or `wakeup` events (with a 2-second burst window for follow-up reads). If Realtime drops or is unavailable, it reconnects with exponential backoff and falls back to adaptive HTTP polling and 60-second heartbeats. It stops on `401` or `400`.
 
 ### Computers (Phase 2: read shared folders)
 
-Migration `202701030001_dua_computer_reads.sql`, same handler. Dua AI can list a folder the owner shared from a linked computer, or read one text file in it. **Read only**: nothing is written, moved, deleted or run on the computer. The engine tools `list_computer_files` and `read_computer_file` (`apps/ai-engine/dua_engine/agent/computer_files.py`) call the owner route below with the owner's own session token; `DUA_DISABLE_COMPUTER_READS` (engine only) stops them. `dua_computer_reads` is `service_role` only, and a row lives only while Dua AI waits: it is deleted as soon as the answer is returned or the wait ends, and rows older than 10 minutes are deleted on the next owner request.
+Migration `202701030001_dua_computer_reads.sql`, same handler. Dua AI can list a folder the owner shared from a linked computer, or read one text file in it. **Read only**: nothing is written, moved, deleted or run on the computer. The engine tools `list_computer_files` and `read_computer_file` (`apps/ai-engine/dua_engine/agent/computer_files.py`) call the owner route below with the owner's own session token; `DUA_DISABLE_COMPUTER_READS` (engine only) stops them. `dua_computer_reads` is `service_role` only, and a row lives only while Dua AI waits: it is deleted as soon as the answer is returned or the wait ends, and stale rows older than 10 minutes are cleaned up on a throttled schedule. Right after inserting a read row, the server publishes an empty `{}` `wakeup` event to the computer's private Realtime topic using `SUPABASE_SERVICE_ROLE_KEY` (no file paths, contents, or read payloads ever travel over Realtime) and waits via in-process notification from `POST /api/computers/reads/:id` with a slower 3-second fallback database check. If the computer's `lastSeenAt` is stale, `POST /api/computers/:id/files` sends an empty Realtime `probe` first before returning `409` `offline`.
 
 | Method and path | Auth | Request | Response |
 |---|---|---|---|
