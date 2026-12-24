@@ -88,12 +88,12 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
   const saveArtifactVersion = async (contentText, promptNoteText) => {
     const kind = artifactKind(currentArtifact);
     if (kind === 'website') {
-      const prepared = prepareWebsiteHtmlResult(contentText);
+      const prepared = prepareWebsiteHtmlResult(contentText, { title: currentArtifact.title });
       if (prepared.oversized) return { errorResponse: noStore(WEBSITE_HTML_TOO_LARGE_ERROR, 413) };
       contentText = prepared.html;
       if (!contentText) return { errorResponse: noStore('This page could not be saved.', 400) };
     } else if (kind === 'slides') {
-      contentText = prepareSlidesHtml(contentText);
+      contentText = prepareSlidesHtml(contentText, { title: currentArtifact.title });
       if (!contentText) return { errorResponse: noStore('This slides deck could not be saved.', 400) };
     } else if (kind === 'image' && isInlineSvg(contentText)) {
       contentText = prepareSvgContent(contentText);
@@ -203,7 +203,7 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
       const access = await guardChatAccess(request, { env, fetcher, auth: owner });
       if (!access.allowed) return access.response;
       const page = await generateWebsitePage(instruction, owner.token, {
-        env, fetcher, signal: request.signal, incoming: request.headers, kind,
+        env, fetcher, signal: request.signal, incoming: request.headers, kind, title: currentArtifact.title,
       });
       if (page.error) return page.error;
       const saved = await saveArtifactVersion(page.html, instruction);
@@ -241,11 +241,11 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
       }
     } catch {}
     if (kind === 'website') {
-      const prepared = prepareWebsiteHtmlResult(revisedContent);
+      const prepared = prepareWebsiteHtmlResult(revisedContent, { title: currentArtifact.title });
       if (prepared.oversized) return noStore(WEBSITE_HTML_TOO_LARGE_ERROR, 502);
       revisedContent = prepared.html;
     }
-    if (kind === 'slides') revisedContent = prepareSlidesHtml(revisedContent);
+    if (kind === 'slides') revisedContent = prepareSlidesHtml(revisedContent, { title: currentArtifact.title });
     if (kind === 'image' && isInlineSvg(revisedContent)) revisedContent = prepareSvgContent(revisedContent);
     if (!revisedContent.trim()) return noStore('Artifact revision failed. Retry.', 502);
 

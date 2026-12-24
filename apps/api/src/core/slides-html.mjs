@@ -25,6 +25,21 @@ const SVG_DROP_TAG = new Set(['frame', 'frameset', 'object', 'embed', 'applet', 
 const SVG_ANIMATION_TAGS = new Set(['animate', 'set', 'animatetransform', 'animatemotion', 'animatecolor']);
 const URL_ATTRS = new Set(['src', 'href', 'action', 'formaction', 'poster', 'srcset', 'data', 'xlink:href', 'background', 'ping', 'cite', 'longdesc', 'manifest', 'codebase']);
 const SAFE_URL = /^(#[\w-]*|data:image\/(png|jpe?g|gif|webp)[;,])/i;
+const BCP47_LANG = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
+
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeLang(value, fallback = 'en') {
+  const trimmed = String(value || '').trim();
+  return BCP47_LANG.test(trimmed) ? trimmed : fallback;
+}
 const SAFE_SVG_URL = /^(#[\w-]+|data:image\/(png|jpe?g|gif|webp)[;,])/i;
 const SAFE_SVG_FRAGMENT = /^#[\w-]+$/;
 const UNSAFE_SVG_ANIM_VALUE = /(?:javascript:|vbscript:|data:|https?:|\/\/|url\s*\(|expression\s*\()/i;
@@ -202,6 +217,10 @@ function rebuildTag(tag, { website = false, svg = false } = {}) {
       kept.push([outName, value]);
     }
   }
+  if (!svg && tag.name === 'img' && !kept.some(([n]) => n === 'src')) {
+    const alt = kept.find(([n]) => n === 'alt')?.[1]?.trim() || '';
+    return alt ? escapeHtml(alt) : '';
+  }
   if (website && tag.name === 'a' && safeAnchorHref) kept.push(['rel', 'noopener noreferrer'], ['target', '_blank']);
   const text = kept.map(([n, v]) => ` ${n}="${escapeAttr(v)}"`).join('');
   const tagName = svg ? tag.rawName : tag.name;
@@ -357,6 +376,87 @@ function unwrapHtmlFence(text) {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
+function findStartTag(html, tagName, fromIndex = 0) {
+  const re = new RegExp(`<${tagName}(?=[\\s/>])`, 'gi');
+  re.lastIndex = fromIndex;
+  const match = re.exec(html);
+  if (!match) return null;
+  const end = tagEnd(html, match.index);
+  if (end < 0) return null;
+  return { start: match.index, end, raw: html.slice(match.index, end) };
+}
+
+/**
+ * Ensures the HTML document has a valid <html lang="..."> attribute (WCAG 2.2 SC 3.1.1 / H57)
+ * and a non-empty <title> inside <head> (WCAG 2.2 SC 2.4.2 / G88). Preserves valid existing values.
+ */
+export function normalizeHtmlMetadata(html, { title = '', defaultLang = 'en', fallbackTitle = 'Untitled page' } = {}) {
+  let out = String(html || '');
+  const lang = safeLang(defaultLang, 'en');
+  const rawTitle = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
+  const escapedTitle = escapeHtml(rawTitle || fallbackTitle);
+
+  let htmlTag = findStartTag(out, 'html');
+  if (htmlTag) {
+    const parsed = parseTag(htmlTag.raw);
+    const existingLang = parsed.attrs.find(([n]) => n.toLowerCase() === 'lang')?.[1]?.trim() || '';
+    if (!BCP47_LANG.test(existingLang)) {
+      const attrs = parsed.attrs.filter(([n]) => n.toLowerCase() !== 'lang');
+      attrs.push(['lang', lang]);
+      const rebuilt = `<html${attrs.map(([n, v]) => ` ${n.toLowerCase()}="${v.replace(/"/g, '&quot;')}"`).join('')}>`;
+      out = out.slice(0, htmlTag.start) + rebuilt + out.slice(htmlTag.end);
+      htmlTag = { start: htmlTag.start, end: htmlTag.start + rebuilt.length, raw: rebuilt };
+    }
+  } else {
+    const doctype = out.match(/^\s*<!doctype\s+html\s*>/i);
+    const open = `<html lang="${lang}">`;
+    if (doctype) {
+      const prefix = out.slice(0, doctype[0].length);
+      const rest = out.slice(doctype[0].length);
+      out = `${prefix}${open}${rest}</html>`;
+      htmlTag = { start: prefix.length, end: prefix.length + open.length, raw: open };
+    } else {
+      out = `${open}${out}</html>`;
+      htmlTag = { start: 0, end: open.length, raw: open };
+    }
+  }
+
+  const headTag = findStartTag(out, 'head', htmlTag.end);
+  if (headTag) {
+    const closeHead = out.toLowerCase().indexOf('</head', headTag.end);
+    const bodyTag = findStartTag(out, 'body', headTag.end);
+    const headLimit = closeHead >= 0 ? closeHead : (bodyTag ? bodyTag.start : out.length);
+    const headInner = out.slice(headTag.end, headLimit);
+    const titleMatch = headInner.match(/<title(?:\s[^>]*)?>([\s\S]*?)<\/title>/i);
+    if (titleMatch) {
+      if (!titleMatch[1].trim()) {
+        const titleStart = headTag.end + titleMatch.index;
+        const titleEnd = titleStart + titleMatch[0].length;
+        out = `${out.slice(0, titleStart)}<title>${escapedTitle}</title>${out.slice(titleEnd)}`;
+      }
+    } else if (closeHead >= 0) {
+      out = `${out.slice(0, closeHead)}<title>${escapedTitle}</title>${out.slice(closeHead)}`;
+    } else {
+      out = `${out.slice(0, headTag.end)}<title>${escapedTitle}</title>${out.slice(headTag.end)}`;
+    }
+  } else {
+    const bodyTag = findStartTag(out, 'body', htmlTag.end);
+    const beforeBodyEnd = bodyTag ? bodyTag.start : out.length;
+    const beforeBody = out.slice(htmlTag.end, beforeBodyEnd);
+    const titleMatch = beforeBody.match(/<title(?:\s[^>]*)?>([\s\S]*?)<\/title>/i);
+    if (titleMatch) {
+      const titleStart = htmlTag.end + titleMatch.index;
+      const titleEnd = titleStart + titleMatch[0].length;
+      const titleElement = titleMatch[1].trim() ? titleMatch[0] : `<title>${escapedTitle}</title>`;
+      out = `${out.slice(0, titleStart)}<head>${titleElement}</head>${out.slice(titleEnd)}`;
+    } else {
+      out = `${out.slice(0, htmlTag.end)}<head><title>${escapedTitle}</title></head>${out.slice(htmlTag.end)}`;
+    }
+  }
+
+  return out;
+}
+
 function unwrapSvgFence(text) {
   const trimmed = String(text || '').trim();
   const fenced = trimmed.match(/^```(?:svg|xml)?\s*([\s\S]*?)\s*```$/i);
@@ -378,11 +478,19 @@ export function prepareSvgContent(raw) {
   return cleaned;
 }
 
-/** Fence off, cleaned, 5 to 10 slides, at most SLIDES_HTML_MAX_BYTES. '' means nothing may be saved. */
-export function prepareSlidesHtml(raw) {
+/** Fence off, cleaned, normalized metadata, 5 to 10 slides, at most SLIDES_HTML_MAX_BYTES. '' means nothing may be saved. */
+export function prepareSlidesHtml(raw, options = {}) {
   const cleaned = sanitizeSlidesHtml(unwrapHtmlFence(raw)).trim();
   if (!/<html[\s>]|<body[\s>]/i.test(cleaned)) return '';
-  if (Buffer.byteLength(cleaned, 'utf8') > SLIDES_HTML_MAX_BYTES) return '';
-  const slides = (cleaned.match(/<section[\s>]/gi) || []).length;
-  return slides >= SLIDES_MIN && slides <= SLIDES_MAX ? cleaned : '';
+  const safeTitle = typeof options?.title === 'string'
+    ? options.title.replace(/https?:\/\/[^\s"'<>)]*/gi, '')
+    : '';
+  const normalized = normalizeHtmlMetadata(cleaned, {
+    title: safeTitle,
+    defaultLang: options?.defaultLang,
+    fallbackTitle: 'Untitled presentation',
+  }).trim();
+  if (Buffer.byteLength(normalized, 'utf8') > SLIDES_HTML_MAX_BYTES) return '';
+  const slides = (normalized.match(/<section[\s>]/gi) || []).length;
+  return slides >= SLIDES_MIN && slides <= SLIDES_MAX ? normalized : '';
 }

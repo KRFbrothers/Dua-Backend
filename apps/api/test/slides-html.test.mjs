@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isInlineSvg,
+  normalizeHtmlMetadata,
   prepareSlidesHtml,
   prepareSvgContent,
   sanitizeSlidesHtml,
@@ -70,6 +71,58 @@ test('website HTML drops active content and keeps only safe anchor links', () =>
   assert.match(out, /href="#section" rel="noopener noreferrer" target="_blank"/);
   assert.match(out, /Body text https:\/\/example\.com\/visible/);
   assert.doesNotMatch(out, /@import|url\s*\(|expression|alert\(1\)/i);
+});
+
+test('sourceless img tags are dropped with escaped alt fallback while safe inline data:image/ images are kept', () => {
+  const sample = wrap(
+    '<img src="https://evil.example/a.png" alt="Cafe interior">' +
+    '<img src="https://evil.example/b.png" alt="Menu & <Specials> &quot;Today&quot; \'Hot\'">' +
+    '<img src="https://evil.example/c.png" alt="   ">' +
+    '<img src="https://evil.example/d.png">' +
+    '<img alt="Orphan label">' +
+    '<img src="data:image/png;base64,AAAA" alt="Logo">',
+  );
+
+  for (const sanitize of [sanitizeSlidesHtml, sanitizeWebsiteHtml]) {
+    const out = sanitize(sample);
+    const imgTags = out.match(/<img\b[^>]*>/gi) || [];
+    assert.equal(imgTags.length, 1);
+    assert.equal(imgTags[0], '<img src="data:image/png;base64,AAAA" alt="Logo">');
+    assert.match(out, /Cafe interior/);
+    assert.match(out, /Menu &amp; &lt;Specials&gt;/);
+    assert.match(out, /&#39;Hot&#39;/);
+    assert.match(out, /Orphan label/);
+    assert.equal(out.includes('evil.example'), false);
+    assert.equal(sanitize(out), out);
+  }
+});
+
+test('normalizeHtmlMetadata ensures valid lang and non-empty escaped title and is idempotent', () => {
+  const basic = normalizeHtmlMetadata('<!DOCTYPE html><html><body><h1>Cafe</h1></body></html>', { title: 'Cafe & "Menu" <2026> \'A\'' });
+  assert.equal(
+    basic,
+    '<!DOCTYPE html><html lang="en"><head><title>Cafe &amp; &quot;Menu&quot; &lt;2026&gt; &#39;A&#39;</title></head><body><h1>Cafe</h1></body></html>',
+  );
+  assert.equal(normalizeHtmlMetadata(basic, { title: 'Ignored' }), basic);
+
+  const preserved = normalizeHtmlMetadata('<!DOCTYPE html><html lang="es"><head><title>Hola</title></head><body><h1>Hola</h1></body></html>', { title: 'Fallback', defaultLang: 'fr' });
+  assert.equal(preserved, '<!DOCTYPE html><html lang="es"><head><title>Hola</title></head><body><h1>Hola</h1></body></html>');
+
+  const emptyTitleAndInvalidLang = normalizeHtmlMetadata(
+    '<!DOCTYPE html><html lang="not valid!"><head><meta charset="utf-8"><title>   </title></head><body><p>Hi</p></body></html>',
+    { title: 'Q4 Plan', defaultLang: 'pt-BR' },
+  );
+  assert.equal(
+    emptyTitleAndInvalidLang,
+    '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Q4 Plan</title></head><body><p>Hi</p></body></html>',
+  );
+
+  const invalidDefaultLang = normalizeHtmlMetadata('<!DOCTYPE html><html><head></head><body><p>Hi</p></body></html>', { defaultLang: 'en" onclick="x()' });
+  assert.match(invalidDefaultLang, /<html lang="en">/);
+  assert.match(invalidDefaultLang, /<head><title>Untitled page<\/title><\/head>/);
+
+  const noHtmlTag = normalizeHtmlMetadata('<!DOCTYPE html><body><svg><title>Icon</title></svg></body>', { title: 'Doc Title' });
+  assert.equal(noHtmlTag, '<!DOCTYPE html><html lang="en"><head><title>Doc Title</title></head><body><svg><title>Icon</title></svg></body></html>');
 });
 
 test('SVG sanitizer strips active tags, handlers, external use, unsafe animate/set, and unsafe URLs while keeping benign graphics', () => {
