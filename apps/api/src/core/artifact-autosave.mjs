@@ -155,7 +155,7 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
   if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return;
   const found = detectArtifact(assistantText, { userText });
   if (!found) return;
-  const content = found.kind === 'website' ? prepareWebsiteHtml(found.content) : found.content;
+  const content = found.kind === 'website' ? prepareWebsiteHtml(found.content, { title: found.title }) : found.content;
   if (!content) return;
 
   queueMicrotask(async () => {

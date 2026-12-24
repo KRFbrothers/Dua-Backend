@@ -61,7 +61,7 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
 
   const saveArtifactVersion = async (contentText, promptNoteText) => {
     if (artifactKind(currentArtifact) === 'website') {
-      contentText = prepareWebsiteHtml(contentText);
+      contentText = prepareWebsiteHtml(contentText, { title: currentArtifact.title });
       if (!contentText) return { errorResponse: noStore('This page could not be saved.', 400) };
     }
     const versionUrl = `${base}/rest/v1/dua_artifact_versions?select=version_num&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=1`;
@@ -168,7 +168,7 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
       const access = await guardChatAccess(request, { env, fetcher, auth: owner });
       if (!access.allowed) return access.response;
       const page = await generateWebsitePage(instruction, owner.token, {
-        env, fetcher, signal: request.signal, incoming: request.headers, kind,
+        env, fetcher, signal: request.signal, incoming: request.headers, kind, title: currentArtifact.title,
       });
       if (page.error) return page.error;
       const saved = await saveArtifactVersion(page.html, instruction);
@@ -199,8 +199,8 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
         revisedContent = gJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
       }
     } catch {}
-    if (kind === 'website') revisedContent = prepareWebsiteHtml(revisedContent);
-    if (kind === 'slides') revisedContent = prepareSlidesHtml(revisedContent);
+    if (kind === 'website') revisedContent = prepareWebsiteHtml(revisedContent, { title: currentArtifact.title });
+    if (kind === 'slides') revisedContent = prepareSlidesHtml(revisedContent, { title: currentArtifact.title });
     if (!revisedContent.trim()) return noStore('Artifact revision failed. Retry.', 502);
 
     const saved = await saveArtifactVersion(revisedContent, instruction);

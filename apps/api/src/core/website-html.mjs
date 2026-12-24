@@ -1,4 +1,4 @@
-import { sanitizeWebsiteHtml } from './slides-html.mjs';
+import { normalizeHtmlMetadata, sanitizeWebsiteHtml } from './slides-html.mjs';
 
 export const WEBSITE_HTML_MAX_BYTES = 60 * 1024;
 
@@ -22,10 +22,15 @@ function capUtf8(text, maxBytes) {
   return last > 0 ? cut.slice(0, last + 1) : cut;
 }
 
-/** Fence off, sanitize, then cap at WEBSITE_HTML_MAX_BYTES. Empty when it is not an HTML page. */
-export function prepareWebsiteHtml(raw) {
+/** Fence off, sanitize, normalize metadata, then cap at WEBSITE_HTML_MAX_BYTES. Empty when it is not an HTML page. */
+export function prepareWebsiteHtml(raw, options = {}) {
   const cleaned = sanitizeWebsiteHtml(unwrapHtmlFence(raw)).trim();
   if (!/<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(cleaned)) return '';
-  const capped = capUtf8(cleaned, WEBSITE_HTML_MAX_BYTES).trim();
+  const normalized = normalizeHtmlMetadata(cleaned, {
+    title: options?.title,
+    defaultLang: options?.defaultLang,
+    fallbackTitle: 'Untitled page',
+  }).trim();
+  const capped = capUtf8(normalized, WEBSITE_HTML_MAX_BYTES).trim();
   return /<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(capped) ? capped : '';
 }

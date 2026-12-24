@@ -637,6 +637,29 @@ test('a website artifact saves one HTML page and drops scripts that load an outs
   assert.equal(Buffer.byteLength(json.version.content, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
 });
 
+test('website generate and AI revise pass artifact title and normalize metadata', async () => {
+  const { artifacts, versions, routes } = studioStore();
+  const fetcher = router([
+    ...routes,
+    [PAGE_URL, () => Response.json({ html: '<!DOCTYPE html><html><body><h1>Cafe</h1><img src="https://evil.example/hero.png" alt="Hero photo"></body></html>' })],
+    [url => url.includes(':generateContent'), () => Response.json({ candidates: [{ content: { parts: [{ text: '<!DOCTYPE html><html><head></head><body><h1>Cafe v2</h1></body></html>' }] } }] })],
+  ]);
+  artifacts.push(websiteArtifact('web_meta'));
+
+  const genRes = await handleService(call('POST', '/api/artifacts/web_meta/revise', { instruction: 'Make a cafe site' }), { env: websiteEnv, fetcher });
+  assert.equal(genRes.status, 201);
+  const genHtml = (await genRes.json()).version.content;
+  assert.match(genHtml, /<html lang="en"><head><title>Cafe page<\/title><\/head>/);
+  assert.equal(/<img\b/i.test(genHtml), false);
+  assert.match(genHtml, /Hero photo/);
+
+  const revRes = await handleService(call('POST', '/api/artifacts/web_meta/revise', { instruction: 'Update heading' }), { env: websiteEnv, fetcher });
+  assert.equal(revRes.status, 201);
+  const revHtml = (await revRes.json()).version.content;
+  assert.match(revHtml, /<html lang="en"><head><title>Cafe page<\/title><\/head>/);
+  assert.equal(versions.length, 2);
+});
+
 test('website HTML is capped at 60 KB and an outside script is removed before that cap', () => {
   const outside = '<script src="https://evil.example/track.js">bad()</script>';
   const page = `<!DOCTYPE html><html><body><h1>Cafe</h1>${outside}${'a'.repeat(70_000)}</body></html>`;
@@ -748,7 +771,7 @@ test('Phase 2C: POST /api/artifacts/:id/edit saves manual edit and POST /api/art
   assert.equal(restoreRes.status, 201);
   const restoreBody = await restoreRes.json();
   assert.equal(restoreBody.version.versionNum, 3);
-  assert.equal(restoreBody.version.content, '<!DOCTYPE html><html><body><h1>V1</h1></body></html>');
+  assert.equal(restoreBody.version.content, '<!DOCTYPE html><html lang="en"><head><title>Landing Page</title></head><body><h1>V1</h1></body></html>');
   assert.equal(restoreBody.version.promptNote, 'Restored v1');
 
   const badRestore = await handleService(call('POST', '/api/artifacts/art_edit_1/restore', { versionId: '99999999-0000-4000-8000-000000000999' }), { env, fetcher });
@@ -959,4 +982,24 @@ test('paged memory list runs unreadCount in parallel and does not mask list fail
   const failed = await handleService(call('GET', '/api/memories?limit=10'), { env, fetcher: failFetcher });
   assert.equal(failed.status, 429);
 });
+
+test('prepareWebsiteHtml normalizes lang, escaped title, drops sourceless img, and stays idempotent within cap', () => {
+  const raw = '<!DOCTYPE html><html><head><title>   </title></head><body><h1>Menu</h1><img src="https://evil.example/a.png" alt="Cafe interior"><img src="data:image/png;base64,AAAA" alt="Logo"></body></html>';
+  const out = prepareWebsiteHtml(raw, { title: 'Cafe & <Menu>' });
+  assert.match(out, /<html lang="en">/);
+  assert.match(out, /<head><title>Cafe &amp; &lt;Menu&gt;<\/title><\/head>/);
+  assert.match(out, /Cafe interior/);
+  assert.match(out, /<img src="data:image\/png;base64,AAAA" alt="Logo">/);
+  assert.equal((out.match(/<img\b/gi) || []).length, 1);
+  assert.equal(prepareWebsiteHtml(out, { title: 'Cafe & <Menu>' }), out);
+
+  const spanish = prepareWebsiteHtml('<!DOCTYPE html><html lang="es"><body><h1>Hola</h1></body></html>', { title: 'Cafe Menu' });
+  assert.match(spanish, /<html lang="es"><head><title>Cafe Menu<\/title><\/head>/);
+
+  const huge = `<!DOCTYPE html><html><body>${'a'.repeat(WEBSITE_HTML_MAX_BYTES + 1000)}</body></html>`;
+  const capped = prepareWebsiteHtml(huge, { title: 'Huge Page' });
+  assert.equal(Buffer.byteLength(capped, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
+  assert.match(capped, /<html lang="en"><head><title>Huge Page<\/title><\/head>/);
+});
+
 
