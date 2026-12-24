@@ -254,7 +254,7 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
 | `POST /api/artifacts` | `{ "id"?: "art_...", "title": "", "type"?: "", "timestamp"?: "", "sizeBytes"?: 0, "url"?: "", "kind"?: "", "saved"?: false, "conversationId"?: "<uuid>", "agentId"?: "<slug>" }` | `201` `{ "artifact": artifact }`. `kind` defaults from `type`; `source` is always `manual` |
 | `PUT /api/artifacts/:id` | at least one of `{ "title"?: "", "saved"?: true, "kind"?: "" }` | `200` `{ "artifact": artifact }`; `400` for an empty or invalid body, `404` when the caller has no such artifact. A rename or kind change moves it to the top; `saved` does not |
 | `DELETE /api/artifacts/:id` | none | `204`, `404` when not found |
-| `GET /api/artifacts/:id/versions` | none | `{ "versions": [ version ] }`, newest `versionNum` first |
+| `GET /api/artifacts/:id/versions` | none | `{ "versions": [ version ] }`, newest `versionNum` first, at most 50 |
 | `POST /api/artifacts/:id/revise` | `{ "instruction": "Make the header bold and add intro" }` | `201` `{ "artifact": artifact, "version": version }`. One model call writes the next version. A website artifact with no version yet is one HTML page (below) |
 | `POST /api/artifacts/:id/edit` | `{ "content": "...", "promptNote"?: "Manual edit" }` | `201` `{ "artifact": artifact, "version": version }`. Saves direct manual content edits without invoking Gemini and updates `sizeBytes`/`preview` |
 | `POST /api/artifacts/:id/restore` | `{ "versionId": "uuid" }` | `201` `{ "artifact": artifact, "version": version }`. Inserts a new latest version copying `versionId` non-destructively (`404` when missing) |
@@ -326,7 +326,7 @@ Anything over 200,000 chars is not saved. A title falls back to the user's first
 
 Removed on 2026-12-15 with the friends part: every `/shares`, `/view` and `/comments` route and `GET /api/conversations/:id/artifacts` answers `404`. Artifacts are owner-only (see Space Phase 1). Share, comment, group-message and DM notifications are gone too; owner notifications are unchanged.
 
-| `GET /api/conversations/:id/pins` | none | Needs migration `202612230001`; `{ "messages": [ message + { "pinned": true, "pinnedAt": "..." } ] }` for pinned messages in the conversation (`503` before migration) |
+| `GET /api/conversations/:id/pins` | none | Needs migration `202612230001`; `{ "messages": [ message + { "pinned": true, "pinnedAt": "..." } ] }` for pinned messages in the conversation, newest pinned first, at most 100 (`503` before migration) |
 | `PUT /api/conversations/:id/messages/:msgId/pin` | `{ "pinned": true }` | Needs migration `202612230001`; owner-only `200 { "message": message + { "pinned": boolean, "pinnedAt": string\|null } }` (`404` otherwise, `503` before migration) |
 | `DELETE /api/conversations/:id/messages/:msgId` | none | Needs migration `202612230001`; owner-only `204` (`404` otherwise) |
 
@@ -465,7 +465,7 @@ Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated |
+| `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated (at most 200 custom agent rows) |
 | `POST /api/agents` | `{ "id"?: "slug", "name": "Name", "description"?: "", "mode"?: "auto"\|"agent"\|"reasoning"\|"build", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `201` `{ "agent": agent }`. The official agent ID (`dua-ai`) cannot be created via POST |
 | `GET /api/agents/:id` | none | `{ "agent": agent }`, `404` when not found |
 | `PUT /api/agents/:id` | `{ "name"?: "", "description"?: "", "mode"?: "", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `{ "agent": agent }`. For official agents, custom overrides are persisted for the Dua AI owner only (`403` otherwise); mode and id are immutable |
@@ -506,7 +506,7 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills |
+| `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills (at most 200 custom/override rows) |
 | `POST /api/skills` | `{ "id"?: "slug", "agentId"?: "dua-ai", "title": "Title", "summary"?: "", "body"?: "", "enabled"?: true }` | `201` `{ "skill": skill }`. Starter skill IDs cannot be created via POST (`409`, use PUT) |
 | `GET /api/skills/:id` | none | `{ "skill": skill }`, `404` when not found |
 | `PUT /api/skills/:id` | `{ "title"?: "", "summary"?: "", "body"?: "", "enabled"?: true, "agentId"?: "" }` | `{ "skill": skill }`. For starter skills, overrides (e.g. enable/disable) are persisted |
@@ -616,7 +616,7 @@ On the official Dua AI agent (`dua-ai`), every route answers anyone but the Dua 
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/instructions` | none | `{ "instructions": [ instruction ] }`, newest first |
+| `GET /api/agents/:id/instructions` | none | `{ "instructions": [ instruction ] }`, newest first, at most 200 |
 | `POST /api/agents/:id/instructions` | `{ "instruction": "Always respond in concise Kotlin", "isActive"?: true }` | `201` `{ "instruction": instruction }` |
 | `GET /api/agents/:id/instructions/:instructionId` | none | `{ "instruction": instruction }`, `404` when not found |
 | `PUT /api/agents/:id/instructions/:instructionId` | `{ "instruction"?: "...", "isActive"?: false }` | `{ "instruction": instruction }`, `404` when not found |
@@ -640,7 +640,7 @@ Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the age
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/triggers` | none | `{ "triggers": [ trigger ] }`, newest first |
+| `GET /api/agents/:id/triggers` | none | `{ "triggers": [ trigger ] }`, newest first, at most 200 |
 | `POST /api/agents/:id/triggers` | `{ "triggerType": "schedule", "cronExpr"?: "0 9 * * 1-5", "prompt": "Morning summary", "conversationId"?: null, "enabled"?: true }` | `201` `{ "trigger": trigger }` |
 | `GET /api/agents/:id/triggers/:triggerId` | none | `{ "trigger": trigger }`, `404` when not found |
 | `PUT /api/agents/:id/triggers/:triggerId` | `{ "triggerType"?: "", "cronExpr"?: "", "prompt"?: "", "conversationId"?: null, "enabled"?: false }` | `{ "trigger": trigger }`, `404` when not found |
@@ -726,11 +726,11 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 
 | Method and path | Auth | Request | Response |
 |---|---|---|---|
-| `GET /api/computers` | owner session | none | `{ "computers": [ computer ], "checkedAt": "ISO" }`, oldest link first, at most 10. Unused pair codes are not listed |
+| `GET /api/computers` | owner session | none | `{ "computers": [ computer ], "checkedAt": "ISO" }`, oldest link first, at most 10. Unused pair codes are not listed. When Realtime is configured and a computer's `lastSeenAt` is older than 150 seconds, the server broadcasts an empty Realtime `probe` event and briefly waits (up to 1.5 seconds) for a helper heartbeat so idle helpers stay online without 60-second Cloud Run heartbeats |
 | `POST /api/computers/pair-code` | owner session | none | `201` `{ "code": "DUA-7K3P-QX9M", "expiresAt": "ISO" }`, valid 10 minutes and shown once (only its SHA-256 is stored). Drops the owner's earlier unused code. `409` when 10 computers are linked |
 | `DELETE /api/computers/:id` | owner session | none | `{ "removed": true, "id": "uuid" }`; the helper's token stops working at once. `404` for an unknown id |
 | `POST /api/computers/pair` | none (the code) | `{ "code": "DUA-7K3P-QX9M", "name": "Fareed PC", "platform": "windows"\|"macos"\|"linux" }` | `201` `{ "computer": { "id", "name", "platform" }, "token": "duapc_..." }`. The token is shown once and only its SHA-256 is stored. `403` for a used or expired code, `400` for a malformed code, name (1 to 80 characters, no slashes or control characters) or platform |
-| `POST /api/computers/heartbeat` | `Authorization: Bearer duapc_...` | `{ "folders": ["Projects", "Notes"] }` (up to 20 folder names, not paths, 1 to 100 characters each, no slashes) | `{ "computer": computer }`; sets `lastSeenAt`. `401` when the token is unknown or the computer was removed (the helper then stops) |
+| `POST /api/computers/heartbeat` | `Authorization: Bearer duapc_...` | `{ "folders": ["Projects", "Notes"] }` (up to 20 folder names, not paths, 1 to 100 characters each, no slashes) | `{ "computer": computer, "wakeup"?: { "url", "anonKey", "topic" } }`; sets `lastSeenAt`. `wakeup` is additive and included when `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured so the helper can listen for empty Realtime Broadcast wakeups and probes. `401` when the token is unknown or the computer was removed (the helper then stops) |
 
 ```json
 {
@@ -743,17 +743,22 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
     "folderCount": 1,
     "lastSeenAt": "2026-12-14T07:30:00Z",
     "pairedAt": "2026-12-14T07:20:00Z"
+  },
+  "wakeup": {
+    "url": "wss://project.supabase.co/realtime/v1/websocket",
+    "anonKey": "sb_publishable_...",
+    "topic": "dua-wakeup-..."
   }
 }
 ```
 
-`online` is `true` when the last heartbeat is at most 150 seconds old; the helper sends one every 60 seconds.
+`online` is `true` when the last heartbeat is at most 150 seconds old, or when an idle helper connected to Supabase Realtime answers a lightweight empty `probe` broadcast with a fresh heartbeat.
 
-The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`) and sends only folder names. It stops on `401` or `400` and retries every 60 seconds on a network error or `5xx`.
+The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`), caches `config.json` in memory by modification time, and sends only folder names. When `wakeup` is returned on startup heartbeat, `run` connects to Supabase Realtime Broadcast via Node's built-in `WebSocket` and stays silent on HTTP while idle (zero periodic `/api/computers/heartbeat` or `/api/computers/reads/next` requests), waking immediately on `probe` or `wakeup` events (with a 2-second burst window for follow-up reads). If Realtime drops or is unavailable, it reconnects with exponential backoff and falls back to adaptive HTTP polling and 60-second heartbeats. It stops on `401` or `400`.
 
 ### Computers (Phase 2: read shared folders)
 
-Migration `202701030001_dua_computer_reads.sql`, same handler. Dua AI can list a folder the owner shared from a linked computer, or read one text file in it. **Read only**: nothing is written, moved, deleted or run on the computer. The engine tools `list_computer_files` and `read_computer_file` (`apps/ai-engine/dua_engine/agent/computer_files.py`) call the owner route below with the owner's own session token; `DUA_DISABLE_COMPUTER_READS` (engine only) stops them. `dua_computer_reads` is `service_role` only, and a row lives only while Dua AI waits: it is deleted as soon as the answer is returned or the wait ends, and rows older than 10 minutes are deleted on the next owner request.
+Migration `202701030001_dua_computer_reads.sql`, same handler. Dua AI can list a folder the owner shared from a linked computer, or read one text file in it. **Read only**: nothing is written, moved, deleted or run on the computer. The engine tools `list_computer_files` and `read_computer_file` (`apps/ai-engine/dua_engine/agent/computer_files.py`) call the owner route below with the owner's own session token; `DUA_DISABLE_COMPUTER_READS` (engine only) stops them. `dua_computer_reads` is `service_role` only, and a row lives only while Dua AI waits: it is deleted as soon as the answer is returned or the wait ends, and stale rows older than 10 minutes are cleaned up on a throttled schedule. Right after inserting a read row, the server publishes an empty `{}` `wakeup` event to the computer's private Realtime topic using `SUPABASE_SERVICE_ROLE_KEY` (no file paths, contents, or read payloads ever travel over Realtime) and waits via in-process notification from `POST /api/computers/reads/:id` with a slower 3-second fallback database check. If the computer's `lastSeenAt` is stale, `POST /api/computers/:id/files` sends an empty Realtime `probe` first before returning `409` `offline`.
 
 | Method and path | Auth | Request | Response |
 |---|---|---|---|

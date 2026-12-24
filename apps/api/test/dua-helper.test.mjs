@@ -2,11 +2,11 @@
 // sends only folder names in heartbeats. A fake fetch stands in for dua-api; settings go to a temp folder.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  cleanCode, cleanName, checkServer, platformName, pair, share, unshare, heartbeat, run, status, forget, loadConfig, main,
+  cleanCode, cleanName, checkServer, platformName, pair, share, unshare, heartbeat, run, serveReads, status, forget, loadConfig, main,
   MAX_FOLDERS, HEARTBEAT_SECONDS,
 } from '../../dua-helper/dua-helper.mjs';
 import { cleanLabel, ONLINE_SECONDS } from '../src/core/computers.mjs';
@@ -160,4 +160,186 @@ test('forget deletes the local link, and damaged settings are reported, not used
   await assert.rejects(loadConfig(home), /damaged/);
   const raw = await readFile(join(home, 'config.json'), 'utf8');
   assert.match(raw, /evil/, 'loadConfig only reads');
+});
+
+function createFakeWebSocketClass() {
+  const sockets = [];
+  class FakeWebSocket extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.sent = [];
+      this.closed = false;
+      sockets.push(this);
+    }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.dispatchEvent(new Event('close'));
+    }
+    open() { this.dispatchEvent(new Event('open')); }
+    ackJoin() {
+      const join = this.sent.find(msg => msg.event === 'phx_join');
+      assert.ok(join, 'expected phx_join before ackJoin');
+      this.dispatchEvent(Object.assign(new Event('message'), {
+        data: JSON.stringify({ topic: join.topic, event: 'phx_reply', payload: { status: 'ok', response: {} }, ref: join.ref }),
+      }));
+    }
+    deliverBroadcast(eventName, payload = {}) {
+      const join = this.sent.find(msg => msg.event === 'phx_join');
+      this.dispatchEvent(Object.assign(new Event('message'), {
+        data: JSON.stringify({ topic: join.topic, event: 'broadcast', payload: { type: 'broadcast', event: eventName, payload }, ref: null }),
+      }));
+    }
+    drop() { this.close(); }
+  }
+  return { FakeWebSocket, sockets };
+}
+
+test('loadConfig caches config.json in memory and reloads only when mtime changes', async t => {
+  const { home } = await paired(t);
+  let reads = 0;
+  const spyRead = (...args) => { reads += 1; return readFile(...args); };
+
+  const first = await loadConfig(home, { readFile: spyRead });
+  const second = await loadConfig(home, { readFile: spyRead });
+  assert.equal(reads, 1, 'unchanged mtime reuses cached config without re-reading disk');
+  assert.deepEqual(first, second);
+
+  // Mutating the returned object must not corrupt the cached copy.
+  first.folders.push({ name: 'Mutated', path: '/tmp/mutated' });
+  const third = await loadConfig(home, { readFile: spyRead });
+  assert.equal(reads, 1);
+  assert.deepEqual(third.folders, []);
+
+  // Touching config.json with a newer mtime triggers a reload.
+  const file = join(home, 'config.json');
+  const nextTime = new Date(Date.now() + 5000);
+  await utimes(file, nextTime, nextTime);
+  await loadConfig(home, { readFile: spyRead });
+  assert.equal(reads, 2, 'changed mtime reloads config.json from disk');
+});
+
+test('Realtime wakeup mode stays silent while idle, wakes on wakeup/probe broadcasts, and answers reads', async t => {
+  const { root, home } = await paired(t);
+  const shared = join(root, 'Projects');
+  await mkdir(shared, { recursive: true });
+  await writeFile(join(shared, 'hello.txt'), 'hello realtime');
+  assert.equal((await share(shared, { home })).ok, true);
+
+  const wakeup = { url: 'wss://proj.supabase.co/realtime/v1/websocket', anonKey: 'sb_publishable_test', topic: 'dua-wakeup-' + 'x'.repeat(43) };
+  const { FakeWebSocket, sockets } = createFakeWebSocketClass();
+  const calls = [];
+  const readId = '11111111-1111-4111-8111-111111111111';
+  let queued = [];
+  let savedAnswer = null;
+
+  const fetcher = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = JSON.parse(init.body);
+    calls.push({ path, body });
+    if (path === '/api/computers/heartbeat') return Response.json({ computer: { id: 'c1' }, wakeup });
+    if (path === '/api/computers/reads/next') {
+      const out = queued;
+      queued = [];
+      return Response.json({ reads: out });
+    }
+    if (path === `/api/computers/reads/${readId}`) {
+      savedAnswer = body;
+      return Response.json({ saved: true });
+    }
+    throw new Error('Unexpected path ' + path);
+  };
+
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const running = main(['run'], { home, fetcher, WebSocket: FakeWebSocket, log: () => {}, signal: controller.signal });
+
+  // Wait for startup heartbeat and WebSocket connection, then join the Realtime channel.
+  for (let i = 0; i < 30 && sockets.length === 0; i++) await new Promise(done => setTimeout(done, 10));
+  assert.equal(sockets.length, 1);
+  assert.match(sockets[0].url, /apikey=sb_publishable_test/);
+  sockets[0].open();
+  sockets[0].ackJoin();
+
+  // Idle period: zero /reads/next calls and zero additional /heartbeat calls.
+  await new Promise(done => setTimeout(done, 80));
+  assert.equal(calls.filter(c => c.path === '/api/computers/reads/next').length, 0, 'zero idle /reads/next calls');
+  assert.equal(calls.filter(c => c.path === '/api/computers/heartbeat').length, 1, 'only the startup heartbeat while idle');
+
+  // Probe broadcast triggers an immediate heartbeat.
+  sockets[0].deliverBroadcast('probe', {});
+  for (let i = 0; i < 30 && calls.filter(c => c.path === '/api/computers/heartbeat').length < 2; i++) {
+    await new Promise(done => setTimeout(done, 10));
+  }
+  assert.equal(calls.filter(c => c.path === '/api/computers/heartbeat').length, 2, 'probe triggered immediate heartbeat');
+
+  // Wakeup broadcast triggers immediate /reads/next and answers the queued read.
+  queued.push({ id: readId, kind: 'read', folder: 'Projects', path: 'hello.txt' });
+  sockets[0].deliverBroadcast('wakeup', {});
+  for (let i = 0; i < 50 && !savedAnswer; i++) await new Promise(done => setTimeout(done, 10));
+  assert.equal(savedAnswer?.result?.text, 'hello realtime');
+
+  controller.abort();
+  const exitCode = await running;
+  assert.equal(exitCode, 0);
+  assert.equal(sockets[0].closed, true);
+});
+
+test('serveReads falls back to adaptive HTTP polling when Realtime drops and pauses polling after reconnect', async t => {
+  const { home } = await paired(t);
+  const wakeup = { url: 'wss://proj.supabase.co/realtime/v1/websocket', anonKey: 'sb_publishable_test', topic: 'dua-wakeup-' + 'y'.repeat(43) };
+  const { FakeWebSocket, sockets } = createFakeWebSocketClass();
+  const delays = [];
+  let nextCalls = 0;
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+
+  const fetcher = async url => {
+    if (String(url).endsWith('/reads/next')) {
+      nextCalls += 1;
+      return Response.json({ reads: [] });
+    }
+    return Response.json({ saved: true });
+  };
+
+  const loop = serveReads({
+    home,
+    fetcher,
+    log: () => {},
+    signal: controller.signal,
+    wakeup,
+    WebSocket: FakeWebSocket,
+    fallbackSchedule: [15, 30, 60],
+    reconnectSchedule: [120],
+    sleep: async ms => { delays.push(ms); await new Promise(done => setTimeout(done, ms)); },
+  });
+
+  // Connect and join: zero HTTP polls while healthy.
+  for (let i = 0; i < 20 && sockets.length === 0; i++) await new Promise(done => setTimeout(done, 5));
+  sockets[0].open();
+  sockets[0].ackJoin();
+  await new Promise(done => setTimeout(done, 30));
+  assert.equal(nextCalls, 0);
+
+  // Drop socket -> adaptive fallback polling begins with increasing backoff delays.
+  sockets[0].drop();
+  for (let i = 0; i < 40 && delays.length < 2; i++) await new Promise(done => setTimeout(done, 10));
+  assert.ok(nextCalls >= 2, 'fallback HTTP polling ran while disconnected');
+  assert.equal(delays[0], 15);
+  assert.equal(delays[1], 30);
+
+  // Wait for reconnect socket to be created, open and join -> polling pauses again.
+  for (let i = 0; i < 40 && sockets.length < 2; i++) await new Promise(done => setTimeout(done, 10));
+  assert.equal(sockets.length, 2, 'Realtime client reconnected');
+  sockets[1].open();
+  sockets[1].ackJoin();
+  await new Promise(done => setTimeout(done, 30));
+  const callsAfterReconnect = nextCalls;
+  await new Promise(done => setTimeout(done, 80));
+  assert.equal(nextCalls, callsAfterReconnect, 'HTTP polling paused again after Realtime recovered');
+
+  controller.abort();
+  await loop;
 });

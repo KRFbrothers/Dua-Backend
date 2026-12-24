@@ -48,7 +48,7 @@ def initialize():
                 raise ValueError('An administrator must enable pgvector in schema extensions before init-db')
         metadata.create_all(db)
     finally:
-        db.dispose()
+        agent_store.dispose_engines()
 
 
 def chunks(text):
@@ -130,30 +130,27 @@ class Documents:
                 raise ValueError('Document limit reached; remove an old document first')
             return existing
         db = agent_store.engine()
-        try:
-            # Reject unauthorized IDs/full quotas before a paid embedding call.
-            # Recheck under the owner lock afterwards; concurrent inserts cannot
-            # bypass quotas while embedding runs outside the DB transaction.
-            with db.connect() as con:
-                preflight(con)
-            embeddings = vectors(self.embed(parts))
-            if len(embeddings) != len(parts):
-                raise ValueError('Embedding result count does not match chunks')
-            payload = [{'text': t, 'embedding': e} for t,e in zip(parts, embeddings)]
-            with db.begin() as con:
-                agent_store.lock_owner(con,self.owner,'documents')
-                existing=preflight(con)
-                fields = {"name": name.strip(), "kind": kind, "space": self.embed.space, "chunks": len(payload)}
-                if existing:
-                    con.execute(update(table).where(table.c.id==document_id, table.c.owner==self.owner).values(**fields))
-                else:
-                    con.execute(insert(table).values(id=document_id, owner=self.owner, **fields))
-                con.execute(delete(indexed).where(indexed.c.document_id==document_id,indexed.c.owner==self.owner))
-                con.execute(insert(indexed),[{'document_id':document_id,'position':i,'owner':self.owner,
-                    'space':self.embed.space,'text':part['text'],'embedding':part['embedding']} for i,part in enumerate(payload)])
-            return {'id':document_id, 'name':name.strip(), 'chunks':len(parts), 'indexed':True}
-        finally:
-            db.dispose()
+        # Reject unauthorized IDs/full quotas before a paid embedding call.
+        # Recheck under the owner lock afterwards; concurrent inserts cannot
+        # bypass quotas while embedding runs outside the DB transaction.
+        with db.connect() as con:
+            preflight(con)
+        embeddings = vectors(self.embed(parts))
+        if len(embeddings) != len(parts):
+            raise ValueError('Embedding result count does not match chunks')
+        payload = [{'text': t, 'embedding': e} for t,e in zip(parts, embeddings)]
+        with db.begin() as con:
+            agent_store.lock_owner(con,self.owner,'documents')
+            existing=preflight(con)
+            fields = {"name": name.strip(), "kind": kind, "space": self.embed.space, "chunks": len(payload)}
+            if existing:
+                con.execute(update(table).where(table.c.id==document_id, table.c.owner==self.owner).values(**fields))
+            else:
+                con.execute(insert(table).values(id=document_id, owner=self.owner, **fields))
+            con.execute(delete(indexed).where(indexed.c.document_id==document_id,indexed.c.owner==self.owner))
+            con.execute(insert(indexed),[{'document_id':document_id,'position':i,'owner':self.owner,
+                'space':self.embed.space,'text':part['text'],'embedding':part['embedding']} for i,part in enumerate(payload)])
+        return {'id':document_id, 'name':name.strip(), 'chunks':len(parts), 'indexed':True}
 
     def search(self, query, kind='document', limit=5):
         from sqlalchemy import select
@@ -166,18 +163,15 @@ class Documents:
         indexed=metadata.tables['dua_agent_chunks']
         db = agent_store.engine()
         limit=max(1,min(limit,10))
-        try:
-            query=select(indexed.c.document_id,indexed.c.position,indexed.c.text,table.c.name).join(
-                table,indexed.c.document_id==table.c.id).where(indexed.c.owner==self.owner,
-                table.c.owner==self.owner,table.c.kind==kind,indexed.c.space==self.embed.space)
-            with db.connect() as con:
-                if db.url.get_backend_name()=='postgresql':
-                    distance=indexed.c.embedding.cosine_distance(query_vector)
-                    rows=con.execute(query.add_columns((1-distance).label('score')).order_by(distance).limit(limit)).mappings().all()
-                else:
-                    rows=con.execute(query.add_columns(indexed.c.embedding).limit(6000)).mappings().all()
-        finally:
-            db.dispose()
+        query=select(indexed.c.document_id,indexed.c.position,indexed.c.text,table.c.name).join(
+            table,indexed.c.document_id==table.c.id).where(indexed.c.owner==self.owner,
+            table.c.owner==self.owner,table.c.kind==kind,indexed.c.space==self.embed.space)
+        with db.connect() as con:
+            if db.url.get_backend_name()=='postgresql':
+                distance=indexed.c.embedding.cosine_distance(query_vector)
+                rows=con.execute(query.add_columns((1-distance).label('score')).order_by(distance).limit(limit)).mappings().all()
+            else:
+                rows=con.execute(query.add_columns(indexed.c.embedding).limit(6000)).mappings().all()
         matches=[]
         for row in rows:
             if 'score' in row:
@@ -197,13 +191,10 @@ class Documents:
         metadata, table = tables()
         indexed=metadata.tables['dua_agent_chunks']
         db = agent_store.engine()
-        try:
-            with db.begin() as con:
-                con.execute(delete(indexed).where(indexed.c.document_id==document_id,indexed.c.owner==self.owner))
-                result=con.execute(delete(table).where(table.c.id==document_id, table.c.owner==self.owner))
-            return {'deleted':result.rowcount == 1}
-        finally:
-            db.dispose()
+        with db.begin() as con:
+            con.execute(delete(indexed).where(indexed.c.document_id==document_id,indexed.c.owner==self.owner))
+            result=con.execute(delete(table).where(table.c.id==document_id, table.c.owner==self.owner))
+        return {'deleted':result.rowcount == 1}
 
     def list(self):
         from sqlalchemy import select
@@ -211,9 +202,6 @@ class Documents:
         from dua_engine.agent import agent_store
         _,table=tables()
         db=agent_store.engine()
-        try:
-            with db.connect() as con:
-                return [dict(r) for r in con.execute(select(table.c.id,table.c.name,table.c.kind).where(
-                    table.c.owner==self.owner, table.c.kind=='document').limit(MAX_DOCUMENTS)).mappings()]
-        finally:
-            db.dispose()
+        with db.connect() as con:
+            return [dict(r) for r in con.execute(select(table.c.id,table.c.name,table.c.kind).where(
+                table.c.owner==self.owner, table.c.kind=='document').limit(MAX_DOCUMENTS)).mappings()]

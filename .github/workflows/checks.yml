@@ -115,17 +115,16 @@ jobs:
           python3 -m venv /tmp/dua-ci-lint
           /tmp/dua-ci-lint/bin/python -m pip install --quiet ruff==0.17.6 pyright==1.1.414 pip-audit==2.10.1
 
-      - name: Ruff fatal errors (all engine files)
-        run: /tmp/dua-ci-lint/bin/ruff check --select E9,F63,F7,F82 apps/ai-engine
+      - name: Ruff lint (all engine files)
+        run: /tmp/dua-ci-lint/bin/ruff check apps/ai-engine
 
-      # Ratchet: only .py files this PR adds or changes, so legacy files do not block unrelated PRs.
-      - name: Ruff and Pyright on changed engine files
+      # Ratchet: only .py files this PR adds or changes, so legacy type-check debt does not block unrelated PRs.
+      - name: Pyright on changed engine files
         if: github.event_name == 'pull_request'
         run: |
           mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA"...HEAD -- 'apps/ai-engine/*.py' 'apps/ai-engine/**/*.py')
           if [ "${#files[@]}" -eq 0 ]; then echo "No changed engine .py files."; exit 0; fi
           printf 'Checking %s\n' "${files[@]}"
-          /tmp/dua-ci-lint/bin/ruff check "${files[@]}"
           /tmp/dua-ci-lint/bin/pyright --pythonpath /tmp/dua-ci-lint/bin/python --project apps/ai-engine/pyproject.toml "${files[@]}"
 
       # Report-only on Day 1: CVEs show in the run log without blocking unrelated PRs.

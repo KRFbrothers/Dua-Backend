@@ -288,7 +288,7 @@ export async function handleMemoryReorganize(request, { env = process.env, fetch
   if (request.method !== 'POST') return noStore('Method not allowed.', 405);
   const access = await guardChatAccess(request, { env, fetcher });
   if (!access.allowed) return access.response;
-  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: 'Memory' });
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: 'Memory', auth: access });
   if (ctx.response) return ctx.response;
   const { owner } = ctx;
   try {
@@ -340,7 +340,7 @@ export async function handleMemoryEnhancePrompt(request, { env = process.env, fe
   if (request.method !== 'POST') return noStore('Method not allowed.', 405);
   const access = await guardChatAccess(request, { env, fetcher });
   if (!access.allowed) return access.response;
-  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: 'Memory' });
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: 'Memory', auth: access });
   if (ctx.response) return ctx.response;
   const { owner, db } = ctx;
   let data;

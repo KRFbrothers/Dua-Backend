@@ -66,10 +66,11 @@ export async function initOwnerSupabase(request, {
   configError = `${feature} storage is not configured.`,
   afterOwner = null,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  auth = null,
 } = {}) {
   let owner;
   try {
-    owner = await resolveOwner(request, { env, fetcher, feature });
+    owner = await resolveOwner(request, { env, fetcher, feature, auth });
   } catch (error) {
     const message = error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.';
     const status = error.status || 503;

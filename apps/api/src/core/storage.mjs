@@ -1,7 +1,8 @@
 // Supabase Storage REST calls for the private `dua-files` bucket. Every call uses the owner's own
 // access token, so the bucket's row-level security policies (supabase/migrations/202610080001_dua_files_storage.sql)
 // decide access. No service-role key is needed or used here.
-import { handleAccount, readCookies } from './account.mjs';
+import { handleAccount, matchVerifiedAuth, readCookies } from './account.mjs';
+import { getRequestAuth, setRequestAuth } from './request-logging.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { envInteger } from './adapters.mjs';
 
@@ -40,19 +41,29 @@ export function userToken(request) {
  * account is refused (the friends part was removed by owner decision on 2026-12-15).
  * Returns {user, token, role: 'owner'} or throws StorageError with a user-facing message.
  */
-export async function resolveOwner(request, { env = {}, fetcher = fetch, feature = 'stored files' } = {}) {
+export async function resolveOwner(request, { env = {}, fetcher = fetch, feature = 'stored files', auth = null, bypassCache = false } = {}) {
   const owner = String(env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase();
   if (!owner) throw new StorageError(`Set DUA_ALLOWED_EMAIL (your personal account) before enabling ${feature}.`, 503);
+  const supabaseUrl = String(env.SUPABASE_URL || '').trim().replace(/\/$/, '');
+  const reused = bypassCache ? null : matchVerifiedAuth(auth || getRequestAuth(), request, supabaseUrl);
+  if (reused) {
+    const email = String(reused.user.email).toLowerCase();
+    if (email === owner) return { user: reused.user, token: reused.token, role: 'owner' };
+    throw new StorageError(`Only the configured personal account can use ${feature}.`, 403);
+  }
   const token = userToken(request);
   if (!token) throw new StorageError(feature === 'stored files' ? 'Sign in from Profile to upload and use stored files.' : `Sign in from Profile to use ${feature}.`, 401);
   const session = await handleAccount(new Request(new URL('/api/account/session', request.url), { headers: { authorization: 'Bearer ' + token, 'x-dua-native': '1' }, signal: request.signal }),
-    { url: env.SUPABASE_URL, key: env.SUPABASE_ANON_KEY, fetcher });
+    { url: env.SUPABASE_URL, key: env.SUPABASE_ANON_KEY, fetcher, allowTokenCache: !bypassCache, bypassTokenCache: bypassCache });
   let details;
   try { details = await session.json(); } catch { throw new StorageError('Account verification is unavailable. Retry.', 503); }
   if (!session.ok || !details?.configured) throw new StorageError('Account verification is unavailable. Retry.', 503);
   if (!details.user) throw new StorageError(`Session expired. Sign in again to use ${feature}.`, 401);
   const email = String(details.user.email).toLowerCase();
-  if (email === owner) return { user: details.user, token, role: 'owner' };
+  if (email === owner) {
+    if (!bypassCache && supabaseUrl) setRequestAuth({ user: details.user, token, role: 'owner', url: supabaseUrl });
+    return { user: details.user, token, role: 'owner' };
+  }
   throw new StorageError(`Only the configured personal account can use ${feature}.`, 403);
 }
 

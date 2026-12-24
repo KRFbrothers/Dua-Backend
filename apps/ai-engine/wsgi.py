@@ -1,10 +1,30 @@
 """Gunicorn entry point: the Flask engine wrapped with UI CORS middleware."""
+import os
+
 from env_config import validate_production_config
+
+
+def validate_engine_preflight():
+    """Run adapter, toolkit, and production PostgreSQL checks once inside the Gunicorn worker."""
+    from dua_engine.agent import agent_models, agent_store, agent_toolkit
+
+    agent_models.check_adapters()
+    agent_toolkit.configured()
+    db_url = agent_store.database_url()
+    if (os.environ.get('K_SERVICE') or os.environ.get('ADK_PRODUCTION') == '1') and db_url:
+        from sqlalchemy.engine import make_url
+
+        if make_url(db_url).get_backend_name() != 'postgresql':
+            raise ValueError('Production persistence requires external PostgreSQL, not temporary SQLite storage')
+        if not agent_store.status()['ready']:
+            raise ValueError('ADK storage is not initialized; run the migration command before rollout')
+
 
 # Fail fast before the app is built: a production revision missing its session DB or owner
 # lock must not start and take traffic. A no-op unless ADK_PRODUCTION is truthy, so tests
 # that import this module (without that variable) are unaffected.
 validate_production_config()
+validate_engine_preflight()
 
 from app import app
 

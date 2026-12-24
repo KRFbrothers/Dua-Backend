@@ -8,7 +8,6 @@ import base64
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import selectors
@@ -16,14 +15,13 @@ import subprocess
 import tempfile
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from flask import Flask, jsonify, request
 
 import dua_engine.coding.coding_agent as coding
-import dua_engine.coding.coding_snapshot as coding_snapshot
-import dua_engine.coding.coding_artifacts as coding_artifacts
-import dua_engine.coding.coding_profiles as coding_profiles
+from dua_engine.coding import coding_artifacts, coding_profiles, coding_snapshot
 from dua_engine.coding.coding_terminal import FINAL_STATES, JOB_ID, MAX_OUTPUT_BYTES, validate_command
 
 app = Flask("coding_runner_server", root_path=str(Path(__file__).resolve().parents[2]))
@@ -88,12 +86,14 @@ def collect_exports(client_config, name, paths, files, job):
         env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"})
     selector, output, started = selectors.DefaultSelector(), bytearray(), time.monotonic()
     try:
+        if process.stdout is None:
+            raise coding.CodingError("Command file collection has no output pipe.")
         selector.register(process.stdout, selectors.EVENT_READ)
         while process.poll() is None or selector.get_map():
             if job.cancel.is_set() or time.monotonic() - started > 8:
                 raise coding.CodingError("Command file collection stopped or timed out.")
             for key, _ in selector.select(timeout=0.2):
-                chunk = os.read(key.fileobj.fileno(), 4096)
+                chunk = os.read(key.fd, 4096)
                 if not chunk:
                     selector.unregister(key.fileobj)
                     continue
@@ -112,7 +112,8 @@ def collect_exports(client_config, name, paths, files, job):
         if process.poll() is None:
             process.kill()
         process.wait(timeout=3)
-        process.stdout.close()
+        if process.stdout is not None:
+            process.stdout.close()
 
 
 def execute(job, files, argv, cwd, seconds, config, export_paths):
@@ -204,6 +205,8 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
                 started = time.monotonic()
                 selector = selectors.DefaultSelector()
                 try:
+                    if process.stdout is None:
+                        raise coding.CodingError("Sandbox command has no output pipe.")
                     selector.register(process.stdout, selectors.EVENT_READ)
                     while process.poll() is None or selector.get_map():
                         if job.cancel.is_set():
@@ -213,7 +216,7 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
                             job.finish("timed_out")
                             return
                         for key, _ in selector.select(timeout=0.2):
-                            chunk = os.read(key.fileobj.fileno(), 4096)
+                            chunk = os.read(key.fd, 4096)
                             if chunk:
                                 job.append(chunk)
                             else:
@@ -228,7 +231,7 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
                     if code == 0 and not job.cancel.is_set():
                         try:
                             job.artifacts = collect_exports(client_config, name, export_paths, files, job)
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - untrusted sandbox output must not fail a command that succeeded
                             job.artifact_error = "Command ran, but file export failed validation or timed out. Nothing is available to import."
                     else:
                         job.artifact_error = "Files are exported only after a successful command."
@@ -244,8 +247,9 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
                     if process.poll() is None:
                         process.kill()
                     process.wait(timeout=3)
-                    process.stdout.close()
-    except Exception as error:
+                    if process.stdout is not None:
+                        process.stdout.close()
+    except Exception as error:  # noqa: BLE001 - daemon-thread boundary: an unmarked job would never reach FINAL_STATES
         # No Docker diagnostics/source/command text in HTTP errors or logs.
         if job.state not in FINAL_STATES:
             message = str(error) if isinstance(error, coding.CodingError) else "Sandbox infrastructure failed; inspect the runner host configuration."

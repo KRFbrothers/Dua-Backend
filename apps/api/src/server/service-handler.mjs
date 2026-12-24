@@ -138,7 +138,8 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
   // Chat, search and the GitHub connector: owner only (Dua AI is owner-only; friends get 403).
   const access=await guardChatAccess(request,{env:advanced?{...env,DUA_REQUIRE_LOGIN:'1'}:env,fetcher});
   if(!access.allowed)return access.response;
-  const response=path==='/api/chat'?await handleChat(request,{env,fetcher,deadlineAt,role:access.role}):path==='/api/search'?await handleSearch(request,{env,fetcher}):await handleAdvanced(request,{env,fetcher,authorized:true});
+  const auth=access.user&&access.token?{user:access.user,token:access.token,role:access.role,url:String(env.SUPABASE_URL||'').trim().replace(/\/$/,''),refreshed:Boolean(access.refreshed)}:null;
+  const response=path==='/api/chat'?await handleChat(request,{env,fetcher,deadlineAt,role:access.role,auth}):path==='/api/search'?await handleSearch(request,{env,fetcher}):await handleAdvanced(request,{env,fetcher,authorized:true});
   // Keep renewed HttpOnly sessions returned by the access guard.
   if(access.headers){const headers=new Headers(access.headers);for(const [key,value] of headers)if(!['set-cookie','content-type','cache-control'].includes(key))response.headers.set(key,value);for(const cookie of headers.getSetCookie())response.headers.append('Set-Cookie',cookie);}
   return response;
@@ -258,15 +259,20 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  if(!access.allowed)return access.response;
  // Agents Dua AI may suggest: read here from the caller's own rows plus team agents, never from the client.
  delete data.agents;
- if(data.mode==='agent'&&access.user?.id){
-  const agents=await loadSuggestionAgents({env,fetcher,token:match[1],userId:access.user.id,signal:request.signal});
-  if(agents.length)data.agents=agents;
+ const agentsPromise=data.mode==='agent'&&access.user?.id
+  ?loadSuggestionAgents({env,fetcher,token:match[1],userId:access.user.id,signal:request.signal})
+  :Promise.resolve([]);
+ const headersPromise=resolveEngineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true,fetcher,incoming:request.headers});
+ const [agentsResult,headersResult]=await Promise.allSettled([agentsPromise,headersPromise]);
+ if(headersResult.status==='rejected'){
+  const error=headersResult.reason;
+  return withAccess(noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503),access);
  }
+ const headers=headersResult.value;
+ const agents=agentsResult.status==='fulfilled'?agentsResult.value:[];
+ if(agents.length)data.agents=agents;
  let outgoing=JSON.stringify(data);
  if(Buffer.byteLength(outgoing,'utf8')>NATIVE_AGENT_MAX_BYTES){delete data.agents;outgoing=JSON.stringify(data);}
- let headers;
- try{headers=await resolveEngineHeaders(env,match[1],{accept:'text/event-stream, application/json',native:true,fetcher,incoming:request.headers});}
- catch(error){return withAccess(noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503),access);}
  let upstream;
  try{upstream=await fetcher(target,{method:'POST',headers,body:outgoing,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(agentDeadlineMs(env))])});}
  catch{return withAccess(noStore('Chat engine is not reachable. Try again.',502),access);}

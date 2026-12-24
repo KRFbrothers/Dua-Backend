@@ -11,6 +11,17 @@ export function currentRequestId() {
   return context.getStore()?.id || null;
 }
 
+/** The verified identity for the current request async context, or null if not yet verified. */
+export function getRequestAuth() {
+  return context.getStore()?.auth?.current || null;
+}
+
+/** Records a verified identity in the current request async context (no-op outside a request). */
+export function setRequestAuth(identity) {
+  const holder = context.getStore()?.auth;
+  if (holder) holder.current = identity || null;
+}
+
 // Deliberately no arbitrary metadata, error text, URLs, headers, bodies or model/tool arguments.
 function emit(event, { stage, outcome, started, status } = {}) {
   const state = context.getStore();
@@ -33,7 +44,8 @@ export function withRequestLog(request, operation, { logWriter = line => console
   // Reuse the id withRequestId already minted for this request, so the log line and the
   // X-Request-Id header a client quotes are the same value.
   const id = currentRequestId() || randomUUID();
-  return context.run({ id, route, write: logWriter }, async () => {
+  const auth = context.getStore()?.auth || { current: null };
+  return context.run({ id, route, write: logWriter, auth }, async () => {
     const started = performance.now();
     emit('request.started');
     try {
@@ -62,7 +74,7 @@ export function withRequestId(request, operation, { header = 'X-Request-Id' } = 
   // Always server-generated. A client-supplied x-request-id is never adopted: it would let
   // a caller forge or collide ids in the log, and the existing GitHub log test asserts this.
   const id = randomUUID();
-  return context.run({ id, route: new URL(request.url).pathname }, async () => {
+  return context.run({ id, route: new URL(request.url).pathname, auth: { current: null } }, async () => {
     const response = await operation();
     try { if (response?.headers && !response.headers.has(header)) response.headers.set(header, id); } catch { /* immutable headers */ }
     return response;
