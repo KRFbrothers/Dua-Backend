@@ -50,3 +50,18 @@ test('deploy workflow keeps api actions to plan, deploy and rollback with candid
   assert.match(workflow, /Serving before this run:/);
   assert.match(workflow, /Readiness-gated promotion:/);
 });
+
+test('deploy workflow picks an engine region, with the api and the default kept in us-central1', () => {
+  assert.match(triggers, /engine_region:\n(?: {8}.*\n)*? {8}options: \[us-central1, asia-south1\]\n {8}default: us-central1\n/);
+  assert.match(workflow, /"\$SERVICE_INPUT" == engine \|\| "\$ENGINE_REGION_INPUT" == us-central1 \]\] \|\| fail/);
+  assert.match(workflow, /"\$ACTION_INPUT" != create \|\| "\$ENGINE_REGION_INPUT" != us-central1 \]\] \|\| fail/);
+  const engine = workflow.slice(workflow.indexOf('      - name: Engine\n'), workflow.indexOf('      - name: API\n'));
+  assert.match(engine, /REGION: \$\{\{ inputs\.engine_region \}\}/);
+  assert.ok(engine.includes('bash apps/ai-engine/deploy-adk.sh create'));
+  assert.ok(!engine.includes('--region us-central1'), 'the engine step always uses the chosen region');
+});
+
+test('creating an engine in a new region waits for green checks and never opens it to the public', () => {
+  assert.match(workflow, /if: inputs\.action == 'deploy' \|\| inputs\.action == 'promote' \|\| inputs\.action == 'create'/);
+  assert.ok(!/allUsers|allow-unauthenticated|add-iam-policy-binding/.test(workflow));
+});

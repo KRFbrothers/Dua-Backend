@@ -9,11 +9,13 @@ name: Deploy
 # One-time setup: scripts/setup-github-deploy.sh (Cloud Shell), then the repository variables it prints.
 #
 # engine: plan (read-only) | deploy (new revision at 0% traffic) | promote (revision, percent) | rollback
+#         | create (once per new region: a closed copy of the engine serving in us-central1)
+#         engine_region picks the Cloud Run region; the api runs in us-central1 only.
 # api:    plan (read-only) | deploy (stage at 0% with tag api-candidate, check /readyz, then promote to 100%) | rollback
 #
 # Gates before any Cloud Run change (CONTRIBUTING.md section 7, "Deploy gates"):
 #   A. step "Require Project checks green on this commit" (free): every Project checks job passed on this exact commit (scripts/require-green-checks.mjs).
-#      deploy and promote of both services; plan and rollback skip it, so an emergency rollback never waits on CI.
+#      deploy and promote of both services, and create; plan and rollback skip it, so an emergency rollback never waits on CI.
 #      The 24-case offline eval gate (apps/ai-engine/tests/test_evals_gate.py) runs inside Project checks.
 #   B. step "Live eval gate" (PAID, engine deploy only): apps/ai-engine/evals/live-gate.json through the real agent
 #      and the real Vertex model (python adk_cli.py live-eval). A failing block case stops the deploy before the
@@ -29,10 +31,15 @@ on:
         options: [engine, api]
         default: engine
       action:
-        description: plan is read-only; deploy, promote and rollback change Cloud Run
+        description: plan is read-only; deploy, promote, rollback and create change Cloud Run
         type: choice
-        options: [plan, deploy, promote, rollback]
+        options: [plan, deploy, promote, rollback, create]
         default: plan
+      engine_region:
+        description: "engine only: us-central1 (Iowa) or asia-south1 (Mumbai)"
+        type: choice
+        options: [us-central1, asia-south1]
+        default: us-central1
       revision:
         description: "promote only: the checked candidate revision, e.g. dua-ai-engine-00088-abc"
         type: string
@@ -70,6 +77,7 @@ jobs:
     env:
       SERVICE_INPUT: ${{ inputs.service }}
       ACTION_INPUT: ${{ inputs.action }}
+      ENGINE_REGION_INPUT: ${{ inputs.engine_region }}
       REVISION_INPUT: ${{ inputs.revision }}
       PERCENT_INPUT: ${{ inputs.percent }}
       ROLLBACK_INPUT: ${{ inputs.rollback_traffic }}
@@ -93,9 +101,15 @@ jobs:
           [[ "$GCP_DEPLOY_SA" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$ ]] || fail "Set repository variable GCP_DEPLOY_SA."
           [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || fail "Checkout is not origin/main."
           case "$SERVICE_INPUT:$ACTION_INPUT" in
-            engine:plan|engine:deploy|engine:promote|engine:rollback|api:plan|api:deploy|api:rollback) ;;
+            engine:plan|engine:deploy|engine:promote|engine:rollback|api:plan|api:deploy|api:rollback|engine:create) ;;
             *) fail "$SERVICE_INPUT does not support $ACTION_INPUT." ;;
           esac
+          case "$ENGINE_REGION_INPUT" in
+            us-central1|asia-south1) ;;
+            *) fail "engine_region must be us-central1 or asia-south1." ;;
+          esac
+          [[ "$SERVICE_INPUT" == engine || "$ENGINE_REGION_INPUT" == us-central1 ]] || fail "engine_region is for the engine only; the api runs in us-central1."
+          [[ "$ACTION_INPUT" != create || "$ENGINE_REGION_INPUT" != us-central1 ]] || fail "create needs an engine_region other than us-central1."
           if [[ "$SERVICE_INPUT:$ACTION_INPUT" == engine:deploy ]]; then
             [[ "$ENGINE_IMAGE" =~ ^[a-z0-9-]+-docker\.pkg\.dev/[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9._-]+/[a-z0-9._/-]+$ ]] || fail "Set repository variable ENGINE_IMAGE (Artifact Registry image path, no tag)."
           fi
@@ -114,11 +128,11 @@ jobs:
             done
             (( total == 100 )) || fail "rollback percentages must add to 100 (got $total)."
           fi
-          echo "Deploying commit $(git rev-parse --short=12 HEAD) of main: $SERVICE_INPUT $ACTION_INPUT."
+          echo "Deploying commit $(git rev-parse --short=12 HEAD) of main: $SERVICE_INPUT $ACTION_INPUT, engine region $ENGINE_REGION_INPUT."
 
       # Gate A, free: plan and rollback skip it, so an emergency rollback never waits on CI.
       - name: Require Project checks green on this commit
-        if: inputs.action == 'deploy' || inputs.action == 'promote'
+        if: inputs.action == 'deploy' || inputs.action == 'promote' || inputs.action == 'create'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -191,6 +205,7 @@ jobs:
         if: inputs.service == 'engine'
         env:
           PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ inputs.engine_region }}
           ADK_SNAPSHOT: ${{ runner.temp }}/dua-adk-rollout.json
           ENGINE_MAX_INSTANCES: ${{ vars.ENGINE_MAX_INSTANCES || '3' }}
           ENGINE_CONCURRENCY: ${{ vars.ENGINE_CONCURRENCY || '8' }}
@@ -205,28 +220,32 @@ jobs:
               export ADK_IMAGE="${ENGINE_IMAGE}:$(git rev-parse --short=12 HEAD)"
               bash apps/ai-engine/deploy-adk.sh deploy
               before=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(",".join(t["revisionName"]+"="+str(t["percent"]) for t in d["traffic"] if t.get("percent",0)>0 and t.get("revisionName")))' "$ADK_SNAPSHOT")
-              candidate=$(gcloud run services describe dua-ai-engine --project "$PROJECT_ID" --region us-central1 --format='value(status.latestCreatedRevisionName)')
+              candidate=$(gcloud run services describe dua-ai-engine --project "$PROJECT_ID" --region "$REGION" --format='value(status.latestCreatedRevisionName)')
               {
-                echo "### Engine candidate staged at 0% traffic"
+                echo "### Engine candidate staged at 0% traffic in $REGION"
                 echo "- Candidate revision: \`$candidate\` (tag \`adk-candidate\`)"
                 echo "- Serving before this run (rollback_traffic): \`$before\`"
-                echo "- Next: verify the candidate, then run Deploy with action **promote** and revision \`$candidate\`."
+                echo "- Next: verify the candidate, then run Deploy with action **promote**, the same engine_region and revision \`$candidate\`."
               } >> "$GITHUB_STEP_SUMMARY"
               ;;
             promote)
               ADK_VERIFIED_REVISION="$REVISION_INPUT" ADK_PROMOTE_PERCENT="$PERCENT_INPUT" bash apps/ai-engine/deploy-adk.sh promote
-              echo "### \`$REVISION_INPUT\` now serves $PERCENT_INPUT% of engine traffic" >> "$GITHUB_STEP_SUMMARY"
+              echo "### \`$REVISION_INPUT\` now serves $PERCENT_INPUT% of engine traffic in $REGION" >> "$GITHUB_STEP_SUMMARY"
               ;;
             rollback)
-              python3 - "$ADK_SNAPSHOT" "$PROJECT_ID" "$ROLLBACK_INPUT" <<'PY'
+              python3 - "$ADK_SNAPSHOT" "$PROJECT_ID" "$REGION" "$ROLLBACK_INPUT" <<'PY'
           import json, sys
-          path, project, pairs = sys.argv[1:]
+          path, project, region, pairs = sys.argv[1:]
           traffic = [{'revisionName': p.split('=')[0], 'percent': int(p.split('=')[1])} for p in pairs.split(',')]
           with open(path, 'w') as f:
-              json.dump({'service': 'dua-ai-engine', 'project': project, 'region': 'us-central1', 'traffic': traffic}, f)
+              json.dump({'service': 'dua-ai-engine', 'project': project, 'region': region, 'traffic': traffic}, f)
           PY
               bash apps/ai-engine/deploy-adk.sh rollback
-              echo "### Engine traffic rolled back to \`$ROLLBACK_INPUT\`" >> "$GITHUB_STEP_SUMMARY"
+              echo "### Engine traffic in $REGION rolled back to \`$ROLLBACK_INPUT\`" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            create)
+              bash apps/ai-engine/deploy-adk.sh create
+              echo "### Engine created in $REGION, closed (no public access); the app still uses us-central1" >> "$GITHUB_STEP_SUMMARY"
               ;;
           esac
 
