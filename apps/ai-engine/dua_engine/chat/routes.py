@@ -467,7 +467,9 @@ def register_chat_routes(app):
                         save_reply(reply_text, status=reply_status)
                     except Exception:
                         app.logger.exception("post-stream save_reply failed")
-                elif stream_done and user_save_future is not None:
+                elif user_save_future is not None:
+                    # Wait for the in-flight background user-turn save even on early error/disconnect
+                    # so Cloud Run does not throttle CPU before it finishes and callers observe consistent state.
                     try:
                         user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT)
                     except Exception:  # noqa: BLE001, S110 - fail open on background user-turn save
