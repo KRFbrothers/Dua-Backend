@@ -122,13 +122,15 @@ Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats
 | `GET /api/setup` | none, or owner session / `X-Dua-App-Token` | Anonymous: `{ "configured": { "providers": 0, "search": false, "sync": false, "memory": true, "connectors": false, "computer": true, "imagine": false, "voice": false }, "account": { "configured": false, "deletionConfigured": false, "requireLogin": false, "ownerRestricted": false, "dailyRequestLimit": 0 } }`. Owner: the full `{ "providers": [], "account": {}, "search": {}, "advanced": {}, "files": {}, "imagine": {}, "voice": {}, "groups": [] }` inventory. |
 | `GET /api/config` | none | `{ "geminiConfigured": false, "model": "", "providers": [], "web": {}, "streaming": true, "personalization": { "personality": true }, "files": {}, "context": {}, "imagine": {}, "voice": {}, "switches": {}, "history": {}, "realtime": { "enabled": true, "tables": [] }, "code": {}, "build": {}, "projects": {} }` |
 
-`switches` is `{ "agent": false, "imagine": false, "voice": false, "channelRules": false, "maintenance": { "enabled": false } }`.
+`switches` is `{ "agent": false, "imagine": false, "voice": false, "channelRules": false, "maintenance": { "enabled": false } }`. `history` is `{ "rename": true, "pin": true, "delete": false, "persistReplies": false, "edit": false, "regenerate": false }` (`delete`, `persistReplies`, `edit`, and `regenerate` are `true` when `DUA_ALLOWED_EMAIL`, `SUPABASE_URL`, and `SUPABASE_ANON_KEY` are configured).
 
 ### Chat, search, GitHub read
 
 `POST /api/chat` is everyday chat and Build chat through the configured provider. It does not accept `skills` or `mode: "agent"`. Use `POST /api/agent/chat` (the agent gateway) for Dua AI agent mode when the client sends skill ids.
 
-Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mode`, `context`, `xSearch`, `code`, `repository`, `projectId`, `persistence`, `personality`, `conversation_id` (or `conversationId`), `agent_id` (or `agentId`).
+Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mode`, `context`, `xSearch`, `code`, `repository`, `projectId`, `persistence`, `personality`, `conversation_id` (or `conversationId`), `agent_id` (or `agentId`), `rerun_message_id` (or `rerunMessageId`), `regenerate_message_id` (or `regenerateMessageId`).
+
+`rerun_message_id` and `regenerate_message_id` are optional UUIDs, mutually exclusive, and require `conversation_id` (rejected if `conversation_id` is absent or `persistence` is set). With `rerun_message_id` (an owned `user` message in that conversation), the server skips inserting a duplicate user row and saves the new assistant reply normally. With `regenerate_message_id` (an owned `assistant` message in that conversation), the server skips inserting a user row, archives the prior reply into `dua_message_versions` if not already archived, stores the new reply as the next version (capped at 20 versions per message), and updates the active `dua_messages` row in place while keeping its `id`, pin state, and `dua_feedback_events` intact.
 
 `model` is `Dua`, `Gemini`, `ChatGPT`, `Claude`, `Grok`, or `Kimi`. `mode` is `auto`, `reasoning`, or `build`. `messages` is `[{ "role": "user"|"model", "text": "", "attachmentText": "", "files": [] }]`. The last message is `user`.
 
@@ -187,6 +189,9 @@ Owner-only relational chat history (`dua_conversations`, `dua_messages`). The AP
 | `GET /api/conversations?q=&limit=50&offset=0` | none. `q` matches titles literally (max 100 characters), `limit` 1–100, `offset` 0–10000 | `{ "conversations": [ conversation ], "limit": 50, "offset": 0, "hasMore": false }`, pinned first, then most recent |
 | `POST /api/conversations` | `{ "id"?: "uuid", "title"?: "", "agentId"?: "dua-ai" }` title 1–200 characters | `201` `{ "conversation": conversation }`. Repeating a client `id` returns the saved row; an id owned elsewhere is `409`. Omitting `agentId` stores the column default `dua-agent` |
 | `GET /api/conversations/:id/messages?limit=200&before=ISO&beforeId=uuid` | none. `limit` 1–500, `before` an ISO-8601 timestamp, optional `beforeId` a message UUID (only with `before`: otherwise `400` `beforeId needs before.`; not a UUID is `400` `Invalid beforeId.`) | `{ "messages": [ message ], "hasMore": false }`, oldest first; `404` when the conversation is not the owner's |
+| `PATCH /api/conversations/:id/messages/:msgId` | `{ "content": "...", "truncateFollowing"?: false }` content 1–4000 characters | Needs migration `202701060001`; owner-only `200 { "message": message + { "editedAt": "ISO" }, "truncatedCount": 0 }`. Updates `role: "user"` messages only (`400` on non-user messages, `404` when missing or unowned, `503` before migration). When `truncateFollowing: true`, deletes all newer messages in the conversation |
+| `GET /api/conversations/:id/messages/:msgId/versions` | none | Needs migration `202701060001`; owner-only `200 { "versions": [ messageVersion ] }` in ascending `versionNumber` order (at most 20; `404` when missing or unowned, `503` before migration) |
+| `PUT /api/conversations/:id/messages/:msgId/versions/:versionId/select` | none | Needs migration `202701060001`; owner-only `200 { "message": message + { "editedAt": "ISO\|null" }, "version": messageVersion }`. Copies the selected version back to the active `dua_messages` row in place (`400` on non-assistant messages, `404` when message or version is missing or unowned, `503` before migration) |
 | `DELETE /api/conversations/:id/messages` | none | Owner-only `204` (`404` otherwise); clears all messages while keeping the conversation and members |
 | `PUT /api/conversations/:id` | `{ "title": "Renamed group" }` | Owner-only `200` `{ "conversation": conversation }` (`400` on invalid/empty title, `404` when not found) |
 | `PUT /api/conversations/:id/pin` | `{ "pinned": true }` | `{ "conversation": conversation }`, `404` when not found |
@@ -200,6 +205,8 @@ Owner-only relational chat history (`dua_conversations`, `dua_messages`). The AP
   "conversation": { "id": "uuid", "agentId": "dua-ai", "title": "New chat", "pinned": false,
     "lastMessagePreview": "", "lastMessageAt": "ISO-8601", "createdAt": "ISO-8601" },
   "message": { "id": "uuid", "conversationId": "uuid", "agentId": null, "role": "user", "content": "",
+    "model": null, "tokenCount": null, "usage": null, "createdAt": "ISO-8601" },
+  "messageVersion": { "id": "uuid", "messageId": "uuid", "versionNumber": 1, "content": "",
     "model": null, "tokenCount": null, "usage": null, "createdAt": "ISO-8601" },
   "conversationAgent": { "conversationId": "uuid", "agentId": "dua-ai", "addedAt": "ISO-8601" }
 }

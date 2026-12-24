@@ -15,8 +15,11 @@
 //   POST   /api/conversations  { id?, title?, agentId? } -> 201 { conversation }
 //   GET    /api/conversations/:id/messages?limit=&before= -> { messages, hasMore }
 //   POST   /api/conversations/:id/messages  { content }  -> 201 { message }
+//   PATCH  /api/conversations/:id/messages/:msgId { content, truncateFollowing? } -> { message, truncatedCount }
 //   DELETE /api/conversations/:id/messages/:msgId        -> 204
 //   PUT    /api/conversations/:id/messages/:msgId/pin { pinned } -> { message }
+//   GET    /api/conversations/:id/messages/:msgId/versions -> { versions }
+//   PUT    /api/conversations/:id/messages/:msgId/versions/:versionId/select -> { message, version }
 //   GET    /api/conversations/:id/pins                   -> { messages }
 //   PUT    /api/conversations/:id/pin  { pinned }        -> { conversation }
 //   DELETE /api/conversations/:id                        -> 204
@@ -41,6 +44,8 @@ const PINS_LIMIT = 100;
 const AVAILABLE_AGENTS_LIMIT = 200;
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at';
 export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at';
+export const MAX_MESSAGE_VERSIONS = 20;
+const MESSAGE_VERSION_COLUMNS = 'id,message_id,version_number,content,model,token_count,usage,created_at';
 const MAX_GROUP_MESSAGE = 4000;
 // Old apps may still send ?kind=chat or ?kind=dm; DMs no longer exist, so kind=dm lists nothing.
 const KINDS = ['chat', 'dm'];
@@ -78,6 +83,20 @@ const presentPinnedMessage = row => ({
   ...presentMessage(row),
   pinned: row.pinned === true,
   pinnedAt: row.pinned_at ?? null,
+});
+const presentEditedMessage = row => ({
+  ...presentMessage(row),
+  editedAt: row.edited_at ?? null,
+});
+const presentMessageVersion = row => ({
+  id: row.id,
+  messageId: row.message_id,
+  versionNumber: row.version_number,
+  content: row.content,
+  model: row.model ?? null,
+  tokenCount: row.token_count ?? null,
+  usage: row.usage ?? null,
+  createdAt: row.created_at,
 });
 
 /** Whole-number query parameter within [min, max]; the fallback when absent; null when invalid. */
@@ -132,20 +151,24 @@ function conversationRow(data, ownerId) {
 export async function handleConversations(request, { env = process.env, fetcher = fetch } = {}) {
   const url = new URL(request.url);
   const parts = url.pathname.split('/').filter(Boolean);
-  if (parts[0] !== 'api' || parts[1] !== 'conversations' || parts.length > 6) return noStore('Not found.', 404);
+  if (parts[0] !== 'api' || parts[1] !== 'conversations' || parts.length > 8 || parts.length === 7) return noStore('Not found.', 404);
   const id = parts[2] || '';
   const action = parts[3] || '';
   const subId = parts[4] || '';
   const tailAction = parts[5] || '';
+  const versionId = parts[6] || '';
+  const versionAction = parts[7] || '';
   if (parts.length >= 3 && !UUID.test(id)) return noStore('Not found.', 404);
   if (parts.length === 4 && !['messages', 'pin', 'pins', 'agents'].includes(action)) return noStore('Not found.', 404);
   if (parts.length === 5 && !((action === 'agents' && AGENT_ID.test(subId)) || (action === 'messages' && UUID.test(subId)))) return noStore('Not found.', 404);
-  if (parts.length === 6 && !(action === 'messages' && UUID.test(subId) && tailAction === 'pin')) return noStore('Not found.', 404);
+  if (parts.length === 6 && !(action === 'messages' && UUID.test(subId) && ['pin', 'versions'].includes(tailAction))) return noStore('Not found.', 404);
+  if (parts.length === 8 && !(action === 'messages' && UUID.test(subId) && tailAction === 'versions' && UUID.test(versionId) && versionAction === 'select')) return noStore('Not found.', 404);
   const allowed = parts.length === 2 ? ['GET', 'POST'] :
     parts.length === 3 ? ['PUT', 'DELETE'] :
     parts.length === 4 ? (action === 'messages' ? ['GET', 'POST', 'DELETE'] : action === 'pin' ? ['PUT'] : action === 'pins' ? ['GET'] : ['GET', 'POST']) :
-    parts.length === 6 ? ['PUT'] :
-    ['DELETE'];
+    parts.length === 5 ? (action === 'messages' ? ['DELETE', 'PATCH'] : ['DELETE']) :
+    parts.length === 6 ? (tailAction === 'pin' ? ['PUT'] : ['GET']) :
+    ['PUT'];
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
   const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE });
@@ -225,6 +248,72 @@ export async function handleConversations(request, { env = process.env, fetcher 
       return ok({ messages: rows.map(presentPinnedMessage) });
     }
 
+    if (action === 'messages' && parts.length === 8 && tailAction === 'versions' && versionAction === 'select' && request.method === 'PUT') {
+      const convId = id.toLowerCase();
+      const msgId = subId.toLowerCase();
+      const verId = versionId.toLowerCase();
+      const targetRes = await db('dua_messages',
+        `?select=id,role&id=eq.${encodeURIComponent(msgId)}&conversation_id=eq.${encodeURIComponent(convId)}&${ownerFilter}&limit=1`,
+        { method: 'GET' });
+      if (!targetRes.ok) return upstreamFailure(targetRes.status);
+      const targetRows = await rowsOf(targetRes);
+      if (!targetRows || !targetRows.length) return noStore('That message was not found.', 404);
+      if (targetRows[0].role !== 'assistant') return noStore('Only assistant messages have reply versions.', 400);
+
+      const verRes = await db('dua_message_versions',
+        `?select=${MESSAGE_VERSION_COLUMNS}&id=eq.${encodeURIComponent(verId)}&message_id=eq.${encodeURIComponent(msgId)}&${ownerFilter}&limit=1`,
+        { method: 'GET' });
+      if (verRes.status === 404) {
+        return noStore('Message versions are not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+      }
+      if (!verRes.ok) return upstreamFailure(verRes.status);
+      const verRows = await rowsOf(verRes);
+      if (!verRows || !verRows.length) return noStore('That message version was not found.', 404);
+      const selected = verRows[0];
+
+      const patchRes = await db('dua_messages',
+        `?select=${MESSAGE_COLUMNS},edited_at&id=eq.${encodeURIComponent(msgId)}&conversation_id=eq.${encodeURIComponent(convId)}&${ownerFilter}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+          body: JSON.stringify({
+            content: selected.content,
+            model: selected.model ?? null,
+            token_count: selected.token_count ?? null,
+            usage: selected.usage ?? null,
+          }),
+        });
+      if (patchRes.status === 400 || patchRes.status === 404) {
+        return noStore('Message versions are not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+      }
+      if (!patchRes.ok) return upstreamFailure(patchRes.status);
+      const updatedRows = await rowsOf(patchRes);
+      if (!updatedRows || !updatedRows.length) return noStore('That message was not found.', 404);
+      return ok({ message: presentEditedMessage(updatedRows[0]), version: presentMessageVersion(selected) });
+    }
+
+    if (action === 'messages' && parts.length === 6 && tailAction === 'versions' && request.method === 'GET') {
+      const convId = id.toLowerCase();
+      const msgId = subId.toLowerCase();
+      const targetRes = await db('dua_messages',
+        `?select=id,role&id=eq.${encodeURIComponent(msgId)}&conversation_id=eq.${encodeURIComponent(convId)}&${ownerFilter}&limit=1`,
+        { method: 'GET' });
+      if (!targetRes.ok) return upstreamFailure(targetRes.status);
+      const targetRows = await rowsOf(targetRes);
+      if (!targetRows || !targetRows.length) return noStore('That message was not found.', 404);
+
+      const verRes = await db('dua_message_versions',
+        `?select=${MESSAGE_VERSION_COLUMNS}&message_id=eq.${encodeURIComponent(msgId)}&${ownerFilter}&order=version_number.asc&limit=${MAX_MESSAGE_VERSIONS}`,
+        { method: 'GET' });
+      if (verRes.status === 404) {
+        return noStore('Message versions are not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+      }
+      if (!verRes.ok) return upstreamFailure(verRes.status);
+      const verRows = await rowsOf(verRes);
+      if (!verRows) return noStore(`${FEATURE} returned an invalid list.`, 502);
+      return ok({ versions: verRows.map(presentMessageVersion) });
+    }
+
     if (action === 'messages' && parts.length === 6 && tailAction === 'pin' && request.method === 'PUT') {
       const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
@@ -243,6 +332,67 @@ export async function handleConversations(request, { env = process.env, fetcher 
       const rows = await rowsOf(response);
       if (!rows || !rows.length) return noStore('That message was not found.', 404);
       return ok({ message: presentPinnedMessage(rows[0]) });
+    }
+
+    if (action === 'messages' && parts.length === 5 && request.method === 'PATCH') {
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
+      if (invalid) return invalid;
+      if (!isPlainObject(data) || Object.keys(data).some(key => key !== 'content' && key !== 'truncateFollowing')) {
+        return noStore('Invalid request.', 400);
+      }
+      const content = typeof data.content === 'string' ? data.content.trim() : '';
+      if (!content || content.length > MAX_GROUP_MESSAGE) {
+        return noStore(`Write a message of 1 to ${MAX_GROUP_MESSAGE} characters.`, 400);
+      }
+      if (data.truncateFollowing !== undefined && typeof data.truncateFollowing !== 'boolean') {
+        return noStore('Invalid truncateFollowing.', 400);
+      }
+      const truncateFollowing = data.truncateFollowing === true;
+      const convId = id.toLowerCase();
+      const msgId = subId.toLowerCase();
+
+      const targetRes = await db('dua_messages',
+        `?select=${MESSAGE_COLUMNS},edited_at&id=eq.${encodeURIComponent(msgId)}&conversation_id=eq.${encodeURIComponent(convId)}&${ownerFilter}&limit=1`,
+        { method: 'GET' });
+      if (targetRes.status === 400 || targetRes.status === 404) {
+        return noStore('Message editing is not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+      }
+      if (!targetRes.ok) return upstreamFailure(targetRes.status);
+      const targetRows = await rowsOf(targetRes);
+      if (!targetRows || !targetRows.length) return noStore('That message was not found.', 404);
+      const target = targetRows[0];
+      if (target.role !== 'user') return noStore('Only user messages can be edited.', 400);
+
+      const editedAt = new Date().toISOString();
+      const updateRes = await db('dua_messages',
+        `?select=${MESSAGE_COLUMNS},edited_at&id=eq.${encodeURIComponent(msgId)}&conversation_id=eq.${encodeURIComponent(convId)}&${ownerFilter}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+          body: JSON.stringify({ content, edited_at: editedAt }),
+        });
+      if (updateRes.status === 400 || updateRes.status === 404) {
+        return noStore('Message editing is not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+      }
+      if (!updateRes.ok) return upstreamFailure(updateRes.status);
+      const updatedRows = await rowsOf(updateRes);
+      if (!updatedRows || !updatedRows.length) return noStore('That message was not found.', 404);
+
+      let truncatedCount = 0;
+      if (truncateFollowing) {
+        const newerFilter = `(created_at.gt."${target.created_at}",and(created_at.eq."${target.created_at}",id.gt.${msgId}))`;
+        const delRes = await db('dua_messages',
+          `?conversation_id=eq.${encodeURIComponent(convId)}&${ownerFilter}&or=${encodeURIComponent(newerFilter)}`,
+          {
+            method: 'DELETE',
+            headers: { Prefer: 'return=representation' },
+          });
+        if (!delRes.ok) return upstreamFailure(delRes.status);
+        const removed = await rowsOf(delRes);
+        truncatedCount = Array.isArray(removed) ? removed.length : 0;
+      }
+
+      return ok({ message: presentEditedMessage(updatedRows[0]), truncatedCount });
     }
 
     if (action === 'messages' && parts.length === 5 && request.method === 'DELETE') {
@@ -577,6 +727,19 @@ export async function prepareConversationChat(request, data, { env = process.env
   if (!conversationId || !UUID.test(conversationId)) {
     throw Object.assign(new Error('Invalid conversation_id.'), { status: 400 });
   }
+  const rawRerun = data.rerun_message_id ?? data.rerunMessageId;
+  const rawRegenerate = data.regenerate_message_id ?? data.regenerateMessageId;
+  const rerunMessageId = typeof rawRerun === 'string' && rawRerun ? rawRerun.toLowerCase() : null;
+  const regenerateMessageId = typeof rawRegenerate === 'string' && rawRegenerate ? rawRegenerate.toLowerCase() : null;
+  if (rawRerun !== undefined && (!rerunMessageId || !UUID.test(rerunMessageId))) {
+    throw Object.assign(new Error('Invalid rerun_message_id.'), { status: 400 });
+  }
+  if (rawRegenerate !== undefined && (!regenerateMessageId || !UUID.test(regenerateMessageId))) {
+    throw Object.assign(new Error('Invalid regenerate_message_id.'), { status: 400 });
+  }
+  if (rerunMessageId && regenerateMessageId) {
+    throw Object.assign(new Error('Choose rerun_message_id or regenerate_message_id, not both.'), { status: 400 });
+  }
 
   const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE, auth });
   if (ctx.response) {
@@ -652,8 +815,37 @@ export async function prepareConversationChat(request, data, { env = process.env
     throw Object.assign(new Error('That conversation was not found.'), { status: 404 });
   }
   const conv = convRows[0];
+  let regenerateTarget = null;
+  const targetMessageId = rerunMessageId || regenerateMessageId;
+  if (targetMessageId) {
+    const selectCols = regenerateMessageId ? `${MESSAGE_COLUMNS},trace_id` : 'id,role';
+    const msgRes = await db('dua_messages',
+      `?select=${selectCols}&id=eq.${encodeURIComponent(targetMessageId)}&conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}&limit=1`,
+      { method: 'GET' });
+    if (!msgRes.ok) {
+      secondaryController.abort();
+      const failure = upstreamFailure(msgRes.status);
+      const body = await failure.json().catch(() => ({}));
+      throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+    }
+    const msgRows = await msgRes.json().catch(() => null);
+    if (!Array.isArray(msgRows) || msgRows.length === 0) {
+      secondaryController.abort();
+      throw Object.assign(new Error('That message was not found.'), { status: 404 });
+    }
+    const targetRow = msgRows[0];
+    if (rerunMessageId && targetRow.role !== 'user') {
+      secondaryController.abort();
+      throw Object.assign(new Error('rerun_message_id must refer to a user message.'), { status: 400 });
+    }
+    if (regenerateMessageId && targetRow.role !== 'assistant') {
+      secondaryController.abort();
+      throw Object.assign(new Error('regenerate_message_id must refer to an assistant message.'), { status: 400 });
+    }
+    if (regenerateMessageId) regenerateTarget = targetRow;
+  }
   const requestedAgentId = data.agent_id || data.agentId || null;
-  const primaryFallbackAgentId = requestedAgentId || conv.agent_id || OFFICIAL_AGENT_ID;
+  const primaryFallbackAgentId = requestedAgentId || regenerateTarget?.agent_id || conv.agent_id || OFFICIAL_AGENT_ID;
 
   const [memRows, assignedAgentIds, availableAgents] = await Promise.all([
     memoriesPromise,
@@ -676,7 +868,10 @@ export async function prepareConversationChat(request, data, { env = process.env
   const mentionedAgents = (mentionsDisabled(env) ? [] : parseMentions(userContent, availableAgents)).slice(0, MENTION_MAX);
 
   let targetAgents = [];
-  if (mentionedAgents.length > 0) {
+  if (regenerateTarget) {
+    const regenAgentId = requestedAgentId || regenerateTarget.agent_id || primaryFallbackAgentId;
+    targetAgents = [availableAgents.find(a => a.id === regenAgentId) || { id: regenAgentId, name: regenAgentId, systemPrompt: '' }];
+  } else if (mentionedAgents.length > 0) {
     targetAgents = mentionedAgents;
   } else if (assignedAgentIds.length > 1) {
     // Multi-agent group thread without explicit @mention:
@@ -733,6 +928,7 @@ export async function prepareConversationChat(request, data, { env = process.env
   const isMultiAgent = targetAgents.length > 1;
   const agentId = targetAgents[0]?.id || primaryFallbackAgentId;
 
+  const skipUserSave = Boolean(rerunMessageId || regenerateMessageId);
   const userRow = {
     conversation_id: conversationId,
     owner_id: convOwnerId,
@@ -741,8 +937,9 @@ export async function prepareConversationChat(request, data, { env = process.env
     content: userContent,
   };
   let userSaved = null;
-  // Writes the user's turn once; later calls reuse the same result.
+  // Writes the user's turn once; later calls reuse the same result. Skipped for rerun/regenerate.
   const saveUserMessage = signal => {
+    if (skipUserSave) return Promise.resolve();
     userSaved ??= (async () => {
       const saveUserRes = await fetcher(`${base}/rest/v1/dua_messages`, {
         method: 'POST',
@@ -771,39 +968,144 @@ export async function prepareConversationChat(request, data, { env = process.env
     targetAgents,
     isMultiAgent,
     // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
-    labelReplies: mentionedAgents.length > 0,
+    labelReplies: !regenerateTarget && mentionedAgents.length > 0,
     saveUserMessage,
     async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null }, signal) {
       await saveUserMessage(signal);
       const rowAgentId = messageAgentId || agentId;
       const tokenCount = usageTokenCount(usage);
-      const assistantRow = {
-        conversation_id: conversationId,
-        owner_id: convOwnerId,
-        agent_id: rowAgentId,
-        role: 'assistant',
-        content: text,
-        model: model ? String(model).slice(0, 120) : null,
-        token_count: tokenCount,
-        usage: usage && typeof usage === 'object' ? usage : null,
-      };
-      const saveRes = await fetcher(`${base}/rest/v1/dua_messages`, {
-        method: 'POST',
-        headers: {
-          ...headers,
-          'Content-Type': 'application/json',
-          Prefer: 'return=representation',
-        },
-        body: JSON.stringify(assistantRow),
-        redirect: 'error',
-        signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
-      });
-      if (!saveRes.ok) {
-        const failure = upstreamFailure(saveRes.status);
-        const body = await failure.json().catch(() => ({}));
-        throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+      const modelStr = model ? String(model).slice(0, 120) : null;
+      const usageObj = usage && typeof usage === 'object' ? usage : null;
+      const writeSignal = AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]);
+
+      let saved = null;
+      if (regenerateTarget) {
+        const verListRes = await fetcher(
+          `${base}/rest/v1/dua_message_versions?select=id,version_number,content&message_id=eq.${encodeURIComponent(regenerateMessageId)}&${ownerFilter}&order=version_number.asc&limit=${MAX_MESSAGE_VERSIONS + 1}`,
+          { method: 'GET', headers, redirect: 'error', signal: writeSignal },
+        );
+        if (!verListRes.ok) {
+          const failure = upstreamFailure(verListRes.status);
+          const body = await failure.json().catch(() => ({}));
+          throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+        }
+        const existingVersions = await verListRes.json().catch(() => null);
+        if (!Array.isArray(existingVersions)) {
+          throw Object.assign(new Error(`${FEATURE} returned an invalid list.`), { status: 502 });
+        }
+
+        let nextVersionNumber = existingVersions.length ? existingVersions.at(-1).version_number + 1 : 1;
+        const alreadyArchived = existingVersions.some(v => v.content === regenerateTarget.content);
+        const insertedVersions = [...existingVersions];
+
+        const insertVersion = async versionRow => {
+          const res = await fetcher(`${base}/rest/v1/dua_message_versions`, {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=representation' },
+            body: JSON.stringify(versionRow),
+            redirect: 'error',
+            signal: writeSignal,
+          });
+          if (!res.ok) {
+            const failure = upstreamFailure(res.status);
+            const body = await failure.json().catch(() => ({}));
+            throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+          }
+          const rows = await res.json().catch(() => null);
+          if (Array.isArray(rows) && rows[0]) insertedVersions.push(rows[0]);
+        };
+
+        if (!alreadyArchived) {
+          await insertVersion({
+            owner_id: convOwnerId,
+            message_id: regenerateMessageId,
+            version_number: nextVersionNumber,
+            content: regenerateTarget.content,
+            model: regenerateTarget.model ?? null,
+            token_count: regenerateTarget.token_count ?? null,
+            usage: regenerateTarget.usage ?? null,
+            trace_id: regenerateTarget.trace_id ?? null,
+          });
+          nextVersionNumber += 1;
+        }
+
+        await insertVersion({
+          owner_id: convOwnerId,
+          message_id: regenerateMessageId,
+          version_number: nextVersionNumber,
+          content: text,
+          model: modelStr,
+          token_count: tokenCount,
+          usage: usageObj,
+          trace_id: null,
+        });
+
+        // Cap stored versions per assistant message to prevent unbounded growth.
+        if (insertedVersions.length > MAX_MESSAGE_VERSIONS) {
+          const overflowIds = insertedVersions
+            .sort((a, b) => a.version_number - b.version_number)
+            .slice(0, insertedVersions.length - MAX_MESSAGE_VERSIONS)
+            .map(v => v.id)
+            .filter(Boolean);
+          if (overflowIds.length > 0) {
+            await fetcher(
+              `${base}/rest/v1/dua_message_versions?id=in.(${overflowIds.map(encodeURIComponent).join(',')})&message_id=eq.${encodeURIComponent(regenerateMessageId)}&${ownerFilter}`,
+              { method: 'DELETE', headers: { ...headers, Prefer: 'return=minimal' }, redirect: 'error', signal: writeSignal },
+            ).catch(() => {});
+          }
+        }
+
+        const patchRes = await fetcher(
+          `${base}/rest/v1/dua_messages?select=${MESSAGE_COLUMNS},edited_at&id=eq.${encodeURIComponent(regenerateMessageId)}&conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`,
+          {
+            method: 'PATCH',
+            headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=representation' },
+            body: JSON.stringify({
+              content: text,
+              model: modelStr,
+              token_count: tokenCount,
+              usage: usageObj,
+              edited_at: new Date().toISOString(),
+            }),
+            redirect: 'error',
+            signal: writeSignal,
+          },
+        );
+        if (!patchRes.ok) {
+          const failure = upstreamFailure(patchRes.status);
+          const body = await failure.json().catch(() => ({}));
+          throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+        }
+        saved = await patchRes.json().catch(() => null);
+      } else {
+        const assistantRow = {
+          conversation_id: conversationId,
+          owner_id: convOwnerId,
+          agent_id: rowAgentId,
+          role: 'assistant',
+          content: text,
+          model: modelStr,
+          token_count: tokenCount,
+          usage: usageObj,
+        };
+        const saveRes = await fetcher(`${base}/rest/v1/dua_messages`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify(assistantRow),
+          redirect: 'error',
+          signal: writeSignal,
+        });
+        if (!saveRes.ok) {
+          const failure = upstreamFailure(saveRes.status);
+          const body = await failure.json().catch(() => ({}));
+          throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
+        }
+        saved = await saveRes.json().catch(() => null);
       }
-      const saved = await saveRes.json().catch(() => null);
       // Phase 3: trigger background auto-extraction of durable facts from this turn. New memories
       // default to scope 'global' (no shared groups any more, 2026-12-15).
       triggerMemoryAutoExtraction({

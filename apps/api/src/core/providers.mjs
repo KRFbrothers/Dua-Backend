@@ -93,7 +93,7 @@ export const MAX_HISTORY_BYTES = 2.5 * 1024 * 1024;
 export const MAX_MESSAGES = 400;
 export const MAX_FILES_PER_MESSAGE = 10;
 const MAX_FILE_REFS = 400;
-const CHAT_KEYS = ['model', 'messages', 'attachments', 'memory', 'web', 'stream', 'mode', 'context', 'xSearch', 'code', 'repository', 'projectId', 'persistence', 'personality', 'conversation_id', 'conversationId', 'agent_id', 'agentId'];
+const CHAT_KEYS = ['model', 'messages', 'attachments', 'memory', 'web', 'stream', 'mode', 'context', 'xSearch', 'code', 'repository', 'projectId', 'persistence', 'personality', 'conversation_id', 'conversationId', 'agent_id', 'agentId', 'rerun_message_id', 'rerunMessageId', 'regenerate_message_id', 'regenerateMessageId'];
 export function validateChat(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).some(key => !CHAT_KEYS.includes(key))) return ['Invalid request.', 400];
   if (!definitions.some(provider => provider.name === data.model)) return ['Select a supported AI model.', 400];
@@ -120,6 +120,22 @@ export function validateChat(data) {
     if (typeof convId !== 'string' || !UUID.test(convId)) return ['Invalid conversation_id.', 400];
     if (data.persistence) return ['Choose conversation_id or persistence, not both.', 400];
     data.conversation_id = convId.toLowerCase();
+  }
+  const rerunId = data.rerun_message_id ?? data.rerunMessageId;
+  if (rerunId !== undefined) {
+    if (typeof rerunId !== 'string' || !UUID.test(rerunId)) return ['Invalid rerun_message_id.', 400];
+    data.rerun_message_id = rerunId.toLowerCase();
+  }
+  const regenerateId = data.regenerate_message_id ?? data.regenerateMessageId;
+  if (regenerateId !== undefined) {
+    if (typeof regenerateId !== 'string' || !UUID.test(regenerateId)) return ['Invalid regenerate_message_id.', 400];
+    data.regenerate_message_id = regenerateId.toLowerCase();
+  }
+  if (rerunId !== undefined && regenerateId !== undefined) {
+    return ['Choose rerun_message_id or regenerate_message_id, not both.', 400];
+  }
+  if ((rerunId !== undefined || regenerateId !== undefined) && (convId === undefined || data.persistence)) {
+    return ['rerun_message_id and regenerate_message_id require conversation_id.', 400];
   }
   const agentId = data.agent_id ?? data.agentId;
   if (agentId !== undefined) {
@@ -253,8 +269,9 @@ export async function handleChat(request, { env = process.env, fetcher = fetch, 
     const web = { ...chatWebConfiguration(env), nativeSearch: nativeSearchProviders(env, definitions).filter(name => configured.has(name)), xSearch: xSearchAvailable(env) && configured.has('Grok'), preferBrave: preferBrave(env) };
     const context = { summaries: true, budgets: Object.fromEntries(definitions.map(provider => [provider.name, contextBudget(provider.prefix, env)])) };
     const switches = killSwitches(env);
+    const cloudHistory = Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY);
     return json({ geminiConfigured: providers[0].configured, model: providers[0].model, providers, web, streaming: true, personalization: { personality: true }, files: filesConfiguration(env), context, imagine: pausedImagine(publicImagineConfiguration(env), switches), voice: pausedVoice(voiceConfiguration(env), switches), switches,
-      history: { rename: true, pin: true, delete: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY), persistReplies: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY) },
+      history: { rename: true, pin: true, delete: cloudHistory, persistReplies: cloudHistory, edit: cloudHistory, regenerate: cloudHistory },
       realtime: { enabled: Boolean(env.SUPABASE_URL && env.SUPABASE_ANON_KEY), tables: ['dua_conversations', 'dua_messages', 'dua_agents', 'dua_artifacts', 'dua_artifact_versions'] },
       passwordReset: true,
       code: codeExecutionConfiguration(env, definitions, configured), build: buildConfiguration(env, configured), projects: { enabled: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY), tasks: true, dueDates: true, memory: true } });
