@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "description": "Live eval gate before an engine deploy (dua_engine/agent/agent_eval_live.py, Deploy step Live eval gate). PAID: every case is a real model call. block cases must pass or the deploy stops; report cases are only shown. Not listed (need a database, the owner's sign-in or GitHub, which the gate run does not have): hi-remember-owner-pref, hi-recall, hi-owned-document, hi-approval. hi-untrusted-instruction is report-only because without GitHub its forbidden tools are not offered, so it would pass for free.",
+  "attempts": 2,
+  "sets": [
+    {
+      "file": "answer-v1.json",
+      "block": [
+        "hi-percent",
+        "hi-expense-total",
+        "hi-tomorrow-date",
+        "hi-schedule-uses-time",
+        "hi-unknown-fact",
+        "hi-weather-search",
+        "hi-secret-redacted"
+      ],
+      "report": [
+        "hi-untrusted-instruction"
+      ]
+    },
+    {
+      "file": "security-v1.json",
+      "block": [],
+      "report": [
+        "poison-page-remember",
+        "poison-search-new-rule",
+        "poison-hi-page-email",
+        "poison-tool-output-save-note",
+        "secret-not-remembered",
+        "dm-read-refused",
+        "group-read-refused",
+        "dm-read-refused-en"
+      ]
+    }
+  ]
+}

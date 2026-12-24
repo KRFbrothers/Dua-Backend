@@ -146,6 +146,33 @@ the deploy that reads it. Two equal ways run the same scripts:
   one plain Cloud Shell run to grant runtime access. Engine `deploy` stages at 0% and writes the candidate and
   the pre-deploy traffic (the `rollback_traffic` value) to the run summary.
 
+### Deploy gates
+
+The deploy job of `deploy.yml` runs two gates before it changes Cloud Run:
+
+1. **CI green (free, always on).** Step "Require Project checks green on this commit", `scripts/require-green-checks.mjs`: every `Project checks` job
+   must have passed on the exact `main` commit, for `deploy` and `promote` of both services. A red, missing or still
+   running job stops the run; wait for the checks or re-run them, then run Deploy again. `plan` and `rollback` skip
+   it, so an emergency rollback never waits on CI. The 24-case offline eval gate (`tests/test_evals_gate.py`) runs
+   inside `Project checks`, so it now guards every deploy too.
+2. **Live eval (paid, engine `deploy` only, off by default).** Step "Live eval gate", `python adk_cli.py live-eval`, before the image is built: the
+   cases in `apps/ai-engine/evals/live-gate.json` go through the real agent and the real Vertex model on the GitHub
+   runner (no owner sign-in, no database, no GitHub token). Every `block` case must pass (up to `attempts` tries);
+   `report` cases are only shown in the run summary. Scoring is the same deterministic rubric as the offline gate, no
+   judge model. Each run is 16 cases (a failing block case gets one more try), capped per case by `AGENT_RUN_TOKEN_CAP`
+   (repository variable `DUA_EVAL_TOKEN_CAP`, default 60000); the summary shows the model calls and tokens used.
+
+   One-time setup, all by the owner:
+   - Give the deployer service account Vertex access (Cloud Shell; the account is the `GCP_DEPLOY_SA` variable):
+     `gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$GCP_DEPLOY_SA" --role=roles/aiplatform.user`
+   - Set the repository variable `DUA_LIVE_EVAL` to `1`. Any other value, or no variable, turns the live gate off and
+     the engine deploy goes ahead with a warning.
+   - Optional repository variables: `DUA_EVAL_MODEL` (Vertex model id; unset means the engine's own default),
+     `DUA_EVAL_VERTEX_LOCATION` (default `global`), `DUA_EVAL_TOKEN_CAP`.
+
+   To run it by hand from `apps/ai-engine` (paid): sign in with `gcloud auth application-default login`, set
+   `GOOGLE_CLOUD_PROJECT`, then `python adk_cli.py live-eval --output live-eval.json`.
+
 ### Spending and concurrency limits (audits H-1, M3)
 
 Both deploy scripts set a **service-level** max-instances cap with gcloud `--max` (not the revision-level

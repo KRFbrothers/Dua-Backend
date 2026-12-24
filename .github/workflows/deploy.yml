@@ -10,6 +10,15 @@ name: Deploy
 #
 # engine: plan (read-only) | deploy (new revision at 0% traffic) | promote (revision, percent) | rollback
 # api:    plan (read-only) | deploy (stage at 0% with tag api-candidate, check /readyz, then promote to 100%) | rollback
+#
+# Gates before any Cloud Run change (CONTRIBUTING.md section 7, "Deploy gates"):
+#   A. step "Require Project checks green on this commit" (free): every Project checks job passed on this exact commit (scripts/require-green-checks.mjs).
+#      deploy and promote of both services; plan and rollback skip it, so an emergency rollback never waits on CI.
+#      The 24-case offline eval gate (apps/ai-engine/tests/test_evals_gate.py) runs inside Project checks.
+#   B. step "Live eval gate" (PAID, engine deploy only): apps/ai-engine/evals/live-gate.json through the real agent
+#      and the real Vertex model (python adk_cli.py live-eval). A failing block case stops the deploy before the
+#      image is built. Off unless the repository variable DUA_LIVE_EVAL is exactly 1; the deployer service account
+#      then needs roles/aiplatform.user.
 
 on:
   workflow_dispatch:
@@ -56,6 +65,7 @@ jobs:
     environment: production
     permissions:
       contents: read
+      checks: read
       id-token: write
     env:
       SERVICE_INPUT: ${{ inputs.service }}
@@ -106,6 +116,14 @@ jobs:
           fi
           echo "Deploying commit $(git rev-parse --short=12 HEAD) of main: $SERVICE_INPUT $ACTION_INPUT."
 
+      # Gate A, free: plan and rollback skip it, so an emergency rollback never waits on CI.
+      - name: Require Project checks green on this commit
+        if: inputs.action == 'deploy' || inputs.action == 'promote'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: SHA="$(git rev-parse HEAD)" node scripts/require-green-checks.mjs
+
       # Keyless sign-in, no third-party action: the same external_account file google-github-actions/auth
       # writes. gcloud fetches a fresh GitHub OIDC token from the URL whenever it needs one.
       - name: Sign in to Google Cloud (Workload Identity Federation)
@@ -135,6 +153,39 @@ jobs:
           PY
           gcloud auth login --cred-file="$creds" --quiet
           gcloud config set project "$GCP_PROJECT_ID" --quiet
+
+      - name: Live eval gate is off
+        if: inputs.service == 'engine' && inputs.action == 'deploy' && vars.DUA_LIVE_EVAL != '1'
+        run: echo "::warning::Live eval gate is off (repository variable DUA_LIVE_EVAL is not 1); deploying without it."
+
+      # PAID: real model calls. Runs on this runner with the same keyless sign-in, before the image is built.
+      - name: Live eval gate
+        if: inputs.service == 'engine' && inputs.action == 'deploy' && vars.DUA_LIVE_EVAL == '1'
+        working-directory: apps/ai-engine
+        env:
+          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          VERTEX_LOCATION: ${{ vars.DUA_EVAL_VERTEX_LOCATION || 'global' }}
+          EVAL_MODEL: ${{ vars.DUA_EVAL_MODEL }}
+          AGENT_ENGINE: adk
+          # Per-case spending cap (input + output tokens of one run). Repository variable DUA_EVAL_TOKEN_CAP overrides it.
+          AGENT_RUN_TOKEN_CAP: ${{ vars.DUA_EVAL_TOKEN_CAP || '60000' }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "Live eval needs Python 3.12 like the engine image.")'
+          python3 -m venv "$RUNNER_TEMP/dua-live-eval"
+          "$RUNNER_TEMP/dua-live-eval/bin/python" -m pip install --quiet --require-hashes -r requirements-adapters-lock.txt
+          # The keyless sign-in file from the step above, at the path Google's client libraries read by default.
+          mkdir -p "$HOME/.config/gcloud"
+          cp "$RUNNER_TEMP/gcp-wif.json" "$HOME/.config/gcloud/application_default_credentials.json"
+          # Model ids come from configuration (AGENTS.md 4.19): unset means the engine's own default.
+          if [[ -n "$EVAL_MODEL" ]]; then export VERTEX_MODEL="$EVAL_MODEL"; fi
+          status=0
+          "$RUNNER_TEMP/dua-live-eval/bin/python" adk_cli.py live-eval --output "$RUNNER_TEMP/live-eval.json" \
+            --summary "$RUNNER_TEMP/live-eval.md" || status=$?
+          if [[ -f "$RUNNER_TEMP/live-eval.md" ]]; then cat "$RUNNER_TEMP/live-eval.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          if (( status == 1 )); then echo "::error::Live eval gate failed: a block case did not pass. Deploy stopped."; fi
+          if (( status > 1 )); then echo "::error::Live eval gate could not run (exit $status). Deploy stopped."; fi
+          exit "$status"
 
       - name: Engine
         if: inputs.service == 'engine'
@@ -223,4 +274,4 @@ jobs:
 
       - name: Sign out
         if: always()
-        run: rm -f "$RUNNER_TEMP/gcp-wif.json"
+        run: rm -f "$RUNNER_TEMP/gcp-wif.json" "$HOME/.config/gcloud/application_default_credentials.json"
