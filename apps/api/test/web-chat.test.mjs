@@ -197,6 +197,7 @@ test('web chat turns content strings and parts into text for the engine',async()
 
 test('engine client: one default origin, strict URL validation and shared headers', () => {
  assert.equal(DEFAULT_ENGINE_URL,SHARED_ENGINE_URL);
+ assert.equal(new URL(DEFAULT_ENGINE_URL).hostname.split('.')[1],'asia-south1','the engine next to the Mumbai database');
  assert.equal(engineEndpoint({},'/api/chat').href,SHARED_ENGINE_URL+'/api/chat');
  assert.equal(engineEndpoint({DUA_ENGINE_URL:'https://engine.test/'},'/api/tasks/plan').href,'https://engine.test/api/tasks/plan');
  for(const bad of ['http://engine.test','https://u:p@engine.test','https://engine.test/x','https://engine.test/?a=1','https://engine.test/#h','not a url'])
