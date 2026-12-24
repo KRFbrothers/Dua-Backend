@@ -184,12 +184,15 @@ Owner-only relational chat history (`dua_conversations`, `dua_messages`). The AP
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/conversations?q=&limit=50&offset=0` | none. `q` matches titles literally (max 100 characters), `limit` 1–100, `offset` 0–10000 | `{ "conversations": [ conversation ], "limit": 50, "offset": 0, "hasMore": false }`, pinned first, then most recent |
+| `GET /api/conversations?q=&archived=false&limit=50&offset=0` | none. `q` matches titles literally (max 100 characters), `archived` is `false` (default, hides archived), `true` (archived only), or `all`, `limit` 1–100, `offset` 0–10000 | `{ "conversations": [ conversation ], "limit": 50, "offset": 0, "hasMore": false }`, pinned first, then most recent (`503` before migration `202701060001_dua_conversation_search_archive`) |
+| `GET /api/conversations/search?q=&includeArchived=false&limit=20&offset=0` | none. `q` is required (1–100 characters, Postgres `websearch_to_tsquery`), `includeArchived` is `false` (default) or `true`, `limit` 1–100, `offset` 0–10000 | Needs migration `202701060001_dua_conversation_search_archive`; `{ "results": [ searchResult ], "query": "", "includeArchived": false, "limit": 20, "offset": 0, "hasMore": false }`, ranked by relevance with `<mark>` snippets (`503` before migration) |
 | `POST /api/conversations` | `{ "id"?: "uuid", "title"?: "", "agentId"?: "dua-ai" }` title 1–200 characters | `201` `{ "conversation": conversation }`. Repeating a client `id` returns the saved row; an id owned elsewhere is `409`. Omitting `agentId` stores the column default `dua-agent` |
 | `GET /api/conversations/:id/messages?limit=200&before=ISO&beforeId=uuid` | none. `limit` 1–500, `before` an ISO-8601 timestamp, optional `beforeId` a message UUID (only with `before`: otherwise `400` `beforeId needs before.`; not a UUID is `400` `Invalid beforeId.`) | `{ "messages": [ message ], "hasMore": false }`, oldest first; `404` when the conversation is not the owner's |
 | `DELETE /api/conversations/:id/messages` | none | Owner-only `204` (`404` otherwise); clears all messages while keeping the conversation and members |
 | `PUT /api/conversations/:id` | `{ "title": "Renamed group" }` | Owner-only `200` `{ "conversation": conversation }` (`400` on invalid/empty title, `404` when not found) |
 | `PUT /api/conversations/:id/pin` | `{ "pinned": true }` | `{ "conversation": conversation }`, `404` when not found |
+| `PUT /api/conversations/:id/archive` | `{ "archived": true }` | Needs migration `202701060001_dua_conversation_search_archive`; owner-only `200` `{ "conversation": conversation }`, `404` when not found (`503` before migration) |
+| `GET /api/conversations/:id/export?format=markdown` | none. `format` is `markdown` (default) or `json` | Owner-only `200` attachment (`Content-Disposition: attachment; filename="<safe>.md|.json"`, `Cache-Control: no-store`) with all messages in chronological order; `404` when not owned, `413` if above 10,000 messages or 10 MiB |
 | `DELETE /api/conversations/:id` | none | `204`, `404` when not found. Its messages are deleted too |
 | `GET /api/conversations/:id/agents` | none | `{ "agents": [ { "conversationId": "uuid", "agentId": "slug", "addedAt": "ISO" } ] }` |
 | `POST /api/conversations/:id/agents` | `{ "agentId": "slug" }` | `201` `{ "agent": { "conversationId": "uuid", "agentId": "slug", "addedAt": "ISO" } }` |
@@ -198,7 +201,12 @@ Owner-only relational chat history (`dua_conversations`, `dua_messages`). The AP
 ```json
 {
   "conversation": { "id": "uuid", "agentId": "dua-ai", "title": "New chat", "pinned": false,
+    "archived": false, "archivedAt": null,
     "lastMessagePreview": "", "lastMessageAt": "ISO-8601", "createdAt": "ISO-8601" },
+  "searchResult": { "messageId": "uuid", "conversationId": "uuid", "conversationTitle": "New chat",
+    "conversationAgentId": "dua-ai", "archived": false, "archivedAt": null,
+    "role": "assistant", "agentId": "dua-ai", "snippet": "...<mark>keyword</mark>...",
+    "rank": 0.1, "createdAt": "ISO-8601" },
   "message": { "id": "uuid", "conversationId": "uuid", "agentId": null, "role": "user", "content": "",
     "model": null, "tokenCount": null, "usage": null, "createdAt": "ISO-8601" },
   "conversationAgent": { "conversationId": "uuid", "agentId": "dua-ai", "addedAt": "ISO-8601" }
