@@ -1,4 +1,4 @@
--- Rollback of 202701070001_dua_messages_sources.sql.
+-- Rollback of 202701080001_dua_messages_sources.sql.
 -- Lossy: stored structured citation metadata in dua_messages.sources is dropped.
 -- Messages themselves and their plain-text Sources footers are kept. Safe to run twice.
 begin;

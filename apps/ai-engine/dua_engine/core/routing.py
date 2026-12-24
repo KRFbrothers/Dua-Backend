@@ -332,20 +332,87 @@ def direct_reply_level(level, agent_mode, hint, text):
     return levels[min(max(levels.index(level), levels.index("medium")), levels.index(engine.THINKING_MAX_LEVEL))]
 
 
+def context_actions_hint(actions):
+    """Instruction suffix for Memory/Recall Quick Actions, or None when inactive."""
+    selected = [a for a in CONTEXT_ACTIONS if a in (actions or ())]
+    return " ".join(CONTEXT_ACTION_HINTS[a] for a in selected) if selected else None
+
+
+def reply_language_hint(language):
+    """Instruction suffix for Reply language, or None when unset/unsupported."""
+    if language not in REPLY_LANGUAGES:
+        return None
+    return f"Reply in {language}, whatever language the message is written in."
+
+
+def with_contents_suffix(contents, suffix):
+    """Return a shallow copy of prebuilt [contents] with [suffix] appended to the last user turn's text part."""
+    if not contents or not suffix:
+        return contents
+    engine = _engine()
+    copied = list(contents)
+    last = copied[-1]
+    last_parts = getattr(last, "parts", None)
+    if isinstance(last, dict) and isinstance(last.get("parts"), list):
+        parts = list(last["parts"])
+    elif isinstance(last, tuple) and len(last) == 2 and isinstance(last[1], list):
+        parts = list(last[1])
+    elif isinstance(last_parts, list):
+        parts = list(last_parts)
+    else:
+        return None
+
+    updated = False
+    if parts:
+        first = parts[0]
+        first_text = getattr(first, "text", None)
+        if isinstance(first, str):
+            parts[0] = engine.make_part(text=(first.strip() + "\n\n" + suffix).strip())
+            updated = True
+        elif isinstance(first, tuple) and len(first) == 2 and first[0] == "text" and isinstance(first[1], str):
+            parts[0] = engine.make_part(text=(first[1].strip() + "\n\n" + suffix).strip())
+            updated = True
+        elif isinstance(first, dict) and isinstance(first.get("text"), str):
+            parts[0] = engine.make_part(text=(first["text"].strip() + "\n\n" + suffix).strip())
+            updated = True
+        elif isinstance(first_text, str):
+            new_text = (first_text.strip() + "\n\n" + suffix).strip()
+            model_copy = getattr(first, "model_copy", None)
+            parts[0] = model_copy(update={"text": new_text}) if callable(model_copy) else engine.make_part(text=new_text)
+            updated = True
+    if not updated:
+        parts.append(engine.make_part(text=suffix))
+
+    if isinstance(last, dict):
+        copied[-1] = {**last, "parts": parts}
+    elif isinstance(last, tuple) and len(last) == 2:
+        copied[-1] = (last[0], parts)
+    else:
+        model_copy = getattr(last, "model_copy", None)
+        role = getattr(last, "role", None)
+        if callable(model_copy):
+            copied[-1] = model_copy(update={"parts": parts})
+        elif role is not None:
+            copied[-1] = engine.make_content(role, parts)
+        else:
+            return None
+    return copied
+
+
 def with_context_actions(route, messages, actions):
     """A turn with Memory/Recall always takes the tool loop, and its last user turn carries the instruction."""
-    actions = [a for a in CONTEXT_ACTIONS if a in (actions or ())]
-    if not actions:
+    hint = context_actions_hint(actions)
+    if not hint:
         return route, messages
-    hint = " ".join(CONTEXT_ACTION_HINTS[a] for a in actions)
     return ("agent" if route == "chat" else route), with_last_user_suffix(messages, hint)
 
 
 def with_reply_language(messages, language):
     """The last user turn also asks for the chosen reply language; no language leaves the history as it is."""
-    if language not in REPLY_LANGUAGES:
+    hint = reply_language_hint(language)
+    if not hint:
         return messages
-    return with_last_user_suffix(messages, f"Reply in {language}, whatever language the message is written in.")
+    return with_last_user_suffix(messages, hint)
 
 
 def agent_route(agent_mode, decide):

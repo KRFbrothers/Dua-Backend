@@ -3,7 +3,14 @@ import { readJsonLimited } from './limited-json.mjs';
 import { StorageError, storageConfig, signDownload } from './storage.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { artifactPreview } from './artifact-autosave.mjs';
-import { prepareSlidesHtml } from './slides-html.mjs';
+import {
+  isInlineSvg,
+  prepareSlidesHtml,
+  prepareSvgContent,
+  sanitizeSlidesHtml,
+  sanitizeSvg,
+  sanitizeWebsiteHtml,
+} from './slides-html.mjs';
 import { geminiModel } from './gemini.mjs';
 import {
   LIVE,
@@ -25,6 +32,16 @@ const ARTIFACT_EDIT_MAX_REQUEST = 256 * 1024;
 const ARTIFACT_EDIT_MAX_CHARS = 200_000;
 const ARTIFACT_VERSIONS_MAX = 50;
 const FILE_URL_SECONDS = 600;
+const HTML_REVISION_WCAG_RULES =
+  'Preserve existing accessibility markup and apply WCAG 2.2 Level A and AA defaults to all new or edited HTML: ' +
+  'keep a valid lang attribute on <html>; ' +
+  'keep a concise, descriptive <title> in <head>; ' +
+  'use semantic landmarks (<header>, <main>, <nav>, <section>, <footer>) and a logical heading hierarchy starting with one <h1> without skipped heading levels; ' +
+  'maintain at least 4.5:1 color contrast for normal text and 3:1 for large text; ' +
+  'define clear :focus-visible outlines on interactive controls without removing default focus indicators; ' +
+  'and provide meaningful alt text for informative inline images or alt="" and aria-hidden="true" for decorative images and inline SVGs.';
+const SLIDES_REVISION_MOTION_RULE =
+  'Include a @media (prefers-reduced-motion: reduce) CSS rule that sets scroll-snap-type: none and disables smooth scrolling and transitions.';
 
 export async function handleArtifactSubAction(request, { id, action, base, headers, db, owner, env, fetcher, presentArtifact }) {
   const artRes = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}${LIVE}&limit=1`, { method: 'GET' });
@@ -52,20 +69,35 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
     if (!vRes.ok) return upstreamFailure(vRes.status);
     const vRows = await vRes.json().catch(() => []);
     if (!Array.isArray(vRows)) return noStore('Artifact versions returned an invalid list.', 502);
+    const kind = artifactKind(currentArtifact);
+    const sanitizeRead = content => {
+      const text = String(content || '');
+      if (kind === 'website') return sanitizeWebsiteHtml(text);
+      if (kind === 'slides') return sanitizeSlidesHtml(text);
+      if (kind === 'image' && isInlineSvg(text)) return sanitizeSvg(text);
+      return text;
+    };
     return ok({
       versions: vRows.map(r => ({
         id: r.id, artifactId: r.artifact_id, versionNum: r.version_num,
-        content: r.content, promptNote: r.prompt_note, createdAt: r.created_at,
+        content: sanitizeRead(r.content), promptNote: r.prompt_note, createdAt: r.created_at,
       })),
     });
   }
 
   const saveArtifactVersion = async (contentText, promptNoteText) => {
-    if (artifactKind(currentArtifact) === 'website') {
+    const kind = artifactKind(currentArtifact);
+    if (kind === 'website') {
       const prepared = prepareWebsiteHtmlResult(contentText);
       if (prepared.oversized) return { errorResponse: noStore(WEBSITE_HTML_TOO_LARGE_ERROR, 413) };
       contentText = prepared.html;
       if (!contentText) return { errorResponse: noStore('This page could not be saved.', 400) };
+    } else if (kind === 'slides') {
+      contentText = prepareSlidesHtml(contentText);
+      if (!contentText) return { errorResponse: noStore('This slides deck could not be saved.', 400) };
+    } else if (kind === 'image' && isInlineSvg(contentText)) {
+      contentText = prepareSvgContent(contentText);
+      if (!contentText) return { errorResponse: noStore('This image could not be saved.', 400) };
     }
     const versionUrl = `${base}/rest/v1/dua_artifact_versions?select=version_num&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=1`;
     const insertNextVersion = async () => {
@@ -189,7 +221,10 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
     const sizeBudget = kind === 'website' || kind === 'slides'
       ? ' Keep the complete HTML document under 100 KB (UTF-8 bytes) so it is not rejected.'
       : '';
-    const prompt = `You are an AI artifact editor in a collaborative studio.\n\nCurrent Content:\n${currentContent}\n\nRevision Instruction: ${instruction}\n\nGenerate the complete revised content for this artifact.${sizeBudget} Return ONLY the revised content without any introductory or conversational remarks.`;
+    const htmlGuidance = (kind === 'website' || kind === 'slides')
+      ? `\n\n${HTML_REVISION_WCAG_RULES}${kind === 'slides' ? ` ${SLIDES_REVISION_MOTION_RULE}` : ''}`
+      : '';
+    const prompt = `You are an AI artifact editor in a collaborative studio.\n\nCurrent Content:\n${currentContent}\n\nRevision Instruction: ${instruction}\n\nGenerate the complete revised content for this artifact.${sizeBudget} Return ONLY the revised content without any introductory or conversational remarks.${htmlGuidance}`;
     try {
       const geminiRes = await fetcher(url, {
         method: 'POST',
@@ -211,6 +246,7 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
       revisedContent = prepared.html;
     }
     if (kind === 'slides') revisedContent = prepareSlidesHtml(revisedContent);
+    if (kind === 'image' && isInlineSvg(revisedContent)) revisedContent = prepareSvgContent(revisedContent);
     if (!revisedContent.trim()) return noStore('Artifact revision failed. Retry.', 502);
 
     const saved = await saveArtifactVersion(revisedContent, instruction);
