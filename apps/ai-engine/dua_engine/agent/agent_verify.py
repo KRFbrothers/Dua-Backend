@@ -82,7 +82,7 @@ def conversation_text(messages, turns=CONTEXT_TURNS, char_cap=CONTEXT_CHARS):
 
 def check(request, draft, evidence, sources, critic, reviser, chunk_text, progress, log=print, conversation=None):
     """Returns the final text (draft or one revision)."""
-    import dua_engine.agent.agent_tools as agent_tools
+    from dua_engine.agent import agent_tools
     if not (draft or "").strip() or not (request or "").strip():
         return draft
     progress("verify", "Checking answer\u2026")
@@ -99,7 +99,7 @@ def check(request, draft, evidence, sources, critic, reviser, chunk_text, progre
                 "max_output_tokens": CRITIC_TOKENS, "temperature": 0.0, "thinking_level": "low",
                 "response_mime_type": "application/json", "timeout_seconds": CRITIC_SECONDS}), CRITIC_SECONDS)
         verdict = parse_verdict(chunk_text(response))
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - fail-open verification: any SDK or timeout error keeps the draft
         log(f"[dua-agent] verify: critic skipped ({type(error).__name__})")
         verdict = None
     if verdict is None or verdict["ok"]:
@@ -115,7 +115,7 @@ def check(request, draft, evidence, sources, critic, reviser, chunk_text, progre
                 **({"thinking_level": "low"} if os.environ.get("THINKING_ROUTER", "1").strip() != "0" else {})}),
             REVISE_SECONDS)
         revised = chunk_text(response).strip()
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - fail-open verification: any SDK or timeout error keeps the draft
         log(f"[dua-agent] verify: revision skipped ({type(error).__name__})")
         revised = ""
     progress("verify", "Answer checked", "done")

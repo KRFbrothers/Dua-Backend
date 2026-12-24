@@ -2,13 +2,17 @@
 import copy
 import json
 import re
+import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
 
 from dua_engine.http_config import supabase_public_config
 from owner_auth import auth_opener
+
+_CHANNEL_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dua-channel")
 
 MAX_TURNS = 24
 MAX_TEXT_CHARS = 96_000
@@ -717,11 +721,20 @@ def load_channel_context(owner_id, owner_token, conversation_id, timeout=5.0, op
                        f"&order=created_at.asc&limit={CHANNELS_MAX}") or found
     ids = [str(row.get("conversation_id")) for row in channels if valid_conversation_id(row.get("conversation_id"))]
     id_list = ",".join(ids)
-    titles = {str(row.get("id")): _one_line(row.get("title"))[:80]
-              for row in get(f"dua_conversations?select=id,title&{owner}&id=in.({id_list})") or []}
+    titles_path = f"dua_conversations?select=id,title&{owner}&id=in.({id_list})"
+    rules_path = (f"dua_chat_channel_rules?select=conversation_id,rule&{owner}&conversation_id=in.({id_list})"
+                  f"&order=created_at.asc&limit={CHANNEL_RULES_MAX * (len(ids) if everything else 1)}")
+    deadline = time.monotonic() + (float(timeout) if isinstance(timeout, (int, float)) else 5.0)
+    rules_future = _CHANNEL_POOL.submit(get, rules_path)
+    title_rows = get(titles_path) or []
+    try:
+        rule_rows = rules_future.result(timeout=max(0.1, deadline - time.monotonic())) or []
+    except Exception:  # noqa: BLE001 - fail open if rules fetch times out or errors
+        rules_future.cancel()
+        rule_rows = []
+    titles = {str(row.get("id")): _one_line(row.get("title"))[:80] for row in title_rows}
     rules = {}
-    for row in get(f"dua_chat_channel_rules?select=conversation_id,rule&{owner}&conversation_id=in.({id_list})"
-                   f"&order=created_at.asc&limit={CHANNEL_RULES_MAX * (len(ids) if everything else 1)}") or []:
+    for row in rule_rows:
         text = _one_line(row.get("rule"))[:CHANNEL_RULE_MAX]
         if text:
             rules.setdefault(str(row.get("conversation_id")), []).append(text)

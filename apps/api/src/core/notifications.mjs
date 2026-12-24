@@ -7,8 +7,7 @@
 //
 // FCM HTTP v1: Push notifications use FCM HTTP v1 (OAuth2 service account token), never legacy FCM API.
 import crypto from 'node:crypto';
-import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase, isPlainObject, readJsonBody } from './supabase-handler.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -38,20 +37,10 @@ export const presentNotification = row => ({
   createdAt: row.created_at,
 });
 
-function upstreamFailure(status, feature = 'Notifications') {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore(`This account cannot use ${feature}.`, 403);
-  if (status === 404) return noStore(`${feature} storage is not set up. Apply the realtime-push migration.`, 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore(`${feature} are temporarily unavailable. Retry.`, 502);
-}
-
-async function readBody(request) {
-  try { return { data: await readJsonLimited(request, MAX_BODY) }; }
-  catch (error) { return { response: noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400) }; }
-}
-
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const upstreamFailure = createUpstreamFailure({
+  defaultFeature: 'Notifications',
+  notFound: feature => `${feature} storage is not set up. Apply the realtime-push migration.`,
+});
 
 export async function handleNotifications(request, { env = process.env, fetcher = fetch } = {}) {
   const url = new URL(request.url);
@@ -62,40 +51,22 @@ export async function handleNotifications(request, { env = process.env, fetcher 
 
   const resource = parts[1];
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'devices' ? 'Devices' : 'Notifications' });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) {
-    return noStore(`${resource === 'devices' ? 'Devices' : 'Notifications'} storage is not configured.`, 503);
-  }
-
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (table, path, init = {}) => fetcher(`${base}/rest/v1/${table}${path}`, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+  const ctx = await initOwnerSupabase(request, {
+    env,
+    fetcher,
+    feature: resource === 'devices' ? 'Devices' : 'Notifications',
   });
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
-  const rowsOf = async response => {
-    const rows = await response.json().catch(() => null);
-    return Array.isArray(rows) ? rows : null;
-  };
+  if (ctx.response) return ctx.response;
+  const { owner, db, ownerFilter, rowsOf } = ctx;
 
   try {
     if (resource === 'devices') {
       // POST /api/devices/register
       if (parts.length === 3 && parts[2] === 'register') {
         if (request.method !== 'POST') return noStore('Method not allowed.', 405);
-        const { data, response: invalid } = await readBody(request);
+        const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
         if (invalid) return invalid;
-        if (!isObject(data)) return noStore('Invalid request.', 400);
+        if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
         const token = typeof data.token === 'string' ? data.token.trim() : '';
         if (!token || token.length > 1000) return noStore('Invalid device token.', 400);

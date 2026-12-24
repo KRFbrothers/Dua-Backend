@@ -17,7 +17,8 @@
 //      reaches either page: what is said in a group stays in that group.
 // Steps 2 (topics from the model) and 3 need GEMINI_API_KEY; without it the pass still does 1 and
 // the spelling part of 2, and says so with aiSkipped.
-import { resolveOwner, StorageError } from './storage.mjs';
+import { StorageError } from './storage.mjs';
+import { initOwnerSupabase } from './supabase-handler.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { extractReply } from './adapters.mjs';
 import { geminiModel } from './gemini.mjs';
@@ -287,12 +288,9 @@ export async function handleMemoryReorganize(request, { env = process.env, fetch
   if (request.method !== 'POST') return noStore('Method not allowed.', 405);
   const access = await guardChatAccess(request, { env, fetcher });
   if (!access.allowed) return access.response;
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: 'Memory' });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: 'Memory' });
+  if (ctx.response) return ctx.response;
+  const { owner } = ctx;
   try {
     const result = await reorganizeMemories({ owner, env, fetcher, signal: request.signal });
     return Response.json(result, { headers: { 'Cache-Control': 'no-store' } });
@@ -342,17 +340,9 @@ export async function handleMemoryEnhancePrompt(request, { env = process.env, fe
   if (request.method !== 'POST') return noStore('Method not allowed.', 405);
   const access = await guardChatAccess(request, { env, fetcher });
   if (!access.allowed) return access.response;
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: 'Memory' });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) {
-    return noStore('Memory storage is not configured.', 503);
-  }
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: 'Memory' });
+  if (ctx.response) return ctx.response;
+  const { owner, db } = ctx;
   let data;
   try {
     data = await readJsonLimited(request, 16 * 1024);
@@ -372,14 +362,10 @@ export async function handleMemoryEnhancePrompt(request, { env = process.env, fe
   }
   try {
     const ownerId = encodeURIComponent(owner.user.id);
-    const listed = await fetcher(
-      `${base}/rest/v1/dua_memories?select=${COLUMNS}&owner_id=eq.${ownerId}&scope=eq.global&deleted_at=is.null&forgotten=not.is.true&order=updated_at_ms.desc&limit=40`,
-      {
-        method: 'GET',
-        redirect: 'error',
-        headers: { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' },
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-      },
+    const listed = await db(
+      'dua_memories',
+      `?select=${COLUMNS}&owner_id=eq.${ownerId}&scope=eq.global&deleted_at=is.null&forgotten=not.is.true&order=updated_at_ms.desc&limit=40`,
+      { method: 'GET' },
     );
     if (!listed.ok) throw new StorageError('Memory could not be read. Retry.', listed.status === 401 ? 401 : 502);
     const rows = await listed.json().catch(() => null);
