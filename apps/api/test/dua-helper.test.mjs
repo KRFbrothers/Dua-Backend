@@ -343,3 +343,146 @@ test('serveReads falls back to adaptive HTTP polling when Realtime drops and pau
   controller.abort();
   await loop;
 });
+
+test('share and unshare reject missing or whitespace-only arguments without changing config.json, while explicit "." still works', async t => {
+  const { root, home } = await paired(t);
+  const project = join(root, 'Projects');
+  await mkdir(project, { recursive: true });
+  assert.equal((await share(project, { home })).ok, true);
+  const configFile = join(home, 'config.json');
+  const before = await readFile(configFile, 'utf8');
+
+  for (const blank of [undefined, null, '', '   ', '\t\n']) {
+    const shareResult = await share(blank, { home });
+    assert.equal(shareResult.ok, false);
+    assert.match(shareResult.message, /Usage:\s*share FOLDER/);
+
+    const unshareResult = await unshare(blank, { home });
+    assert.equal(unshareResult.ok, false);
+    assert.match(unshareResult.message, /Usage:\s*unshare NAME_OR_FOLDER/);
+  }
+
+  const shareLines = [];
+  assert.equal(await main(['share'], { home, log: line => shareLines.push(line) }), 1);
+  assert.match(shareLines.join('\n'), /Usage:\s*share FOLDER/);
+
+  const unshareLines = [];
+  assert.equal(await main(['unshare', '   '], { home, log: line => unshareLines.push(line) }), 1);
+  assert.match(unshareLines.join('\n'), /Usage:\s*unshare NAME_OR_FOLDER/);
+
+  assert.equal(await readFile(configFile, 'utf8'), before, 'config.json stays untouched on blank share/unshare');
+
+  // Explicit relative path "." must continue to work when intentionally passed.
+  const dotDir = join(root, 'CurrentDir');
+  await mkdir(dotDir, { recursive: true });
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(dotDir);
+    const sharedDot = await share('.', { home });
+    assert.equal(sharedDot.ok, true, sharedDot.message);
+    const afterShare = await loadConfig(home);
+    assert.ok(afterShare.folders.some(entry => entry.name === 'CurrentDir'));
+
+    const unsharedDot = await unshare('.', { home });
+    assert.equal(unsharedDot.ok, true, unsharedDot.message);
+    const afterUnshare = await loadConfig(home);
+    assert.ok(!afterUnshare.folders.some(entry => entry.name === 'CurrentDir'));
+  } finally {
+    process.chdir(prevCwd);
+  }
+});
+
+test('malformed JSON in config.json surfaces the damaged-settings recovery message across all commands', async t => {
+  const { root, home } = await tempHome(t);
+  await mkdir(home, { recursive: true });
+  const folder = join(root, 'Docs');
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(home, 'config.json'), '{not valid json', 'utf8');
+
+  await assert.rejects(loadConfig(home), /damaged.*forget/i);
+
+  const statusResult = await status({ home });
+  assert.equal(statusResult.ok, false);
+  assert.match(statusResult.message, /damaged.*forget/i);
+
+  const pairResult = await pair('DUA-7K3P-QX9M', { home, server: SERVER, fetcher: async () => { throw new Error('should not fetch'); }, platform: 'linux' });
+  assert.equal(pairResult.ok, false);
+  assert.match(pairResult.message, /damaged.*forget/i);
+
+  const shareResult = await share(folder, { home });
+  assert.equal(shareResult.ok, false);
+  assert.match(shareResult.message, /damaged.*forget/i);
+
+  const unshareResult = await unshare('Docs', { home });
+  assert.equal(unshareResult.ok, false);
+  assert.match(unshareResult.message, /damaged.*forget/i);
+
+  const beatResult = await heartbeat({ home, fetcher: async () => { throw new Error('should not fetch'); } });
+  assert.equal(beatResult.ok, false);
+  assert.equal(beatResult.stop, true);
+  assert.match(beatResult.message, /damaged.*forget/i);
+
+  const runLogs = [];
+  const runResult = await run({ home, fetcher: async () => { throw new Error('should not fetch'); }, log: line => runLogs.push(line) });
+  assert.equal(runResult.ok, false);
+  assert.equal(runResult.stop, true);
+  assert.match(runResult.message, /damaged.*forget/i);
+  assert.match(runLogs.join('\n'), /damaged.*forget/i);
+
+  const readsResult = await serveReads({ home, fetcher: async () => { throw new Error('should not fetch'); }, log: () => {} });
+  assert.equal(readsResult.ok, false);
+  assert.equal(readsResult.stop, true);
+  assert.match(readsResult.message, /damaged.*forget/i);
+
+  const cliLogs = [];
+  const runExit = await main(['run'], { home, fetcher: async () => { throw new Error('should not fetch'); }, log: line => cliLogs.push(line) });
+  assert.equal(runExit, 1);
+  assert.match(cliLogs.join('\n'), /damaged.*forget/i);
+});
+
+test('pair catches offline network errors and 15-second timeouts with plain-language retry messages', async t => {
+  const { home } = await tempHome(t);
+
+  const offline = await pair('DUA-7K3P-QX9M', {
+    server: SERVER,
+    home,
+    platform: 'linux',
+    fetcher: async () => { throw new TypeError('fetch failed'); },
+  });
+  assert.equal(offline.ok, false);
+  assert.match(offline.message, /could not reach Dua/i);
+  assert.match(offline.message, /try again/i);
+  assert.doesNotMatch(offline.message, /TypeError|fetch failed|at /);
+  assert.equal(await loadConfig(home), null);
+
+  const timedOut = await pair('DUA-7K3P-QX9M', {
+    server: SERVER,
+    home,
+    platform: 'linux',
+    fetcher: async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); },
+  });
+  assert.equal(timedOut.ok, false);
+  assert.match(timedOut.message, /timed out after 15 seconds/i);
+  assert.match(timedOut.message, /try again/i);
+  assert.doesNotMatch(timedOut.message, /DOMException|TimeoutError|at /);
+  assert.equal(await loadConfig(home), null);
+});
+
+test('main catches unknown flags and flags with missing values, prints help text, and returns exit code 1', async t => {
+  const { home } = await tempHome(t);
+  for (const argv of [
+    ['pair', 'DUA-7K3P-QX9M', '--nam', 'Fareed PC'],
+    ['status', '-x'],
+    ['pair', 'DUA-7K3P-QX9M', '--name'],
+    ['pair', 'DUA-7K3P-QX9M', '--server'],
+  ]) {
+    const lines = [];
+    const code = await main(argv, { home, log: line => lines.push(line) });
+    assert.equal(code, 1, `expected exit 1 for ${argv.join(' ')}`);
+    const output = lines.join('\n');
+    assert.match(output, /Unknown option|argument missing|Invalid option value/i, `expected clear error for ${argv.join(' ')}`);
+    assert.match(output, /pair CODE \[--name NAME\] \[--server URL\]/, `expected HELP text for ${argv.join(' ')}`);
+    assert.match(output, /share FOLDER/, `expected HELP text for ${argv.join(' ')}`);
+  }
+});
+
