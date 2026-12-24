@@ -27,8 +27,12 @@ import { isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { isAiOwner } from './account.mjs';
 import { memberStore, newInviteCode, normalizeInviteCode, storeCall } from './members.mjs';
+import { clientKeyFromRequest, RequestRateLimiter } from './request-rate-limit.mjs';
 
 export const PAIR_MINUTES = 10;
+export const PAIR_MINUTE_LIMIT = 5;
+export const HELPER_MINUTE_LIMIT = 60;
+export const computersRateLimiter = new RequestRateLimiter();
 export const MAX_COMPUTERS = 10;
 export const MAX_FOLDERS = 20;
 /** A computer counts as on when its last heartbeat is newer than this (covers 20-minute deep-idle check-ins). */
@@ -57,7 +61,7 @@ const PLATFORMS = new Set(['windows', 'macos', 'linux']);
 // Control characters and path separators: a name is a label, never a path.
 const BAD_TEXT = /[\u0000-\u001f\u007f/\\]/;
 
-const reply = (value, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
+const reply = (value, status = 200, headers = {}) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 const failed = () => reply({ error: 'Computers storage is temporarily unavailable. Retry.' }, 502);
 
 export const pairCodeHash = code => createHash('sha256').update('dua-computer-pair:' + code).digest('hex');
@@ -300,7 +304,7 @@ async function probeOfflineComputers(rows, { env, fetcher, call, ownerId, signal
   return presented;
 }
 
-export async function handleComputers(request, { env = process.env, fetcher = fetch } = {}) {
+export async function handleComputers(request, { env = process.env, fetcher = fetch, limiter = env?.computersRateLimiter || computersRateLimiter } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean); // ['api', 'computers', action|id?]
   if (parts[0] !== 'api' || parts[1] !== 'computers' || parts.length > 4) return reply({ error: 'Not found.' }, 404);
   const action = parts[2];
@@ -308,9 +312,29 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
   const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
   const call = (path, options = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...options });
 
-  // Helper routes: no user session, so they are checked before resolveOwner.
+  // Helper routes: no user session, so they are rate-limited and checked before resolveOwner.
   if (action === 'pair' || action === 'heartbeat' || action === 'disconnect') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
+    const client = clientKeyFromRequest(request);
+    if (action === 'pair') {
+      const rate = limiter.consume(JSON.stringify(['computers:pair', client]), PAIR_MINUTE_LIMIT);
+      if (!rate.allowed) {
+        return reply(
+          { error: 'Too many pairing attempts. Wait before trying again.', retryAfter: rate.retryAfterSeconds },
+          429,
+          { 'Retry-After': String(rate.retryAfterSeconds) },
+        );
+      }
+    } else {
+      const rate = limiter.consume(JSON.stringify(['computers:helper', client]), HELPER_MINUTE_LIMIT);
+      if (!rate.allowed) {
+        return reply(
+          { error: 'Too many helper requests. Retry shortly.', retryAfter: rate.retryAfterSeconds },
+          429,
+          { 'Retry-After': String(rate.retryAfterSeconds) },
+        );
+      }
+    }
     if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
     if (action === 'pair') return pair(request, call);
     if (action === 'heartbeat') return heartbeat(request, call, env);
@@ -318,10 +342,20 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
   }
   if (action === 'reads') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
+    const isNext = parts[3] === 'next';
+    const isSave = parts.length === 4 && UUID.test(parts[3]);
+    if (!isNext && !isSave) return reply({ error: 'Not found.' }, 404);
+    const rate = limiter.consume(JSON.stringify(['computers:helper', clientKeyFromRequest(request)]), HELPER_MINUTE_LIMIT);
+    if (!rate.allowed) {
+      return reply(
+        { error: 'Too many helper requests. Retry shortly.', retryAfter: rate.retryAfterSeconds },
+        429,
+        { 'Retry-After': String(rate.retryAfterSeconds) },
+      );
+    }
     if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
-    if (parts[3] === 'next') return nextReads(request, call);
-    if (parts.length === 4 && UUID.test(parts[3])) return saveRead(request, call, parts[3].toLowerCase());
-    return reply({ error: 'Not found.' }, 404);
+    if (isNext) return nextReads(request, call);
+    return saveRead(request, call, parts[3].toLowerCase());
   }
 
   let owner;

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { handleWorkflowAutomation, latestCronSlot, parseCron, tickAgentTriggers } from '../src/core/workflow-automation.mjs';
+import { handleWorkflowAutomation, latestCronSlot, parseCron, tickAgentTriggers, WEBHOOK_MINUTE_LIMIT } from '../src/core/workflow-automation.mjs';
+import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { minCronGapMinutes } from '../src/core/cron-ist.mjs';
 import { runWorkerOnce } from '../src/core/workflow-worker.mjs';
 import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
@@ -183,5 +184,58 @@ test('K6 tick runs from the worker only when DUA_WORKFLOW_AUTOMATION_ENABLED=1',
     const getOwner = async () => ({ user: { id: UID }, token: 'user-token' });
     assert.equal(await runWorkerOnce({ env: { ...filesEnv, DUA_WORKFLOWS_ENABLED: '1', DUA_WORKFLOW_AUTOMATION_ENABLED: flag }, fetcher, getOwner, log: () => {} }), false);
     assert.equal(fetcher.calls.some(c => c.url.includes('dua_agent_triggers')), flag === '1');
+  }
+});
+
+test('workflow webhook enforces per-IP and per-trigger rate limits before reading body or verifying signatures', async () => {
+  // Per-IP limit across distinct trigger IDs.
+  {
+    const limiter = new RequestRateLimiter({ clock: () => 0 });
+    const fetcher = router([]);
+    for (let i = 0; i < WEBHOOK_MINUTE_LIMIT; i++) {
+      const triggerId = `aaaaaaaa-bbbb-4ccc-8ddd-${String(i).padStart(12, '0')}`;
+      const req = new Request(`https://dua.test/api/workflow-automation/deliver/${triggerId}`, {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '203.0.113.40' },
+        body: '{}',
+      });
+      const res = await handleWorkflowAutomation(req, { env, fetcher, limiter });
+      assert.equal(res.status, 401);
+    }
+    let bodyRead = false;
+    const unreadBody = new ReadableStream({
+      pull() { bodyRead = true; },
+    }, { highWaterMark: 0 });
+    const blocked = await handleWorkflowAutomation(new Request(`https://dua.test/api/workflow-automation/deliver/${id}`, {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.40' },
+      body: unreadBody,
+      duplex: 'half',
+    }), { env, fetcher, limiter });
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
+    assert.equal(bodyRead, false, 'rate-limited webhook must not read request body');
+  }
+
+  // Per-trigger limit across distinct client IPs.
+  {
+    const limiter = new RequestRateLimiter({ clock: () => 0 });
+    const fetcher = router([]);
+    for (let i = 0; i < WEBHOOK_MINUTE_LIMIT; i++) {
+      const req = new Request(`https://dua.test/api/workflow-automation/deliver/${id}`, {
+        method: 'POST',
+        headers: { 'x-forwarded-for': `198.51.100.${i + 1}` },
+        body: '{}',
+      });
+      const res = await handleWorkflowAutomation(req, { env, fetcher, limiter });
+      assert.equal(res.status, 401);
+    }
+    const blocked = await handleWorkflowAutomation(new Request(`https://dua.test/api/workflow-automation/deliver/${id}`, {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '198.51.100.250' },
+      body: '{}',
+    }), { env, fetcher, limiter });
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
   }
 });

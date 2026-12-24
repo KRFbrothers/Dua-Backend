@@ -63,18 +63,66 @@ export function requestOrigin(headers, env = process.env) {
   return null;
 }
 
-/** Body size limit for a path: the cloud snapshot, small JSON routes, or the chat default. */
+const SMALL_JSON_LIMIT = 65536;
+const COMPUTER_READ_RESULT_LIMIT = 1024 * 1024;
+const isSmallJsonPath = pathname =>
+  pathname.startsWith('/api/account/')
+  || pathname.startsWith('/api/files/')
+  || pathname === '/api/computers/pair'
+  || pathname === '/api/computers/heartbeat'
+  || pathname.startsWith('/api/workflow-automation/deliver/');
+const isComputerReadResultPath = pathname =>
+  pathname.startsWith('/api/computers/reads/') && pathname !== '/api/computers/reads/next';
+
+/** Body size limit for a path: the cloud snapshot, small JSON routes, helper read results, or the chat default. */
 export function requestLimit(pathname) {
   if (pathname === '/api/cloud') return 4 * 1024 * 1024 + 1024;
-  if (pathname.startsWith('/api/account/') || pathname.startsWith('/api/files/')) return 65536;
+  if (isSmallJsonPath(pathname)) return SMALL_JSON_LIMIT;
+  if (isComputerReadResultPath(pathname)) return COMPUTER_READ_RESULT_LIMIT;
   return MAX_REQUEST_BYTES;
 }
 
 /** The 413 message that matches the limit that was hit (M-5: avatar uploads used to say "Message history"). */
 export function requestTooLargeMessage(pathname) {
   if (pathname === '/api/cloud') return 'Cloud snapshot is too large.';
-  if (pathname.startsWith('/api/account/') || pathname.startsWith('/api/files/')) return 'Request is too large (64 KB max).';
+  if (isSmallJsonPath(pathname)) return 'Request is too large (64 KB max).';
+  if (isComputerReadResultPath(pathname)) return 'Request is too large (1 MB max).';
   return 'Message history is too large.';
+}
+
+function createLimitedRequestBody(req, limit, tooLargeMessage, onTooLarge) {
+  let size = 0;
+  let iterator = null;
+  let cancelled = false;
+  return new ReadableStream({
+    async pull(controller) {
+      if (cancelled) return;
+      try {
+        if (!iterator) iterator = req[Symbol.asyncIterator]();
+        const { value, done } = await iterator.next();
+        if (cancelled) return;
+        if (done) {
+          controller.close();
+          return;
+        }
+        const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
+        size += chunk.byteLength;
+        if (size > limit) {
+          onTooLarge();
+          req.pause();
+          controller.error(Object.assign(new Error(tooLargeMessage), { status: 413 }));
+          return;
+        }
+        controller.enqueue(chunk);
+      } catch (error) {
+        if (!cancelled) controller.error(error);
+      }
+    },
+    cancel() {
+      cancelled = true;
+      req.pause();
+    },
+  }, { highWaterMark: 0 });
 }
 
 function json(res, code, data) {
@@ -96,6 +144,9 @@ export function makeServer({ key = process.env.GEMINI_API_KEY, model = process.e
       if (!res.writableEnded) controller.abort();
     };
     res.on?.('close', onDisconnect);
+    let requestBody = null;
+    let bodyTooLarge = false;
+    let tooLargeMessage = 'Message history is too large.';
     try {
       const url = new URL(req.url, 'http://localhost');
       const isHealth = url.pathname === '/healthz' || url.pathname === '/readyz';
@@ -108,21 +159,25 @@ export function makeServer({ key = process.env.GEMINI_API_KEY, model = process.e
           origin = requestOrigin(req.headers, env);
           if (!origin) return json(res, 400, { error: 'Invalid Host header.' });
         }
-        const chunks = []; let size = 0;
-        for await (const chunk of req) {
-          size += chunk.length;
-          if (size > requestLimit(url.pathname)) return json(res, 413, { error: requestTooLargeMessage(url.pathname) });
-          chunks.push(chunk);
+        const hasBody = !['GET', 'HEAD'].includes(req.method);
+        const limit = requestLimit(url.pathname);
+        tooLargeMessage = requestTooLargeMessage(url.pathname);
+        if (hasBody) {
+          const rawLength = req.headers['content-length'];
+          if (rawLength !== undefined && /^\d+$/.test(String(rawLength).trim()) && Number(rawLength) > limit) {
+            return json(res, 413, { error: tooLargeMessage });
+          }
+          requestBody = createLimitedRequestBody(req, limit, tooLargeMessage, () => { bodyTooLarge = true; });
         }
-        const body = Buffer.concat(chunks).toString('utf8');
         const request = new Request(origin + url.pathname + url.search, {
           method: req.method,
           headers: req.headers,
           signal: controller.signal,
-          ...(!['GET','HEAD'].includes(req.method) ? { body } : {})
+          ...(hasBody ? { body: requestBody, duplex: 'half' } : {}),
         });
         const response = await handleService(request,{env:{...env,GEMINI_API_KEY:key,GEMINI_MODEL:model,SUPABASE_URL:supabaseUrl,SUPABASE_ANON_KEY:supabaseKey},fetcher});
         if (res.destroyed) return;
+        if (bodyTooLarge && response.status !== 413) return json(res, 413, { error: tooLargeMessage });
         const headers=Object.fromEntries(response.headers);const cookies=response.headers.getSetCookie();if(cookies.length)headers['set-cookie']=cookies;res.writeHead(response.status, headers);
         if (!response.body) return res.end();
         // Stream bodies (SSE chat replies) through as they are produced.
@@ -142,9 +197,11 @@ export function makeServer({ key = process.env.GEMINI_API_KEY, model = process.e
       return json(res, 404, { error: API_ERRORS.notFound });
     } catch (error) {
       if (res.destroyed) return;
+      if (bodyTooLarge || error?.status === 413) return json(res, 413, { error: tooLargeMessage });
       const timedOut = error?.name === 'TimeoutError';
       json(res, timedOut ? 504 : 500, { error: timedOut ? API_ERRORS.requestTimeout : API_ERRORS.connectionFailed });
     } finally {
+      if (requestBody && !requestBody.locked) await requestBody.cancel().catch(() => {});
       res.off?.('close', onDisconnect);
     }
   });
