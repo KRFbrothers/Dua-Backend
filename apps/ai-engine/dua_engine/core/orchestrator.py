@@ -7,6 +7,7 @@ from dua_engine.core.error_catalog import log_config_error
 from dua_engine.core.routing import (
     ADK_UNAVAILABLE,
     CODING_NOT_SET_UP,
+    REPLY_CHART_HINT,
     VERIFY_SYSTEM,
     agent_route,
     context_actions_hint,
@@ -279,6 +280,8 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             current_owner["adk_request"] = {**(current_owner.get("adk_request") or {}), "autoAgentId": chosen["id"]}
             if not enqueue("event", agent_suggest.selected_event(chosen, reason)):
                 return
+        if current_owner.get("reply_charts") and route != "code":
+            reply_system += REPLY_CHART_HINT
         built_contents = current_owner.get("built_contents")
         turn = messages
         if not current_owner.get("adk_resume"):

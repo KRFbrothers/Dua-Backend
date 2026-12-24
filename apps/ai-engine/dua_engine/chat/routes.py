@@ -358,6 +358,8 @@ def register_chat_routes(app):
                  "reply_suggestions": bool(agent) and data.get("replySuggestions") is True,
                  # Duet inline canvas links, only for a client that opens `dua://canvas/<id>` (`canvasLinks: true`).
                  "canvas_links": bool(agent) and data.get("canvasLinks") is True,
+                 # Charts inside the reply, only for a client that draws a `dua-chart` block (`replyCharts: true`).
+                 "reply_charts": bool(agent) and data.get("replyCharts") is True,
                  # Chat channels: the channel this chat is (save_channel_rule needs it), and a `channel_rule_saved`
                  # event only for a client that shows it (`channelRules: true`).
                  "channel": {"id": channel["id"], "title": channel["title"]} if agent and channel else None,
