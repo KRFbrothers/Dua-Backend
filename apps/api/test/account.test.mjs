@@ -191,6 +191,38 @@ test('password reset sends recovery email for owner and validates redirect URL',
   }, mockFetch());
   assert.equal(invalidEmail.status, 400);
   assert.match((await invalidEmail.json()).error, /Enter a valid email address/);
+
+  // 8. Redirect URL matching only an unvalidated request host is rejected when WEB_ORIGINS=off
+  const unvalidatedHostFetcher = mockFetch();
+  const unvalidatedHost = await handleService(new Request('https://marker.example/api/account/reset-password', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://marker.example' },
+    body: JSON.stringify({ email: 'fareed@example.com', redirectTo: 'https://marker.example/callback' }),
+  }), { env: { ...serviceEnv, WEB_ORIGINS: 'off' }, fetcher: unvalidatedHostFetcher });
+  assert.equal(unvalidatedHost.status, 400);
+  assert.match((await unvalidatedHost.json()).error, /Redirect URL is not allowed/);
+  assert.equal(unvalidatedHostFetcher.calls.length, 0);
+
+  // 9. Redirect URL matching configured DUA_PUBLIC_ORIGIN is allowed even when WEB_ORIGINS=off
+  const canonicalFetcher = mockFetch(Response.json({}));
+  const canonicalRes = await handleService(new Request('https://dua-api.example.run.app/api/account/reset-password', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://dua-api.example.run.app' },
+    body: JSON.stringify({ email: 'fareed@example.com', redirectTo: 'https://dua-api.example.run.app/callback' }),
+  }), { env: { ...serviceEnv, WEB_ORIGINS: 'off', DUA_PUBLIC_ORIGIN: 'https://dua-api.example.run.app' }, fetcher: canonicalFetcher });
+  assert.equal(canonicalRes.status, 200);
+  assert.equal(canonicalFetcher.calls.length, 1);
+  assert.equal(canonicalFetcher.calls[0].body.redirect_to, 'https://dua-api.example.run.app/callback');
+
+  // 10. Malformed DUA_PUBLIC_ORIGIN fails closed for redirectTo
+  const wildcardFetcher = mockFetch();
+  const wildcardRes = await handleService(new Request('https://marker.example/api/account/reset-password', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'fareed@example.com', redirectTo: 'https://marker.example/callback' }),
+  }), { env: { ...serviceEnv, WEB_ORIGINS: 'off', DUA_PUBLIC_ORIGIN: '*' }, fetcher: wildcardFetcher });
+  assert.equal(wildcardRes.status, 400);
+  assert.equal(wildcardFetcher.calls.length, 0);
 });
 
 test('Google sign-in returns the https profile photo and drops unsafe ones', async () => {

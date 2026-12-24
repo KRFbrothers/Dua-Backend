@@ -86,6 +86,7 @@ def test_page_makes_one_model_call_and_enforces_daily_token_limit(monkeypatch):
     assert calls == 1
     assert engine.tokens_used_today("owner-1") == 60
     assert "<h1>Cafe</h1>" in ok.get_json()["html"]
+    assert "100 KB" in page_mod.PAGE_SYSTEM
 
     engine.add_tokens("owner-1", 40)
     blocked = client.post("/api/page", json={"topic": "Cafe page"})
@@ -178,3 +179,23 @@ def test_page_rejects_an_unknown_kind_and_an_empty_slides_topic(monkeypatch):
     assert client.post("/api/page", json={"topic": "Cafe", "kind": "spreadsheet"}).status_code == 400
     assert client.post("/api/page", json={"topic": "   ", "kind": "slides"}).status_code == 400
     assert calls == 0
+
+
+def test_html_prompts_include_wcag_22_baseline_rules():
+    for system_prompt in (page_mod.PAGE_SYSTEM, page_mod.SLIDES_SYSTEM):
+        assert page_mod.HTML_WCAG_RULES in system_prompt
+        assert "lang" in system_prompt and "<html>" in system_prompt
+        assert "<title>" in system_prompt
+        assert "<main>" in system_prompt and "<h1>" in system_prompt
+        assert "4.5:1" in system_prompt and "3:1" in system_prompt
+        assert ":focus-visible" in system_prompt
+        assert 'alt=""' in system_prompt and 'aria-hidden="true"' in system_prompt
+        assert "Do not use a script tag" in system_prompt
+
+
+def test_slides_system_requires_prefers_reduced_motion_override():
+    assert page_mod.SLIDES_MOTION_RULE in page_mod.SLIDES_SYSTEM
+    assert "prefers-reduced-motion: reduce" in page_mod.SLIDES_SYSTEM
+    assert "scroll-snap-type: none" in page_mod.SLIDES_SYSTEM
+    assert "prefers-reduced-motion" not in page_mod.PAGE_SYSTEM
+
