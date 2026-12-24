@@ -6,7 +6,8 @@ import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  cleanCode, cleanName, checkServer, platformName, pair, share, unshare, heartbeat, run, serveReads, status, forget, loadConfig, main,
+  cleanCode, cleanName, checkServer, platformName, pair, share, unshare, heartbeat, disconnect, abortableSleep,
+  run, serveReads, status, forget, loadConfig, main,
   MAX_FOLDERS, HEARTBEAT_SECONDS,
 } from '../../dua-helper/dua-helper.mjs';
 import { cleanLabel, ONLINE_SECONDS } from '../src/core/computers.mjs';
@@ -344,6 +345,176 @@ test('serveReads falls back to adaptive HTTP polling when Realtime drops and pau
   await loop;
 });
 
+test('abortableSleep resolves immediately when its AbortSignal fires', async () => {
+  const controller = new AbortController();
+  const started = Date.now();
+  const sleeping = abortableSleep(60_000, controller.signal);
+  setTimeout(() => controller.abort(), 15);
+  await sleeping;
+  assert.ok(Date.now() - started < 500, 'abortableSleep woke up immediately on abort');
+
+  const already = new AbortController();
+  already.abort();
+  const started2 = Date.now();
+  await abortableSleep(60_000, already.signal);
+  assert.ok(Date.now() - started2 < 100);
+});
+
+test('remote unlink (401 in serveReads) stops run immediately without waiting 60s and prints removal message', async t => {
+  const { home } = await paired(t);
+  const logs = [];
+  const calls = [];
+  const fetcher = async url => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path === '/api/computers/heartbeat') return Response.json({ computer: { id: 'c1' } });
+    if (path === '/api/computers/reads/next') return Response.json({ error: 'removed' }, { status: 401 });
+    throw new Error('Unexpected path ' + path);
+  };
+
+  const started = Date.now();
+  const exitCode = await main(['run'], { home, fetcher, log: line => logs.push(line) });
+  const elapsed = Date.now() - started;
+
+  assert.equal(exitCode, 1);
+  assert.ok(elapsed < 1000, `expected immediate shutdown on 401, took ${elapsed}ms`);
+  assert.ok(logs.some(line => /removed in the app/.test(line)), 'prints removed-computer message');
+  assert.ok(!calls.includes('/api/computers/disconnect'), 'does not call disconnect after 401 unlink');
+});
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  test(`${sig} drains an in-flight read response, calls disconnect, and exits cleanly`, async t => {
+    const { root, home } = await paired(t);
+    const shared = join(root, 'Projects');
+    await mkdir(shared, { recursive: true });
+    await writeFile(join(shared, 'note.txt'), 'graceful drain content');
+    assert.equal((await share(shared, { home })).ok, true);
+
+    const readId = '11111111-1111-4111-8111-111111111111';
+    const logs = [];
+    const calls = [];
+    let releaseSave;
+    let saveStartedResolve;
+    const saveStarted = new Promise(resolve => { saveStartedResolve = resolve; });
+    let savedBody = null;
+    let nextCalls = 0;
+
+    const fetcher = async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      const body = JSON.parse(init.body);
+      calls.push({ path, body });
+      if (path === '/api/computers/heartbeat') return Response.json({ computer: { id: 'c1' } });
+      if (path === '/api/computers/reads/next') {
+        nextCalls += 1;
+        if (nextCalls === 1) return Response.json({ reads: [{ id: readId, kind: 'read', folder: 'Projects', path: 'note.txt' }] });
+        return Response.json({ reads: [] });
+      }
+      if (path === `/api/computers/reads/${readId}`) {
+        savedBody = body;
+        saveStartedResolve();
+        await new Promise((resolve, reject) => {
+          releaseSave = resolve;
+          init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+        return Response.json({ saved: true });
+      }
+      if (path === '/api/computers/disconnect') {
+        return Response.json({ computer: { id: 'c1', online: false }, disconnected: true });
+      }
+      throw new Error('Unexpected path ' + path);
+    };
+
+    const forcedExits = [];
+    const running = main(['run'], {
+      home,
+      fetcher,
+      log: line => logs.push(line),
+      shutdownGraceMs: 2_000,
+      disconnectTimeoutMs: 1_000,
+      exit: code => forcedExits.push(code),
+    });
+
+    await saveStarted;
+    process.emit(sig, sig);
+    // Give the event loop a tick to verify the in-flight save was NOT aborted by the first signal.
+    await new Promise(done => setTimeout(done, 30));
+    releaseSave();
+
+    const exitCode = await running;
+    assert.equal(exitCode, 0);
+    assert.deepEqual(forcedExits, [], 'clean shutdown does not force-exit');
+    assert.equal(savedBody?.result?.text, 'graceful drain content');
+    assert.equal(nextCalls, 1, 'no new /reads/next calls after termination signal');
+    assert.equal(calls.filter(c => c.path === '/api/computers/disconnect').length, 1, 'calls explicit disconnect');
+    assert.ok(logs.some(line => /Dua shows this computer as off/.test(line)));
+  });
+}
+
+test('sending SIGINT twice exits immediately without waiting for the grace period', async t => {
+  const { root, home } = await paired(t);
+  const shared = join(root, 'Projects');
+  await mkdir(shared, { recursive: true });
+  await writeFile(join(shared, 'note.txt'), 'slow save');
+  assert.equal((await share(shared, { home })).ok, true);
+
+  const readId = '11111111-1111-4111-8111-111111111111';
+  let saveStartedResolve;
+  const saveStarted = new Promise(resolve => { saveStartedResolve = resolve; });
+
+  const fetcher = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/computers/heartbeat') return Response.json({ computer: { id: 'c1' } });
+    if (path === '/api/computers/reads/next') {
+      return Response.json({ reads: [{ id: readId, kind: 'read', folder: 'Projects', path: 'note.txt' }] });
+    }
+    if (path === `/api/computers/reads/${readId}`) {
+      saveStartedResolve();
+      await new Promise((_, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+      return Response.json({ saved: true });
+    }
+    return Response.json({ disconnected: true });
+  };
+
+  const forcedExits = [];
+  const running = main(['run'], {
+    home,
+    fetcher,
+    log: () => {},
+    shutdownGraceMs: 10_000,
+    disconnectTimeoutMs: 10_000,
+    exit: code => forcedExits.push(code),
+  });
+
+  await saveStarted;
+  const started = Date.now();
+  process.emit('SIGINT', 'SIGINT');
+  process.emit('SIGINT', 'SIGINT');
+  const exitCode = await running;
+  const elapsed = Date.now() - started;
+
+  assert.deepEqual(forcedExits, [130]);
+  assert.equal(exitCode, 130);
+  assert.ok(elapsed < 500, `second signal exited immediately instead of waiting for grace period (${elapsed}ms)`);
+});
+
+test('disconnect times out quickly when the server is unreachable so shutdown never hangs', async t => {
+  const { home } = await paired(t);
+  const hangingFetcher = async (_url, init) => new Promise((_resolve, reject) => {
+    const socket = setTimeout(() => reject(new Error('never')), 5_000);
+    init.signal?.addEventListener('abort', () => { clearTimeout(socket); reject(new Error('timeout')); }, { once: true });
+  });
+
+  const started = Date.now();
+  const result = await disconnect({ home, fetcher: hangingFetcher, timeoutMs: 60 });
+  const elapsed = Date.now() - started;
+
+  assert.equal(result.ok, false);
+  assert.match(result.message, /Could not reach Dua/);
+  assert.ok(elapsed < 500, `disconnect timed out promptly (${elapsed}ms)`);
+});
+
 test('share and unshare reject missing or whitespace-only arguments without changing config.json, while explicit "." still works', async t => {
   const { root, home } = await paired(t);
   const project = join(root, 'Projects');
@@ -485,4 +656,3 @@ test('main catches unknown flags and flags with missing values, prints help text
     assert.match(output, /share FOLDER/, `expected HELP text for ${argv.join(' ')}`);
   }
 });
-

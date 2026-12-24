@@ -153,18 +153,12 @@ test('valid title and style are preserved while nested closing tags and SVG styl
   assert.match(webOut, /<svg><style>&lt;img /);
 });
 
-test('prepareWebsiteHtml truncation never leaves unclosed title or style blocks', () => {
-  const hugeStyle = `<!DOCTYPE html><html><head><style>ul > li { color: red; } /* ${'a'.repeat(70_000)} */</style></head><body><p>ok</p></body></html>`;
-  const styleOut = prepareWebsiteHtml(hugeStyle);
-  assert.notEqual(styleOut, '');
-  assert.equal(Buffer.byteLength(styleOut, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
-  assert.equal((styleOut.match(/<style[\s>]/gi) || []).length, (styleOut.match(/<\/style>/gi) || []).length);
+test('prepareWebsiteHtml rejects oversized title or style blocks without slicing them open', () => {
+  const hugeStyle = `<!DOCTYPE html><html><head><style>ul > li { color: red; } /* ${'a'.repeat(WEBSITE_HTML_MAX_BYTES)} */</style></head><body><p>ok</p></body></html>`;
+  assert.equal(prepareWebsiteHtml(hugeStyle), '');
 
-  const hugeTitle = `<!DOCTYPE html><html><head><title>${'T'.repeat(70_000)}</title></head><body><p>ok</p></body></html>`;
-  const titleOut = prepareWebsiteHtml(hugeTitle);
-  assert.notEqual(titleOut, '');
-  assert.equal(Buffer.byteLength(titleOut, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
-  assert.equal((titleOut.match(/<title[\s>]/gi) || []).length, (titleOut.match(/<\/title>/gi) || []).length);
+  const hugeTitle = `<!DOCTYPE html><html><head><title>${'T'.repeat(WEBSITE_HTML_MAX_BYTES)}</title></head><body><p>ok</p></body></html>`;
+  assert.equal(prepareWebsiteHtml(hugeTitle), '');
 });
 
 test('viewport meta strips zoom-locking directives in slides and website HTML', () => {
