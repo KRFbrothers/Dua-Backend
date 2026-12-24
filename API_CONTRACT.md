@@ -730,6 +730,7 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 | `DELETE /api/computers/:id` | owner session | none | `{ "removed": true, "id": "uuid" }`; the helper's token stops working at once. `404` for an unknown id |
 | `POST /api/computers/pair` | none (the code) | `{ "code": "DUA-7K3P-QX9M", "name": "Fareed PC", "platform": "windows"\|"macos"\|"linux" }` | `201` `{ "computer": { "id", "name", "platform" }, "token": "duapc_..." }`. The token is shown once and only its SHA-256 is stored. `403` for a used or expired code, `400` for a malformed code, name (1 to 80 characters, no slashes or control characters) or platform |
 | `POST /api/computers/heartbeat` | `Authorization: Bearer duapc_...` | `{ "folders": ["Projects", "Notes"] }` (up to 20 folder names, not paths, 1 to 100 characters each, no slashes) | `{ "computer": computer, "wakeup"?: { "url", "anonKey", "topic" } }`; sets `lastSeenAt`. `wakeup` is additive and included when `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured so the helper can listen for empty Realtime Broadcast wakeups and probes. `401` when the token is unknown or the computer was removed (the helper then stops) |
+| `POST /api/computers/disconnect` | `Authorization: Bearer duapc_...` | `{}` (or empty) | `{ "computer": computer, "disconnected": true }`; clears `lastSeenAt` so `online` is `false` immediately and `POST /api/computers/:id/files` returns `409` `offline` right away without waiting for a probe or the 150-second timeout. `401` when the token is unknown or the computer was removed |
 
 ```json
 {
@@ -751,7 +752,7 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 }
 ```
 
-`online` is `true` when the last heartbeat is at most 150 seconds old, or when an idle helper connected to Supabase Realtime answers a lightweight empty `probe` broadcast with a fresh heartbeat.
+`online` is `true` when the last heartbeat is at most 150 seconds old, or when an idle helper connected to Supabase Realtime answers a lightweight empty `probe` broadcast with a fresh heartbeat. When the helper stops cleanly (`SIGINT` or `SIGTERM`), it finishes any active read within a short grace window and calls `POST /api/computers/disconnect` so the computer shows as offline immediately; abrupt crashes still fall back to the 150-second timeout.
 
 The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`), caches `config.json` in memory by modification time, and sends only folder names. When `wakeup` is returned on startup heartbeat, `run` connects to Supabase Realtime Broadcast via Node's built-in `WebSocket` and stays silent on HTTP while idle (zero periodic `/api/computers/heartbeat` or `/api/computers/reads/next` requests), waking immediately on `probe` or `wakeup` events (with a 2-second burst window for follow-up reads). If Realtime drops or is unavailable, it reconnects with exponential backoff and falls back to adaptive HTTP polling and 60-second heartbeats. It stops on `401` or `400`.
 
