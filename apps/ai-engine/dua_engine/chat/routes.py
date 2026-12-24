@@ -46,6 +46,7 @@ def register_chat_routes(app):
             if data.get("persistence") is not None:
                 return engine.no_store(jsonify({"error": "Temporary chat cannot be combined with persistence."}), 400)
         memory_enabled = use_memory and not temporary
+        saved = None
         if resume_id is not None:
             import asyncio
 
@@ -300,6 +301,7 @@ def register_chat_routes(app):
                  # Skill ids the app sent; only the shadow skill router reads them (skill_router.py).
                  "requested_skills": list(data.get("skills") or []) if agent and isinstance(data.get("skills"), list) else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
+                 "adk_saved_session": saved,
                  "trace_context": trace_context,
                  "adk_request": _trim_adk_request(data)}
 

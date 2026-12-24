@@ -64,13 +64,13 @@ Trace context (optional, no client change needed): a client may send a W3C `trac
 
 Owner only (2026-12-15): only the owner (`DUA_ALLOWED_EMAIL`) signs in. Friend sign-in (`DUA_FRIEND_EMAILS`, now ignored), invite codes, people in group chats, DMs, Space shares and comments, and friend notifications were removed; any other account gets `403` on every route except `GET /api/account/session` (which grants no `ai_access` and no `realtime`). **Dua AI is 100% owner-only** (owner decision 2026-12-09, Step 1A): every AI request from another account answers `403` before any quota, model call or write: `POST /api/chat`, `POST /api/search`, `POST /api/web/chat`, `POST /api/agent/chat`, `GET /api/agent/connectors`, AI artifact revision, memory reorganize, prompt and skill generation, and every Python engine route (chat, tools, MCP). There is no gateway token. Clients read `ai_access` from `GET /api/account/session` to show or hide Dua AI.
 
-Removed routes (2026-12-15, answer `404`): `/api/invites`, `/api/invites/:id`, `/api/members/:userId`, `/api/profiles`, `POST /api/conversations/dms`, `/api/conversations/:id/members*`, and `/api/artifacts/:id/shares*`, `/view`, `/comments*` and `GET /api/conversations/:id/artifacts`. An `inviteCode` in a sign-in body is ignored.
+Removed routes (answer `404`): `/api/invites`, `/api/invites/:id`, `/api/members/:userId`, `/api/profiles`, `POST /api/conversations/dms`, `/api/conversations/:id/members*`, `/api/artifacts/:id/shares*`, `/view`, `/comments*`, `GET /api/conversations/:id/artifacts`, and `POST /api/account/email-signup` (public sign-up is disabled). An `inviteCode` in a sign-in body is ignored.
 
 Account profile (owner): `PUT /api/account/profile` accepts `{ expectedAccountId, displayName?, about?, username?, links?, location?, gender?, tags?, avatarUrl? }` (at least one editable field) and saves into Supabase `user_metadata` (`full_name`, `dua_about`, `dua_username`, `dua_links`, `dua_location`, `dua_gender`, `dua_tags`, `avatar_url`), returning `{ profileUpdated: true, user }`. `avatarUrl` is the Google/uploaded https photo when the account has one, otherwise empty. (`GET /api/profiles` was removed with the friends part.)
 
 Conversation fields kept for old apps (2026-12-15): every conversation still carries `ownerId`, `kind: "chat"`, `peerId: null` and `mine: true`, and every message `senderId: null`; these are constants now and the database columns behind `kind` and `senderId` are dropped by migration `202701010001`. Conversations and messages are the caller's own rows only. `POST /api/conversations/:id/messages` with `{ content }` (1 to 4000 characters) still saves a `role: "user"` message in the caller's own conversation (`201 { message }`), with no notification.
 
-`GET /api/conversations?kind=chat` lists every conversation; `kind=dm` returns an empty list (DMs were removed). Any other `kind` is `400`.
+`GET /api/conversations?kind=chat` (or omitted `kind`) lists every conversation. Any other `kind` (including `kind=dm`) returns `400` `{ "error": "Invalid kind." }`.
 
 User object:
 
@@ -100,7 +100,6 @@ Local default: `http://127.0.0.1:3000`. JSON body unless a row says otherwise.
 | `POST /api/account/reset-password` | `{ "email": "", "redirectTo": "" }` (`redirectTo` optional) | `{ "ok": true, "message": "Password reset email sent." }` |
 | `POST /api/account/google-token` | `{ "idToken": "", "nonce": "" }` nonce optional | session JSON above. Android, or a browser origin listed in `WEB_ORIGINS` |
 | `POST /api/account/email-login` | `{ "email": "", "password": "" }` | session JSON |
-| `POST /api/account/email-signup` | `{ "email": "", "password": "" }` | session JSON, or `{ "configured": true, "confirmationRequired": true, "message": "..." }` |
 | `POST /api/account/refresh` | `{ "refreshToken": "" }` for native; a listed origin uses its `dua_refresh` cookie | session JSON |
 | `POST /api/account/logout` | `{}` | `{ "user": null, "revoked": true, "message": "..." }` |
 | `PUT /api/account/phone` | `{ "phoneNumber": "+15551212", "expectedAccountId": "uuid" }` empty phone clears it | `{ "phoneUpdated": true, "ownerId": "uuid", "user": {} }` |
@@ -111,7 +110,7 @@ Local default: `http://127.0.0.1:3000`. JSON body unless a row says otherwise.
 | `DELETE /api/cloud` | `{ "expectedRevision": 0, "expectedAccountId": "uuid" }` | same write shape, snapshot cleared |
 | `DELETE /api/cloud/chat` | `{ "expectedRevision": 0, "expectedAccountId": "uuid", "chatId": "", "confirmation": "DELETE CHAT" }` | `{ "ownerId": "", "chatId": "", "revision": 0, "deletedChatIds": [], "deleted": true }` |
 
-On production and Cloud Run, email login, signup, Google sign-in, refresh, password change, and password reset return `429` with `Retry-After` after 10 attempts in a minute from the same client address, whatever email is typed. `DUA_AUTH_MINUTE_LIMIT` changes that cap.
+On production and Cloud Run, email login, Google sign-in, refresh, password change, and password reset return `429` with `Retry-After` after 10 attempts in a minute from the same client address, whatever email is typed. `DUA_AUTH_MINUTE_LIMIT` changes that cap. `POST /api/account/email-signup` is removed and returns `404` `{ "error": "Not found." }`.
 
 Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats` and `memory`.
 
@@ -264,7 +263,7 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
 | `POST /api/artifacts/:id/restore` | `{ "versionId": "uuid" }` | `201` `{ "artifact": artifact, "version": version }`. Inserts a new latest version copying `versionId` non-destructively (`404` when missing) |
 | `GET /api/artifacts/:id/file` | none | `{ "url": "https://...", "mimeType": "", "expiresIn": 600 }`, a signed link to the artifact's stored file; `404` when it has none or the caller has no such artifact |
 
-**Website page.** The app creates the card with `POST /api/artifacts` (`kind: "website"`, plus a title) and then calls `POST /api/artifacts/:id/revise` with the topic as `instruction`, the same two calls a document uses. When that artifact is `kind: "website"` and has no version yet, revise makes one call to engine `POST /api/page` (`{ "topic" }`, owner-only). The engine checks `AGENT_DAILY_TOKEN_LIMIT` first and does not call the model when the cap is already used (`429` `{ "error", "code": "token_limit" }`). The model is asked for one self-contained phone page (inline CSS, no outside file). Before anything is saved, Node removes every `<script>` tag that has a `src` and keeps at most 60 KB of HTML. An empty instruction is `400` and saves nothing. A failed or empty page is `502` `{ "error": "The page could not be made. Nothing was saved." }` with no version row and no second model call. A missing engine URL is `503`. The same page stops when maintenance is on or `DUA_DISABLE_AGENT` is on. There is no public link, publish step, or host. A later revise of a website that already has a version stays on the document editor and still strips outside scripts before save.
+**Website page.** The app creates the card with `POST /api/artifacts` (`kind: "website"`, plus a title) and then calls `POST /api/artifacts/:id/revise` with the topic as `instruction`, the same two calls a document uses. When that artifact is `kind: "website"` and has no version yet, revise makes one call to engine `POST /api/page` (`{ "topic" }`, owner-only). The engine checks `AGENT_DAILY_TOKEN_LIMIT` first and does not call the model when the cap is already used (`429` `{ "error", "code": "token_limit" }`). The model is asked for one self-contained phone page (inline CSS, no outside file, under 100 KB). Before anything is saved, Node (`prepareWebsiteHtml` in `apps/api/src/core/website-html.mjs`) sanitizes the HTML and rejects any sanitized page over 100 KB (UTF-8 bytes) instead of slicing it. An empty instruction is `400` and saves nothing. A failed or empty page is `502` `{ "error": "The page could not be made. Nothing was saved." }` with no version row and no second model call. A generated or revised page over 100 KB is `502` `{ "error": "The page exceeds the 100 KB limit. Shorten the page and try again. Nothing was saved." }` with no version row and no second model call. A manual `POST /api/artifacts/:id/edit` (or `restore`) with website HTML over 100 KB is `413` `{ "error": "The page exceeds the 100 KB limit. Shorten the page and try again. Nothing was saved." }` with no version row; chat auto-save silently skips oversized HTML blocks. A missing engine URL is `503`. The same page stops when maintenance is on or `DUA_DISABLE_AGENT` is on. There is no public link, publish step, or host. A later revise of a website that already has a version stays on the document editor and goes through the same sanitization and 100 KB limit before save.
 
 **Slides deck.** Same two calls as a website: `POST /api/artifacts` with `kind: "slides"` (private, `saved: false`, owned by the caller, no visibility field) and then `POST /api/artifacts/:id/revise` with the topic as `instruction`. When that artifact is `kind: "slides"` and has no version yet, revise makes one call to engine `POST /api/page` with `{ "topic", "kind": "slides" }` (owner-only, the same route, access checks, kill switches and `AGENT_DAILY_TOKEN_LIMIT` check as a website: `429` `{ "error", "code": "token_limit" }` and no model call when the cap is used; an unknown `kind` is `400`). The model is asked for one self-contained HTML file of 5 to 10 `<section>` slides, each filling one screen, moving by CSS scroll-snap, with no JavaScript and no outside file, font, image or link. Before anything is saved, Node (`prepareSlidesHtml` in `apps/api/src/core/slides-html.mjs`) removes every `<script>` element, every inline event handler (`onclick` and the rest), `<iframe>`, `<object>`, `<embed>`, `<link>`, `<base>` and `<form>`, every `src`/`href`/`action`-style attribute that is not an in-page `#anchor` or a `data:image/` value, `@import` and `url(...)` in CSS that point outside the page, and any remaining `http(s)://` address. The result must still have 5 to 10 `<section>` elements and be at most 100 KB, otherwise it is `502` `{ "error": "The page could not be made. Nothing was saved." }` with no version row and no second model call. An empty instruction is `400`. There is no public link, publish step, or host. A later revise of a slides artifact that already has a version stays on the document editor and goes through the same cleaning before save.
 
@@ -414,7 +413,7 @@ Extends `/api/artifacts` and `/api/memories` above; it adds no new table. Owner 
 | `GET /api/artifacts?limit=20&cursor=` | optional `q`, `type` (a `kind` value: `website`, `slides`, `document`, `image`, `code`, `data`, `other`), `source` (`chat`\|`agent` or `manual`\|`user`), `bookmarked=true\|false`, plus the old `saved`, `kind`, `conversation_id` | `{ "artifacts": [ artifact ], "has_more": true, "next_cursor": "eyJjYSI6..." }`. A bad filter is `400` |
 | `GET /api/artifacts/:id` | none | `{ "artifact": artifact }`; `404` when it is not the caller's or is soft-deleted |
 | `PATCH /api/artifacts/:id` | `{ "title"?: "", "tags"?: [], "saved"?: true, "is_bookmarked"?: true, "opened_at"?: "ISO-8601"\|null }` | `{ "artifact": artifact }`. `created_at`, `createdAt`, `created_at_ms` or `createdAtMs` in the body is `400` `created_at cannot be changed.`; nothing to change is `400`; `404` when not found. A title or tags change moves `updatedAtMs`; a bookmark or open does not. `PUT` is unchanged |
-| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters. `unread` also works without paging |
+| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, `fields=summary`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters, and runs concurrently with the list query. `unread` and `fields=summary` also work without paging; `fields=summary` omits `body` from the PostgREST query and each returned memory (any other `fields` value is `400`) |
 | `GET /api/memories/:id` | none | `{ "memory": memory }`; `404` when not the caller's or soft-deleted. `GET /api/memories/topics` is still the topic list |
 | `POST /api/memories/:id/read` | none | `{ "memory": memory }` with `readAt` set to now and `is_new` `false`; `404` when not found |
 | `POST /api/memories/read-all` | none | `{ "updated": 2, "unread_count": 0 }`: marks only the caller's own live unread memories. Matched before `/:id`; `PUT`/`DELETE` on this path still address a memory whose id is `read-all` |
@@ -471,7 +470,7 @@ Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated (at most 200 custom agent rows) |
+| `GET /api/agents` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`), `fields=summary` (omits `systemPrompt`; any other `fields` value is `400`) | `{ "agents": [ agent ] }`, pinned first, then most recently updated |
 | `POST /api/agents` | `{ "id"?: "slug", "name": "Name", "description"?: "", "mode"?: "auto"\|"agent"\|"reasoning"\|"build", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `201` `{ "agent": agent }`. The official agent ID (`dua-ai`) cannot be created via POST |
 | `GET /api/agents/:id` | none | `{ "agent": agent }`, `404` when not found |
 | `PUT /api/agents/:id` | `{ "name"?: "", "description"?: "", "mode"?: "", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `{ "agent": agent }`. For official agents, custom overrides are persisted for the Dua AI owner only (`403` otherwise); mode and id are immutable |
@@ -512,7 +511,7 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills (at most 200 custom/override rows) |
+| `GET /api/skills` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`), `fields=summary` (omits `body`; any other `fields` value is `400`) | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills |
 | `POST /api/skills` | `{ "id"?: "slug", "agentId"?: "dua-ai", "title": "Title", "summary"?: "", "body"?: "", "enabled"?: true }` | `201` `{ "skill": skill }`. Starter skill IDs cannot be created via POST (`409`, use PUT) |
 | `GET /api/skills/:id` | none | `{ "skill": skill }`, `404` when not found |
 | `PUT /api/skills/:id` | `{ "title"?: "", "summary"?: "", "body"?: "", "enabled"?: true, "agentId"?: "" }` | `{ "skill": skill }`. For starter skills, overrides (e.g. enable/disable) are persisted |
@@ -622,7 +621,7 @@ On the official Dua AI agent (`dua-ai`), every route answers anyone but the Dua 
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/instructions` | none | `{ "instructions": [ instruction ] }`, newest first, at most 200 |
+| `GET /api/agents/:id/instructions` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`) | `{ "instructions": [ instruction ] }`, newest first |
 | `POST /api/agents/:id/instructions` | `{ "instruction": "Always respond in concise Kotlin", "isActive"?: true }` | `201` `{ "instruction": instruction }` |
 | `GET /api/agents/:id/instructions/:instructionId` | none | `{ "instruction": instruction }`, `404` when not found |
 | `PUT /api/agents/:id/instructions/:instructionId` | `{ "instruction"?: "...", "isActive"?: false }` | `{ "instruction": instruction }`, `404` when not found |
@@ -646,7 +645,7 @@ Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the age
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/triggers` | none | `{ "triggers": [ trigger ] }`, newest first, at most 200 |
+| `GET /api/agents/:id/triggers` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`) | `{ "triggers": [ trigger ] }`, newest first |
 | `POST /api/agents/:id/triggers` | `{ "triggerType": "schedule", "cronExpr"?: "0 9 * * 1-5", "prompt": "Morning summary", "conversationId"?: null, "enabled"?: true }` | `201` `{ "trigger": trigger }` |
 | `GET /api/agents/:id/triggers/:triggerId` | none | `{ "trigger": trigger }`, `404` when not found |
 | `PUT /api/agents/:id/triggers/:triggerId` | `{ "triggerType"?: "", "cronExpr"?: "", "prompt"?: "", "conversationId"?: null, "enabled"?: false }` | `{ "trigger": trigger }`, `404` when not found |
@@ -737,6 +736,7 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 | `DELETE /api/computers/:id` | owner session | none | `{ "removed": true, "id": "uuid" }`; the helper's token stops working at once. `404` for an unknown id |
 | `POST /api/computers/pair` | none (the code) | `{ "code": "DUA-7K3P-QX9M", "name": "Fareed PC", "platform": "windows"\|"macos"\|"linux" }` | `201` `{ "computer": { "id", "name", "platform" }, "token": "duapc_..." }`. The token is shown once and only its SHA-256 is stored. `403` for a used or expired code, `400` for a malformed code, name (1 to 80 characters, no slashes or control characters) or platform |
 | `POST /api/computers/heartbeat` | `Authorization: Bearer duapc_...` | `{ "folders": ["Projects", "Notes"] }` (up to 20 folder names, not paths, 1 to 100 characters each, no slashes) | `{ "computer": computer, "wakeup"?: { "url", "anonKey", "topic" } }`; sets `lastSeenAt`. `wakeup` is additive and included when `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured so the helper can listen for empty Realtime Broadcast wakeups and probes. `401` when the token is unknown or the computer was removed (the helper then stops) |
+| `POST /api/computers/disconnect` | `Authorization: Bearer duapc_...` | `{}` (or empty) | `{ "computer": computer, "disconnected": true }`; clears `lastSeenAt` so `online` is `false` immediately and `POST /api/computers/:id/files` returns `409` `offline` right away without waiting for a probe or the 150-second timeout. `401` when the token is unknown or the computer was removed |
 
 ```json
 {
@@ -758,7 +758,7 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 }
 ```
 
-`online` is `true` when the last heartbeat is at most 150 seconds old, or when an idle helper connected to Supabase Realtime answers a lightweight empty `probe` broadcast with a fresh heartbeat.
+`online` is `true` when the last heartbeat is at most 150 seconds old, or when an idle helper connected to Supabase Realtime answers a lightweight empty `probe` broadcast with a fresh heartbeat. When the helper stops cleanly (`SIGINT` or `SIGTERM`), it finishes any active read within a short grace window and calls `POST /api/computers/disconnect` so the computer shows as offline immediately; abrupt crashes still fall back to the 150-second timeout.
 
 The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`), caches `config.json` in memory by modification time, and sends only folder names. When `wakeup` is returned on startup heartbeat, `run` connects to Supabase Realtime Broadcast via Node's built-in `WebSocket` and stays silent on HTTP while idle (zero periodic `/api/computers/heartbeat` or `/api/computers/reads/next` requests), waking immediately on `probe` or `wakeup` events (with a 2-second burst window for follow-up reads). If Realtime drops or is unavailable, it reconnects with exponential backoff and falls back to adaptive HTTP polling and 60-second heartbeats. It stops on `401` or `400`.
 
@@ -1007,7 +1007,7 @@ The engine router is server-side only and does not change any request or respons
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/agent/capabilities` | none | `{ "adkEnabled": false, "storage": {}, "embeddingConfigured": false, "providerRoutes": {}, "customTools": [], "tools": [], "toolCatalog": [{ "id": "", "available": true, "reason": null }], "answerStreaming": true, "codingExecution": {}, "codingCheckpoints": {}, "deviceAutomation": {}, "liveProvidersVerified": false, "build": "unknown" }` |
-| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` |
+| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` (on `failed`: also `"retryable": true|false`, `"outcomeUncertain": true|false`, and optional `"retryApproval"` approval card with a fresh single-use `id`, capped at 3 retries per chain) |
 | `GET /api/agent/notes/status` | none | `{ "enabled": false, "ready": false, "reason": "" }` |
 | `POST /api/agent/notes/reindex` | `{ "offset": 0, "limit": 20 }` | `{ "indexed": 0, "nextOffset": 0, "more": false }` |
 | `GET /api/agent/documents` | none | `{ "documents": [{ "id": "", "name": "", "kind": "document" }] }` |
@@ -1020,7 +1020,7 @@ The engine router is server-side only and does not change any request or respons
 
 The Node task API calls these. A UI can also call them with the owner bearer token.
 
-`POST /api/tasks/plan` body `{ "prompt": "", "team": null }`. Response:
+`POST /api/tasks/plan` body `{ "prompt": "", "team": null }`. When `team` is provided, tools are limited to `["search"]` and step count to 12; disallowed tools return `400`. Response:
 
 ```json
 {
@@ -1034,4 +1034,4 @@ The Node task API calls these. A UI can also call them with the owner bearer tok
 }
 ```
 
-`POST /api/tasks/step` body `{ "agent": "research"|"checker"|"writer", "prompt": "", "inputs": { "research": "", "check": "" } }`. Response `{ "status": "completed", "output": "" }` or `{ "status": "failed", "error": "" }`. Any other agent id is refused.
+`POST /api/tasks/step` body `{ "agent": "research"|"checker"|"writer"|"<custom>", "prompt": "", "inputs": { "research": "", "check": "" }, "agentSpec": { "id": "", "name": "", "tools": [], "can": "", "cannot": "" } }`. Response `{ "status": "completed", "output": "" }` or `{ "status": "failed", "error": "" }`. Outputs preserve Markdown newlines. Custom agents require a matching validated `agentSpec` (tools limited to `["search"]`, reserved input keys such as `memory` blocked); any other agent id without a valid spec is refused.
