@@ -3,6 +3,7 @@ import secrets
 import shlex
 import threading
 import time
+from typing import Any
 
 from dua_engine.agent.agent_policy import Redactor, filter_text
 
@@ -65,9 +66,9 @@ def started(agent, name, args):
 def completed(agent, name, result, activity):
     if name not in TOOLS or not isinstance(result, dict):
         return
-    event = {"type": "coding"}
+    event: dict[str, Any] = {"type": "coding"}
     if name == "update_plan" and "error" not in result:
-        import dua_engine.coding.coding_plan as coding_plan
+        from dua_engine.coding import coding_plan
         event["plan"] = coding_plan.preview(result.get("plan"))
     if activity:
         event["terminal"] = {"id": activity, "state": result.get("state", "error"),

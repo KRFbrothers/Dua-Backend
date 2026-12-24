@@ -20,8 +20,7 @@
 //   GET    /api/conversations/:id/pins                   -> { messages }
 //   PUT    /api/conversations/:id/pin  { pinned }        -> { conversation }
 //   DELETE /api/conversations/:id                        -> 204
-import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase, isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } from './artifacts-memories.mjs';
 import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
 import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId, isTeamAgentId, loadTeamAgents } from './agents-skills.mjs';
@@ -103,25 +102,16 @@ export function searchPattern(raw) {
 }
 
 /** Maps an upstream Supabase failure to a safe message; raw upstream text is never returned. */
-export function upstreamFailure(status) {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore('This account cannot use conversations.', 403);
-  if (status === 409) return noStore('That conversation id is already used.', 409);
-  if (status === 404) return noStore('Conversations are not set up. Apply the dua-conversations-messages migration (see SUPABASE.md).', 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore('Conversations are temporarily unavailable. Retry.', 502);
-}
-
-async function readBody(request) {
-  try { return { data: await readJsonLimited(request, MAX_BODY) }; }
-  catch (error) { return { response: noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400) }; }
-}
-
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+export const upstreamFailure = createUpstreamFailure({
+  forbidden: 'This account cannot use conversations.',
+  conflict: 'That conversation id is already used.',
+  notFound: 'Conversations are not set up. Apply the dua-conversations-messages migration (see SUPABASE.md).',
+  fallback: 'Conversations are temporarily unavailable. Retry.',
+});
 
 /** Builds the conversation row to insert from the request body, or returns an error message. */
 function conversationRow(data, ownerId) {
-  if (!isObject(data)) return { error: 'Invalid request.' };
+  if (!isPlainObject(data)) return { error: 'Invalid request.' };
   const row = { owner_id: ownerId };
   if (data.id !== undefined && data.id !== null) {
     if (typeof data.id !== 'string' || !UUID.test(data.id)) return { error: 'Invalid id.' };
@@ -158,30 +148,10 @@ export async function handleConversations(request, { env = process.env, fetcher 
     ['DELETE'];
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-
-  // The anon (publishable) key only: a secret or service-role key is refused, never used.
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore(`${FEATURE} storage is not configured.`, 503);
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (table, path, init = {}) => fetcher(`${base}/rest/v1/${table}${path}`, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-  });
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE });
+  if (ctx.response) return ctx.response;
+  const { owner, db, ownerFilter, rowsOf } = ctx;
   const conversationFilter = `id=eq.${encodeURIComponent(id.toLowerCase())}&${ownerFilter}`;
-  const rowsOf = async response => {
-    const rows = await response.json().catch(() => null);
-    return Array.isArray(rows) ? rows : null;
-  };
 
   try {
     if (parts.length === 2 && request.method === 'GET') {
@@ -207,7 +177,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (parts.length === 2) {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
       const { row, error } = conversationRow(data, owner.user.id);
       if (error) return noStore(error, 400);
@@ -256,9 +226,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (action === 'messages' && parts.length === 6 && tailAction === 'pin' && request.method === 'PUT') {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
-      if (!isObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
+      if (!isPlainObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
       const response = await db('dua_messages',
         `?select=${MESSAGE_COLUMNS},pinned,pinned_at&id=eq.${encodeURIComponent(subId.toLowerCase())}&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${ownerFilter}`,
         {
@@ -289,10 +259,10 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (action === 'messages' && request.method === 'POST') {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
-      const content = isObject(data) && typeof data.content === 'string' ? data.content.trim() : '';
-      if (!content || content.length > MAX_GROUP_MESSAGE || (isObject(data) && Object.keys(data).some(key => key !== 'content'))) {
+      const content = isPlainObject(data) && typeof data.content === 'string' ? data.content.trim() : '';
+      if (!content || content.length > MAX_GROUP_MESSAGE || (isPlainObject(data) && Object.keys(data).some(key => key !== 'content'))) {
         return noStore(`Write a message of 1 to ${MAX_GROUP_MESSAGE} characters.`, 400);
       }
       const conversation = await visibleConversation();
@@ -365,9 +335,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
       }
 
       if (parts.length === 4 && request.method === 'POST') {
-        const { data, response: invalid } = await readBody(request);
+        const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
         if (invalid) return invalid;
-        if (!isObject(data) || typeof data.agentId !== 'string' || !AGENT_ID.test(data.agentId)) {
+        if (!isPlainObject(data) || typeof data.agentId !== 'string' || !AGENT_ID.test(data.agentId)) {
           return noStore('Invalid agentId.', 400);
         }
         const agentId = data.agentId;
@@ -420,9 +390,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (action === 'pin') {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
-      if (!isObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
+      if (!isPlainObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
       const response = await db('dua_conversations', `?select=${CONVERSATION_COLUMNS}&${conversationFilter}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
@@ -435,9 +405,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (parts.length === 3 && request.method === 'PUT') {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
-      if (!isObject(data) || Object.keys(data).some(k => k !== 'title') || typeof data.title !== 'string') {
+      if (!isPlainObject(data) || Object.keys(data).some(k => k !== 'title') || typeof data.title !== 'string') {
         return noStore('Invalid title.', 400);
       }
       const title = data.title.trim();
@@ -606,31 +576,16 @@ export async function prepareConversationChat(request, data, { env = process.env
     throw Object.assign(new Error('Invalid conversation_id.'), { status: 400 });
   }
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
-  } catch (error) {
-    throw Object.assign(
-      new Error(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.'),
-      { status: error.status || 503 }
-    );
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE });
+  if (ctx.response) {
+    throw Object.assign(new Error(ctx.error.message), { status: ctx.error.status });
   }
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) {
-    throw Object.assign(new Error(`${FEATURE} storage is not configured.`), { status: 503 });
-  }
-
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
+  const { owner, base, key, headers, db } = ctx;
 
   const me = owner.user.id.toLowerCase();
   // Only the caller's own conversation: anything else is 404 (shared groups were removed on 2026-12-15).
-  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
+  const found = await db('dua_conversations', `?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
     method: 'GET',
-    headers,
-    redirect: 'error',
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
   });
   if (!found.ok) {
     const failure = upstreamFailure(found.status);

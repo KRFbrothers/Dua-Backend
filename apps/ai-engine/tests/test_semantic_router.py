@@ -1,10 +1,11 @@
 """Unit tests for Context-Aware Semantic Cost Router (Phase 6A)."""
-from pathlib import Path
 import sys
+from pathlib import Path
+
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import dua_engine.agent.agent_models as agent_models
+from dua_engine.agent import agent_models
 
 
 def test_classify_complexity_fast_tasks():
@@ -101,7 +102,6 @@ def test_select_semantic_model_explicit_default():
 
 # --- K7: CHAT_MODEL_ROUTER wiring for plain (non-agent) chat ------------------------------------------
 
-import json
 from types import SimpleNamespace
 
 import app as engine
