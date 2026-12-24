@@ -282,3 +282,74 @@ test('PUT and PATCH /api/artifacts/:id validate and sanitize stored versions on 
   assert.doesNotMatch(storedV.content, /iframe|srcdoc|inert-marker/i);
   assert.match(storedV.content, /<h1>Hi<\/h1>/);
 });
+
+function assertHasWcagBaseline(prompt) {
+  assert.match(prompt, /lang/i);
+  assert.match(prompt, /<title>/i);
+  assert.match(prompt, /<main>/i);
+  assert.match(prompt, /<h1>/i);
+  assert.match(prompt, /4\.5:1/);
+  assert.match(prompt, /3:1/);
+  assert.match(prompt, /:focus-visible/);
+  assert.match(prompt, /alt=""/);
+  assert.match(prompt, /aria-hidden="true"/);
+}
+
+test('subsequent website and slides revisions include WCAG 2.2 rules in the Gemini prompt, while non-HTML artifacts omit them', async () => {
+  const reviseEnv = { ...websiteEnv, GEMINI_API_KEY: 'test-gemini-key' };
+  const geminiRoute = responseText => [
+    url => url.includes(':generateContent'),
+    () => Response.json({ candidates: [{ content: { parts: [{ text: responseText }] } }] }),
+  ];
+
+  // 1. Website subsequent revision (v1 already exists)
+  {
+    const { artifacts, versions, routes } = studioStore();
+    const revisedHtml = '<!DOCTYPE html><html lang="en"><head><title>Cafe</title></head><body><main><h1>Updated Cafe</h1></main></body></html>';
+    const fetcher = router([...routes, geminiRoute(revisedHtml)]);
+    artifacts.push({ owner_id: UID, artifact_id: 'web_rev', title: 'Cafe page', type: 'Website', kind: 'website', timestamp: 'Today', size_bytes: 50, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
+    versions.push({ id: 'v1-web', artifact_id: 'web_rev', owner_id: UID, version_num: 1, content: '<!DOCTYPE html><html><body><h1>Cafe</h1></body></html>', prompt_note: 'Initial', created_at: '2026-12-15T00:00:00Z' });
+
+    const res = await handleService(call('POST', '/api/artifacts/web_rev/revise', { instruction: 'Use warmer colors' }), { env: reviseEnv, fetcher });
+    assert.equal(res.status, 201);
+    const geminiCalls = fetcher.calls.filter(item => item.url.includes(':generateContent'));
+    assert.equal(geminiCalls.length, 1);
+    const prompt = geminiCalls[0].json.contents[0].parts[0].text;
+    assertHasWcagBaseline(prompt);
+    assert.equal(prompt.includes('prefers-reduced-motion'), false);
+  }
+
+  // 2. Slides subsequent revision (v1 already exists)
+  {
+    const { artifacts, versions, routes } = studioStore();
+    const fetcher = router([...routes, geminiRoute(deck(5))]);
+    artifacts.push(slidesArtifact('sld_rev'));
+    versions.push({ id: 'v1-sld', artifact_id: 'sld_rev', owner_id: UID, version_num: 1, content: deck(5), prompt_note: 'Initial', created_at: '2026-12-15T00:00:00Z' });
+
+    const res = await handleService(call('POST', '/api/artifacts/sld_rev/revise', { instruction: 'Shorten slide titles' }), { env: reviseEnv, fetcher });
+    assert.equal(res.status, 201);
+    const geminiCalls = fetcher.calls.filter(item => item.url.includes(':generateContent'));
+    assert.equal(geminiCalls.length, 1);
+    const prompt = geminiCalls[0].json.contents[0].parts[0].text;
+    assertHasWcagBaseline(prompt);
+    assert.match(prompt, /prefers-reduced-motion:\s*reduce/);
+    assert.match(prompt, /scroll-snap-type:\s*none/);
+  }
+
+  // 3. Non-HTML document revision omits HTML WCAG 2.2 and reduced-motion rules
+  {
+    const { artifacts, versions, routes } = studioStore();
+    const fetcher = router([...routes, geminiRoute('# Updated Notes\n\nShort summary.')]);
+    artifacts.push({ owner_id: UID, artifact_id: 'doc_rev', title: 'Notes', type: 'Document', kind: 'document', timestamp: 'Today', size_bytes: 20, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
+    versions.push({ id: 'v1-doc', artifact_id: 'doc_rev', owner_id: UID, version_num: 1, content: '# Notes\n\nInitial draft.', prompt_note: 'Initial', created_at: '2026-12-15T00:00:00Z' });
+
+    const res = await handleService(call('POST', '/api/artifacts/doc_rev/revise', { instruction: 'Make it concise' }), { env: reviseEnv, fetcher });
+    assert.equal(res.status, 201);
+    const geminiCalls = fetcher.calls.filter(item => item.url.includes(':generateContent'));
+    assert.equal(geminiCalls.length, 1);
+    const prompt = geminiCalls[0].json.contents[0].parts[0].text;
+    assert.equal(prompt.includes('WCAG 2.2'), false);
+    assert.equal(prompt.includes(':focus-visible'), false);
+    assert.equal(prompt.includes('prefers-reduced-motion'), false);
+  }
+});

@@ -31,10 +31,48 @@ const GENERATED_IDS = new Set([PROFILE_MEMORY_ID, NEXT_ACTIONS_MEMORY_ID]);
 // The newest global memories the model reads, and how soon the button may run again.
 const PROFILE_SOURCE_MAX = 80;
 const UNTOPICKED_MAX = 60;
+const POSTGREST_IN_CHUNK_SIZE = 50;
+const WRITE_CONCURRENCY = 6;
 export const REORGANIZE_COOLDOWN_MS = 60 * 1000;
 const COLUMNS = 'memory_id,title,summary,category,scope,body,tags,topic,source_conversation_id,created_at_ms,updated_at_ms,forgotten';
 
 const noStore = (error, status, extra = {}) => Response.json({ error, ...extra }, { status, headers: { 'Cache-Control': 'no-store' } });
+
+function chunkValues(values, size = POSTGREST_IN_CHUNK_SIZE) {
+  const chunks = [];
+  for (let i = 0; i < values.length; i += size) chunks.push(values.slice(i, i + size));
+  return chunks;
+}
+
+/** Quotes and URL-encodes values for a PostgREST `in.(...)` filter (escapes `\`, `"`, `,`, `(`, `)`). */
+export function postgrestInFilter(values) {
+  const encoded = values.map((value) => {
+    const quoted = `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    return encodeURIComponent(quoted).replace(/\(/g, '%28').replace(/\)/g, '%29');
+  });
+  return `in.(${encoded.join(',')})`;
+}
+
+async function runWithConcurrency(tasks, limit = WRITE_CONCURRENCY) {
+  if (!tasks.length) return;
+  let nextIndex = 0;
+  let firstError = null;
+  const workerCount = Math.min(limit, tasks.length);
+  const worker = async () => {
+    while (!firstError && nextIndex < tasks.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        await tasks[index]();
+      } catch (error) {
+        if (!firstError) firstError = error;
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  if (firstError) throw firstError;
+}
 
 /** Lowercase, punctuation and repeated spaces dropped: "Uses  Kotlin!" and "uses kotlin" match. */
 export function normalizedTitle(title) {
@@ -206,29 +244,47 @@ export async function reorganizeMemories({ owner, env = process.env, fetcher = f
     throw Object.assign(new StorageError('Memory was just reorganized. Wait a minute and retry.', 429), { retryAfterSeconds: 60 });
   }
 
-  // 1. Duplicate merge.
+  // 1. Duplicate merge: update keepers first so no duplicate is deleted after a failed keeper PATCH.
   const merges = planDuplicateMerge(rows);
-  const deleted = new Set();
-  for (const plan of merges) {
-    if (plan.patch) {
+  const keeperPatchTasks = merges
+    .filter(plan => plan.patch)
+    .map(plan => async () => {
       await write(`?owner_id=eq.${ownerId}&memory_id=eq.${encodeURIComponent(plan.keeper.memory_id)}`, {
         method: 'PATCH', body: JSON.stringify({ ...plan.patch, updated_at_ms: now }),
       });
       Object.assign(plan.keeper, plan.patch);
-    }
-    for (const row of plan.deletes) {
-      await write(`?owner_id=eq.${ownerId}&memory_id=eq.${encodeURIComponent(row.memory_id)}`, { method: 'DELETE' });
-      deleted.add(row.memory_id);
-    }
-  }
+    });
+  await runWithConcurrency(keeperPatchTasks);
+
+  const deleteIds = merges.flatMap(plan => plan.deletes.map(row => row.memory_id));
+  const deleted = new Set();
+  const deleteTasks = chunkValues(deleteIds).map(chunk => async () => {
+    await write(`?owner_id=eq.${ownerId}&memory_id=${postgrestInFilter(chunk)}`, { method: 'DELETE' });
+    for (const id of chunk) deleted.add(id);
+  });
+  await runWithConcurrency(deleteTasks);
   rows = rows.filter(row => !deleted.has(row.memory_id));
 
   // 2a. Topic spellings.
   const renames = planTopicRegroup(rows.filter(row => !GENERATED_IDS.has(row.memory_id)));
+  const variantsByCanonical = new Map();
   for (const [variant, canonical] of Object.entries(renames)) {
-    await write(`?owner_id=eq.${ownerId}&topic=eq.${encodeURIComponent(variant)}`, { method: 'PATCH', body: JSON.stringify({ topic: canonical }) });
-    for (const row of rows) if (row.topic === variant) row.topic = canonical;
+    if (!variantsByCanonical.has(canonical)) variantsByCanonical.set(canonical, []);
+    variantsByCanonical.get(canonical).push(variant);
   }
+  const renameTasks = [];
+  for (const [canonical, variants] of variantsByCanonical) {
+    for (const chunk of chunkValues(variants)) {
+      renameTasks.push(async () => {
+        await write(`?owner_id=eq.${ownerId}&topic=${postgrestInFilter(chunk)}`, {
+          method: 'PATCH', body: JSON.stringify({ topic: canonical }),
+        });
+        const matched = new Set(chunk);
+        for (const row of rows) if (matched.has(row.topic)) row.topic = canonical;
+      });
+    }
+  }
+  await runWithConcurrency(renameTasks);
 
   // 2b and 3 read GLOBAL memories only; the generated pages are outputs, never inputs.
   const globalRows = rows.filter(row => (row.scope || 'global') === 'global' && !GENERATED_IDS.has(row.memory_id));
@@ -245,30 +301,46 @@ export async function reorganizeMemories({ owner, env = process.env, fetcher = f
   }
 
   let topicsAssigned = 0;
+  const idsByTopic = new Map();
   for (const [id, topic] of Object.entries(reply?.topics || {})) {
-    await write(`?owner_id=eq.${ownerId}&memory_id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ topic }) });
-    topicsAssigned += 1;
+    if (!idsByTopic.has(topic)) idsByTopic.set(topic, []);
+    idsByTopic.get(topic).push(id);
   }
+  const topicAssignTasks = [];
+  for (const [topic, ids] of idsByTopic) {
+    for (const chunk of chunkValues(ids)) {
+      topicAssignTasks.push(async () => {
+        await write(`?owner_id=eq.${ownerId}&memory_id=${postgrestInFilter(chunk)}`, {
+          method: 'PATCH', body: JSON.stringify({ topic }),
+        });
+        topicsAssigned += chunk.length;
+      });
+    }
+  }
+  await runWithConcurrency(topicAssignTasks);
 
   const page = (id, title, summary, body, category) => ({
     owner_id: owner.user.id, memory_id: id, title, summary, body, category, timestamp: 'Just now', url: null,
     scope: 'global', source_conversation_id: null, topic: '', tags: [],
     created_at_ms: Number(rows.find(row => row.memory_id === id)?.created_at_ms) || now, updated_at_ms: now,
   });
-  const upsert = row => write('?on_conflict=owner_id,memory_id', {
-    method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(row),
-  });
   let profile = null;
   let nextActions = null;
+  const pagesToUpsert = [];
   if (reply?.sections.length) {
     profile = page(PROFILE_MEMORY_ID, 'My profile', reply.summary || `Built from ${sourceRows.length} memories.`,
       profileBody(reply.sections, sourceRows.length), 'profile');
-    await upsert(profile);
+    pagesToUpsert.push(profile);
   }
   if (reply?.nextActions.length) {
     nextActions = page(NEXT_ACTIONS_MEMORY_ID, 'Next actions', `${reply.nextActions.length} suggestions from your memory.`,
       reply.nextActions.map(item => `- ${item}`).join('\n'), 'next_actions');
-    await upsert(nextActions);
+    pagesToUpsert.push(nextActions);
+  }
+  if (pagesToUpsert.length) {
+    await write('?on_conflict=owner_id,memory_id', {
+      method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(pagesToUpsert),
+    });
   }
 
   return {
