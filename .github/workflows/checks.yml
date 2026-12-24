@@ -127,10 +127,99 @@ jobs:
           printf 'Checking %s\n' "${files[@]}"
           /tmp/dua-ci-lint/bin/pyright --pythonpath /tmp/dua-ci-lint/bin/python --project apps/ai-engine/pyproject.toml "${files[@]}"
 
-      # Report-only on Day 1: CVEs show in the run log without blocking unrelated PRs.
-      - name: pip-audit engine requirements (report only)
-        continue-on-error: true
-        run: /tmp/dua-ci-lint/bin/pip-audit -r apps/ai-engine/requirements.txt
+      - name: Detect dependency manifest changes
+        id: deps
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || { [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "main" ]; }; then
+            echo "enforce_python=true" >> "$GITHUB_OUTPUT"
+            echo "enforce_node=true" >> "$GITHUB_OUTPUT"
+            echo "Blocking dependency audits enabled for $EVENT_NAME ($REF_NAME)."
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$(git diff --name-only "$BASE_SHA"...HEAD -- 'apps/ai-engine/requirements*.txt')" ]; then
+            echo "enforce_python=true" >> "$GITHUB_OUTPUT"
+            echo "Python dependency files changed; pip-audit will run in blocking mode."
+          else
+            echo "enforce_python=false" >> "$GITHUB_OUTPUT"
+            echo "No Python dependency files changed; pip-audit will run in report-only mode."
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$(git diff --name-only "$BASE_SHA"...HEAD -- 'apps/api/package*.json')" ]; then
+            echo "enforce_node=true" >> "$GITHUB_OUTPUT"
+            echo "Node dependency files changed; npm audit will run in blocking mode."
+          else
+            echo "enforce_node=false" >> "$GITHUB_OUTPUT"
+            echo "No Node dependency files changed; npm audit will run in report-only mode."
+          fi
+
+      # Audits the exact production Python lockfile; blocks on main/workflow_dispatch or Python dep changes, report-only otherwise.
+      - name: pip-audit locked engine requirements
+        env:
+          ENFORCE: ${{ steps.deps.outputs.enforce_python }}
+        run: |
+          output=""
+          status=0
+          output="$(/tmp/dua-ci-lint/bin/pip-audit --no-deps --disable-pip -r apps/ai-engine/requirements-adapters-lock.txt 2>&1)" || status=$?
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### pip-audit findings (\`apps/ai-engine/requirements-adapters-lock.txt\`)"
+                echo ""
+                if [ "$ENFORCE" = "true" ]; then
+                  echo "Mode: **blocking** (exit code $status)"
+                else
+                  echo "Mode: **report-only** (exit code $status; no Python dependency files changed in this PR)"
+                fi
+                echo ""
+                echo '```text'
+                printf '%s\n' "$output"
+                echo '```'
+                echo ""
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [ "$ENFORCE" = "true" ]; then
+              exit "$status"
+            fi
+            echo "::warning::pip-audit reported findings (report-only because no Python dependency files changed)."
+          fi
+
+      # Audits locked Node runtime dependencies in apps/api; blocks on main/workflow_dispatch or Node dep changes, report-only otherwise.
+      - name: npm audit locked api dependencies
+        working-directory: apps/api
+        env:
+          ENFORCE: ${{ steps.deps.outputs.enforce_node }}
+        run: |
+          output=""
+          status=0
+          output="$(npm audit --omit=dev --audit-level=high 2>&1)" || status=$?
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### npm audit findings (\`apps/api/package-lock.json\`)"
+                echo ""
+                if [ "$ENFORCE" = "true" ]; then
+                  echo "Mode: **blocking** (exit code $status)"
+                else
+                  echo "Mode: **report-only** (exit code $status; no Node dependency files changed in this PR)"
+                fi
+                echo ""
+                echo '```text'
+                printf '%s\n' "$output"
+                echo '```'
+                echo ""
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [ "$ENFORCE" = "true" ]; then
+              exit "$status"
+            fi
+            echo "::warning::npm audit reported findings (report-only because no Node dependency files changed)."
+          fi
 
       - name: Node syntax check (api src and test)
         run: find apps/api/src apps/api/test -name '*.mjs' -print0 | xargs -0 -n1 node --check

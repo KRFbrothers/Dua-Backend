@@ -39,7 +39,10 @@ In `apps/api`: `npm ci --ignore-scripts --no-audit --no-fund`, `npm test`, `npm 
 Supabase and never runs in CI. Node floor `24` (`.nvmrc`, `engines` in `apps/api/package.json`); deps
 are `unpdf` and `cfb` only. CI is `.github/workflows/checks.yml`, workflow `Project checks`, three jobs: `google-cloud`,
 `backend` and `guardrails` (Gitleaks secret scan, Ruff fatal check, ratchet Ruff/Pyright/ESLint on changed
-files only, `node --check`, report-only `pip-audit`; config in `apps/ai-engine/pyproject.toml`, known fake
+files only, `node --check`, locked `pip-audit --no-deps --disable-pip -r apps/ai-engine/requirements-adapters-lock.txt`
+and `npm audit --omit=dev --audit-level=high` in `apps/api` — blocking on `push` to `main`, `workflow_dispatch`,
+and PRs modifying `apps/ai-engine/requirements*.txt` or `apps/api/package*.json`, report-only to
+`$GITHUB_STEP_SUMMARY` on other PRs; config in `apps/ai-engine/pyproject.toml`, known fake
 fixtures in `.gitleaksignore`). `FACT:` `build.yml` (`Build`) and `duplicate-files.yml` (`Duplicate file
 check`) are in the repo but disabled on GitHub (`gh workflow list --all` shows `disabled_manually`), so they
 do not run on PRs. `deploy.yml` (`Deploy`) is manual only (rule 4.13), and CodeQL runs from `.github/workflows/codeql.yml` (advanced setup, codeql-action v4; GitHub's default setup must be off). `FACT:` `google-adk[mcp]` is `~=2.16.0` in `requirements.txt` and `2.16.0` (with `mcp` `2.3.0`) in
