@@ -660,14 +660,81 @@ test('website generate and AI revise pass artifact title and normalize metadata'
   assert.equal(versions.length, 2);
 });
 
-test('website HTML is capped at 60 KB and an outside script is removed before that cap', () => {
+test('website HTML allows up to 100 KB intact after sanitization and rejects oversized HTML without slicing', () => {
+  assert.equal(WEBSITE_HTML_MAX_BYTES, 100 * 1024);
   const outside = '<script src="https://evil.example/track.js">bad()</script>';
-  const page = `<!DOCTYPE html><html><body><h1>Cafe</h1>${outside}${'a'.repeat(70_000)}</body></html>`;
-  const saved = prepareWebsiteHtml(page);
+  const validPage = `<!DOCTYPE html><html><body><h1>Cafe</h1>${outside}${'a'.repeat(70_000)}</body></html>`;
+  const saved = prepareWebsiteHtml(validPage);
   assert.equal(saved.includes('evil.example'), false);
   assert.equal(/<script\b/i.test(saved), false);
   assert.equal(Buffer.byteLength(saved, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
-  assert.match(saved, /<!DOCTYPE html>/);
+  assert.match(saved, /^<!DOCTYPE html>/);
+  assert.match(saved, /<\/body><\/html>$/);
+
+  const shell = '<!DOCTYPE html><html lang="en"><head><title>Page</title></head><body></body></html>';
+  const exactLimit = `<!DOCTYPE html><html lang="en"><head><title>Page</title></head><body>${'b'.repeat(WEBSITE_HTML_MAX_BYTES - Buffer.byteLength(shell, 'utf8'))}</body></html>`;
+  assert.equal(Buffer.byteLength(exactLimit, 'utf8'), WEBSITE_HTML_MAX_BYTES);
+  assert.equal(prepareWebsiteHtml(exactLimit), exactLimit);
+
+  const oversized = `<!DOCTYPE html><html lang="en"><head><title>Page</title></head><body>${'b'.repeat(WEBSITE_HTML_MAX_BYTES - Buffer.byteLength(shell, 'utf8') + 1)}</body></html>`;
+  assert.equal(prepareWebsiteHtml(oversized), '');
+
+  const multiByteOversized = `<!DOCTYPE html><html><body>${'अ'.repeat(35_000)}</body></html>`;
+  assert.equal(multiByteOversized.length < WEBSITE_HTML_MAX_BYTES, true);
+  assert.equal(Buffer.byteLength(multiByteOversized, 'utf8') > WEBSITE_HTML_MAX_BYTES, true);
+  assert.equal(prepareWebsiteHtml(multiByteOversized), '');
+});
+
+test('oversized website HTML is rejected with a 100 KB error on generation, revision, and manual edit', async () => {
+  const hugeHtml = `<!DOCTYPE html><html><body><h1>Huge</h1>${'x'.repeat(WEBSITE_HTML_MAX_BYTES + 100)}</body></html>`;
+
+  // 1) First-version website generation via /api/page
+  {
+    const { artifacts, versions, routes } = studioStore();
+    const fetcher = router([...routes, [PAGE_URL, () => Response.json({ html: hugeHtml })]]);
+    artifacts.push(websiteArtifact('web_huge_gen'));
+    const res = await handleService(call('POST', '/api/artifacts/web_huge_gen/revise', { instruction: 'A giant cafe page' }), { env: websiteEnv, fetcher });
+    assert.equal(res.status, 502);
+    const body = await res.json();
+    assert.match(body.error, /100 KB/i);
+    assert.equal(versions.length, 0);
+    assert.equal(pageCalls(fetcher).length, 1);
+    assert.equal(fetcher.calls.some(item => item.url.includes(':generateContent')), false);
+  }
+
+  // 2) Subsequent website revision via Gemini
+  {
+    const { artifacts, versions, routes } = studioStore();
+    let seenPrompt = '';
+    const fetcher = router([
+      ...routes,
+      [url => url.includes(':generateContent'), (_url, init) => {
+        seenPrompt = JSON.parse(init.body)?.contents?.[0]?.parts?.[0]?.text || '';
+        return Response.json({ candidates: [{ content: { parts: [{ text: hugeHtml }] } }] });
+      }],
+    ]);
+    artifacts.push(websiteArtifact('web_huge_rev'));
+    versions.push({ id: '11111111-0000-4000-8000-000000000201', artifact_id: 'web_huge_rev', owner_id: UID, version_num: 1, content: '<!DOCTYPE html><html><body><h1>V1</h1></body></html>', prompt_note: 'Initial', created_at: '2026-12-14T00:00:00Z' });
+    const res = await handleService(call('POST', '/api/artifacts/web_huge_rev/revise', { instruction: 'Expand every section' }), { env: websiteEnv, fetcher });
+    assert.equal(res.status, 502);
+    const body = await res.json();
+    assert.match(body.error, /100 KB/i);
+    assert.match(seenPrompt, /100 KB/i);
+    assert.equal(versions.length, 1);
+  }
+
+  // 3) Manual edit via POST /api/artifacts/:id/edit
+  {
+    const { artifacts, versions, routes } = studioStore();
+    const fetcher = router(routes);
+    artifacts.push(websiteArtifact('web_huge_edit'));
+    versions.push({ id: '11111111-0000-4000-8000-000000000202', artifact_id: 'web_huge_edit', owner_id: UID, version_num: 1, content: '<!DOCTYPE html><html><body><h1>V1</h1></body></html>', prompt_note: 'Initial', created_at: '2026-12-14T00:00:00Z' });
+    const res = await handleService(call('POST', '/api/artifacts/web_huge_edit/edit', { content: hugeHtml }), { env: websiteEnv, fetcher });
+    assert.equal(res.status, 413);
+    const body = await res.json();
+    assert.match(body.error, /100 KB/i);
+    assert.equal(versions.length, 1);
+  }
 });
 
 test('an empty website prompt is rejected and makes no model call', async () => {
@@ -997,9 +1064,12 @@ test('prepareWebsiteHtml normalizes lang, escaped title, drops sourceless img, a
   assert.match(spanish, /<html lang="es"><head><title>Cafe Menu<\/title><\/head>/);
 
   const huge = `<!DOCTYPE html><html><body>${'a'.repeat(WEBSITE_HTML_MAX_BYTES + 1000)}</body></html>`;
-  const capped = prepareWebsiteHtml(huge, { title: 'Huge Page' });
-  assert.equal(Buffer.byteLength(capped, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
-  assert.match(capped, /<html lang="en"><head><title>Huge Page<\/title><\/head>/);
+  assert.equal(prepareWebsiteHtml(huge, { title: 'Huge Page' }), '');
+
+  const rawShell = '<!DOCTYPE html><html><body></body></html>';
+  const nearLimit = `<!DOCTYPE html><html><body>${'a'.repeat(WEBSITE_HTML_MAX_BYTES - Buffer.byteLength(rawShell, 'utf8') - 5)}</body></html>`;
+  assert.equal(Buffer.byteLength(nearLimit, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
+  assert.equal(prepareWebsiteHtml(nearLimit, { title: 'Too Big After Metadata' }), '');
 });
 
 

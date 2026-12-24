@@ -7,6 +7,7 @@
 //   DELETE /api/computers/:id        owner  -> { removed: true, id }      (its token stops working)
 //   POST   /api/computers/pair       helper -> 201 { computer, token }    (body { code, name, platform }; token shown once)
 //   POST   /api/computers/heartbeat  helper -> { computer }               (Bearer duapc_ token; body { folders })
+//   POST   /api/computers/disconnect helper -> { computer, disconnected } (Bearer duapc_ token; clears last_seen_at)
 //
 // Phase 2 (migration 202701030001_dua_computer_reads.sql): Dua AI reads inside a shared folder. Read only.
 //   POST   /api/computers/:id/files    owner  -> { computer, folder, path, entries | text }
@@ -264,7 +265,7 @@ async function probeOfflineComputers(rows, { env, fetcher, call, ownerId, signal
   const presented = rows.map(row => presentComputer(row, now));
   const offlineIndices = [];
   for (let i = 0; i < rows.length; i++) {
-    if (!presented[i].online && buildWakeupConfig(rows[i], env)) offlineIndices.push(i);
+    if (!presented[i].online && rows[i].last_seen_at && buildWakeupConfig(rows[i], env)) offlineIndices.push(i);
   }
   if (!offlineIndices.length || signal?.aborted) return presented;
 
@@ -308,10 +309,12 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
   const call = (path, options = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...options });
 
   // Helper routes: no user session, so they are checked before resolveOwner.
-  if (action === 'pair' || action === 'heartbeat') {
+  if (action === 'pair' || action === 'heartbeat' || action === 'disconnect') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
     if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
-    return action === 'pair' ? pair(request, call) : heartbeat(request, call, env);
+    if (action === 'pair') return pair(request, call);
+    if (action === 'heartbeat') return heartbeat(request, call, env);
+    return disconnect(request, call);
   }
   if (action === 'reads') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
@@ -418,6 +421,21 @@ async function heartbeat(request, call, env) {
   notifyHeartbeatWaiters(computer.id, computer);
   const wakeup = buildWakeupConfig(rows[0], env, hash);
   return reply({ computer, ...(wakeup ? { wakeup } : {}) });
+}
+
+async function disconnect(request, call) {
+  const header = request.headers.get('authorization') || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!TOKEN.test(token)) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
+  const hash = tokenHash(token);
+  const { response, data: rows } = await call(`/rest/v1/dua_computers?token_hash=eq.${hash}&select=${COLUMNS}`, {
+    method: 'PATCH', prefer: 'return=representation', body: { last_seen_at: null },
+  });
+  if (!response.ok || !Array.isArray(rows)) return failed();
+  if (!rows.length) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
+  const computer = presentComputer(rows[0]);
+  notifyHeartbeatWaiters(computer.id, computer);
+  return reply({ computer, disconnected: true });
 }
 
 /** The linked computer this helper token belongs to ({ id, owner_id }), or a 401/502 reply. */

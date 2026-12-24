@@ -296,6 +296,18 @@ test('auto-save writes nothing when website sanitization leaves no page', async 
   assert.deepEqual(calls, []);
 });
 
+test('auto-save silently skips oversized website HTML blocks over 100 KB', async () => {
+  const calls = [];
+  const fetcher = async (url, init) => { calls.push({ url: String(url), body: JSON.parse(init.body) }); return new Response(null, { status: 201 }); };
+  const hugePage = '<!DOCTYPE html><html><body><h1>Too big</h1>' + 'x'.repeat(100 * 1024 + 50) + '</body></html>';
+  triggerArtifactAutoSave({
+    assistantText: '```html\n' + hugePage + '\n```',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls, []);
+});
+
 test('auto-save does nothing for a plain reply, when switched off, or without a signed-in owner', async () => {
   const seen = [];
   const fetcher = async url => { seen.push(url); return new Response(null, { status: 201 }); };
