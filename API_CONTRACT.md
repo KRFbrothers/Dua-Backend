@@ -119,7 +119,7 @@ Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/setup` | none, or owner session / `X-Dua-App-Token` | Anonymous: `{ "configured": { "providers": 0, "search": false, "sync": false, "memory": true, "connectors": false, "computer": true, "imagine": false, "voice": false }, "account": { "configured": false, "deletionConfigured": false, "requireLogin": false, "ownerRestricted": false, "dailyRequestLimit": 0 } }`. Owner: the full `{ "providers": [], "account": {}, "search": {}, "advanced": {}, "files": {}, "imagine": {}, "voice": {}, "groups": [] }` inventory. |
-| `GET /api/config` | none | `{ "geminiConfigured": false, "model": "", "providers": [], "web": {}, "streaming": true, "personalization": { "personality": true }, "files": {}, "context": {}, "imagine": {}, "voice": {}, "switches": {}, "history": {}, "realtime": { "enabled": true, "tables": [] }, "code": {}, "build": {}, "projects": {} }` |
+| `GET /api/config` | none | `{ "geminiConfigured": false, "model": "", "providers": [], "web": {}, "streaming": true, "personalization": { "personality": true }, "files": {}, "context": {}, "imagine": {}, "voice": {}, "switches": {}, "history": {}, "realtime": { "enabled": true, "tables": [] }, "passwordReset": true, "temporaryChat": true, "memoryToggle": true, "code": {}, "build": {}, "projects": {} }` |
 
 `switches` is `{ "agent": false, "imagine": false, "voice": false, "channelRules": false, "maintenance": { "enabled": false } }`.
 
@@ -127,7 +127,11 @@ Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats
 
 `POST /api/chat` is everyday chat and Build chat through the configured provider. It does not accept `skills` or `mode: "agent"`. Use `POST /api/agent/chat` (the agent gateway) for Dua AI agent mode when the client sends skill ids.
 
-Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mode`, `context`, `xSearch`, `code`, `repository`, `projectId`, `persistence`, `personality`, `conversation_id` (or `conversationId`), `agent_id` (or `agentId`).
+Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mode`, `context`, `xSearch`, `code`, `repository`, `projectId`, `persistence`, `personality`, `conversation_id` (or `conversationId`), `agent_id` (or `agentId`), `temporary`, `useMemory`.
+
+`temporary` (optional boolean, default `false`) runs a private ephemeral turn with no saved memory reads, no message writes to `dua_messages`, no background memory extraction, and no artifact auto-save. Non-boolean values return `400` `{ "error": "Invalid temporary option." }`. Combining `temporary: true` with `conversation_id` / `conversationId`, `persistence`, or `resumeRun` returns `400` `{ "error": "..." }` (`Cache-Control: no-store`).
+
+`useMemory` (optional boolean, default `true`) controls whether saved memories are loaded into context and whether background memory auto-extraction runs after the reply. With `useMemory: false` and a `conversation_id`, messages are still saved to `dua_messages` while memory loading and extraction are skipped. Non-boolean values return `400` `{ "error": "Invalid useMemory option." }`.
 
 `model` is `Dua`, `Gemini`, `ChatGPT`, `Claude`, `Grok`, or `Kimi`. `mode` is `auto`, `reasoning`, or `build`. `messages` is `[{ "role": "user"|"model", "text": "", "attachmentText": "", "files": [] }]`. The last message is `user`.
 
@@ -371,6 +375,8 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
 | `POST /api/memories` | `{ "id"?: "mem_...", "title": "", "summary"?: "", "timestamp"?: "", "category"?: "", "url"?: null, "scope"?: "global", "body"?: "", "tags"?: [], "topic"?: "" }` | `201` `{ "memory": memory }` |
 | `PUT /api/memories/:id` | `{ "scope"?: "global"\|"group:<uuid>", "sourceConversationId"?: null\|"uuid", "title"?: "", "summary"?: "", "category"?: "", "url"?: null, "body"?: "", "tags"?: [], "topic"?: "" }` | `{ "memory": memory }`. Toggles scope and updates fields; `tags` replaces the whole list (`null` is `400`). `404` when not found |
 | `POST /api/memories/:id/forget` | none | `{ "memory": memory }`: sets `forgotten = true` and `forgotten_at = now()`. Forgotten memories are excluded from lists and all model prompts, and future auto-extraction skips re-saving any matching normalized fact with zero extra model calls. `404` when not found |
+| `POST /api/memories/forget-all` | optional JSON body or query params: `{ "scope"?: "global"\|"group:<uuid>", "topic"?: "", "conversation_id"?: "uuid", "confirm"?: true }` | `{ "updated": 3 }` (`Cache-Control: no-store`): sets `forgotten = true` and `forgotten_at = now()` on matching live, non-forgotten owner memories only. Matched before `/:id`; `GET`/`PUT`/`DELETE` on `/api/memories/forget-all` still address a memory whose id is `forget-all`. Unfiltered calls require `confirm: true`, otherwise `400` `{ "error": "confirm: true is required when no filter is provided." }`. Invalid filter or `confirm` is `400`; non-owner is `403` |
+| `DELETE /api/memories` | optional JSON body or query params: `{ "scope"?: "global"\|"group:<uuid>", "topic"?: "", "conversation_id"?: "uuid", "confirm"?: true }` | `{ "deleted": 3 }` (`Cache-Control: no-store`): sets `deleted_at = now()` on matching live owner memories only. Unfiltered calls require `confirm: true`, otherwise `400` `{ "error": "confirm: true is required when no filter is provided." }`. Invalid filter or `confirm` is `400`; non-owner is `403` |
 | `DELETE /api/memories/:id` | none | `204`, `404` when not found |
 | `GET /api/memories/:id/versions` | none | `{ "versions": [ version ] }`: earlier versions of that page, newest first, at most 30. `[]` when the page was never edited. Other methods are `405` |
 | `POST /api/memories/:id/restore` | `{ "versionId": 12 }` (a positive integer) | `{ "memory": memory }`: the version's `title`, `summary`, `body`, `tags` and `topic` are written back and `updatedAtMs` moves to now; `scope` and the rest stay. The page it replaced becomes the newest version, so a restore can be undone the same way. `400` `Invalid versionId.`; `404` when the version is not this owner's version of this memory, or the memory is gone. Other methods are `405` |
@@ -943,9 +949,13 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
   "code": false,
   "openrouter": null,
   "resumeRun": null,
-  "conversation_id": null
+  "conversation_id": null,
+  "temporary": false,
+  "useMemory": true
 }
 ```
+
+`temporary` (optional boolean, default `false`) and `useMemory` (optional boolean, default `true`) control per-turn privacy (`Cache-Control: no-store` on errors). Non-boolean values return `400` (`Invalid temporary option.` / `Invalid useMemory option.`). Combining `temporary: true` with `conversation_id` / `conversationId`, `persistence`, or `resumeRun` returns `400`. When `temporary: true`, the engine skips `load_scoped_memories`, `save_conversation_message`, and `save_chat_artifact`. When `useMemory: false`, the engine skips `load_scoped_memories` while still saving turns for a valid `conversation_id`. In Agent mode, `contextActions` containing `"remember"` is rejected with `400` `{ "error": "remember context action is not allowed when temporary is true or useMemory is false." }` when `temporary: true` or `useMemory: false`.
 
 `contextActions` is optional and valid only with `"mode": "agent"`: a list of `"remember"` and/or `"recall"` (no repeats), sent when the user tapped the composer's Memory or Recall chip for this turn. The turn always takes the tool loop (even with `agentMode: "instant"`), and its last user message gets an instruction to call `remember` (the one to three key facts) or `recall` (a short query, before answering). `remember` never writes: it streams `{ "type": "memory", "fact": "..." }` (at most 200 characters) and the app saves only after the user confirms, through `POST /api/memories`. A resumed run ignores it. Anything else returns `400` `{ "error": "contextActions must list remember and/or recall in Agent mode." }`. The agent gateway forwards it unchanged (`with_context_actions` in `apps/ai-engine/app.py`).
 

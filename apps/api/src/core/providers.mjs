@@ -93,7 +93,7 @@ export const MAX_HISTORY_BYTES = 2.5 * 1024 * 1024;
 export const MAX_MESSAGES = 400;
 export const MAX_FILES_PER_MESSAGE = 10;
 const MAX_FILE_REFS = 400;
-const CHAT_KEYS = ['model', 'messages', 'attachments', 'memory', 'web', 'stream', 'mode', 'context', 'xSearch', 'code', 'repository', 'projectId', 'persistence', 'personality', 'conversation_id', 'conversationId', 'agent_id', 'agentId'];
+const CHAT_KEYS = ['model', 'messages', 'attachments', 'memory', 'web', 'stream', 'mode', 'context', 'xSearch', 'code', 'repository', 'projectId', 'persistence', 'personality', 'conversation_id', 'conversationId', 'agent_id', 'agentId', 'temporary', 'useMemory'];
 export function validateChat(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).some(key => !CHAT_KEYS.includes(key))) return ['Invalid request.', 400];
   if (!definitions.some(provider => provider.name === data.model)) return ['Select a supported AI model.', 400];
@@ -115,7 +115,13 @@ export function validateChat(data) {
   if (data.mode === 'build' && !['Dua', 'Gemini'].includes(data.model)) return ['Build mode works with Dua or Gemini. Select one of them.', 400];
   if (!validContext(data.context)) return ['Invalid conversation context.', 400];
   if (data.projectId !== undefined && (!validProjectId(data.projectId) || !data.context?.id)) return ['Invalid project context.', 400];
+  if (data.temporary !== undefined && typeof data.temporary !== 'boolean') return ['Invalid temporary option.', 400];
+  if (data.useMemory !== undefined && typeof data.useMemory !== 'boolean') return ['Invalid useMemory option.', 400];
   const convId = data.conversation_id ?? data.conversationId;
+  if (data.temporary === true) {
+    if (convId !== undefined) return ['Temporary chat cannot be combined with conversation_id.', 400];
+    if (data.persistence !== undefined) return ['Temporary chat cannot be combined with persistence.', 400];
+  }
   if (convId !== undefined) {
     if (typeof convId !== 'string' || !UUID.test(convId)) return ['Invalid conversation_id.', 400];
     if (data.persistence) return ['Choose conversation_id or persistence, not both.', 400];
@@ -257,6 +263,8 @@ export async function handleChat(request, { env = process.env, fetcher = fetch, 
       history: { rename: true, pin: true, delete: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY), persistReplies: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY) },
       realtime: { enabled: Boolean(env.SUPABASE_URL && env.SUPABASE_ANON_KEY), tables: ['dua_conversations', 'dua_messages', 'dua_agents', 'dua_artifacts', 'dua_artifact_versions'] },
       passwordReset: true,
+      temporaryChat: true,
+      memoryToggle: true,
       code: codeExecutionConfiguration(env, definitions, configured), build: buildConfiguration(env, configured), projects: { enabled: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY), tasks: true, dueDates: true, memory: true } });
   }
   if (url.pathname !== '/api/chat' || request.method !== 'POST') return json({ error: 'Method not allowed.' }, 405);
