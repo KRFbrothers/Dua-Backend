@@ -1,7 +1,7 @@
 // Gemini-specific error mapping. Requests are built in adapters.mjs and sent from providers.mjs.
 import { readJsonLimited } from './limited-json.mjs';
-import { classifyUpstreamStatus } from './sse.mjs';
 import { API_ERRORS, logConfigError } from './error-catalog.mjs';
+import { classifyUpstreamStatus } from './sse.mjs';
 function retrySeconds(response, details) {
   const delays = [];
   const header = response.headers.get('retry-after');
