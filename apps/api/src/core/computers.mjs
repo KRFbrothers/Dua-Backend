@@ -30,9 +30,11 @@ import { memberStore, newInviteCode, normalizeInviteCode, storeCall } from './me
 import { clientKeyFromRequest, RequestRateLimiter } from './request-rate-limit.mjs';
 
 export const PAIR_MINUTES = 10;
-export const PAIR_MINUTE_LIMIT = 5;
+export const DEFAULT_PAIR_MINUTE_LIMIT = 10;
+export const PAIR_MINUTE_LIMIT = DEFAULT_PAIR_MINUTE_LIMIT;
 export const HELPER_MINUTE_LIMIT = 60;
 export const computersRateLimiter = new RequestRateLimiter();
+export const pairRateLimiter = computersRateLimiter;
 export const MAX_COMPUTERS = 10;
 export const MAX_FOLDERS = 20;
 /** A computer counts as on when its last heartbeat is newer than this (covers 20-minute deep-idle check-ins). */
@@ -63,6 +65,19 @@ const BAD_TEXT = /[\u0000-\u001f\u007f/\\]/;
 
 const reply = (value, status = 200, headers = {}) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 const failed = () => reply({ error: 'Computers storage is temporarily unavailable. Retry.' }, 502);
+
+function resolvePairMinuteLimit(env) {
+  const raw = env?.DUA_PAIR_MINUTE_LIMIT !== undefined && env?.DUA_PAIR_MINUTE_LIMIT !== null && String(env.DUA_PAIR_MINUTE_LIMIT).trim() !== ''
+    ? env.DUA_PAIR_MINUTE_LIMIT
+    : env?.DUA_AUTH_MINUTE_LIMIT !== undefined && env?.DUA_AUTH_MINUTE_LIMIT !== null && String(env.DUA_AUTH_MINUTE_LIMIT).trim() !== ''
+      ? env.DUA_AUTH_MINUTE_LIMIT
+      : String(DEFAULT_PAIR_MINUTE_LIMIT);
+  const text = String(raw).trim();
+  if (!/^[1-9][0-9]*$/.test(text)) return null;
+  const limit = Number(text);
+  if (!Number.isSafeInteger(limit) || limit > 100000) return null;
+  return limit;
+}
 
 export const pairCodeHash = code => createHash('sha256').update('dua-computer-pair:' + code).digest('hex');
 export const tokenHash = token => createHash('sha256').update('dua-computer-token:' + token).digest('hex');
@@ -304,20 +319,24 @@ async function probeOfflineComputers(rows, { env, fetcher, call, ownerId, signal
   return presented;
 }
 
-export async function handleComputers(request, { env = process.env, fetcher = fetch, limiter = env?.computersRateLimiter || computersRateLimiter } = {}) {
+export async function handleComputers(request, { env = process.env, fetcher = fetch, limiter: limiterOverride, pairRateLimiter: pairLimiterOverride } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean); // ['api', 'computers', action|id?]
   if (parts[0] !== 'api' || parts[1] !== 'computers' || parts.length > 4) return reply({ error: 'Not found.' }, 404);
   const action = parts[2];
   if (parts.length === 4 && action !== 'reads' && parts[3] !== 'files') return reply({ error: 'Not found.' }, 404);
   const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
   const call = (path, options = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...options });
+  const helperLimiter = limiterOverride || env?.computersRateLimiter || computersRateLimiter;
+  const pairLimiter = pairLimiterOverride || limiterOverride || env?.pairRateLimiter || env?.computersRateLimiter || pairRateLimiter;
 
   // Helper routes: no user session, so they are rate-limited and checked before resolveOwner.
   if (action === 'pair' || action === 'heartbeat' || action === 'disconnect') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
     const client = clientKeyFromRequest(request);
     if (action === 'pair') {
-      const rate = limiter.consume(JSON.stringify(['computers:pair', client]), PAIR_MINUTE_LIMIT);
+      const limit = resolvePairMinuteLimit(env);
+      if (limit === null) return reply({ error: 'Pair rate limit setup is invalid.' }, 503);
+      const rate = pairLimiter.consume(JSON.stringify(['computers:pair', client]), limit);
       if (!rate.allowed) {
         return reply(
           { error: 'Too many pairing attempts. Wait before trying again.', retryAfter: rate.retryAfterSeconds },
@@ -326,7 +345,7 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
         );
       }
     } else {
-      const rate = limiter.consume(JSON.stringify(['computers:helper', client]), HELPER_MINUTE_LIMIT);
+      const rate = helperLimiter.consume(JSON.stringify(['computers:helper', client]), HELPER_MINUTE_LIMIT);
       if (!rate.allowed) {
         return reply(
           { error: 'Too many helper requests. Retry shortly.', retryAfter: rate.retryAfterSeconds },
@@ -345,7 +364,7 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
     const isNext = parts[3] === 'next';
     const isSave = parts.length === 4 && UUID.test(parts[3]);
     if (!isNext && !isSave) return reply({ error: 'Not found.' }, 404);
-    const rate = limiter.consume(JSON.stringify(['computers:helper', clientKeyFromRequest(request)]), HELPER_MINUTE_LIMIT);
+    const rate = helperLimiter.consume(JSON.stringify(['computers:helper', clientKeyFromRequest(request)]), HELPER_MINUTE_LIMIT);
     if (!rate.allowed) {
       return reply(
         { error: 'Too many helper requests. Retry shortly.', retryAfter: rate.retryAfterSeconds },
