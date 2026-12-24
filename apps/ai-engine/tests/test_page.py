@@ -86,6 +86,7 @@ def test_page_makes_one_model_call_and_enforces_daily_token_limit(monkeypatch):
     assert calls == 1
     assert engine.tokens_used_today("owner-1") == 60
     assert "<h1>Cafe</h1>" in ok.get_json()["html"]
+    assert "100 KB" in page_mod.PAGE_SYSTEM
 
     engine.add_tokens("owner-1", 40)
     blocked = client.post("/api/page", json={"topic": "Cafe page"})
