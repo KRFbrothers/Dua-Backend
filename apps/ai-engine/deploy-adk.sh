@@ -277,7 +277,7 @@ with open(target,'w') as f:json.dump(service,f)
 PY
     gcloud run services replace "$adk_copy/service.json" --project "$adk_project" --region "$adk_region"
     echo "$adk_service created in $adk_region from the revision serving in $adk_home_region (max instances ${engine_max}). $adk_home_region is unchanged."
-    echo "It is closed: callers need roles/run.invoker until the owner opens it. The app still uses $adk_home_region."
+    echo "It is closed: callers need roles/run.invoker until the owner opens it."
     ;;
   *) echo 'Usage: deploy-adk.sh plan|deploy|promote|rollback|create' >&2; exit 2 ;;
 esac

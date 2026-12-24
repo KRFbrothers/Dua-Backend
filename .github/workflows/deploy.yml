@@ -245,7 +245,7 @@ jobs:
               ;;
             create)
               bash apps/ai-engine/deploy-adk.sh create
-              echo "### Engine created in $REGION, closed (no public access); the app still uses us-central1" >> "$GITHUB_STEP_SUMMARY"
+              echo "### Engine created in $REGION, closed (no public access)" >> "$GITHUB_STEP_SUMMARY"
               ;;
           esac
 

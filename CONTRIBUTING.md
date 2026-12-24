@@ -152,6 +152,12 @@ The database is in Mumbai, so the engine can also run there. In the Deploy workf
 `us-central1` (default) or `asia-south1`; in Cloud Shell it is `REGION`. The two are separate services with the
 same name: a deploy, promote or rollback in one never touches the other. `dua-api` runs in `us-central1` only.
 
+Chat goes from the app to `dua-api` and from there to the engine in `DEFAULT_ENGINE_URL`
+(`apps/api/src/core/engine-client.mjs`), which is `asia-south1`. So an engine change is live only once it is
+deployed with `engine_region` `asia-south1`; `us-central1` is still the default choice in the workflow. The app
+itself calls `us-central1` for two things, answering an action approval and a status check, so deploy both regions
+until those move.
+
 `create` makes the first service in a new region (`create` in `deploy-adk.sh`). It copies the revision that
 serves 100% in `us-central1`, stops if the service already exists, and leaves the new one closed: no
 `roles/run.invoker` for the public. Opening it, and pointing the app at it, are separate owner decisions.
@@ -199,6 +205,7 @@ without a redeploy or a traffic change:
 ```bash
 gcloud run services update dua-api --project global-healer-m6shk --region us-central1 --max=3
 gcloud run services update dua-ai-engine --project global-healer-m6shk --region us-central1 --max=3
+gcloud run services update dua-ai-engine --project global-healer-m6shk --region asia-south1 --max=3
 ```
 
 `AGENT_DAILY_TOKEN_LIMIT` (engine, daily per-owner Agent token cap, code default `0` = off) is passed by

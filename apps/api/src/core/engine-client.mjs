@@ -8,7 +8,8 @@
 // minted with node:crypto) and the caller's `tracestate` only alongside a forwarded, valid traceparent.
 import { randomBytes } from 'node:crypto';
 
-export const DEFAULT_ENGINE_URL = 'https://dua-ai-engine-228305912525.us-central1.run.app';
+// Mumbai, next to the database. The us-central1 engine stays up as the fallback.
+export const DEFAULT_ENGINE_URL = 'https://dua-ai-engine-228305912525.asia-south1.run.app';
 
 /**
  * Engine endpoint URL for `path`, or null when the configured origin is unsafe or missing.
