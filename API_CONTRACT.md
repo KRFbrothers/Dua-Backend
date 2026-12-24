@@ -254,7 +254,7 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
 | `POST /api/artifacts` | `{ "id"?: "art_...", "title": "", "type"?: "", "timestamp"?: "", "sizeBytes"?: 0, "url"?: "", "kind"?: "", "saved"?: false, "conversationId"?: "<uuid>", "agentId"?: "<slug>" }` | `201` `{ "artifact": artifact }`. `kind` defaults from `type`; `source` is always `manual` |
 | `PUT /api/artifacts/:id` | at least one of `{ "title"?: "", "saved"?: true, "kind"?: "" }` | `200` `{ "artifact": artifact }`; `400` for an empty or invalid body, `404` when the caller has no such artifact. A rename or kind change moves it to the top; `saved` does not |
 | `DELETE /api/artifacts/:id` | none | `204`, `404` when not found |
-| `GET /api/artifacts/:id/versions` | none | `{ "versions": [ version ] }`, newest `versionNum` first |
+| `GET /api/artifacts/:id/versions` | none | `{ "versions": [ version ] }`, newest `versionNum` first, at most 50 |
 | `POST /api/artifacts/:id/revise` | `{ "instruction": "Make the header bold and add intro" }` | `201` `{ "artifact": artifact, "version": version }`. One model call writes the next version. A website artifact with no version yet is one HTML page (below) |
 | `POST /api/artifacts/:id/edit` | `{ "content": "...", "promptNote"?: "Manual edit" }` | `201` `{ "artifact": artifact, "version": version }`. Saves direct manual content edits without invoking Gemini and updates `sizeBytes`/`preview` |
 | `POST /api/artifacts/:id/restore` | `{ "versionId": "uuid" }` | `201` `{ "artifact": artifact, "version": version }`. Inserts a new latest version copying `versionId` non-destructively (`404` when missing) |
@@ -326,7 +326,7 @@ Anything over 200,000 chars is not saved. A title falls back to the user's first
 
 Removed on 2026-12-15 with the friends part: every `/shares`, `/view` and `/comments` route and `GET /api/conversations/:id/artifacts` answers `404`. Artifacts are owner-only (see Space Phase 1). Share, comment, group-message and DM notifications are gone too; owner notifications are unchanged.
 
-| `GET /api/conversations/:id/pins` | none | Needs migration `202612230001`; `{ "messages": [ message + { "pinned": true, "pinnedAt": "..." } ] }` for pinned messages in the conversation (`503` before migration) |
+| `GET /api/conversations/:id/pins` | none | Needs migration `202612230001`; `{ "messages": [ message + { "pinned": true, "pinnedAt": "..." } ] }` for pinned messages in the conversation, newest pinned first, at most 100 (`503` before migration) |
 | `PUT /api/conversations/:id/messages/:msgId/pin` | `{ "pinned": true }` | Needs migration `202612230001`; owner-only `200 { "message": message + { "pinned": boolean, "pinnedAt": string\|null } }` (`404` otherwise, `503` before migration) |
 | `DELETE /api/conversations/:id/messages/:msgId` | none | Needs migration `202612230001`; owner-only `204` (`404` otherwise) |
 
@@ -465,7 +465,7 @@ Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated |
+| `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated (at most 200 custom agent rows) |
 | `POST /api/agents` | `{ "id"?: "slug", "name": "Name", "description"?: "", "mode"?: "auto"\|"agent"\|"reasoning"\|"build", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `201` `{ "agent": agent }`. The official agent ID (`dua-ai`) cannot be created via POST |
 | `GET /api/agents/:id` | none | `{ "agent": agent }`, `404` when not found |
 | `PUT /api/agents/:id` | `{ "name"?: "", "description"?: "", "mode"?: "", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `{ "agent": agent }`. For official agents, custom overrides are persisted for the Dua AI owner only (`403` otherwise); mode and id are immutable |
@@ -506,7 +506,7 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills |
+| `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills (at most 200 custom/override rows) |
 | `POST /api/skills` | `{ "id"?: "slug", "agentId"?: "dua-ai", "title": "Title", "summary"?: "", "body"?: "", "enabled"?: true }` | `201` `{ "skill": skill }`. Starter skill IDs cannot be created via POST (`409`, use PUT) |
 | `GET /api/skills/:id` | none | `{ "skill": skill }`, `404` when not found |
 | `PUT /api/skills/:id` | `{ "title"?: "", "summary"?: "", "body"?: "", "enabled"?: true, "agentId"?: "" }` | `{ "skill": skill }`. For starter skills, overrides (e.g. enable/disable) are persisted |
@@ -616,7 +616,7 @@ On the official Dua AI agent (`dua-ai`), every route answers anyone but the Dua 
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/instructions` | none | `{ "instructions": [ instruction ] }`, newest first |
+| `GET /api/agents/:id/instructions` | none | `{ "instructions": [ instruction ] }`, newest first, at most 200 |
 | `POST /api/agents/:id/instructions` | `{ "instruction": "Always respond in concise Kotlin", "isActive"?: true }` | `201` `{ "instruction": instruction }` |
 | `GET /api/agents/:id/instructions/:instructionId` | none | `{ "instruction": instruction }`, `404` when not found |
 | `PUT /api/agents/:id/instructions/:instructionId` | `{ "instruction"?: "...", "isActive"?: false }` | `{ "instruction": instruction }`, `404` when not found |
@@ -640,7 +640,7 @@ Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the age
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/triggers` | none | `{ "triggers": [ trigger ] }`, newest first |
+| `GET /api/agents/:id/triggers` | none | `{ "triggers": [ trigger ] }`, newest first, at most 200 |
 | `POST /api/agents/:id/triggers` | `{ "triggerType": "schedule", "cronExpr"?: "0 9 * * 1-5", "prompt": "Morning summary", "conversationId"?: null, "enabled"?: true }` | `201` `{ "trigger": trigger }` |
 | `GET /api/agents/:id/triggers/:triggerId` | none | `{ "trigger": trigger }`, `404` when not found |
 | `PUT /api/agents/:id/triggers/:triggerId` | `{ "triggerType"?: "", "cronExpr"?: "", "prompt"?: "", "conversationId"?: null, "enabled"?: false }` | `{ "trigger": trigger }`, `404` when not found |

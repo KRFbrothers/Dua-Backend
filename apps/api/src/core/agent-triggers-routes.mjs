@@ -4,8 +4,10 @@ import { isAiOwner } from './account.mjs';
 import { agentTriggerDefinition, enqueueExecution, requireEnabled, WorkflowError } from './workflow-execution.mjs';
 import { MIN_SCHEDULE_GAP_MINUTES, minCronGapMinutes, parseCron } from './cron-ist.mjs';
 import {
+  LIST_LIMIT,
   OFFICIAL_AGENTS,
   SLUG_REGEX,
+  TRIGGER_COLUMNS,
   TRIGGER_TYPES,
   TRIGGERS_OWNER_ONLY_ERROR,
   UUID_REGEX,
@@ -80,7 +82,7 @@ export async function handleAgentTriggersRoutes(request, { parts, sub, db, rowsO
 
   // GET /api/agents/:id/triggers
   if (parts.length === 4 && request.method === 'GET') {
-    const response = await db('dua_agent_triggers', `?select=*&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc`, { method: 'GET' });
+    const response = await db('dua_agent_triggers', `?select=${TRIGGER_COLUMNS}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc&limit=${LIST_LIMIT}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status, 'Triggers');
     const rows = await rowsOf(response);
     if (!rows) return noStore('Triggers returned an invalid list.', 502);

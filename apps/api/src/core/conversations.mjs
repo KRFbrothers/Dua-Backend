@@ -37,6 +37,8 @@ const MAX_BODY = 16 * 1024;
 const MAX_QUERY = 100;
 const LIST = { default: 50, max: 100, maxOffset: 10000 };
 const MESSAGES = { default: 200, max: 500 };
+const PINS_LIMIT = 100;
+const AVAILABLE_AGENTS_LIMIT = 200;
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at';
 export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at';
 const MAX_GROUP_MESSAGE = 4000;
@@ -212,7 +214,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
       const conversation = await visibleConversation();
       const messageOwnerFilter = `owner_id=eq.${encodeURIComponent(conversation.owner_id)}`;
       const response = await db('dua_messages',
-        `?select=${MESSAGE_COLUMNS},pinned,pinned_at&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${messageOwnerFilter}&pinned=eq.true&order=pinned_at.desc,created_at.desc`,
+        `?select=${MESSAGE_COLUMNS},pinned,pinned_at&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${messageOwnerFilter}&pinned=eq.true&order=pinned_at.desc,created_at.desc&limit=${PINS_LIMIT}`,
         { method: 'GET' });
       if (response.status === 400 || response.status === 404) {
         return noStore('Message pinning is not set up. Apply the dua-messages-pin-delete migration.', 503);
@@ -472,7 +474,7 @@ export function parseMentions(text, candidates = []) {
  * Phase 4A: Loads all agents available to this owner (official + custom from dua_agents).
  * When the custom list cannot be read, the official list is returned with `customUnavailable` set.
  */
-export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = null, teamAgents = [], fetcher = fetch, signal = null }) {
+export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = null, teamAgents = [], includePrompt = true, fetcher = fetch, signal = null }) {
   // Team agents (rows from loadTeamAgents) join every list; the owner's own agent with the same id wins.
   const team = (Array.isArray(teamAgents) ? teamAgents : [])
     .filter(r => r && r.id && r.id !== OFFICIAL_AGENT_ID)
@@ -487,8 +489,9 @@ export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = 
   const officialOnly = () => Object.defineProperty(withTeam([...official]), 'customUnavailable', { value: true });
   if (!base || !headers || !ownerId) return officialOnly();
 
+  const select = includePrompt ? 'id,name,mode,system_prompt' : 'id,name,mode';
   try {
-    const res = await fetcher(`${base}/rest/v1/dua_agents?select=id,name,mode,system_prompt&owner_id=eq.${encodeURIComponent(ownerId)}`, {
+    const res = await fetcher(`${base}/rest/v1/dua_agents?select=${select}&owner_id=eq.${encodeURIComponent(ownerId)}&order=pinned.desc,updated_at.desc,id.asc&limit=${AVAILABLE_AGENTS_LIMIT}`, {
       method: 'GET',
       headers,
       redirect: 'error',
@@ -501,7 +504,7 @@ export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = 
       id: r.id,
       name: r.name,
       mode: r.mode || 'auto',
-      systemPrompt: r.system_prompt || '',
+      systemPrompt: includePrompt ? (r.system_prompt || '') : '',
     }));
     const merged = [...official];
     // Dua AI is customized only by its owner (DUA_AI_OWNER_USER_ID); anyone else's dua-ai row is ignored.
@@ -635,7 +638,7 @@ export async function prepareConversationChat(request, data, { env = process.env
   // Team agents (A3): only the Dua AI owner skips the read: their own rows already hold them.
   const aiOwnerId = duaAiOwnerId(env);
   const teamAgents = aiOwnerId && aiOwnerId !== convOwnerId ? await loadTeamAgents({ env, fetcher, signal: request.signal }) : [];
-  const availableAgents = await loadAvailableAgents({ base, headers, ownerId: convOwnerId, aiOwnerId, teamAgents, fetcher, signal: request.signal });
+  const availableAgents = await loadAvailableAgents({ base, headers, ownerId: convOwnerId, aiOwnerId, teamAgents, includePrompt: false, fetcher, signal: request.signal });
   if (requestedAgentId && !availableAgents.some(agent => agent.id === requestedAgentId)) {
     // A custom agent cannot be confirmed while dua_agents is unreadable: retryable, not the caller's fault.
     if (availableAgents.customUnavailable) {
@@ -661,6 +664,45 @@ export async function prepareConversationChat(request, data, { env = process.env
     targetAgents = [availableAgents.find(a => a.id === id) || { id, name: id, systemPrompt: '' }];
   } else {
     targetAgents = [availableAgents.find(a => a.id === primaryFallbackAgentId) || { id: primaryFallbackAgentId, name: primaryFallbackAgentId, systemPrompt: '' }];
+  }
+
+  // Lazy-load system_prompt only for resolved non-team target agents (at most 3 rows).
+  const customizesOfficial = !!aiOwnerId && convOwnerId === aiOwnerId;
+  const promptIds = [...new Set(
+    targetAgents
+      .filter(a => a && a.kind !== 'team' && AGENT_ID.test(a.id) && (a.id !== OFFICIAL_AGENT_ID || customizesOfficial))
+      .map(a => a.id)
+  )].slice(0, MENTION_MAX);
+  if (promptIds.length > 0 && !availableAgents.customUnavailable) {
+    // The target agents' instructions must be read: a failed read is retryable, never a reply without them.
+    const promptUnavailable = reason => {
+      console.error('[dua-chat] agent system_prompt load failed', reason);
+      return Object.assign(new Error(`${FEATURE} are temporarily unavailable. Retry.`), { status: 503 });
+    };
+    let promptRes;
+    try {
+      const idList = promptIds.map(encodeURIComponent).join(',');
+      promptRes = await fetcher(
+        `${base}/rest/v1/dua_agents?select=id,system_prompt&owner_id=eq.${encodeURIComponent(convOwnerId)}&id=in.(${idList})&limit=${MENTION_MAX}`,
+        {
+          method: 'GET',
+          headers,
+          redirect: 'error',
+          signal: request.signal ? AbortSignal.any([request.signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+        }
+      );
+    } catch (error) {
+      throw promptUnavailable(error?.name || 'Error');
+    }
+    if (!promptRes.ok) throw promptUnavailable(promptRes.status);
+    const promptRows = await promptRes.json().catch(() => null);
+    if (!Array.isArray(promptRows)) throw promptUnavailable('invalid response');
+    const promptMap = new Map(promptRows.map(r => [r.id, r.system_prompt || '']));
+    targetAgents = targetAgents.map(a => (
+      a && a.kind !== 'team' && promptMap.has(a.id)
+        ? { ...a, systemPrompt: promptMap.get(a.id) }
+        : a
+    ));
   }
 
   const isMultiAgent = targetAgents.length > 1;

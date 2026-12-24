@@ -22,6 +22,7 @@ import {
 
 const ARTIFACT_EDIT_MAX_REQUEST = 256 * 1024;
 const ARTIFACT_EDIT_MAX_CHARS = 200_000;
+const ARTIFACT_VERSIONS_MAX = 50;
 const FILE_URL_SECONDS = 600;
 
 export async function handleArtifactSubAction(request, { id, action, base, headers, db, owner, env, fetcher, presentArtifact }) {
@@ -44,7 +45,7 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
   }
 
   if (action === 'versions' && request.method === 'GET') {
-    const vRes = await fetcher(`${base}/rest/v1/dua_artifact_versions?select=id,artifact_id,version_num,content,prompt_note,created_at&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc`, {
+    const vRes = await fetcher(`${base}/rest/v1/dua_artifact_versions?select=id,artifact_id,version_num,content,prompt_note,created_at&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=${ARTIFACT_VERSIONS_MAX}`, {
       method: 'GET', headers, redirect: 'error', signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
     });
     if (!vRes.ok) return upstreamFailure(vRes.status);
