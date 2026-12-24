@@ -42,3 +42,11 @@ test('deploy workflow runs the existing deploy scripts, the API one without IAM 
   assert.match(workflow, /DUA_DEPLOY_SKIP_SETUP: '1'/);
   assert.ok(!/gcloud run deploy|--set-env-vars|--set-secrets|--clear-/.test(workflow), 'no parallel deploy path');
 });
+
+test('deploy workflow keeps api actions to plan, deploy and rollback with candidate-gated summary', () => {
+  assert.match(workflow, /engine:plan\|engine:deploy\|engine:promote\|engine:rollback\|api:plan\|api:deploy\|api:rollback/);
+  assert.match(workflow, /# api:\s+plan \(read-only\) \| deploy \(stage at 0% with tag api-candidate, check \/readyz, then promote to 100%\) \| rollback/);
+  assert.match(workflow, /Staged candidate revision:/);
+  assert.match(workflow, /Serving before this run:/);
+  assert.match(workflow, /Readiness-gated promotion:/);
+});
