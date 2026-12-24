@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dua_engine.automation.agent_automation as automation
 from dua_engine.agent import agent_safety, agent_tools
 from dua_engine.automation.automation_companion import Companion, create_app
-from dua_engine.automation.automation_drivers import Android, point, public_url
+from dua_engine.automation.automation_drivers import Android, Browser, point, public_url
 from dua_engine.automation.automation_terminal import MAX_SESSIONS, Session, Terminals
 
 OWNER = "11111111-1111-4111-8111-111111111111"
@@ -130,11 +130,11 @@ def test_companion_http_auth_no_private_errors(companion):
     body = {"owner": OWNER, "tool": "automation_targets", "args": {}}
     assert client.post("/v1/tool", json=body).status_code == 401
     response = client.post("/v1/tool", json=body, headers={"Authorization": "Bearer " + TOKEN})
-    assert response.status_code == 200 and response.json["targets"][0]["id"] == "desktop"
+    assert response.status_code == 200 and response.json is not None and response.json["targets"][0]["id"] == "desktop"
     assert response.headers["Cache-Control"] == "no-store"
     body["owner"] = OTHER
     response = client.post("/v1/tool", json=body, headers={"Authorization": "Bearer " + TOKEN})
-    assert "error" in response.json and OTHER not in response.get_data(as_text=True)
+    assert response.json is not None and "error" in response.json and OTHER not in response.get_data(as_text=True)
 
 
 def test_pending_action_does_not_control_device(configured, monkeypatch):
@@ -197,6 +197,74 @@ def test_browser_rejects_local_and_nonallowed_destinations(monkeypatch):
     for url in ("file:///etc/passwd", "http://example.com", "https://other.com", "https://example.com"):
         with pytest.raises(ValueError):
             public_url(url, {"example.com"})
+
+
+@pytest.mark.parametrize("address", [
+    "::ffff:127.0.0.1",
+    "::ffff:169.254.169.254",
+    "10.0.0.5",
+    "169.254.169.254",
+    "224.0.0.1",
+    "240.0.0.1",
+    "fe80::1",
+])
+def test_browser_public_url_rejects_non_public_and_ipv4_mapped_addresses(monkeypatch, address):
+    import socket
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(family, 1, 6, "", (address, 443))])
+    with pytest.raises(ValueError):
+        public_url("https://example.com/page", {"example.com"})
+
+
+def test_browser_init_fails_before_launch_on_non_public_domain(monkeypatch):
+    import socket
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(socket.AF_INET6, 1, 6, "", ("::ffff:127.0.0.1", 443))])
+    launched = False
+
+    def fake_sync_playwright():
+        nonlocal launched
+        launched = True
+        raise AssertionError("Playwright must not start when domain pinning fails")
+
+    fake_sync_api = SimpleNamespace(sync_playwright=fake_sync_playwright)
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    with pytest.raises(ValueError, match="public addresses"):
+        Browser({"domains": ["example.com"]})
+    assert not launched
+
+
+def test_browser_init_pins_domains_with_host_resolver_rules_and_keeps_route_guard(monkeypatch):
+    import socket
+
+    dns_map = {
+        "alpha.example": [(socket.AF_INET, 1, 6, "", ("93.184.216.34", 443))],
+        "ipv6.example": [(socket.AF_INET6, 1, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", 443))],
+    }
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **k: dns_map[host])
+
+    page = SimpleNamespace(set_default_timeout=Mock(), on=Mock())
+    context = SimpleNamespace(route=Mock(), route_web_socket=Mock(), new_page=Mock(return_value=page), on=Mock())
+    browser = SimpleNamespace(new_context=Mock(return_value=context), close=Mock())
+    chromium = SimpleNamespace(launch=Mock(return_value=browser))
+    pw = SimpleNamespace(chromium=chromium, stop=Mock())
+    fake_sync_api = SimpleNamespace(sync_playwright=lambda: SimpleNamespace(start=lambda: pw))
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    driver = Browser({"domains": ["Alpha.Example.", "ipv6.example"]})
+    assert driver.domains == {"alpha.example", "ipv6.example"}
+    assert driver.pinned_ips == {
+        "alpha.example": "93.184.216.34",
+        "ipv6.example": "2606:2800:220:1:248:1893:25c8:1946",
+    }
+    launch_kwargs = chromium.launch.call_args.kwargs
+    assert launch_kwargs["chromium_sandbox"] is True
+    assert launch_kwargs["args"] == [
+        "--host-resolver-rules=MAP alpha.example 93.184.216.34, MAP ipv6.example [2606:2800:220:1:248:1893:25c8:1946], MAP * ~NOTFOUND"
+    ]
+    context.route.assert_called_once_with("**/*", driver.route)
 
 
 def test_android_does_not_accept_shell_injection():
