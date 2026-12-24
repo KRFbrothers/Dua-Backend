@@ -410,6 +410,9 @@ test('POST /api/chat with persistence reuses auth for guard and preflight but re
 test('POST /api/chat with stored files makes 1 /auth/v1/user call on cold cache and 0 on warm cache', async () => {
   const filePath = storagePath(undefined, 'txt');
   const fetcher = router([
+    [(url, init) => url === `${SUPA}/storage/v1/object/sign/dua-files` && init.method === 'POST', (_, init) => Response.json(
+      JSON.parse(init.body).paths.map((p) => ({ path: p, signedURL: `/object/sign/dua-files/${p}?token=dl-tok` })),
+    )],
     [`${SUPA}/storage/v1/object/sign/dua-files/`, (url) => Response.json({ signedURL: new URL(url).pathname.replace('/storage/v1', '') + '?token=dl-tok' })],
     [`${SUPA}/storage/v1/object/sign/dua-files/${filePath}?token=dl-tok`, () => new Response('File body text', { headers: { 'Content-Type': 'text/plain' } })],
     [GEMINI_URL, () => geminiOk('Read the file.')],

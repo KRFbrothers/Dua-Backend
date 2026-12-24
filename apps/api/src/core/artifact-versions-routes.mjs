@@ -17,7 +17,8 @@ import {
 import {
   artifactKind,
   generateWebsitePage,
-  prepareWebsiteHtml,
+  prepareWebsiteHtmlResult,
+  WEBSITE_HTML_TOO_LARGE_ERROR,
   withAccessHeaders,
 } from './artifact-website.mjs';
 
@@ -62,7 +63,9 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
 
   const saveArtifactVersion = async (contentText, promptNoteText) => {
     if (artifactKind(currentArtifact) === 'website') {
-      contentText = prepareWebsiteHtml(contentText);
+      const prepared = prepareWebsiteHtmlResult(contentText);
+      if (prepared.oversized) return { errorResponse: noStore(WEBSITE_HTML_TOO_LARGE_ERROR, 413) };
+      contentText = prepared.html;
       if (!contentText) return { errorResponse: noStore('This page could not be saved.', 400) };
     }
     const versionUrl = `${base}/rest/v1/dua_artifact_versions?select=version_num&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=1`;
@@ -184,7 +187,10 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
     let revisedContent = '';
     const model = geminiModel(env);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const prompt = `You are an AI artifact editor in a collaborative studio.\n\nCurrent Content:\n${currentContent}\n\nRevision Instruction: ${instruction}\n\nGenerate the complete revised content for this artifact. Return ONLY the revised content without any introductory or conversational remarks.`;
+    const sizeBudget = kind === 'website' || kind === 'slides'
+      ? ' Keep the complete HTML document under 100 KB (UTF-8 bytes) so it is not rejected.'
+      : '';
+    const prompt = `You are an AI artifact editor in a collaborative studio.\n\nCurrent Content:\n${currentContent}\n\nRevision Instruction: ${instruction}\n\nGenerate the complete revised content for this artifact.${sizeBudget} Return ONLY the revised content without any introductory or conversational remarks.`;
     const reviseSignal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
     const isAbortError = error => error?.name === 'TimeoutError' || error?.name === 'AbortError' || reviseSignal.aborted;
     let geminiRes;
@@ -221,6 +227,7 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
     if (!revisedContent.trim()) return withAccessHeaders(noStore('Artifact revision failed. Retry.', 502), access);
     if (kind === 'website') {
       const validated = validateWebsiteHtml(revisedContent);
+      if (validated.oversized) return withAccessHeaders(noStore(validated.error, 502), access);
       if (!validated.html) return withAccessHeaders(noStore(validated.error, 422), access);
       revisedContent = validated.html;
     }
