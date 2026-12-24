@@ -1,5 +1,5 @@
--- Rollback of 202701040001_dua_search_and_hot_indexes.sql.
--- Drops all search and hot-path indexes added by 202701040001 and restores the prior
+-- Rollback of 202701050001_dua_search_and_hot_indexes.sql.
+-- Drops all search and hot-path indexes added by 202701050001 and restores the prior
 -- public.agent_notes RLS policies from 202610160001_dua_agent_notes.sql.
 -- Intentionally leaves the pg_trgm extension installed because other database objects may
 -- depend on it. No data or API contract is changed.

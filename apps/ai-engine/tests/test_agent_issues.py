@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_tools as at  # noqa: E402
-import dua_engine.coding.coding_agent as ca  # noqa: E402
+import dua_engine.agent.agent_tools as at
+import dua_engine.coding.coding_agent as ca
 
 REPO = "KRFbrothers/Dua-ai"
 
@@ -63,6 +63,11 @@ def gh(repo=REPO):
     return ca.GitHubClient("tok", repo, opener=IssueOpener())
 
 
+def issue_calls(client):
+    assert isinstance(client.opener, IssueOpener)
+    return client.opener.calls
+
+
 def call(name, args=None):
     return SimpleNamespace(function_calls=[SimpleNamespace(name=name, args=args or {})], candidates=[SimpleNamespace(content="t")], text=None)
 
@@ -79,7 +84,7 @@ class Script:
 def run(steps, github, approve=True):
     """Runs the loop. Write tools only create pending actions; with [approve] each one is then approved (once) and its
     result is appended to [results] in the place of the pending tool result."""
-    import dua_engine.agent.agent_safety as agent_safety
+    from dua_engine.agent import agent_safety
     model, progress, store = Script(steps), [], agent_safety.PendingStore()
     env = {"model": model, "enqueue": lambda *a: True, "chunk_text": lambda r: r.text or "", "github": github,
            "progress": lambda step, label, state="active": (progress.append(label) if state == "active" and step != "think" else None), "thinking": lambda d: None,
@@ -99,7 +104,7 @@ def test_list_read_search_skip_prs_cap_text_and_show_chips():
     assert [i["number"] for i in results[0]["issues"]] == [1]
     assert len(results[1]["body"]) == ca.MAX_ISSUE_TEXT and results[1]["truncated"] and results[1]["comment_list"][0]["author"] == "fareed"
     assert [i["number"] for i in results[2]["issues"]] == [1]
-    search_query = next(q for m, p, b, q in g.opener.calls if p == "/search/issues")
+    search_query = next(q for m, p, b, q in issue_calls(g) if p == "/search/issues")
     assert "evil" not in search_query and "repo%3AKRFbrothers%2FDua-ai" in search_query
     assert progress == ["Reading issues\u2026", "Reading issues\u2026", "Searching issues\u2026"]
 
@@ -122,7 +127,7 @@ def test_create_issue_adds_footer_validates_labels_and_caps_one():
                            candidates=[SimpleNamespace(content="t")], text=None)
     text, results, progress = run([both], g)
     assert "Approval needed" in text and results == [(True, f"Issue created: #9 \u2014 https://github.com/{REPO}/issues/9")]
-    posted = [b for m, p, b, q in g.opener.calls if m == "POST"]
+    posted = [b for m, p, b, q in issue_calls(g) if m == "POST"]
     assert posted == [{"title": "Dark mode bug", "body": "Steps..." + ca.ISSUE_FOOTER, "labels": ["bug"]}]
     assert "Created by Dua AI" in ca.ISSUE_FOOTER
     assert "Creating issue\u2026" not in progress  # no "doing it" chip before approval
@@ -131,7 +136,7 @@ def test_create_issue_adds_footer_validates_labels_and_caps_one():
 def test_create_issue_refuses_unknown_labels():
     g = gh()
     _, results, _ = run([call("create_issue", {"title": "t", "body": "b", "labels": ["urgent"]})], g)
-    assert results[0][0] is False and "Unknown label" in results[0][1] and not any(m == "POST" for m, *_ in g.opener.calls)
+    assert results[0][0] is False and "Unknown label" in results[0][1] and not any(m == "POST" for m, *_ in issue_calls(g))
 
 
 def test_comment_on_issue_once_with_footer():
@@ -141,14 +146,14 @@ def test_comment_on_issue_once_with_footer():
                            candidates=[SimpleNamespace(content="t")], text=None)
     _, results, progress = run([both], g)
     assert results == [(True, f"Comment added: https://github.com/{REPO}/issues/1#issuecomment-5")]
-    posted = [b for m, p, b, q in g.opener.calls if m == "POST"]
+    posted = [b for m, p, b, q in issue_calls(g) if m == "POST"]
     assert posted == [{"body": "Fixed in #200" + ca.COMMENT_FOOTER}] and "Commenting on issue\u2026" not in progress
 
 
 def test_comment_refuses_pull_request_numbers():
     g = gh()
     _, results, _ = run([call("comment_on_issue", {"number": 2, "body": "x"})], g)
-    assert results[0][0] is False and not any(m == "POST" for m, *_ in g.opener.calls)
+    assert results[0][0] is False and not any(m == "POST" for m, *_ in issue_calls(g))
 
 
 @pytest.mark.parametrize("method,path,body", [
@@ -169,14 +174,14 @@ def test_forbidden_issue_requests_never_reach_github(method, path, body):
     g = gh()
     with pytest.raises(ca.BlockedRequest):
         g.request(method, path, body)
-    assert g.opener.calls == []
+    assert issue_calls(g) == []
 
 
 def test_issue_search_must_stay_in_repo():
     g = gh()
     with pytest.raises(ca.BlockedRequest):
         g.request("GET", "/search/issues", query={"q": "crash repo:other/repo"})
-    assert g.opener.calls == []
+    assert issue_calls(g) == []
 
 
 def test_issue_tools_locked_to_dua_ai_repo():

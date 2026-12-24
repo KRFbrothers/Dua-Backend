@@ -16,7 +16,7 @@
 --
 -- Safe to run again: every step uses `if not exists` or `drop policy if exists`.
 -- Apply by the owner, one file at a time, in the Supabase SQL Editor (AGENTS.md 4.12).
--- Rollback: supabase/rollbacks/202701040001_dua_search_and_hot_indexes.rollback.sql.
+-- Rollback: supabase/rollbacks/202701050001_dua_search_and_hot_indexes.rollback.sql.
 
 begin;
 

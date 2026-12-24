@@ -2,14 +2,15 @@ import io
 import json
 import os
 import sys
+from email.message import Message
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
-import imagine  # noqa: E402
+import app as engine
+import imagine
 
 OWNER = "8f14e45f-ceea-467f-a0e6-3c4b1d2f9a10"
 
@@ -31,13 +32,13 @@ class Opener:
         url = request.full_url
         if "/rpc/dua_consume_imagine" in url:
             if self.rpc_status:
-                raise HTTPError(url, self.rpc_status, "x", {}, io.BytesIO(b"{}"))
+                raise HTTPError(url, self.rpc_status, "x", Message(), io.BytesIO(b"{}"))
             return Resp(json.dumps({"allowed": self.allowed, "used": 3, "resetAt": 1760000000}).encode())
         if "/object/sign/" in url:
             return Resp(json.dumps({"signedURL": "/object/sign/dua-files/x.png?token=abc"}).encode())
         if "/object/" in url:
             if self.upload_status:
-                raise HTTPError(url, self.upload_status, "secret detail", {}, io.BytesIO(b"{}"))
+                raise HTTPError(url, self.upload_status, "secret detail", Message(), io.BytesIO(b"{}"))
             return Resp(b'{"Key":"dua-files/x"}')
         raise AssertionError(url)
 

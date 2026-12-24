@@ -77,6 +77,6 @@ def test_wsgi_entry_wraps_engine():
     pytest.importorskip("flask")
     try:
         import wsgi
-    except Exception as error:  # engine import needs its own optional deps
+    except (ImportError, OSError, RuntimeError, ValueError, AssertionError) as error:  # engine import needs its own optional deps
         pytest.skip(f"engine import unavailable: {error}")
     assert isinstance(wsgi.app.wsgi_app, CorsMiddleware)

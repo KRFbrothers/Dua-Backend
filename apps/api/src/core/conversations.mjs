@@ -20,8 +20,7 @@
 //   GET    /api/conversations/:id/pins                   -> { messages }
 //   PUT    /api/conversations/:id/pin  { pinned }        -> { conversation }
 //   DELETE /api/conversations/:id                        -> 204
-import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase, isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } from './artifacts-memories.mjs';
 import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
 import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId, isTeamAgentId, loadTeamAgents } from './agents-skills.mjs';
@@ -38,6 +37,8 @@ const MAX_BODY = 16 * 1024;
 const MAX_QUERY = 100;
 const LIST = { default: 50, max: 100, maxOffset: 10000 };
 const MESSAGES = { default: 200, max: 500 };
+const PINS_LIMIT = 100;
+const AVAILABLE_AGENTS_LIMIT = 200;
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at';
 export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at';
 const MAX_GROUP_MESSAGE = 4000;
@@ -101,25 +102,16 @@ export function searchPattern(raw) {
 }
 
 /** Maps an upstream Supabase failure to a safe message; raw upstream text is never returned. */
-export function upstreamFailure(status) {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore('This account cannot use conversations.', 403);
-  if (status === 409) return noStore('That conversation id is already used.', 409);
-  if (status === 404) return noStore('Conversations are not set up. Apply the dua-conversations-messages migration (see SUPABASE.md).', 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore('Conversations are temporarily unavailable. Retry.', 502);
-}
-
-async function readBody(request) {
-  try { return { data: await readJsonLimited(request, MAX_BODY) }; }
-  catch (error) { return { response: noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400) }; }
-}
-
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+export const upstreamFailure = createUpstreamFailure({
+  forbidden: 'This account cannot use conversations.',
+  conflict: 'That conversation id is already used.',
+  notFound: 'Conversations are not set up. Apply the dua-conversations-messages migration (see SUPABASE.md).',
+  fallback: 'Conversations are temporarily unavailable. Retry.',
+});
 
 /** Builds the conversation row to insert from the request body, or returns an error message. */
 function conversationRow(data, ownerId) {
-  if (!isObject(data)) return { error: 'Invalid request.' };
+  if (!isPlainObject(data)) return { error: 'Invalid request.' };
   const row = { owner_id: ownerId };
   if (data.id !== undefined && data.id !== null) {
     if (typeof data.id !== 'string' || !UUID.test(data.id)) return { error: 'Invalid id.' };
@@ -156,30 +148,10 @@ export async function handleConversations(request, { env = process.env, fetcher 
     ['DELETE'];
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-
-  // The anon (publishable) key only: a secret or service-role key is refused, never used.
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore(`${FEATURE} storage is not configured.`, 503);
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (table, path, init = {}) => fetcher(`${base}/rest/v1/${table}${path}`, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-  });
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE });
+  if (ctx.response) return ctx.response;
+  const { owner, db, ownerFilter, rowsOf } = ctx;
   const conversationFilter = `id=eq.${encodeURIComponent(id.toLowerCase())}&${ownerFilter}`;
-  const rowsOf = async response => {
-    const rows = await response.json().catch(() => null);
-    return Array.isArray(rows) ? rows : null;
-  };
 
   try {
     if (parts.length === 2 && request.method === 'GET') {
@@ -205,7 +177,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (parts.length === 2) {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
       const { row, error } = conversationRow(data, owner.user.id);
       if (error) return noStore(error, 400);
@@ -242,7 +214,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
       const conversation = await visibleConversation();
       const messageOwnerFilter = `owner_id=eq.${encodeURIComponent(conversation.owner_id)}`;
       const response = await db('dua_messages',
-        `?select=${MESSAGE_COLUMNS},pinned,pinned_at&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${messageOwnerFilter}&pinned=eq.true&order=pinned_at.desc,created_at.desc`,
+        `?select=${MESSAGE_COLUMNS},pinned,pinned_at&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${messageOwnerFilter}&pinned=eq.true&order=pinned_at.desc,created_at.desc&limit=${PINS_LIMIT}`,
         { method: 'GET' });
       if (response.status === 400 || response.status === 404) {
         return noStore('Message pinning is not set up. Apply the dua-messages-pin-delete migration.', 503);
@@ -254,9 +226,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (action === 'messages' && parts.length === 6 && tailAction === 'pin' && request.method === 'PUT') {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
-      if (!isObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
+      if (!isPlainObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
       const response = await db('dua_messages',
         `?select=${MESSAGE_COLUMNS},pinned,pinned_at&id=eq.${encodeURIComponent(subId.toLowerCase())}&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${ownerFilter}`,
         {
@@ -287,10 +259,10 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (action === 'messages' && request.method === 'POST') {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
-      const content = isObject(data) && typeof data.content === 'string' ? data.content.trim() : '';
-      if (!content || content.length > MAX_GROUP_MESSAGE || (isObject(data) && Object.keys(data).some(key => key !== 'content'))) {
+      const content = isPlainObject(data) && typeof data.content === 'string' ? data.content.trim() : '';
+      if (!content || content.length > MAX_GROUP_MESSAGE || (isPlainObject(data) && Object.keys(data).some(key => key !== 'content'))) {
         return noStore(`Write a message of 1 to ${MAX_GROUP_MESSAGE} characters.`, 400);
       }
       const conversation = await visibleConversation();
@@ -363,9 +335,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
       }
 
       if (parts.length === 4 && request.method === 'POST') {
-        const { data, response: invalid } = await readBody(request);
+        const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
         if (invalid) return invalid;
-        if (!isObject(data) || typeof data.agentId !== 'string' || !AGENT_ID.test(data.agentId)) {
+        if (!isPlainObject(data) || typeof data.agentId !== 'string' || !AGENT_ID.test(data.agentId)) {
           return noStore('Invalid agentId.', 400);
         }
         const agentId = data.agentId;
@@ -418,9 +390,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (action === 'pin') {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
-      if (!isObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
+      if (!isPlainObject(data) || typeof data.pinned !== 'boolean') return noStore('Invalid pinned.', 400);
       const response = await db('dua_conversations', `?select=${CONVERSATION_COLUMNS}&${conversationFilter}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
@@ -433,9 +405,9 @@ export async function handleConversations(request, { env = process.env, fetcher 
     }
 
     if (parts.length === 3 && request.method === 'PUT') {
-      const { data, response: invalid } = await readBody(request);
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
       if (invalid) return invalid;
-      if (!isObject(data) || Object.keys(data).some(k => k !== 'title') || typeof data.title !== 'string') {
+      if (!isPlainObject(data) || Object.keys(data).some(k => k !== 'title') || typeof data.title !== 'string') {
         return noStore('Invalid title.', 400);
       }
       const title = data.title.trim();
@@ -502,23 +474,26 @@ export function parseMentions(text, candidates = []) {
  * Phase 4A: Loads all agents available to this owner (official + custom from dua_agents).
  * When the custom list cannot be read, the official list is returned with `customUnavailable` set.
  */
-export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = null, teamAgents = [], fetcher = fetch, signal = null }) {
+export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = null, teamAgents = [], includePrompt = true, fetcher = fetch, signal = null }) {
   // Team agents (rows from loadTeamAgents) join every list; the owner's own agent with the same id wins.
-  const team = (Array.isArray(teamAgents) ? teamAgents : [])
-    .filter(r => r && r.id && r.id !== OFFICIAL_AGENT_ID)
-    .map(r => ({ id: r.id, name: r.name, mode: r.mode || 'auto', systemPrompt: r.system_prompt || '', kind: 'team' }));
-  const withTeam = list => {
+  // Await teamAgents only when merging so callers can run loadTeamAgents and dua_agents concurrently.
+  const withTeam = async list => {
+    const resolved = await Promise.resolve(teamAgents).catch(() => []);
+    const team = (Array.isArray(resolved) ? resolved : [])
+      .filter(r => r && r.id && r.id !== OFFICIAL_AGENT_ID)
+      .map(r => ({ id: r.id, name: r.name, mode: r.mode || 'auto', systemPrompt: r.system_prompt || '', kind: 'team' }));
     for (const t of team) if (!list.some(a => a.id === t.id)) list.push(t);
     return list;
   };
   const official = [
     { id: OFFICIAL_AGENT_ID, name: OFFICIAL_AGENT_NAME, mode: 'agent', systemPrompt: '' },
   ];
-  const officialOnly = () => Object.defineProperty(withTeam([...official]), 'customUnavailable', { value: true });
+  const officialOnly = async () => Object.defineProperty(await withTeam([...official]), 'customUnavailable', { value: true });
   if (!base || !headers || !ownerId) return officialOnly();
 
+  const select = includePrompt ? 'id,name,mode,system_prompt' : 'id,name,mode';
   try {
-    const res = await fetcher(`${base}/rest/v1/dua_agents?select=id,name,mode,system_prompt&owner_id=eq.${encodeURIComponent(ownerId)}`, {
+    const res = await fetcher(`${base}/rest/v1/dua_agents?select=${select}&owner_id=eq.${encodeURIComponent(ownerId)}&order=pinned.desc,updated_at.desc,id.asc&limit=${AVAILABLE_AGENTS_LIMIT}`, {
       method: 'GET',
       headers,
       redirect: 'error',
@@ -531,7 +506,7 @@ export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = 
       id: r.id,
       name: r.name,
       mode: r.mode || 'auto',
-      systemPrompt: r.system_prompt || '',
+      systemPrompt: includePrompt ? (r.system_prompt || '') : '',
     }));
     const merged = [...official];
     // Dua AI is customized only by its owner (DUA_AI_OWNER_USER_ID); anyone else's dua-ai row is ignored.
@@ -541,7 +516,7 @@ export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = 
       if (idx >= 0) { if (customizesOfficial) merged[idx] = { ...merged[idx], ...c }; }
       else merged.push(c);
     }
-    return withTeam(merged);
+    return await withTeam(merged);
   } catch {
     return officialOnly();
   }
@@ -603,84 +578,92 @@ export async function prepareConversationChat(request, data, { env = process.env
     throw Object.assign(new Error('Invalid conversation_id.'), { status: 400 });
   }
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
-  } catch (error) {
-    throw Object.assign(
-      new Error(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.'),
-      { status: error.status || 503 }
-    );
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE });
+  if (ctx.response) {
+    throw Object.assign(new Error(ctx.error.message), { status: ctx.error.status });
   }
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) {
-    throw Object.assign(new Error(`${FEATURE} storage is not configured.`), { status: 503 });
-  }
-
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
+  const { owner, base, headers, db } = ctx;
 
   const me = owner.user.id.toLowerCase();
+  // Every read and write below is the caller's own (owner filter, caller's token).
+  const convOwnerId = me;
+  const ownerFilter = `owner_id=eq.${encodeURIComponent(convOwnerId)}`;
+  const lastUserTurn = data.messages?.at(-1);
+  const userContent = lastUserTurn?.text || '';
+  const aiOwnerId = duaAiOwnerId(env);
+  const secondaryController = new AbortController();
+  const secondarySignal = request.signal
+    ? AbortSignal.any([request.signal, secondaryController.signal])
+    : secondaryController.signal;
+
+  // Start all independent PostgREST reads concurrently after owner verification succeeds.
   // Only the caller's own conversation: anything else is 404 (shared groups were removed on 2026-12-15).
-  const found = await fetcher(`${base}/rest/v1/dua_conversations?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
+  const convPromise = db('dua_conversations', `?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
     method: 'GET',
-    headers,
-    redirect: 'error',
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
   });
+  // Phase 3: privacy-safe memories ('global' + 'group:<conversationId>' only; never leaks other threads).
+  const memoriesPromise = loadPrivacySafeMemories({
+    base, headers, ownerId: convOwnerId, conversationId, fetcher,
+    signal: secondarySignal, limit: 10, query: userContent,
+  });
+  // Phase 4A + Phase 5: assigned group agents for this conversation.
+  const assignedAgentsPromise = (async () => {
+    try {
+      const membershipFilter = `conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
+      const agentPath = `/rest/v1/dua_conversation_agents?select=agent_id&${membershipFilter}&order=added_at.asc`;
+      const groupRes = await fetcher(`${base}${agentPath}`, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.any([secondarySignal, AbortSignal.timeout(5000)]),
+      });
+      if (!groupRes.ok) return [];
+      const gRows = await groupRes.json().catch(() => []);
+      return Array.isArray(gRows) ? gRows.map(r => r.agent_id) : [];
+    } catch {
+      return [];
+    }
+  })();
+  // Team agents (A3): only the Dua AI owner skips the read: their own rows already hold them.
+  const teamAgentsPromise = aiOwnerId && aiOwnerId !== convOwnerId
+    ? loadTeamAgents({ env, fetcher, signal: secondarySignal })
+    : [];
+  const availableAgentsPromise = loadAvailableAgents({
+    base, headers, ownerId: convOwnerId, aiOwnerId, teamAgents: teamAgentsPromise, includePrompt: false, fetcher, signal: secondarySignal,
+  });
+
+  // Fail closed on conversation lookup first; discard and cancel secondary reads on failure or 404.
+  let found;
+  try {
+    found = await convPromise;
+  } catch (error) {
+    secondaryController.abort();
+    throw error;
+  }
   if (!found.ok) {
+    secondaryController.abort();
     const failure = upstreamFailure(found.status);
     const body = await failure.json().catch(() => ({}));
     throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
   }
   const convRows = await found.json().catch(() => null);
   if (!Array.isArray(convRows) || convRows.length === 0) {
+    secondaryController.abort();
     throw Object.assign(new Error('That conversation was not found.'), { status: 404 });
   }
   const conv = convRows[0];
-  // Every read and write below is the caller's own (owner filter, caller's token).
-  const convOwnerId = me;
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(convOwnerId)}`;
   const requestedAgentId = data.agent_id || data.agentId || null;
   const primaryFallbackAgentId = requestedAgentId || conv.agent_id || OFFICIAL_AGENT_ID;
 
-  const lastUserTurn = data.messages?.at(-1);
-  const userContent = lastUserTurn?.text || '';
-
-  // Phase 3: inject privacy-safe memories into data.memory for context using topic/tag graph relevance.
-  // Every conversation loads 'global' + 'group:<conversationId>' memories; never leaks other threads.
-  if (base && key) {
-    const memRows = await loadPrivacySafeMemories({
-      base, headers, ownerId: convOwnerId, conversationId, fetcher,
-      signal: request.signal, limit: 10, query: userContent,
-    });
-    const memText = formatMemories(memRows);
-    if (memText) {
-      data.memory = data.memory ? `${data.memory}\n\n${memText}` : memText;
-    }
+  const [memRows, assignedAgentIds, availableAgents] = await Promise.all([
+    memoriesPromise,
+    assignedAgentsPromise,
+    availableAgentsPromise,
+  ]);
+  const memText = formatMemories(memRows);
+  if (memText) {
+    data.memory = data.memory ? `${data.memory}\n\n${memText}` : memText;
   }
-
-  // Phase 4A + Phase 5: Multi-Agent Group Chat — resolve assigned group agents & candidate agents
-  let assignedAgentIds = [];
-  try {
-    const membershipFilter = `conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
-    const agentPath = `/rest/v1/dua_conversation_agents?select=agent_id&${membershipFilter}&order=added_at.asc`;
-    let gRows = null;
-    const groupRes = await fetcher(`${base}${agentPath}`, {
-      method: 'GET',
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
-    });
-    if (groupRes.ok) gRows = await groupRes.json().catch(() => []);
-    if (Array.isArray(gRows)) assignedAgentIds = gRows.map(r => r.agent_id);
-  } catch {}
-
-  // Team agents (A3): only the Dua AI owner skips the read: their own rows already hold them.
-  const aiOwnerId = duaAiOwnerId(env);
-  const teamAgents = aiOwnerId && aiOwnerId !== convOwnerId ? await loadTeamAgents({ env, fetcher, signal: request.signal }) : [];
-  const availableAgents = await loadAvailableAgents({ base, headers, ownerId: convOwnerId, aiOwnerId, teamAgents, fetcher, signal: request.signal });
   if (requestedAgentId && !availableAgents.some(agent => agent.id === requestedAgentId)) {
     // A custom agent cannot be confirmed while dua_agents is unreadable: retryable, not the caller's fault.
     if (availableAgents.customUnavailable) {
@@ -706,6 +689,45 @@ export async function prepareConversationChat(request, data, { env = process.env
     targetAgents = [availableAgents.find(a => a.id === id) || { id, name: id, systemPrompt: '' }];
   } else {
     targetAgents = [availableAgents.find(a => a.id === primaryFallbackAgentId) || { id: primaryFallbackAgentId, name: primaryFallbackAgentId, systemPrompt: '' }];
+  }
+
+  // Lazy-load system_prompt only for resolved non-team target agents (at most 3 rows).
+  const customizesOfficial = !!aiOwnerId && convOwnerId === aiOwnerId;
+  const promptIds = [...new Set(
+    targetAgents
+      .filter(a => a && a.kind !== 'team' && AGENT_ID.test(a.id) && (a.id !== OFFICIAL_AGENT_ID || customizesOfficial))
+      .map(a => a.id)
+  )].slice(0, MENTION_MAX);
+  if (promptIds.length > 0 && !availableAgents.customUnavailable) {
+    // The target agents' instructions must be read: a failed read is retryable, never a reply without them.
+    const promptUnavailable = reason => {
+      console.error('[dua-chat] agent system_prompt load failed', reason);
+      return Object.assign(new Error(`${FEATURE} are temporarily unavailable. Retry.`), { status: 503 });
+    };
+    let promptRes;
+    try {
+      const idList = promptIds.map(encodeURIComponent).join(',');
+      promptRes = await fetcher(
+        `${base}/rest/v1/dua_agents?select=id,system_prompt&owner_id=eq.${encodeURIComponent(convOwnerId)}&id=in.(${idList})&limit=${MENTION_MAX}`,
+        {
+          method: 'GET',
+          headers,
+          redirect: 'error',
+          signal: request.signal ? AbortSignal.any([request.signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+        }
+      );
+    } catch (error) {
+      throw promptUnavailable(error?.name || 'Error');
+    }
+    if (!promptRes.ok) throw promptUnavailable(promptRes.status);
+    const promptRows = await promptRes.json().catch(() => null);
+    if (!Array.isArray(promptRows)) throw promptUnavailable('invalid response');
+    const promptMap = new Map(promptRows.map(r => [r.id, r.system_prompt || '']));
+    targetAgents = targetAgents.map(a => (
+      a && a.kind !== 'team' && promptMap.has(a.id)
+        ? { ...a, systemPrompt: promptMap.get(a.id) }
+        : a
+    ));
   }
 
   const isMultiAgent = targetAgents.length > 1;

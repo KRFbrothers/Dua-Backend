@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { MIGRATIONS } from './migration-tables.mjs';
 
-// 202701040001: search, history, auto-link, unread-count indexes and agent_notes RLS initplan fix.
-const MIG = MIGRATIONS + '202701040001_dua_search_and_hot_indexes.sql';
-const ROLLBACK = MIGRATIONS + '../rollbacks/202701040001_dua_search_and_hot_indexes.rollback.sql';
+// 202701050001: search, history, auto-link, unread-count indexes and agent_notes RLS initplan fix.
+const MIG = MIGRATIONS + '202701050001_dua_search_and_hot_indexes.sql';
+const ROLLBACK = MIGRATIONS + '../rollbacks/202701050001_dua_search_and_hot_indexes.rollback.sql';
 const strip = sql => sql.replace(/^\s*--.*$/gm, '');
 
 const EXPECTED_INDEXES = [
@@ -22,7 +22,7 @@ const EXPECTED_INDEXES = [
   'dua_memories_owner_unread_idx',
 ];
 
-test('202701040001 adds pg_trgm, search/hot-path indexes, and agent_notes initplan RLS policies', async () => {
+test('202701050001 adds pg_trgm, search/hot-path indexes, and agent_notes initplan RLS policies', async () => {
   const sql = strip(await readFile(MIG, 'utf8'));
   assert.match(sql, /^\s*begin;[\s\S]*commit;\s*$/i);
   assert.match(sql, /set local lock_timeout = '10s';/i);
@@ -61,7 +61,7 @@ test('202701040001 adds pg_trgm, search/hot-path indexes, and agent_notes initpl
   assert.match(sql, /notify pgrst, 'reload schema';/i);
 });
 
-test('202701040001 rollback drops every index idempotently, restores agent_notes policies, and keeps pg_trgm', async () => {
+test('202701050001 rollback drops every index idempotently, restores agent_notes policies, and keeps pg_trgm', async () => {
   const rollback = strip(await readFile(ROLLBACK, 'utf8'));
   assert.match(rollback, /^\s*begin;[\s\S]*commit;\s*$/i);
   assert.match(rollback, /set local lock_timeout = '10s';/i);
