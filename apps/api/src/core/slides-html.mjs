@@ -178,7 +178,7 @@ function rebuildTag(tag, { website = false, svg = false } = {}) {
   const seen = new Set();
   const isViewportMeta = tag.name === 'meta'
     && tag.attrs.some(([n, v]) => n.toLowerCase() === 'name' && v.trim().toLowerCase() === 'viewport');
-  let safeAnchorHref = false;
+  let externalAnchorHref = false;
   const safeUrl = svg ? SAFE_SVG_URL : SAFE_URL;
   for (const [attrName, value] of tag.attrs) {
     const lower = attrName.toLowerCase();
@@ -194,9 +194,11 @@ function rebuildTag(tag, { website = false, svg = false } = {}) {
     if (website && tag.name === 'a' && (lower === 'rel' || lower === 'target')) continue;
     if (website && tag.name === 'a' && lower === 'href') {
       const href = value.trim();
-      if (!(/^#[\w-]*$/.test(href) || /^https:\/\//i.test(href)) || seen.has(lower)) continue;
+      const isHashHref = /^#[\w-]*$/.test(href);
+      const isExternalHref = /^https:\/\//i.test(href);
+      if ((!isHashHref && !isExternalHref) || seen.has(lower)) continue;
       seen.add(lower);
-      safeAnchorHref = true;
+      if (isExternalHref) externalAnchorHref = true;
       kept.push([lower, value]);
       continue;
     }
@@ -221,7 +223,7 @@ function rebuildTag(tag, { website = false, svg = false } = {}) {
     const alt = kept.find(([n]) => n === 'alt')?.[1]?.trim() || '';
     return alt ? escapeHtml(alt) : '';
   }
-  if (website && tag.name === 'a' && safeAnchorHref) kept.push(['rel', 'noopener noreferrer'], ['target', '_blank']);
+  if (website && tag.name === 'a' && externalAnchorHref) kept.push(['rel', 'noopener noreferrer'], ['target', '_blank']);
   const text = kept.map(([n, v]) => ` ${n}="${escapeAttr(v)}"`).join('');
   const tagName = svg ? tag.rawName : tag.name;
   const suffix = svg && tag.selfClosing ? '/>' : '>';
