@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleAccount } from '../src/core/account.mjs';
-import { handleService } from '../src/server/service-handler.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { handleService } from '../src/server/service-handler.mjs';
 import { mockFetch } from './helpers.mjs';
