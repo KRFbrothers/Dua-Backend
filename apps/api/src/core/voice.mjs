@@ -115,7 +115,7 @@ async function sessionEndAction(request, ctx) {
   let body;
   try { body = await readJsonLimited(request, 4096); } catch { return json({ error: 'Invalid request.' }, 400); }
   if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'sessionId')) return json({ error: 'Invalid request.' }, 400);
-  return json(await endLiveSession(body.sessionId, { env: ctx.env, fetcher: ctx.fetcher, signal: request.signal, config: liveConfig(ctx.env), token: ctx.token }));
+  return json(await endLiveSession(body.sessionId, { env: ctx.env, fetcher: ctx.fetcher, signal: request.signal, config: liveConfig(ctx.env), token: ctx.token, ownerId: ctx.user.id }));
 }
 async function usageAction(request, ctx) {
   return json(await readLiveUsage({ env: ctx.env, fetcher: ctx.fetcher, signal: request.signal, config: liveConfig(ctx.env), token: ctx.token }));

@@ -6,21 +6,21 @@ The rollback scripts themselves live in `supabase/rollbacks/`, not beside the fo
 directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
-`supabase/rollbacks/` for every migration. The current inventory has 75 migrations, with rollback
-files for 50; each migration's rollback status is listed in its row below.
+`supabase/rollbacks/` for every migration. The current inventory has 76 migrations, with rollback
+files for 51; each migration's rollback status is listed in its row below.
 
 ## Summary
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 75 |
-| Rollback possible (YES) | 69 |
+| Total migrations | 76 |
+| Rollback possible (YES) | 70 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 50 |
+| Rollback file present | 51 |
 
-Read the counts as: 69 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 50 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+Read the counts as: 70 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 51 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
@@ -34,7 +34,7 @@ No existing migration file was edited, renamed or deleted to produce this docume
 
 Forward migrations stay in `supabase/migrations/` and are the only `.sql` files there.
 Rollback scripts live in `supabase/rollbacks/` with the same timestamp and a `.rollback.sql`
-suffix. The 50 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
+suffix. The 51 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
 no `supabase migration` down step in any workflow. Apply a rollback by hand against staging.
 Do not use `supabase db push` to run one.
 
@@ -126,6 +126,7 @@ into `supabase/rollbacks/`.
 | 73 | `202701080001_dua_message_versions_edit.sql` | Linear prompt edit-and-truncate and versioned assistant replies: adds `dua_messages.edited_at`, grants owner-only `update (content, edited_at, model, token_count, usage)` on `dua_messages` to `authenticated`, creates `dua_message_versions` with composite FK `(message_id, owner_id)` -> `dua_messages (id, owner_id)` (`on delete cascade`) and owner-only RLS (`select`, `insert`, `delete`), and adds `dua_messages_sync_conversation_preview()` after-update and after-delete triggers on `dua_messages` | YES | `supabase/rollbacks/202701080001_dua_message_versions_edit.rollback.sql`: drops both preview sync triggers and function, drops `dua_message_versions`, revokes column-level `update (content, model, token_count, usage)` on `dua_messages`, and drops `edited_at`; safe to run twice | Lossy: archived reply versions and `edited_at` timestamps are deleted; active messages, pins, and feedback events stay intact. Roll back the API first, or edit and version routes answer `503` |
 | 74 | `202701080002_dua_conversation_search_archive.sql` | Full-text message search and conversation archiving: adds nullable `archived_at` and partial index `dua_conversations_owner_active_recent` plus `authenticated` update grant on `archived_at` to `dua_conversations`, adds stored generated `content_tsv` (`english`) and GIN index `dua_messages_content_tsv_gin_idx` to `dua_messages`, and creates `security invoker` owner-scoped RPC `public.dua_search_messages(text, boolean, integer, integer)` returning ranked `ts_headline` snippets | YES | `supabase/rollbacks/202701080002_dua_conversation_search_archive.rollback.sql`: drops `dua_search_messages`, the GIN index, `content_tsv`, the active-conversations partial index, and `archived_at`; safe to run twice | Lossy for archive timestamps only: every archived conversation becomes active again, while conversations and messages themselves are untouched. Roll back the API first, or search/archive endpoints answer `503` |
 | 75 | `202701080003_dua_messages_sources.sql` | Structured web citation metadata: adds nullable `dua_messages.sources` (`jsonb`, object check `dua_messages_sources_check` capped at 65536 bytes) and additive `grant insert (sources) on public.dua_messages to authenticated` | YES | `supabase/rollbacks/202701080003_dua_messages_sources.rollback.sql`: drops `dua_messages_sources_check` and `sources` column; safe to run twice | Lossy: structured citation metadata on saved messages is dropped. Messages themselves and their plain-text `Sources:` footers stay intact; Node and Python inserts fall back without `sources` on HTTP 400/403 |
+| 76 | `202701090001_harden_voice_workflow_rpcs_and_fks.sql` | Hardens voice/workflow RPCs and conversation foreign keys: moves `dua_end_voice_session(owner uuid, session_id uuid)` and `dua_workflow_deliver(uuid, uuid, text)` to `service_role`-only, extracts `dua_workflow_enqueue_internal` (revoked from `authenticated`), adds `p_owner is null` guards to all ten workflow RPCs, nulls cross-owner conversation links on `dua_memories`, `dua_agent_triggers`, and `dua_notifications`, replaces their single-column FKs with composite `(source_conversation_id|conversation_id, owner_id)` -> `dua_conversations(id, owner_id)` (`on delete set null (<col>)`), and tightens their `INSERT`/`UPDATE` RLS policies | YES | `supabase/rollbacks/202701090001_harden_voice_workflow_rpcs_and_fks.rollback.sql`: restores 1-arg `dua_end_voice_session(uuid)`, restores the ten `202611260001` workflow RPCs and drops `dua_workflow_enqueue_internal`, and restores single-column FKs and original `INSERT`/`UPDATE` policies; safe to run twice | Lossy only for any cross-owner conversation links nulled during cleanup (not restored). Reopens the privilege and cross-tenant FK gaps; roll back `apps/api` in the same window so RPC signatures and grants stay aligned |
 
 ## The six that cannot be rolled back
 

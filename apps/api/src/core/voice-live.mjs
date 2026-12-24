@@ -199,7 +199,7 @@ export async function startLiveSession(valid, { env, fetcher, signal, config, to
     // The token lives for the reserved time plus a minute to connect; a new connection must open within that minute.
     secret = await mintEphemeralToken(env.GEMINI_API_KEY.trim(), { model: settings.model, lifetimeSeconds: granted + CONNECT_SECONDS, fetcher, signal });
   } catch (error) {
-    try { await callSupabaseRpc(config, token, 'dua_end_voice_session', { session_id: sessionId }, { fetcher, ...RPC_OPTIONS }); } catch {}
+    try { await callSupabaseRpc(config, token, 'dua_end_voice_session', { owner: ownerId, session_id: sessionId }, { fetcher, service: true, ...RPC_OPTIONS }); } catch {}
     throw error;
   }
   return {
@@ -210,9 +210,10 @@ export async function startLiveSession(valid, { env, fetcher, signal, config, to
   };
 }
 
-export async function endLiveSession(sessionId, { env, fetcher, signal, config, token }) {
+export async function endLiveSession(sessionId, { env, fetcher, signal, config, token, ownerId }) {
   if (typeof sessionId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) fail('Invalid live voice session.');
-  const data = await callSupabaseRpc(config, token, 'dua_end_voice_session', { session_id: sessionId.toLowerCase() }, { fetcher, signal, ...RPC_OPTIONS });
+  if (typeof ownerId !== 'string' || !ownerId) fail('Live voice usage storage is unavailable. Retry.', 503);
+  const data = await callSupabaseRpc(config, token, 'dua_end_voice_session', { owner: ownerId, session_id: sessionId.toLowerCase() }, { fetcher, signal, service: true, ...RPC_OPTIONS });
   if (data?.found !== true) fail('Live voice session not found.', 404);
   return { chargedSeconds: seconds(data.chargedSeconds), usedSeconds: seconds(data.usedSeconds), limitSeconds: liveSettings(env).dailyMinutes * 60 };
 }

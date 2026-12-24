@@ -96,6 +96,9 @@ const APPEND_ONLY = new Set(['dua_messages', 'dua_task_events', 'dua_feedback_ev
 const NEEDS_PARENT = Object.freeze({
   dua_messages: 'dua_conversations',
   dua_team_runs: 'dua_conversations',
+  dua_memories: 'dua_conversations',
+  dua_agent_triggers: 'dua_conversations',
+  dua_notifications: 'dua_conversations',
   dua_conversation_agents: 'dua_conversations',
   dua_artifact_versions: 'dua_artifacts',
   // A chain: each parent gets the previous parent's id, so the message lands in A's conversation.
@@ -108,6 +111,7 @@ const NEEDS_PARENT = Object.freeze({
   dua_chat_channel_rules: ['dua_conversations', 'dua_chat_channels'],
 });
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const fail = reason => ({ ok: false, reason });
 const nowMs = () => Date.now();
 
@@ -119,18 +123,18 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_messages': return { conversation_id: parentId, role: 'user', content: 'rls-cross-tenant' };
     case 'dua_team_runs': return { conversation_id: parentId, route: 'team', agent_ids: ['rls-a', 'rls-b'], status: 'done', total_tokens: 1 };
     case 'dua_artifacts': return { artifact_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant', type: 'html', created_at_ms: stamp, updated_at_ms: stamp };
-    case 'dua_memories': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant', created_at_ms: stamp, updated_at_ms: stamp };
+    case 'dua_memories': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant', created_at_ms: stamp, updated_at_ms: stamp, ...(typeof parentId === 'string' && UUID_RE.test(parentId) ? { source_conversation_id: parentId } : {}) };
     case 'dua_agents': return { id: `rls-${randomUUID().slice(0, 8)}`, name: 'rls-cross-tenant' };
     case 'dua_agent_skills': return { id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant' };
     case 'dua_agent_instructions': return { agent_id: 'dua-ai', instruction: 'rls-cross-tenant' };
-    case 'dua_agent_triggers': return { agent_id: 'dua-ai', trigger_type: 'schedule', prompt: 'rls-cross-tenant' };
+    case 'dua_agent_triggers': return { agent_id: 'dua-ai', trigger_type: 'schedule', prompt: 'rls-cross-tenant', ...(typeof parentId === 'string' && UUID_RE.test(parentId) ? { conversation_id: parentId } : {}) };
     case 'dua_conversation_agents': return { conversation_id: parentId, agent_id: 'dua-ai' };
     case 'dua_artifact_versions': return { artifact_id: parentId, version_num: 1, content: 'rls-cross-tenant' };
     case 'dua_cloud_snapshots': return { revision: 1, payload: { rls: 'cross-tenant' } };
     case 'dua_workflow_executions': return { workflow_id: 'rls', title: 'rls-cross-tenant', request_key: `rls-${randomUUID().slice(0, 8)}`, fingerprint: 'rls', definition: {}, steps: [] };
     case 'dua_workflow_automation': return { id: randomUUID(), kind: 'interval', workflow_id: 'rls', title: 'rls-cross-tenant', definition: {}, interval_seconds: 300, next_due: new Date(stamp).toISOString() };
     case 'dua_device_tokens': return { token: `rls-${randomUUID()}`, platform: 'android' };
-    case 'dua_notifications': return { title: 'rls-cross-tenant', body: 'rls-cross-tenant' };
+    case 'dua_notifications': return { title: 'rls-cross-tenant', body: 'rls-cross-tenant', ...(typeof parentId === 'string' && UUID_RE.test(parentId) ? { conversation_id: parentId } : {}) };
     case 'dua_task_events': return { task_id: `rls-${randomUUID().slice(0, 12)}`, seq: 1, event: 'created' };
     case 'dua_tasks': return { task_id: `rls-${randomUUID().slice(0, 12)}`, title: 'rls-cross-tenant', prompt: 'rls-cross-tenant', status: 'waiting', plan: {}, steps: [], created_at_ms: stamp, updated_at_ms: stamp };
     case 'dua_workflow_runs': return { run_id: `rls-${randomUUID().slice(0, 12)}`, workflow_id: 'rls', workflow_title: 'rls-cross-tenant', chat_title: 'rls-cross-tenant', agent_name: 'rls', status: 'queued', started_at_ms: stamp };
@@ -467,6 +471,17 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
     const isPrivate = bucket.status === 200 && bucket.rows && bucket.rows.public === false;
     add('storage.objects', 'Z3 bucket is private', 'public = false', bucket.status === 200 ? `public = ${bucket.rows?.public}` : `HTTP ${bucket.status}`, isPrivate,
       bucket.status === 200 && bucket.rows?.public === true ? 'LEAK: the dua-files bucket is public.' : undefined);
+
+    // Z4: service_role-only RPCs must refuse direct authenticated calls (202701090001).
+    for (const [rpc, body] of [
+      ['dua_end_voice_session', { owner: userA.id, session_id: randomUUID() }],
+      ['dua_workflow_deliver', { p_owner: userA.id, p_id: randomUUID(), p_event: `rls-${runId}` }],
+    ]) {
+      const call = await rest(fetcher, config, `/rest/v1/rpc/${rpc}`, { token: userA.token, method: 'POST', body });
+      const denied = call.status === 401 || call.status === 403;
+      add(rpc, 'Z4 authenticated call denied', '401 or 403', `HTTP ${call.status}`, denied,
+        !denied ? 'LEAK: service_role-only RPC accepted or did not deny an authenticated token.' : undefined);
+    }
 
     return { ok: checks.every(c => c.ok), skipped: false, checks };
   } catch (error) {
