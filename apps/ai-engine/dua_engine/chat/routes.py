@@ -30,7 +30,24 @@ def register_chat_routes(app):
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({"error": "Invalid request."}), 400
+        temporary = data.get("temporary", False)
+        if not isinstance(temporary, bool):
+            return engine.no_store(jsonify({"error": "Invalid temporary option."}), 400)
+        use_memory = data.get("useMemory", True)
+        if not isinstance(use_memory, bool):
+            return engine.no_store(jsonify({"error": "Invalid useMemory option."}), 400)
         resume_id = data.get("resumeRun")
+        raw_conv_id = data.get("conversation_id")
+        if raw_conv_id is None:
+            raw_conv_id = data.get("conversationId")
+        if temporary:
+            if resume_id is not None:
+                return engine.no_store(jsonify({"error": "Temporary chat cannot be combined with resumeRun."}), 400)
+            if raw_conv_id is not None and raw_conv_id != "":
+                return engine.no_store(jsonify({"error": "Temporary chat cannot be combined with conversation_id."}), 400)
+            if data.get("persistence") is not None:
+                return engine.no_store(jsonify({"error": "Temporary chat cannot be combined with persistence."}), 400)
+        memory_enabled = use_memory and not temporary
         saved = None
         if resume_id is not None:
             import asyncio
@@ -89,10 +106,11 @@ def register_chat_routes(app):
             contents = engine.build_contents(data.get("messages"), attachments)
             if owner_id and owner_token:
                 from dua_engine.agent import agent_context
-                query_text = agent_context.last_user_text(data.get("messages"))
-                memories_future = _PRE_STREAM_POOL.submit(
-                    agent_context.load_scoped_memories, owner_id, owner_token, conversation_id, query=query_text
-                )
+                if memory_enabled:
+                    query_text = agent_context.last_user_text(data.get("messages"))
+                    memories_future = _PRE_STREAM_POOL.submit(
+                        agent_context.load_scoped_memories, owner_id, owner_token, conversation_id, query=query_text
+                    )
                 if conversation_id:
                     channel_future = _PRE_STREAM_POOL.submit(
                         agent_context.load_channel_context, owner_id, owner_token, conversation_id
@@ -114,6 +132,8 @@ def register_chat_routes(app):
                 any(action not in engine.CONTEXT_ACTIONS for action in context_actions) or
                 len(set(context_actions)) != len(context_actions)):
             return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_CONTEXT_ACTIONS}), 400))
+        if "remember" in context_actions and not memory_enabled:
+            return _abort(engine.no_store(jsonify({"error": "remember context action is not allowed when temporary is true or useMemory is false."}), 400))
         # Dua AI chat info drawer "Reply language" (#7); Agent mode only, one of engine.REPLY_LANGUAGES.
         reply_language = data.get("replyLanguage")
         if "replyLanguage" in data and (not agent or reply_language not in engine.REPLY_LANGUAGES):
@@ -221,11 +241,22 @@ def register_chat_routes(app):
                     response = chat_model.generate_content(contents, **chat_config)  # pyright: ignore[reportOptionalMemberAccess]
                 text = engine.chat_chunk_text(response, include_code)
                 sources = engine.grounding_sources(response)
-            except Exception:
+            except Exception as error:
                 app.logger.exception("api chat failed")
-                return jsonify({"error": engine.GENERIC_ERROR}), 502
+                info = engine.classify_upstream_error(error)
+                payload = {"error": info["message"], "code": info["code"], "retryable": info["retryable"]}
+                if "retryAfterSeconds" in info:
+                    payload["retryAfterSeconds"] = info["retryAfterSeconds"]
+                resp = jsonify(payload)
+                if "retryAfterSeconds" in info:
+                    resp.headers["Retry-After"] = str(info["retryAfterSeconds"])
+                return engine.no_store(resp, info["status"])
             if not text.strip() and not engine.finish_truncated(response):
-                return jsonify({"error": engine.GENERIC_ERROR}), 502
+                return engine.no_store(jsonify({
+                    "error": engine.GENERIC_ERROR,
+                    "code": "empty_reply",
+                    "retryable": True,
+                }), 502)
             result = {"text": text + engine.sources_footer(sources)}
             if sources:
                 result["sources"] = sources
@@ -301,28 +332,37 @@ def register_chat_routes(app):
         user_save_future = None
         auto_agent = []  # events() puts the id of the agent that answers here (agent_selected), else the reply is Dua AI's
         space_artifact_saved = []  # events() marks it when save_space_artifact already saved this reply's artifact
-        if conversation_id and resume_id is None and owner_id and owner_token:
+        if not temporary and conversation_id and resume_id is None and owner_id and owner_token:
             from dua_engine.agent import agent_context
             save_owner = (owner_id, owner_token)
             save_user_text = agent_context.last_user_text(data.get("messages"))
-            user_save_future = _SAVE_POOL.submit(
+            future = _SAVE_POOL.submit(
                 agent_context.save_conversation_message,
                 save_owner[0], save_owner[1], conversation_id, "user", save_user_text,
             )
+            user_save_future = future
             reply_agent = "dua-ai" if agent else None
             reply_trace = trace_context.get("trace_id") if agent else None
 
-            def save_reply(text):
+            def save_reply(text, status="completed"):
                 try:
-                    user_saved = bool(user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT))
+                    user_saved = bool(future.result(timeout=USER_SAVE_SYNC_TIMEOUT))
                 except Exception:  # noqa: BLE001 - fail open if user-turn save timed out or failed
                     user_saved = False
                 if not user_saved:
                     return
                 author = auto_agent[0] if auto_agent else reply_agent
-                if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
-                                                           "assistant", text, agent_id=author,
-                                                           trace_id=reply_trace) and not space_artifact_saved:
+                if status == "partial":
+                    saved = agent_context.save_conversation_message(
+                        save_owner[0], save_owner[1], conversation_id, "assistant", text,
+                        agent_id=author, trace_id=reply_trace, status="partial",
+                    )
+                else:
+                    saved = agent_context.save_conversation_message(
+                        save_owner[0], save_owner[1], conversation_id, "assistant", text,
+                        agent_id=author, trace_id=reply_trace,
+                    )
+                if saved and status != "partial" and not space_artifact_saved:
                     # Artifacts v2: a page, image or long document in the reply goes into the library,
                     # unless save_space_artifact already saved it in this request (no second copy).
                     agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
@@ -372,9 +412,9 @@ def register_chat_routes(app):
                                     pass
                             iterator = None
                     enqueue("done")
-                except Exception:
+                except Exception as error:
                     app.logger.exception("api chat stream failed")
-                    enqueue("error")
+                    enqueue("error", engine.classify_upstream_error(error))
                 finally:
                     if iterator is not None and hasattr(iterator, "close"):
                         try:
@@ -409,11 +449,29 @@ def register_chat_routes(app):
                         yield from keepalive()
                         continue
                     if kind == "error":
-                        yield engine.sse({"type": "error", "message": engine.GENERIC_ERROR, "status": 502})
+                        info = chunk if isinstance(chunk, dict) else {}
+                        event = {
+                            "type": "error",
+                            "message": info.get("message") or engine.GENERIC_ERROR,
+                            "status": info.get("status") if isinstance(info.get("status"), int) else 502,
+                            "code": info.get("code") or "upstream_error",
+                            "retryable": info.get("retryable") if isinstance(info.get("retryable"), bool) else True,
+                        }
+                        if isinstance(info.get("retryAfterSeconds"), int) and info["retryAfterSeconds"] > 0:
+                            event["retryAfterSeconds"] = info["retryAfterSeconds"]
+                        yield engine.sse(event)
                         return
                     if kind == "fail":  # friendly, already-safe message (e.g. free model rate limit)
                         message, status = chunk
-                        yield engine.sse({"type": "error", "message": message, "status": status})
+                        code = "rate_limited" if status == 429 else "upstream_error"
+                        retryable = status in (429, 500, 502, 503, 504)
+                        yield engine.sse({
+                            "type": "error",
+                            "message": message,
+                            "status": status,
+                            "code": code,
+                            "retryable": retryable,
+                        })
                         return
                     if kind == "done":
                         truncated = truncated or chunk is True
@@ -444,7 +502,13 @@ def register_chat_routes(app):
                         # Metadata-only chunks must not reset queue polling without emitting any bytes.
                         yield from keepalive()
                 if not sent and not truncated:
-                    yield engine.sse({"type": "error", "message": engine.GENERIC_ERROR, "status": 502})
+                    yield engine.sse({
+                        "type": "error",
+                        "message": engine.GENERIC_ERROR,
+                        "status": 502,
+                        "code": "empty_reply",
+                        "retryable": True,
+                    })
                     return
                 if plain_sources:
                     yield engine.sse({"type": "sources", "sources": plain_sources})
@@ -460,14 +524,18 @@ def register_chat_routes(app):
                 # On client disconnect (GeneratorExit at a yield) or normal end: stop enqueuing, close the iterator on its
                 # owning worker, and tell the Agent loop to stop calling the model and tools (stopped.is_set).
                 stopped.set()
-                # Save reply in finally so a client closing immediately on "done" (GeneratorExit)
-                # never skips Supabase persistence.
-                if stream_done and save_reply is not None and reply_parts:
+                # Save reply in finally so both a client closing immediately on "done" (GeneratorExit)
+                # and a mid-stream disconnect or failure after emitting text persist the assistant row.
+                reply_text = "".join(reply_parts) if reply_parts else ""
+                if save_reply is not None and reply_text.strip():
+                    reply_status = "completed" if stream_done else "partial"
                     try:
-                        save_reply("".join(reply_parts))
+                        save_reply(reply_text, status=reply_status)
                     except Exception:
-                        app.logger.exception("post-done save_reply failed")
-                elif stream_done and user_save_future is not None:
+                        app.logger.exception("post-stream save_reply failed")
+                elif user_save_future is not None:
+                    # Wait for the in-flight background user-turn save even on early error/disconnect
+                    # so Cloud Run does not throttle CPU before it finishes and callers observe consistent state.
                     try:
                         user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT)
                     except Exception:  # noqa: BLE001, S110 - fail open on background user-turn save

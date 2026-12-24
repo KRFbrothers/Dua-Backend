@@ -192,6 +192,63 @@ test('prepareSlidesHtml keeps a clean 5 to 10 slide deck and refuses anything el
   assert.equal(prepareSlidesHtml('<p>no page</p>'), '');
 });
 
+test('prepareSlidesHtml normalizes missing lang and title, preserves existing values, and enforces byte limit', () => {
+  const defaultOut = prepareSlidesHtml(deck(5));
+  assert.match(defaultOut, /<html lang="en">/);
+  assert.match(defaultOut, /<head>[\s\S]*<title>Untitled presentation<\/title>[\s\S]*<\/head>/);
+  assert.equal(prepareSlidesHtml(defaultOut), defaultOut);
+
+  const titledOut = prepareSlidesHtml(deck(5), { title: 'Q4 Plan & <Review>' });
+  assert.match(titledOut, /<html lang="en">/);
+  assert.match(titledOut, /<title>Q4 Plan &amp; &lt;Review&gt;<\/title>/);
+  assert.equal(prepareSlidesHtml(titledOut, { title: 'Other' }), titledOut);
+
+  const existingMeta = deck(5)
+    .replace('<html>', '<html lang="es">')
+    .replace('<head>', '<head><title>Plan Anual</title>');
+  const kept = prepareSlidesHtml(existingMeta, { title: 'Ignored' });
+  assert.match(kept, /<html lang="es">/);
+  assert.match(kept, /<title>Plan Anual<\/title>/);
+
+  const emptyTitle = deck(5).replace('<head>', '<head><title>   </title>');
+  const filled = prepareSlidesHtml(emptyTitle, { title: 'Q4 Plan' });
+  assert.match(filled, /<title>Q4 Plan<\/title>/);
+
+  const base = deck(5);
+  const padLen = SLIDES_HTML_MAX_BYTES - Buffer.byteLength(base, 'utf8') - 5;
+  const nearCap = base.replace('</body>', `${'a'.repeat(padLen)}</body>`);
+  assert.equal(Buffer.byteLength(nearCap, 'utf8') <= SLIDES_HTML_MAX_BYTES, true);
+  assert.equal(prepareSlidesHtml(nearCap, { title: 'Too Big After Metadata' }), '');
+});
+
+test('slides revise injects artifact title and lang for both initial generation and AI revision', async () => {
+  const { artifacts, versions, routes } = studioStore();
+  const initialHtml = deck(5, '<img src="https://evil.example/a.png" alt="Espresso bar">');
+  const revisedHtml = deck(5, '<img src="data:image/png;base64,AAAA" alt="Logo">');
+  const fetcher = router([
+    ...routes,
+    [PAGE_URL, () => Response.json({ html: initialHtml })],
+    [url => url.includes(':generateContent'), () => Response.json({ candidates: [{ content: { parts: [{ text: revisedHtml }] } }] })],
+  ]);
+  artifacts.push(slidesArtifact('sld_meta'));
+
+  const res1 = await handleService(call('POST', '/api/artifacts/sld_meta/revise', { instruction: 'Make a cafe deck' }), { env: websiteEnv, fetcher });
+  assert.equal(res1.status, 201);
+  const v1 = (await res1.json()).version.content;
+  assert.match(v1, /<html lang="en">/);
+  assert.match(v1, /<title>Cafe deck<\/title>/);
+  assert.equal(/<img\b/i.test(v1), false);
+  assert.match(v1, /Espresso bar/);
+
+  const res2 = await handleService(call('POST', '/api/artifacts/sld_meta/revise', { instruction: 'Add logo' }), { env: websiteEnv, fetcher });
+  assert.equal(res2.status, 201);
+  const v2 = (await res2.json()).version.content;
+  assert.match(v2, /<html lang="en">/);
+  assert.match(v2, /<title>Cafe deck<\/title>/);
+  assert.match(v2, /<img src="data:image\/png;base64,AAAA" alt="Logo">/);
+  assert.equal(versions.length, 2);
+});
+
 test('POST /api/artifacts/:id/edit and /restore sanitize slides HTML and reject invalid decks with 400', async () => {
   const { artifacts, versions, routes } = studioStore();
   artifacts.push(slidesArtifact('sld_test'));

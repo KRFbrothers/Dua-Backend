@@ -1,5 +1,6 @@
 // Gemini-specific error mapping. Requests are built in adapters.mjs and sent from providers.mjs.
 import { readJsonLimited } from './limited-json.mjs';
+import { classifyUpstreamStatus } from './sse.mjs';
 import { API_ERRORS, logConfigError } from './error-catalog.mjs';
 function retrySeconds(response, details) {
   const delays = [];
@@ -38,8 +39,11 @@ export async function geminiUpstreamError(response, signal) {
     logConfigError({ code: 'GEMINI_MODEL_UNAVAILABLE', envVars: ['GEMINI_MODEL'] });
   }
   const delay = status === 429 ? retrySeconds(response, details) : undefined;
+  const { code, retryable } = classifyUpstreamStatus(status);
   return json({
     error: API_ERRORS.geminiUpstreamMessage(status, delay),
+    code,
+    retryable,
     upstreamStatus: status,
     ...(delay ? { retryAfterSeconds: delay } : {})
   }, status === 429 ? 429 : 502, delay ? { 'Retry-After': String(delay) } : {});

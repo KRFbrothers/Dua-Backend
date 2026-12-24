@@ -144,7 +144,8 @@ test('maybeMorningBrief stores "brief failed" and does not retry until next day 
 
   const first = await maybeMorningBrief({ owner, env: engineEnv, fetcher, now: AFTER_11_IST });
   assert.equal(first.status, 'failed');
-  assert.equal(first.text, FAILED_BRIEF_TEXT);
+  assert.notEqual(first.text, FAILED_BRIEF_TEXT);
+  assert.match(first.text, /token limit/i);
   assert.equal(engineCalls, 1);
 
   // Later ticks the same day (memory OR persisted row) do NOT retry the model call.

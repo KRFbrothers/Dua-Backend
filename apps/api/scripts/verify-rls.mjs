@@ -40,6 +40,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_computer_reads',
   // 202701070001: original filename metadata for owner stored files (owner-only RLS).
   'dua_file_metadata',
+  // 202701080001: versioned assistant replies linked to the owner's own dua_messages (owner-only RLS).
+  'dua_message_versions',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

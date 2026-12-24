@@ -4,17 +4,28 @@ import { geminiUpstreamError } from '../src/core/gemini.mjs';
 
 test('Gemini service failures identify the actual status while bodies stay private in responses and logs', async t => {
   const log = t.mock.method(console, 'error', () => {});
-  for (const [status, hint] of [[500, /internal error/], [502, /gateway error/], [503, /unavailable/], [504, /timeout/], [418, /request fail/]]) {
+  for (const [status, hint, expectedCode, expectedRetryable] of [
+    [500, /internal error/, 'upstream_error', true],
+    [502, /gateway error/, 'upstream_error', true],
+    [503, /unavailable/, 'upstream_error', true],
+    [504, /timeout/, 'timeout', true],
+    [400, /key invalid|request reject/, 'invalid_request', false],
+    [401, /valid nahi/, 'auth_error', false],
+    [403, /access nahi/, 'auth_error', false],
+    [404, /model available nahi/, 'model_unavailable', false],
+    [418, /request fail/, 'upstream_error', false],
+  ]) {
     const response = await geminiUpstreamError(Response.json({ error: { message: 'private-provider-detail', credential: 'fake-secret', prompt: 'private-question' } }, { status }));
     assert.equal(response.status, 502, 'backend transport status stays compatible');
     assert.equal(response.headers.get('Cache-Control'), 'no-store');
     const body = await response.json();
+    assert.equal(body.code, expectedCode);
+    assert.equal(body.retryable, expectedRetryable);
     assert.equal(body.upstreamStatus, status);
     assert.match(body.error, hint);
-    assert.match(body.error, new RegExp('HTTP ' + status));
     assert.doesNotMatch(JSON.stringify(body), /private-provider-detail|fake-secret|private-question/);
   }
-  assert.deepEqual(log.mock.calls.map(call => call.arguments), [500, 502, 503, 504, 418].map(status => [`[dua-gemini] Upstream request failed (HTTP ${status}).`]));
+  assert.deepEqual(log.mock.calls.map(call => call.arguments), [500, 502, 503, 504, 400, 401, 403, 404, 418].map(status => [`[dua-gemini] Upstream request failed (HTTP ${status}).`]));
 });
 
 test('quota errors retain their retry guidance and safe diagnostic status', async t => {
@@ -23,6 +34,8 @@ test('quota errors retain their retry guidance and safe diagnostic status', asyn
   assert.equal(response.status, 429);
   assert.equal(response.headers.get('Retry-After'), '45');
   const body = await response.json();
+  assert.equal(body.code, 'rate_limited');
+  assert.equal(body.retryable, true);
   assert.equal(body.retryAfterSeconds, 45);
   assert.equal(body.upstreamStatus, 429);
   assert.match(body.error, /45 second/);

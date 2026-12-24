@@ -7,6 +7,7 @@
 // ONE short call to dua-ai-engine POST /api/brief (which enforces AGENT_DAILY_TOKEN_LIMIT).
 // A failure stores status='failed' ('brief failed') and is not retried until the next IST day.
 import { resolveOwner, StorageError } from './storage.mjs';
+import { guardChatAccess } from './access-policy.mjs';
 import { executionConfig, WorkflowError } from './workflow-execution.mjs';
 import { isMorningBriefTrigger, parseCron, latestCronSlot } from './workflow-automation.mjs';
 import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
@@ -16,13 +17,59 @@ import { API_ERRORS } from './error-catalog.mjs';
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const TASK_STUCK_AFTER_MS = 10 * 60 * 1000;
 const FAILED_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+export const BRIEF_RETRY_COOLDOWN_MS = 60 * 1000;
 
 export const DEFAULT_BRIEF_CRON = '0 11 * * *';
 export const EMPTY_BRIEF_TEXT = API_ERRORS.emptyBrief;
 export const FAILED_BRIEF_TEXT = API_ERRORS.failedBrief;
 
+const BRIEF_FAILURE_MESSAGES = Object.freeze({
+  context_fetch: 'Morning brief could not load your tasks or schedules. Tap Retry to try again.',
+  context_invalid: 'Morning brief received invalid task or schedule data. Tap Retry to try again.',
+  engine_not_configured: 'Morning brief engine is not configured on this server.',
+  engine_auth: 'Morning brief engine authentication failed. Check server settings and retry.',
+  token_limit: 'Daily AI token limit reached. Morning brief could not be generated today.',
+  rate_limited: 'Morning brief hit a rate limit. Wait a moment and tap Retry.',
+  timeout: 'Morning brief timed out while generating. Tap Retry to try again.',
+  empty_response: 'Morning brief returned an empty response. Tap Retry to try again.',
+  engine_unavailable: 'Morning brief service is temporarily unavailable. Tap Retry to try again.',
+  network: 'Morning brief could not reach the AI service. Tap Retry to try again.',
+  unknown: 'Morning brief could not be generated. Tap Retry to try again.',
+});
+
 const attemptedDayByOwner = new Map();
-const noStore = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+const lastRetryAtByOwner = new Map();
+const noStore = (body, status = 200, headers = {}) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
+
+function briefFailureError(briefCode, status = 502) {
+  return Object.assign(new WorkflowError(BRIEF_FAILURE_MESSAGES[briefCode] || BRIEF_FAILURE_MESSAGES.unknown, status), { briefCode });
+}
+
+/** Maps any caught brief generation error to a safe, allowlisted plain-text message. */
+export function classifyBriefFailure(error, signal) {
+  if (error?.briefCode && Object.hasOwn(BRIEF_FAILURE_MESSAGES, error.briefCode)) {
+    return BRIEF_FAILURE_MESSAGES[error.briefCode];
+  }
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || signal?.aborted) {
+    return BRIEF_FAILURE_MESSAGES.timeout;
+  }
+  if (error instanceof EngineAuthError) {
+    return BRIEF_FAILURE_MESSAGES.engine_auth;
+  }
+  if (error instanceof TypeError) {
+    return BRIEF_FAILURE_MESSAGES.network;
+  }
+  return BRIEF_FAILURE_MESSAGES.unknown;
+}
+
+function withAccessHeaders(response, access) {
+  if (!access?.headers) return response;
+  for (const [name, value] of access.headers) {
+    if (!['set-cookie', 'content-type', 'cache-control'].includes(name)) response.headers.set(name, value);
+  }
+  for (const cookie of access.headers.getSetCookie?.() || []) response.headers.append('Set-Cookie', cookie);
+  return response;
+}
 
 /** Current calendar date in Asia/Kolkata (YYYY-MM-DD). */
 export function istDateKey(now = new Date()) {
@@ -201,25 +248,82 @@ async function upsertMorningBrief(base, key, owner, payload, { fetcher, signal }
 
 async function callEngineBrief(summary, ownerToken, { env, fetcher, signal }) {
   const target = engineEndpoint(env, '/api/brief', { allowDefault: false });
-  if (!target) throw new WorkflowError('Workflow engine URL is not configured.');
+  if (!target) throw briefFailureError('engine_not_configured', 503);
   let headers;
   try {
     headers = await resolveEngineHeaders(env, ownerToken, { native: true, fetcher });
-  } catch (error) {
-    throw new WorkflowError(error instanceof EngineAuthError ? error.message : 'Brief engine auth unavailable.', 503);
+  } catch {
+    throw briefFailureError('engine_auth', 503);
   }
-  const response = await fetcher(target, {
-    method: 'POST',
-    redirect: 'error',
-    headers,
-    body: JSON.stringify({ summary }),
-    signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(30000)]),
-  });
+  const briefSignal = AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(30000)]);
+  let response;
+  try {
+    response = await fetcher(target, {
+      method: 'POST',
+      redirect: 'error',
+      headers,
+      body: JSON.stringify({ summary }),
+      signal: briefSignal,
+    });
+  } catch (error) {
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || briefSignal.aborted) {
+      throw briefFailureError('timeout', 504);
+    }
+    throw briefFailureError('network', 502);
+  }
   const body = await response.json().catch(() => null);
-  if (!response.ok || typeof body?.text !== 'string' || !body.text.trim()) {
-    throw new WorkflowError(`Brief generation failed (HTTP ${response.status}).`, response.status || 502);
+  if (!response.ok) {
+    if (response.status === 429 && body?.code === 'token_limit') throw briefFailureError('token_limit', 429);
+    if (response.status === 429) throw briefFailureError('rate_limited', 429);
+    if (response.status === 401 || response.status === 403) throw briefFailureError('engine_auth', response.status);
+    if (response.status === 504) throw briefFailureError('timeout', 504);
+    throw briefFailureError('engine_unavailable', response.status || 502);
+  }
+  if (typeof body?.text !== 'string' || !body.text.trim()) {
+    throw briefFailureError('empty_response', 502);
   }
   return body.text.trim().slice(0, 1500);
+}
+
+async function generateBriefResult({ owner, base, key, triggers, day, now, env, fetcher, signal }) {
+  const encodedOwner = encodeURIComponent(owner.user.id);
+  const createdAtIso = now.toISOString();
+  const since24h = new Date(now.getTime() - FAILED_LOOKBACK_MS).toISOString();
+  try {
+    const [tasksRes, failedRes] = await Promise.all([
+      restGet(
+        base, key, owner.token,
+        `dua_tasks?select=task_id,title,status,end_reason,started_at_ms,updated_at_ms,finished_at_ms&owner_id=eq.${encodedOwner}&or=(status.in.(waiting,running),and(status.eq.failed,end_reason.eq.timeout,updated_at_ms.gte.${now.getTime() - FAILED_LOOKBACK_MS}))&order=updated_at_ms.desc&limit=30`,
+        { fetcher, signal },
+      ),
+      restGet(
+        base, key, owner.token,
+        `dua_workflow_executions?select=id,workflow_id,title,status,error,updated_at&owner_id=eq.${encodedOwner}&workflow_id=like.${encodeURIComponent('agent-trigger:*')}&status=eq.failed&updated_at=gte.${encodeURIComponent(since24h)}&order=updated_at.desc&limit=20`,
+        { fetcher, signal },
+      ),
+    ]);
+    if (!tasksRes.ok || !failedRes.ok) {
+      throw briefFailureError('context_fetch', 502);
+    }
+    const taskRows = await tasksRes.json().catch(() => null);
+    const executionRows = await failedRes.json().catch(() => null);
+    if (!Array.isArray(taskRows) || !Array.isArray(executionRows)) {
+      throw briefFailureError('context_invalid', 502);
+    }
+
+    const todaySchedules = pickTodaySchedules(triggers, now);
+    const { openTasks, stuckTasks } = summarizeTasks(taskRows, now.getTime());
+    const failedSchedules = summarizeFailedSchedules(executionRows, triggers);
+    const summaryInput = formatBriefFacts({ todaySchedules, openTasks, stuckTasks, failedSchedules });
+
+    if (!summaryInput) {
+      return { status: 'empty', text: EMPTY_BRIEF_TEXT, slotDay: day, createdAt: createdAtIso };
+    }
+    const briefText = await callEngineBrief(summaryInput, owner.token, { env, fetcher, signal });
+    return { status: 'ok', text: briefText, slotDay: day, createdAt: createdAtIso };
+  } catch (error) {
+    return { status: 'failed', text: classifyBriefFailure(error, signal), slotDay: day, createdAt: createdAtIso };
+  }
 }
 
 /**
@@ -297,45 +401,7 @@ export async function maybeMorningBrief({ owner, env = process.env, fetcher = fe
   // Latch before any model or write work so a transient failure never loops every worker tick.
   attemptedDayByOwner.set(ownerId, day);
 
-  const createdAtIso = now.toISOString();
-  const since24h = new Date(now.getTime() - FAILED_LOOKBACK_MS).toISOString();
-  let result;
-  try {
-    const [tasksRes, failedRes] = await Promise.all([
-      restGet(
-        base, key, owner.token,
-        `dua_tasks?select=task_id,title,status,end_reason,started_at_ms,updated_at_ms,finished_at_ms&owner_id=eq.${encodedOwner}&or=(status.in.(waiting,running),and(status.eq.failed,end_reason.eq.timeout,updated_at_ms.gte.${now.getTime() - FAILED_LOOKBACK_MS}))&order=updated_at_ms.desc&limit=30`,
-        { fetcher, signal },
-      ),
-      restGet(
-        base, key, owner.token,
-        `dua_workflow_executions?select=id,workflow_id,title,status,error,updated_at&owner_id=eq.${encodedOwner}&workflow_id=like.${encodeURIComponent('agent-trigger:*')}&status=eq.failed&updated_at=gte.${encodeURIComponent(since24h)}&order=updated_at.desc&limit=20`,
-        { fetcher, signal },
-      ),
-    ]);
-    if (!tasksRes.ok || !failedRes.ok) {
-      throw new WorkflowError('Could not gather morning brief context.', 502);
-    }
-    const taskRows = await tasksRes.json().catch(() => null);
-    const executionRows = await failedRes.json().catch(() => null);
-    if (!Array.isArray(taskRows) || !Array.isArray(executionRows)) {
-      throw new WorkflowError('Morning brief context returned invalid data.', 502);
-    }
-
-    const todaySchedules = pickTodaySchedules(triggers, now);
-    const { openTasks, stuckTasks } = summarizeTasks(taskRows, now.getTime());
-    const failedSchedules = summarizeFailedSchedules(executionRows, triggers);
-    const summaryInput = formatBriefFacts({ todaySchedules, openTasks, stuckTasks, failedSchedules });
-
-    if (!summaryInput) {
-      result = { status: 'empty', text: EMPTY_BRIEF_TEXT, slotDay: day, createdAt: createdAtIso };
-    } else {
-      const briefText = await callEngineBrief(summaryInput, owner.token, { env, fetcher, signal });
-      result = { status: 'ok', text: briefText, slotDay: day, createdAt: createdAtIso };
-    }
-  } catch {
-    result = { status: 'failed', text: FAILED_BRIEF_TEXT, slotDay: day, createdAt: createdAtIso };
-  }
+  const result = await generateBriefResult({ owner, base, key, triggers, day, now, env, fetcher, signal });
 
   const saved = await upsertMorningBrief(base, key, owner, result, { fetcher, signal }).catch(() => false);
   if (!saved) log('morning_brief_save_failed', { status: result.status });
@@ -354,16 +420,32 @@ export async function maybeMorningBrief({ owner, env = process.env, fetcher = fe
   return { skipped: false, ...result };
 }
 
-/** Test hook: clear in-memory daily guard between test cases. */
+/** Test hook: clear in-memory daily guard and retry cooldown between test cases. */
 export function resetMorningBriefState() {
   attemptedDayByOwner.clear();
+  lastRetryAtByOwner.clear();
 }
 
-/** GET /api/brief/latest: returns the signed-in owner's latest Morning brief, or 404 when none exists. */
-export async function handleBrief(request, { env = process.env, fetcher = fetch } = {}) {
+function presentBriefPayload(row) {
+  const status = row.status;
+  return {
+    text: String(row.text || ''),
+    status,
+    createdAt: row.created_at ?? row.createdAt,
+    ...(status === 'failed' ? { canRetry: true } : {}),
+  };
+}
+
+/**
+ * GET /api/brief/latest: returns the signed-in owner's latest Morning brief, or 404 when none exists.
+ * POST /api/brief/retry: clears the daily in-memory guard, regenerates today's IST brief, updates
+ * dua_morning_briefs, and returns the refreshed payload (owner-only, rate-limited).
+ */
+export async function handleBrief(request, { env = process.env, fetcher = fetch, now = new Date() } = {}) {
   const path = new URL(request.url).pathname;
-  if (path !== '/api/brief/latest') return noStore({ error: 'Not found.' }, 404);
-  if (request.method !== 'GET') return noStore({ error: 'Method not allowed.' }, 405);
+  if (path !== '/api/brief/latest' && path !== '/api/brief/retry') return noStore({ error: 'Not found.' }, 404);
+  if (path === '/api/brief/latest' && request.method !== 'GET') return noStore({ error: 'Method not allowed.' }, 405);
+  if (path === '/api/brief/retry' && request.method !== 'POST') return noStore({ error: 'Method not allowed.' }, 405);
 
   let owner;
   try {
@@ -378,6 +460,59 @@ export async function handleBrief(request, { env = process.env, fetcher = fetch 
     return noStore({ error: 'Morning brief storage is not configured.' }, 503);
   }
 
+  if (path === '/api/brief/retry') {
+    const access = await guardChatAccess(request, { env, fetcher, auth: { ...owner, url: base } });
+    if (!access.allowed) return access.response;
+
+    const nowMs = now.getTime();
+    const lastRetryMs = lastRetryAtByOwner.get(owner.user.id);
+    if (lastRetryMs !== undefined && nowMs - lastRetryMs < BRIEF_RETRY_COOLDOWN_MS) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((BRIEF_RETRY_COOLDOWN_MS - (nowMs - lastRetryMs)) / 1000));
+      return withAccessHeaders(
+        noStore(
+          { error: 'Morning brief was retried recently. Wait before trying again.', retryAfterSeconds },
+          429,
+          { 'Retry-After': String(retryAfterSeconds) },
+        ),
+        access,
+      );
+    }
+
+    lastRetryAtByOwner.set(owner.user.id, nowMs);
+    const encodedOwner = encodeURIComponent(owner.user.id);
+    const day = istDateKey(now);
+    attemptedDayByOwner.delete(owner.user.id);
+
+    let triggers;
+    try {
+      const trigRes = await restGet(
+        base, key, owner.token,
+        `dua_agent_triggers?select=id,agent_id,trigger_type,cron_expr,prompt,enabled,last_run_at,created_at&owner_id=eq.${encodedOwner}&trigger_type=eq.schedule&order=created_at.asc&limit=100`,
+        { fetcher, signal: request.signal },
+      );
+      if (!trigRes.ok) {
+        return withAccessHeaders(
+          noStore({ error: 'Morning brief could not load your schedules. Retry.' }, trigRes.status === 401 ? 401 : 502),
+          access,
+        );
+      }
+      triggers = await trigRes.json().catch(() => null);
+      if (!Array.isArray(triggers)) {
+        return withAccessHeaders(noStore({ error: 'Morning brief returned invalid schedule data. Retry.' }, 502), access);
+      }
+    } catch {
+      return withAccessHeaders(noStore({ error: 'Morning brief is temporarily unavailable. Retry.' }, 502), access);
+    }
+
+    const result = await generateBriefResult({ owner, base, key, triggers, day, now, env, fetcher, signal: request.signal });
+    const saved = await upsertMorningBrief(base, key, owner, result, { fetcher, signal: request.signal }).catch(() => false);
+    if (!saved) {
+      return withAccessHeaders(noStore({ error: 'Morning brief could not be saved. Retry.' }, 502), access);
+    }
+    attemptedDayByOwner.set(owner.user.id, day);
+    return withAccessHeaders(noStore(presentBriefPayload(result)), access);
+  }
+
   try {
     const response = await restGet(
       base, key, owner.token,
@@ -389,11 +524,7 @@ export async function handleBrief(request, { env = process.env, fetcher = fetch 
     if (!Array.isArray(rows)) return noStore({ error: 'Morning brief returned invalid data.' }, 502);
     const row = rows[0];
     if (!row) return noStore({ error: 'No morning brief yet.' }, 404);
-    return noStore({
-      text: String(row.text || ''),
-      status: row.status,
-      createdAt: row.created_at,
-    });
+    return noStore(presentBriefPayload(row));
   } catch {
     return noStore({ error: 'Morning brief is temporarily unavailable. Retry.' }, 502);
   }
