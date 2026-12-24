@@ -66,6 +66,11 @@ def dispose_engines():
                 pass
 
 
+def dispose_engine():
+    """Alias for dispose_engines() to dispose the process-wide sync engine."""
+    dispose_engines()
+
+
 atexit.register(dispose_engines)
 
 
@@ -140,7 +145,9 @@ def engine():
     local = (url.get_backend_name() == 'postgresql'
              and url.host in ('localhost', '127.0.0.1', '::1')
              and os.environ.get('ADK_DB_LOCAL') == '1')
-    key = (os.getpid(), raw_url, null_pool, local)
+    pid = os.getpid()
+    key = (pid, raw_url, null_pool, local)
+    superseded = []
     with _ENGINE_LOCK:
         cached = _ENGINES.get(key)
         if cached is not None:
@@ -164,8 +171,15 @@ def engine():
                 'connect_timeout': 5,
             }
         created = _attach_search_path(create_engine(url, **options))
+        for existing_key in [k for k in _ENGINES if k[0] == pid]:
+            superseded.append(_ENGINES.pop(existing_key))
         _ENGINES[key] = created
-        return created
+    for stale in superseded:
+        try:
+            stale.dispose()
+        except Exception:  # noqa: BLE001, S110 - best-effort cleanup of superseded engine
+            pass
+    return created
 
 
 def tables():
@@ -213,7 +227,7 @@ def initialize():
 
 
 class SqlPendingStore:
-    def create(self, owner, name, args, request_text='', request_key=None, allowed_tools=None, run_id=None):
+    def create(self, owner, name, args, request_text='', request_key=None, allowed_tools=None, run_id=None, retry_count=0):
         from sqlalchemy import delete, func, insert, select
         from sqlalchemy.exc import IntegrityError
 
@@ -226,7 +240,9 @@ class SqlPendingStore:
         action = {'id': secrets.token_urlsafe(18), 'owner': owner, 'tool': name, 'args': args,
                   'title': title, 'details': details, 'request_text': str(request_text)[:2000],
                   'created': now, 'expires': now + agent_safety.APPROVAL_SECONDS,
-                  'allowed_tools': allowed_tools, 'run_id': run_id}
+                  'retry_count': max(int(retry_count or 0), 0), 'run_id': run_id}
+        if allowed_tools is not None:
+            action['allowed_tools'] = allowed_tools
         # Same owner + tool + args (or the caller's key) -> same row, so a repeated create returns the
         # pending action and a create after approval/rejection hits the unique key (409): never a second write.
         key = agent_safety.idempotency_key(owner, name, args, request_key)

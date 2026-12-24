@@ -16,6 +16,30 @@ function makeJsonResponder(cookies) {
   };
 }
 
+function sanitizeRetryApproval(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.id !== 'string' || !ID.test(value.id)) return null;
+  if (typeof value.tool !== 'string' || !value.tool || typeof value.title !== 'string') return null;
+  const summary = {
+    type: 'approval',
+    id: value.id,
+    tool: value.tool.slice(0, 120),
+    title: value.title.slice(0, 300),
+    details: Array.isArray(value.details)
+      ? value.details.filter(item => typeof item === 'string').slice(0, 12).map(item => item.slice(0, 600))
+      : [],
+    expiresIn: Number.isFinite(value.expiresIn) ? Math.max(0, Math.trunc(value.expiresIn)) : 0,
+  };
+  if (typeof value.runId === 'string') {
+    summary.runId = value.runId.slice(0, 64);
+  }
+  if (typeof value.diff === 'string') {
+    summary.diff = value.diff.slice(0, 24000);
+    summary.diffTruncated = Boolean(value.diffTruncated);
+  }
+  return summary;
+}
+
 async function verifyOwnerBrowserSession(request, { env, fetcher, sessionHandler, owner, cookies, json }) {
   let token = readCookies(request.headers.get('cookie')).dua_access;
   try {
@@ -134,10 +158,16 @@ export async function handleWebAgentAction(request, { env = process.env, fetcher
     const result = await readJsonLimited(response, 131072);
     if (!response.ok) return json({ error: typeof result?.error === 'string' ? result.error.slice(0, 600) : 'This approval is unavailable.' }, response.status);
     if (!['done', 'rejected', 'failed'].includes(result?.status) || typeof result.text !== 'string') return unknown();
-    const body = { status: result.status, text: result.text.slice(0, 16000) };
-    if (typeof result.runId === 'string') body.runId = result.runId.slice(0, 64);
-    if (typeof result.resumedText === 'string') body.resumedText = result.resumedText.slice(0, 32000);
-    if (Array.isArray(result.pendingActions)) body.pendingActions = result.pendingActions.slice(0, 10);
-    return json(body);
+    const payload = { status: result.status, text: result.text.slice(0, 16000) };
+    if (result.status === 'failed') {
+      if (typeof result.retryable === 'boolean') payload.retryable = result.retryable;
+      if (typeof result.outcomeUncertain === 'boolean') payload.outcomeUncertain = result.outcomeUncertain;
+      const retryApproval = sanitizeRetryApproval(result.retryApproval);
+      if (retryApproval) payload.retryApproval = retryApproval;
+    }
+    if (typeof result.runId === 'string') payload.runId = result.runId.slice(0, 64);
+    if (typeof result.resumedText === 'string') payload.resumedText = result.resumedText.slice(0, 32000);
+    if (Array.isArray(result.pendingActions)) payload.pendingActions = result.pendingActions.slice(0, 10);
+    return json(payload);
   } catch { return unknown(); }
 }

@@ -25,6 +25,7 @@ Idempotency: every stored call carries idempotency_key(owner, tool, args or the 
 returns the same pending action, and a create after that action was approved or rejected is refused (409), so one
 write can never run twice. Expired entries are reaped on store operations.
 """
+import copy
 import hashlib
 import json
 import os
@@ -32,11 +33,13 @@ import re
 import secrets
 import threading
 import time
+import uuid
 
 from dua_engine.automation import agent_automation
 
 APPROVAL_SECONDS = int(os.environ.get("AGENT_APPROVAL_SECONDS", "3600"))  # 60 minutes
 MAX_PENDING_PER_REQUEST = 3
+MAX_RETRY_ATTEMPTS = 3
 MAX_STORED = 50
 MAX_USED_KEYS = 500
 MAX_FEEDBACK_CHARS = 1000
@@ -566,7 +569,7 @@ class PendingStore:
         while len(self._items) >= MAX_STORED:
             del self._items[min(self._items, key=lambda k: self._items[k]["created"])]
 
-    def create(self, owner, name, args, request_text="", request_key=None, allowed_tools=None, run_id=None):
+    def create(self, owner, name, args, request_text="", request_key=None, allowed_tools=None, run_id=None, retry_count=0):
         now = self.clock()
         key = idempotency_key(owner, name, args, request_key)
         with self._lock:
@@ -580,7 +583,7 @@ class PendingStore:
         action = {"id": secrets.token_urlsafe(18), "owner": owner, "tool": name, "args": args, "title": title,
                   "details": details, "request_text": str(request_text or "")[:2000], "created": now,
                   "expires": now + self.ttl(), "request_key": request_key, "allowed_tools": allowed_tools,
-                  "idempotency_key": key, "run_id": run_id}
+                  "retry_count": max(int(retry_count or 0), 0), "idempotency_key": key, "run_id": run_id}
         with self._lock:
             for old in self._items.values():  # a concurrent create of the same call won while describe() ran
                 if old.get("idempotency_key") == key and old["owner"] == owner and old["expires"] > now:
@@ -636,6 +639,26 @@ class ClosedStore:
 
     def __len__(self):
         return 0
+
+
+def reissue_retry(store, action, owner, args=None):
+    """Creates a fresh single-use retry approval with a new UUID-prefixed request_key, up to MAX_RETRY_ATTEMPTS."""
+    next_retry = max(int(action.get("retry_count") or 0), 0) + 1
+    if next_retry > MAX_RETRY_ATTEMPTS:
+        return None
+    retry_args = copy.deepcopy(action["args"] if args is None else args)
+    retry_key = f"{uuid.uuid4()}:retry:{action['id']}:{next_retry}"
+    extra = {"run_id": action["run_id"]} if action.get("run_id") else {}
+    return store.create(
+        owner,
+        action["tool"],
+        retry_args,
+        action.get("request_text", ""),
+        request_key=retry_key,
+        allowed_tools=action.get("allowed_tools"),
+        retry_count=next_retry,
+        **extra,
+    )
 
 
 def event(action):

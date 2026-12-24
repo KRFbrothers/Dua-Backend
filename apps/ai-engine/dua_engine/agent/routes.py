@@ -5,6 +5,7 @@ app-level helper or setting as ``engine.NAME``, so monkeypatching ``app`` in tes
 """
 
 import asyncio
+import copy
 import os
 import uuid
 
@@ -329,25 +330,42 @@ def register_agent_routes(app):
         clean_feedback = feedback.strip() if decision == "reject" and isinstance(feedback, str) else ""
         owner_id = getattr(g, "owner_id", None)
         owner_token = getattr(g, "owner_token", "")
+        store = agent_store.approvals()
         try:
-            action = agent_store.approvals().take(action_id, owner_id)
+            action = store.take(action_id, owner_id)
         except agent_safety.ApprovalError as error:
             return engine.no_store(jsonify({"error": error.message}), error.status)
         except Exception:  # noqa: BLE001
             return engine.no_store(jsonify({"error": "Approval storage is unavailable. No action was executed."}), 503)
+        outcome_uncertain = False
+        retry_action = None
         if decision == "reject":
             ok = False
             action_status = "rejected"
             action_text = f"You declined: {action['title']}. Nothing was changed."
             app.logger.info("agent action rejected: %s (feedback=%s)", action["tool"], bool(clean_feedback))
         else:
+            original_args = copy.deepcopy(action["args"])
             try:
                 ok, action_text = agent_safety.execute(action, engine.approval_env(owner_id, owner_token))
             except Exception as error:  # noqa: BLE001
                 app.logger.error("agent action failed (%s)", type(error).__name__)
-                ok, action_text = False, f"{action['title']} failed. Nothing more will be retried; ask the agent again if needed."
+                ok, outcome_uncertain = False, True
+                action_text = ""
             action_status = "done" if ok else "failed"
             app.logger.info("agent action approved: %s (%s)", action["tool"], action_status)
+            if not ok:
+                try:
+                    retry_action = agent_safety.reissue_retry(store, action, owner_id, args=original_args)
+                except Exception as error:  # noqa: BLE001
+                    app.logger.warning("agent action retry reissue skipped (%s)", type(error).__name__)
+                if outcome_uncertain:
+                    if retry_action is not None:
+                        action_text = (f"{action['title']} failed and the outcome could not be confirmed. "
+                                       "Check the destination before approving the retry card.")
+                    else:
+                        action_text = (f"{action['title']} failed and the outcome could not be confirmed. "
+                                       "Check the destination before asking the agent again.")
 
         run_id = action.get("run_id") if _valid_run_id(action.get("run_id")) else None
         should_resume = bool(
@@ -365,9 +383,19 @@ def register_agent_routes(app):
             action_event = {"type": "action", "status": action_status, "tool": action["tool"], "text": action_text}
             if run_id:
                 action_event["runId"] = run_id
+            if action_status == "failed":
+                action_event["retryable"] = retry_action is not None
+                action_event["outcomeUncertain"] = outcome_uncertain
+                if retry_action is not None:
+                    action_event["retryApproval"] = agent_safety.event(retry_action)
             return _stream_action_resume(engine, action_event, owner_id, run_id, resume_state, app.logger)
 
         payload = {"status": action_status, "tool": action["tool"], "text": action_text}
+        if action_status == "failed":
+            payload["retryable"] = retry_action is not None
+            payload["outcomeUncertain"] = outcome_uncertain
+            if retry_action is not None:
+                payload["retryApproval"] = agent_safety.event(retry_action)
         if run_id:
             payload["runId"] = run_id
         if resume_state is not None:

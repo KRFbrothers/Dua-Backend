@@ -1,5 +1,6 @@
 """Agent execution orchestration: tool_loop, _agent_producer, and agent_producer."""
 import os
+import uuid
 from typing import Any
 
 from dua_engine.core.routing import (
@@ -72,6 +73,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         engine._agent_request_level.reset(level_token)
     if not enqueue("event", progress_event("plan", "Planning\u2026")):
         return
+    run_id = owner.get("adk_run_id") or str(uuid.uuid4())
     env = {
         "model": model, "enqueue": enqueue, "chunk_text": engine.chunk_text, "grounding_sources": engine.grounding_sources,
         "search_tool": engine.google_search_tool, "code_tool": agent_tools.code_tool, "fetch": agent_tools.fetch_page,
@@ -82,6 +84,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         # Write tools wait for the owner's approval (agent_safety); a disconnect stops the loop.
         "owner_id": owner.get("id"), "owner_token": owner.get("token", ""),
         "conversation_id": owner.get("conversation_id"), "approvals": agent_store.approvals(), "cancelled": cancelled,
+        "run_id": run_id,
         "adk_run_id": owner.get("adk_run_id"), "adk_resume": owner.get("adk_resume", False),
         "adk_request": owner.get("adk_request", {}),
         "adk_approval_message": owner.get("adk_approval_message"),
@@ -102,8 +105,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         env["custom_tools"] = agent_toolkit.configured()
         env["trace"] = owner.get("trace") or Trace(**(owner.get("trace_context") or {}))
         if agent_store.database_url():
-            import uuid
-            env["adk_run_id"] = env.get("adk_run_id") or str(uuid.uuid4())
+            env["adk_run_id"] = env.get("adk_run_id") or run_id
         env["model"] = ObservedModel(model, env["trace"])
         if agent_documents.enabled():
             env["documents"] = agent_documents.Documents(owner.get("id"),
