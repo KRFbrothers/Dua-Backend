@@ -340,12 +340,15 @@ test('team stream error after text sends one error and never falls back', async 
 const RUN_ID = '7b6f1c2e-4d3a-4f5b-9a8c-1e2d3c4b5a69';
 teamResumeTiming.delayMs = 0;
 
+// Sends the chunks, then fails the next read, like an engine instance that stops mid-run. (error() in start
+// would drop chunks that were not read yet.)
 function brokenStream(chunks) {
   const encoder = new TextEncoder();
+  const queue = [...chunks];
   const body = new ReadableStream({
-    start(controller) {
-      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
-      controller.error(new Error('engine instance stopped'));
+    pull(controller) {
+      if (queue.length) controller.enqueue(encoder.encode(queue.shift()));
+      else controller.error(new Error('engine instance stopped'));
     }
   });
   return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
