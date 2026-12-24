@@ -3,7 +3,9 @@ import { readJsonLimited } from './limited-json.mjs';
 import { storageConfig, signDownloads } from './storage.mjs';
 import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
-import { ARTIFACT_KINDS, kindFromType } from './artifact-autosave.mjs';
+import { ARTIFACT_KINDS, artifactPreview, kindFromType } from './artifact-autosave.mjs';
+import { isInlineSvg, prepareSlidesHtml, prepareSvgContent } from './slides-html.mjs';
+import { prepareWebsiteHtml } from './website-html.mjs';
 import {
   AGENT_ID,
   CURSOR_TIME,
@@ -133,7 +135,46 @@ async function withThumbnails(rows, owner, env, fetcher, signal) {
   }));
 }
 
-async function updateArtifact(db, id, ownerId, data, { patch: isPatch = false } = {}) {
+const SANITIZED_KINDS = new Set(['website', 'slides', 'image']);
+
+function sanitizeVersionForKind(kind, content) {
+  const raw = String(content || '');
+  if (kind === 'website') return prepareWebsiteHtml(raw);
+  if (kind === 'slides') return prepareSlidesHtml(raw);
+  if (kind === 'image' && isInlineSvg(raw)) return prepareSvgContent(raw);
+  return raw;
+}
+
+async function validateAndSanitizeStoredVersions(kind, { id, ownerId, base, headers, fetcher, signal }) {
+  const vRes = await fetcher(`${base}/rest/v1/dua_artifact_versions?select=id,version_num,content&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(ownerId)}&order=version_num.desc&limit=50`, {
+    method: 'GET', headers, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+  });
+  if (!vRes.ok) return { errorResponse: upstreamFailure(vRes.status) };
+  const vRows = await vRes.json().catch(() => []);
+  if (!Array.isArray(vRows) || vRows.length === 0) return { latest: null };
+
+  const updates = [];
+  for (const row of vRows) {
+    const raw = String(row.content || '');
+    const sanitized = sanitizeVersionForKind(kind, raw);
+    if (!sanitized) return { errorResponse: noStore('Stored versions are not valid for this artifact kind.', 400) };
+    updates.push({ id: row.id, changed: sanitized !== raw, content: sanitized });
+  }
+  for (const item of updates) {
+    if (!item.changed) continue;
+    const pRes = await fetcher(`${base}/rest/v1/dua_artifact_versions?id=eq.${encodeURIComponent(String(item.id))}&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(ownerId)}`, {
+      method: 'PATCH',
+      headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+      body: JSON.stringify({ content: item.content }),
+      redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    });
+    if (!pRes.ok) return { errorResponse: upstreamFailure(pRes.status) };
+  }
+  return { latest: updates.some(item => item.changed) ? updates[0].content : null };
+}
+
+async function updateArtifact(db, id, ownerId, data, { patch: isPatch = false, base, headers, fetcher, signal } = {}) {
   if (isPatch && ['created_at', 'createdAt', 'created_at_ms', 'createdAtMs'].some(key => data[key] !== undefined)) {
     return noStore('created_at cannot be changed.', 400);
   }
@@ -164,6 +205,14 @@ async function updateArtifact(db, id, ownerId, data, { patch: isPatch = false } 
     patch.opened_at = value;
   }
   if (Object.keys(patch).length === 0) return noStore('Nothing to update.', 400);
+  if (patch.kind && SANITIZED_KINDS.has(patch.kind)) {
+    const checked = await validateAndSanitizeStoredVersions(patch.kind, { id, ownerId, base, headers, fetcher, signal });
+    if (checked.errorResponse) return checked.errorResponse;
+    if (checked.latest !== null) {
+      patch.size_bytes = Buffer.byteLength(checked.latest, 'utf8');
+      patch.preview = artifactPreview(checked.latest) || null;
+    }
+  }
   if (patch.title !== undefined || patch.kind !== undefined || patch.tags !== undefined) patch.updated_at_ms = Date.now();
   const response = await db(`?artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}`, {
     method: 'PATCH',
@@ -279,7 +328,9 @@ export async function handleArtifactsRoute(request, { parts, id, action, base, h
     try { data = await readJsonLimited(request, MAX_BODY); }
     catch (error) { return noStore(error.status === 413 ? 'This item is too large.' : 'Invalid request.', error.status || 400); }
     if (!data || typeof data !== 'object' || Array.isArray(data)) return noStore('Invalid request.', 400);
-    return updateArtifact(db, id, owner.user.id, data, { patch: request.method === 'PATCH' });
+    return updateArtifact(db, id, owner.user.id, data, {
+      patch: request.method === 'PATCH', base, headers, fetcher, signal: request.signal,
+    });
   }
 
   const response = await db(`?select=artifact_id&artifact_id=eq.${encodeURIComponent(id)}&${ownerFilter}${LIVE}`, {
