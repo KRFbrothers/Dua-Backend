@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleAccount } from '../src/core/account.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
+import { handleService } from '../src/server/service-handler.mjs';
 import { mockFetch } from './helpers.mjs';
 
 const id='11111111-1111-4111-8111-111111111111';
@@ -149,4 +150,59 @@ test('website email login passes Supabase rate limits through as 429 without coo
  const fetcher=mockFetch(settings(),Response.json({message:'rate limited'},{status:429}));
  const response=await handleAccount(req('email-login',credentials,'POST',{'x-dua-native':'','origin':'https://dua.test'}),env(fetcher));
  assert.equal(response.status,429);assert.equal(response.headers.getSetCookie().length,0);
+});
+test('handleService forwards auth rate-limit settings to enforce 429 on reset-password and email-login',async()=>{
+ const baseEnv={
+  NODE_ENV:'production',
+  K_SERVICE:'dua-api',
+  DUA_AUTH_MINUTE_LIMIT:'1',
+  DUA_ALLOWED_EMAIL:email,
+  SUPABASE_URL:'https://project.supabase.co',
+  SUPABASE_ANON_KEY:'public-anon-key',
+ };
+ {
+  const authRateLimiter=new RequestRateLimiter({clock:()=>0});
+  const fetcher=mockFetch(Response.json({}),Response.json({}),Response.json({}));
+  const serviceEnv={...baseEnv,authRateLimiter};
+  const send=()=>handleService(req('reset-password',{email},'POST',{'x-forwarded-for':'203.0.113.10'}),{env:serviceEnv,fetcher});
+  const responses=[await send(),await send(),await send()];
+  assert.deepEqual(responses.map(r=>r.status),[200,429,429]);
+  assert.equal(responses[1].headers.get('retry-after'),'60');
+  assert.equal(responses[2].headers.get('retry-after'),'60');
+  assert.equal((await responses[1].json()).error,'Too many attempts. Wait before trying again.');
+  assert.equal(fetcher.calls.length,1);
+ }
+ {
+  const authRateLimiter=new RequestRateLimiter({clock:()=>0});
+  const fetcher=mockFetch(settings(),Response.json(session()),settings(),Response.json(session()));
+  const serviceEnv={...baseEnv,authRateLimiter};
+  const send=()=>handleService(req('email-login',credentials,'POST',{'x-forwarded-for':'203.0.113.11'}),{env:serviceEnv,fetcher});
+  const first=await send();
+  const second=await send();
+  assert.equal(first.status,200);
+  assert.equal(second.status,429);
+  assert.equal(second.headers.get('retry-after'),'60');
+  assert.equal((await second.json()).error,'Too many attempts. Wait before trying again.');
+  assert.equal(fetcher.calls.length,2);
+ }
+});
+test('handleService returns 503 when DUA_AUTH_MINUTE_LIMIT is invalid',async()=>{
+ for(const badLimit of ['0','invalid','-5']){
+  const fetcher=mockFetch();
+  const response=await handleService(req('reset-password',{email},'POST',{'x-forwarded-for':'203.0.113.12'}),{
+   env:{
+    NODE_ENV:'production',
+    K_SERVICE:'dua-api',
+    DUA_AUTH_MINUTE_LIMIT:badLimit,
+    DUA_ALLOWED_EMAIL:email,
+    SUPABASE_URL:'https://project.supabase.co',
+    SUPABASE_ANON_KEY:'public-anon-key',
+    authRateLimiter:new RequestRateLimiter({clock:()=>0}),
+   },
+   fetcher,
+  });
+  assert.equal(response.status,503,`expected 503 for DUA_AUTH_MINUTE_LIMIT=${badLimit}`);
+  assert.equal((await response.json()).error,'Auth rate limit setup is invalid.');
+  assert.equal(fetcher.calls.length,0);
+ }
 });
