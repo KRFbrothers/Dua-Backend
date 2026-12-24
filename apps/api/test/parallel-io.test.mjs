@@ -60,14 +60,13 @@ test('prepareConversationChat starts all independent Supabase reads concurrently
     memories: deferred(),
     conversationAgents: deferred(),
     ownerAgents: deferred(),
-    teamAgents: deferred(),
   };
   const started = [];
 
   const fetcher = async (url, init = {}) => {
     const u = String(url);
     if (u.endsWith('/auth/v1/user')) {
-      return Response.json({ id: UID, email: OWNER_EMAIL });
+      return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     }
     if (u.includes('/rest/v1/dua_conversations?')) {
       started.push('conversations');
@@ -81,13 +80,12 @@ test('prepareConversationChat starts all independent Supabase reads concurrently
       started.push('conversationAgents');
       return gates.conversationAgents.promise;
     }
-    if (u.includes('/rest/v1/dua_agents?') && u.includes('kind=eq.team')) {
-      started.push('teamAgents');
-      return gates.teamAgents.promise;
-    }
     if (u.includes('/rest/v1/dua_agents?')) {
-      started.push('ownerAgents');
-      return gates.ownerAgents.promise;
+      if (!started.includes('ownerAgents')) {
+        started.push('ownerAgents');
+        return gates.ownerAgents.promise;
+      }
+      return Response.json([{ id: 'my-agent', system_prompt: 'Be helpful.' }]);
     }
     throw new Error(`Unexpected fetch: ${init.method || 'GET'} ${u}`);
   };
@@ -97,25 +95,24 @@ test('prepareConversationChat starts all independent Supabase reads concurrently
     conversation_id: CID,
     messages: [{ role: 'user', text: 'Plan our trip' }],
   };
-  const env = { ...baseEnv, DUA_AI_OWNER_USER_ID: AI_OWNER };
+  const env = { ...baseEnv, DUA_AI_OWNER_USER_ID: UID };
   const prepPromise = prepareConversationChat(ownerRequest('/api/chat', { body: data }), data, { env, fetcher });
 
   // Wait for resolveOwner to complete and all parallel reads to kick off.
-  await waitFor(() => started.length >= 5);
+  await waitFor(() => started.length >= 4);
   assert.deepEqual(
     [...started].sort(),
-    ['conversationAgents', 'conversations', 'memories', 'ownerAgents', 'teamAgents'],
-    'all 5 independent PostgREST reads must start before any of them resolves'
+    ['conversationAgents', 'conversations', 'memories', 'ownerAgents'],
+    'all 4 independent PostgREST reads must start before any of them resolves'
   );
 
   gates.conversations.resolve(Response.json([{ id: CID, owner_id: UID, agent_id: 'dua-ai', title: 'Trip' }]));
   gates.memories.resolve(Response.json([{ memory_id: 'mem_1', title: 'Pref', summary: 'Window seat', scope: 'global', category: 'preference' }]));
-  gates.conversationAgents.resolve(Response.json([{ agent_id: 'team-helper' }]));
-  gates.ownerAgents.resolve(Response.json([{ id: 'my-agent', name: 'My Agent', mode: 'auto', system_prompt: '' }]));
-  gates.teamAgents.resolve(Response.json([{ id: 'team-helper', owner_id: AI_OWNER, kind: 'team', name: 'Team Helper', mode: 'auto', system_prompt: 'Be helpful.' }]));
+  gates.conversationAgents.resolve(Response.json([{ agent_id: 'my-agent' }]));
+  gates.ownerAgents.resolve(Response.json([{ id: 'my-agent', name: 'My Agent', mode: 'auto', system_prompt: 'Be helpful.' }]));
 
   const prepared = await prepPromise;
-  assert.equal(prepared.agentId, 'team-helper');
+  assert.equal(prepared.agentId, 'my-agent');
   assert.match(data.memory || '', /Window seat/);
 });
 
@@ -130,7 +127,7 @@ test('prepareConversationChat discards secondary results and aborts secondary fe
 
   const fetcher = async (url, init = {}) => {
     const u = String(url);
-    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.includes('/rest/v1/dua_conversations?')) return gates.conversations.promise;
     secondarySignals.push(init.signal);
     if (u.includes('/rest/v1/dua_memories?')) return gates.memories.promise;
@@ -168,7 +165,7 @@ test('prepareConversationChat discards secondary results and aborts secondary fe
 test('prepareConversationChat preserves 503/400 custom agent validation and forwards request abort signal', async () => {
   const fetcherUnavailable = async url => {
     const u = String(url);
-    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.includes('/rest/v1/dua_conversations?')) return Response.json([{ id: CID, owner_id: UID, agent_id: 'dua-ai', title: 'Chat' }]);
     if (u.includes('/rest/v1/dua_agents?')) return Response.json({ message: 'down' }, { status: 500 });
     return Response.json([]);
@@ -184,7 +181,7 @@ test('prepareConversationChat preserves 503/400 custom agent validation and forw
   const seenSignals = [];
   const abortFetcher = async (url, init = {}) => {
     const u = String(url);
-    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     seenSignals.push(init.signal);
     return new Promise((_, reject) => {
       init.signal.addEventListener('abort', () => reject(init.signal.reason || new DOMException('Aborted', 'AbortError')), { once: true });
@@ -211,7 +208,7 @@ test('streaming POST /api/chat flushes SSE headers before saveConversationUserTu
 
   const fetcher = async (url, init = {}) => {
     const u = String(url);
-    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.includes('/rest/v1/dua_conversations?')) return Response.json([{ id: CID, owner_id: UID, agent_id: 'dua-ai', title: 'Chat' }]);
     if (u.includes('/rest/v1/dua_memories?') || u.includes('/rest/v1/dua_conversation_agents?') || u.includes('/rest/v1/dua_agents?')) {
       return Response.json([]);
@@ -254,7 +251,7 @@ test('streaming POST /api/chat flushes SSE headers before saveConversationUserTu
 test('non-streaming POST /api/chat returns HTTP error when user turn save fails', async () => {
   const fetcher = async (url, init = {}) => {
     const u = String(url);
-    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.includes('/rest/v1/dua_conversations?')) return Response.json([{ id: CID, owner_id: UID, agent_id: 'dua-ai', title: 'Chat' }]);
     if (u.includes('/rest/v1/dua_memories?') || u.includes('/rest/v1/dua_conversation_agents?') || u.includes('/rest/v1/dua_agents?')) {
       return Response.json([]);
@@ -424,7 +421,7 @@ test('handleNativeAgentChat runs loadSuggestionAgents and resolveEngineHeaders c
   const fetcher = async (url, init = {}) => {
     const u = String(url);
     if (u.endsWith('/auth/v1/user')) {
-      return Response.json({ id: UID, email: OWNER_EMAIL });
+      return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     }
     if (u.endsWith('/rest/v1/rpc/dua_consume_daily_request')) {
       accessCompleted = true;
@@ -498,7 +495,7 @@ test('paged GET /api/memories starts main page query and unreadCount concurrentl
 
   const fetcher = async (url, init = {}) => {
     const u = String(url);
-    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.includes('/rest/v1/dua_memories?')) {
       if (init.headers?.Prefer === 'count=exact') {
         started.push('unreadCount');
@@ -549,7 +546,7 @@ test('paged GET /api/memories starts main page query and unreadCount concurrentl
 test('paged GET /api/memories handles main query failure without unhandled rejection from unreadCount', async () => {
   const fetcher = async (url, init = {}) => {
     const u = String(url);
-    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u.endsWith('/auth/v1/user')) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.includes('/rest/v1/dua_memories?')) {
       if (init.headers?.Prefer === 'count=exact') return Response.json({ message: 'count failed' }, { status: 500 });
       return Response.json({ message: 'list failed' }, { status: 500 });

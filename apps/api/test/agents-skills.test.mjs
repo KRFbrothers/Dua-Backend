@@ -276,15 +276,17 @@ test('PUT and DELETE /api/agents/:id respects official protection', async () => 
   assert.equal(updatedOfficial.systemPrompt, 'Be super helpful.');
   assert.equal(updatedOfficial.editable, true);
 
-  // Owner sees the customization; anyone else gets the default, read-only, even with a stored row.
+  // Owner sees the customization; mismatched DUA_AI_OWNER_USER_ID is refused (403); when unset, default read-only Dua AI is returned.
   const ownerList = await (await handleService(call('GET', '/api/agents'), { env: ownerEnv, fetcher })).json();
   assert.equal(ownerList.agents[0].systemPrompt, 'Be super helpful.');
   assert.equal(ownerList.agents[0].editable, true);
-  const otherList = await (await handleService(call('GET', '/api/agents'), { env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, fetcher })).json();
-  assert.equal(otherList.agents[0].systemPrompt, '');
-  assert.equal(otherList.agents[0].description, OFFICIAL_AGENTS[0].description);
-  assert.equal(otherList.agents[0].editable, false);
-  assert.equal(otherList.agents.filter(a => a.id === 'dua-ai').length, 1);
+  const mismatchedRes = await handleService(call('GET', '/api/agents'), { env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, fetcher });
+  assert.equal(mismatchedRes.status, 403);
+  const unsetList = await (await handleService(call('GET', '/api/agents'), { env, fetcher })).json();
+  assert.equal(unsetList.agents[0].systemPrompt, '');
+  assert.equal(unsetList.agents[0].description, OFFICIAL_AGENTS[0].description);
+  assert.equal(unsetList.agents[0].editable, false);
+  assert.equal(unsetList.agents.filter(a => a.id === 'dua-ai').length, 1);
   const otherOne = await (await handleService(call('GET', '/api/agents/dua-ai'), { env, fetcher })).json();
   assert.equal(otherOne.agent.systemPrompt, '');
   assert.equal(otherOne.agent.editable, false);
@@ -637,7 +639,7 @@ test('agent triggers are owner-only: a friend or any non-owner gets 403 on every
   // when DUA_AI_OWNER_USER_ID names someone else.
   const cases = [
     { email: 'friend@example.com', env: { ...workflowEnv, DUA_FRIEND_EMAILS: 'friend@example.com' }, error: 'Only the configured personal account can use Agents.' },
-    { email: 'owner@example.com', env: { ...workflowEnv, DUA_AI_OWNER_USER_ID: OTHER }, error: 'Only the Dua AI owner can use agent triggers.' },
+    { email: 'owner@example.com', env: { ...workflowEnv, DUA_AI_OWNER_USER_ID: OTHER }, error: 'Only the configured personal account can use Agents.' },
   ];
   for (const { email, env: caseEnv, error } of cases) {
     const db = database();
@@ -667,7 +669,7 @@ test('Dua AI instructions are owner-only: a friend or any non-owner gets 403, wi
   // A DUA_FRIEND_EMAILS address no longer signs in, so the owner lock refuses it first.
   const cases = [
     { email: 'friend@example.com', env: { ...env, DUA_FRIEND_EMAILS: 'friend@example.com' }, error: 'Only the configured personal account can use Agents.' },
-    { email: 'owner@example.com', env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, error: 'Only the Dua AI owner can change Dua AI instructions.' },
+    { email: 'owner@example.com', env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, error: 'Only the configured personal account can use Agents.' },
   ];
   for (const { email, env: caseEnv, error } of cases) {
     const db = database();
@@ -1029,7 +1031,7 @@ function teamSetup({ aiOwner = OTHER, teamRows = null } = {}) {
 test('team agents: the read-only friend view is gone, so GET /api/agents lists only the caller\'s own agents', async () => {
   // The friends part was removed (2026-12-15): someone who is not the Dua AI owner no longer gets the
   // owner's team agents in the list or by id, and never anyone else's personal agent.
-  const { db, fetcher, serviceReads, teamEnv } = teamSetup();
+  const { db, fetcher, serviceReads, teamEnv } = teamSetup({ aiOwner: '' });
   db.agents.push({ id: 'mine', owner_id: UID, name: 'Mine', mode: 'auto', system_prompt: 'p', pinned: false, is_official: false, created_at: 't', updated_at: 't' });
   const list = await (await handleService(call('GET', '/api/agents'), { env: teamEnv, fetcher })).json();
   const ids = list.agents.map(a => a.id);
@@ -1050,16 +1052,17 @@ test('team agents: a friend cannot edit, delete, share or touch instructions and
   assert.equal((await handleService(call('DELETE', '/api/agents/research'), { env: teamEnv, fetcher })).status, 403);
   assert.equal((await handleService(call('GET', '/api/agents/research/instructions'), { env: teamEnv, fetcher })).status, 403);
   assert.equal((await handleService(call('POST', '/api/agents/research/triggers', { type: 'schedule' }), { env: teamEnv, fetcher })).status, 403);
-  // An unknown agent is still a plain 404.
-  assert.equal((await handleService(call('PUT', '/api/agents/nope', { name: 'x' }), { env: teamEnv, fetcher })).status, 404);
+  // An unknown agent is still a plain 404 and an invalid kind is 400 for the owner.
+  const own = teamSetup({ aiOwner: '' });
+  assert.equal((await handleService(call('PUT', '/api/agents/nope', { name: 'x' }), { env: own.teamEnv, fetcher: own.fetcher })).status, 404);
 
   const create = await handleService(call('POST', '/api/agents', { name: 'Shared', kind: 'team' }), { env: teamEnv, fetcher });
   assert.equal(create.status, 403);
-  assert.equal((await handleService(call('POST', '/api/agents', { name: 'Bad', kind: 'public' }), { env: teamEnv, fetcher })).status, 400);
+  assert.equal((await handleService(call('POST', '/api/agents', { name: 'Bad', kind: 'public' }), { env: own.teamEnv, fetcher: own.fetcher })).status, 400);
 });
 
 test('team agents: a friend can create many personal agents, saved without a kind field', async () => {
-  const { db, fetcher, teamEnv } = teamSetup();
+  const { db, fetcher, teamEnv } = teamSetup({ aiOwner: '' });
   for (const name of ['One', 'Two', 'Three']) {
     const res = await handleService(call('POST', '/api/agents', { name, kind: 'personal' }), { env: teamEnv, fetcher });
     assert.equal(res.status, 201);

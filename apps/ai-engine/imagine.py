@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
 
+from dua_engine.core.error_catalog import ENGINE_ERRORS, log_config_error
 from dua_engine.http_config import supabase_public_config
 from owner_auth import auth_opener
 
@@ -93,7 +94,12 @@ def consume(user_id, amount=1):
     url, _, _ = _supabase()
     service_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
     if not service_key:
-        raise ImagineError("Imagine usage caps need SUPABASE_SERVICE_ROLE_KEY on the engine after the F-01 migration.", 503)
+        log_config_error(
+            "IMAGINE_USAGE_SERVICE_KEY_MISSING",
+            env_vars=("SUPABASE_SERVICE_ROLE_KEY",),
+            migration="F-01",
+        )
+        raise ImagineError(ENGINE_ERRORS.IMAGINE_USAGE_UNAVAILABLE, 503)
     limit = daily_limit()
     request = Request(url + "/rest/v1/rpc/dua_consume_imagine", method="POST",
                       data=json.dumps({"owner": user_id, "feature": "image", "amount": amount, "daily_limit": limit}).encode(),
@@ -104,7 +110,12 @@ def consume(user_id, amount=1):
         status = error.code
         error.close()
         if status == 404:
-            raise ImagineError("Imagine usage caps need the Supabase Imagine migration (see SUPABASE.md).", 503) from None
+            log_config_error(
+                "IMAGINE_USAGE_MIGRATION_MISSING",
+                migration="supabase/migrations/202610090001_dua_imagine.sql",
+                detail="SUPABASE.md",
+            )
+            raise ImagineError(ENGINE_ERRORS.IMAGINE_USAGE_UNAVAILABLE, 503) from None
         raise ImagineError("Imagine usage storage is unavailable. Retry.", 503) from None
     except Exception:  # noqa: BLE001
         raise ImagineError("Imagine usage storage is unavailable. Retry.", 503) from None

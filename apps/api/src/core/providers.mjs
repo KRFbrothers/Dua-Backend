@@ -22,6 +22,7 @@ import { resolveProjectContext, validProjectId } from './projects.mjs';
 import { prepareReplySave, savedReplyStream, validateReplySave } from './reply-persistence.mjs';
 import { prepareConversationChat, UUID, AGENT_ID } from './conversations.mjs';
 import { canUseTeamRun, tryTeamRun } from './team-run.mjs';
+import { API_ERRORS, logConfigError } from './error-catalog.mjs';
 
 const SAVE_FAILED_NOTICE = 'This reply could not be saved to the conversation. Copy it if you need it, then retry.';
 
@@ -510,7 +511,8 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: streamSignal, send, commitReply });
         if (teamResponse !== null) return;
         if (!hasEnvKey(env[provider.key]) || !model) {
-          send(sseErrorEvent({ message: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.`, status: 503, code: 'provider_not_configured', retryable: false }));
+          logConfigError({ code: 'PROVIDER_NOT_CONFIGURED', envVars: [provider.key, provider.model], detail: provider.name });
+          send(sseErrorEvent({ message: API_ERRORS.providerNotConfigured(provider.name), status: 503, code: 'provider_not_configured', retryable: false }));
           return;
         }
         const userTurnPromise = saveConversationUserTurn(conversationChat, streamSignal);
@@ -521,7 +523,10 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
     if (teamResponse !== null) return teamResponse;
   }
 
-  if (!hasEnvKey(env[provider.key]) || !model) return json({ error: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.` }, 503);
+  if (!hasEnvKey(env[provider.key]) || !model) {
+    logConfigError({ code: 'PROVIDER_NOT_CONFIGURED', envVars: [provider.key, provider.model], detail: provider.name });
+    return json({ error: API_ERRORS.providerNotConfigured(provider.name) }, 503);
+  }
   if (data.stream === true) {
     // Flush headers and keep the socket alive BEFORE user turn persistence, web/file preparation, or provider headers arrive.
     // Overlap user-turn persistence with web/summary/file preparation, awaiting it before sending the provider request.

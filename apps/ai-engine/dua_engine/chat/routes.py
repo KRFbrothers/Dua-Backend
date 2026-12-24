@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Response, g, jsonify, request, stream_with_context
 
+from dua_engine.core.error_catalog import ENGINE_ERRORS, log_config_error
+
 _PRE_STREAM_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="dua-prestream")
 _SAVE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dua-msg-save")
 PRE_STREAM_MEMORY_TIMEOUT = 6.0
@@ -52,14 +54,19 @@ def register_chat_routes(app):
 
             from dua_engine.agent import agent_adk, agent_store
             if not agent_store.database_url() or not agent_adk.enabled():
-                return engine.no_store(jsonify({"error": "Durable ADK sessions are not configured."}), 503)
+                log_config_error(
+                    "RESUMABLE_SESSIONS_UNCONFIGURED",
+                    env_vars=("ADK_SESSION_DB_URL",),
+                    logger=app.logger,
+                )
+                return engine.no_store(jsonify({"error": ENGINE_ERRORS.RESUMABLE_SESSIONS_UNAVAILABLE}), 503)
             try:
                 if not isinstance(resume_id, str):
                     raise TypeError()
                 saved = asyncio.run(agent_store.get_task(g.owner_id, resume_id))
                 if saved is None or saved.state.get("dua_schema") != 1 or not saved.state.get("dua_request"):
                     return engine.no_store(jsonify({"error": "Owned task not found."}), 404)
-                if saved.state.get("dua_answer"):
+                if saved.state.get("dua_answer") and not saved.state.get("dua_awaiting_approval"):
                     return engine.no_store(jsonify({"error": "This task already completed. No work was repeated."}), 409)
                 data = {**saved.state["dua_request"], "mode": "agent", "stream": True}
             except (ValueError, TypeError):
@@ -72,13 +79,13 @@ def register_chat_routes(app):
         if conversation_id is not None and conversation_id != "":
             from dua_engine.agent import agent_context
             if not agent_context.valid_conversation_id(conversation_id):
-                return engine.no_store(jsonify({"error": "Invalid conversation_id."}), 400)
+                return engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_CONVERSATION_ID}), 400)
         else:
             conversation_id = None
         if data.get("persistence") is not None:
             return jsonify({"error": "Server reply saving is not available on the Google Cloud engine."}), 400
         if data.get("model") is not None and data.get("model") not in engine.APP_MODELS:
-            return jsonify({"error": "Supported model select karein."}), 400
+            return jsonify({"error": ENGINE_ERRORS.UNSUPPORTED_MODEL}), 400
         owner_id = getattr(g, "owner_id", None)
         owner_token = getattr(g, "owner_token", "")
         memories_future = None
@@ -117,33 +124,33 @@ def register_chat_routes(app):
         # Dua AI composer mode (Teamily-style Auto / Instant / Agentic); Agent mode only, default "auto".
         agent_mode = data.get("agentMode", "auto")
         if "agentMode" in data and (not agent or agent_mode not in engine.AGENT_MODES):
-            return _abort(engine.no_store(jsonify({"error": "agentMode must be auto, instant or agentic in Agent mode."}), 400))
+            return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_AGENT_MODE}), 400))
         # Dua AI composer Quick Actions Memory / Recall (#4); Agent mode only.
         context_actions = data.get("contextActions", [])
         if "contextActions" in data and (
                 not agent or not isinstance(context_actions, list) or len(context_actions) > len(engine.CONTEXT_ACTIONS) or
                 any(action not in engine.CONTEXT_ACTIONS for action in context_actions) or
                 len(set(context_actions)) != len(context_actions)):
-            return _abort(engine.no_store(jsonify({"error": "contextActions must list remember and/or recall in Agent mode."}), 400))
+            return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_CONTEXT_ACTIONS}), 400))
         if "remember" in context_actions and not memory_enabled:
             return _abort(engine.no_store(jsonify({"error": "remember context action is not allowed when temporary is true or useMemory is false."}), 400))
         # Dua AI chat info drawer "Reply language" (#7); Agent mode only, one of engine.REPLY_LANGUAGES.
         reply_language = data.get("replyLanguage")
         if "replyLanguage" in data and (not agent or reply_language not in engine.REPLY_LANGUAGES):
-            return _abort(engine.no_store(jsonify({"error": "replyLanguage must be one of the supported languages in Agent mode."}), 400))
+            return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_REPLY_LANGUAGE}), 400))
         # Dua AI composer Think pill (Low / Medium / High); Agent mode only. Absent: the engine picks the level.
         thinking_hint = data.get("thinkingLevel")
         if "thinkingLevel" in data and (not agent or thinking_hint not in engine.THINKING_LEVELS):
-            return _abort(engine.no_store(jsonify({"error": "thinkingLevel must be low, medium or high in Agent mode."}), 400))
+            return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_THINKING_LEVEL}), 400))
         allowed_tools = None
         if "allowedTools" in data:
             selected = data.get("allowedTools")
             if not agent:
-                return _abort(engine.no_store(jsonify({"error": "allowedTools is only valid for Agent mode."}), 400))
+                return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.TOOLS_REQUIRE_AGENT_MODE}), 400))
             if (not isinstance(selected, list) or len(selected) > 128 or
                     any(not isinstance(name, str) or not name or len(name) > 64 for name in selected) or
                     len(set(selected)) != len(selected)):
-                return _abort(engine.no_store(jsonify({"error": "allowedTools must be a list of unique tool IDs."}), 400))
+                return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_ALLOWED_TOOLS}), 400))
             allowed_tools = set(selected)
             try:
                 import kill_switches

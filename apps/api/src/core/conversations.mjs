@@ -29,6 +29,7 @@
 import { createUpstreamFailure, initOwnerSupabase, isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } from './artifacts-memories.mjs';
 import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
+import { API_ERRORS, logConfigError } from './error-catalog.mjs';
 import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId, isTeamAgentId, loadTeamAgents } from './agents-skills.mjs';
 import { mentionsDisabled } from './kill-switches.mjs';
 import { normalizeStoredSources } from './native-search.mjs';
@@ -352,7 +353,8 @@ export async function handleConversations(request, { env = process.env, fetcher 
         `?select=${MESSAGE_COLUMNS},pinned,pinned_at&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${messageOwnerFilter}&pinned=eq.true&order=pinned_at.desc,created_at.desc&limit=${PINS_LIMIT}`,
         { method: 'GET' });
       if (response.status === 400 || response.status === 404) {
-        return noStore('Message pinning is not set up. Apply the dua-messages-pin-delete migration.', 503);
+        logConfigError({ code: 'MESSAGE_PINNING_UNAVAILABLE', migration: 'dua-messages-pin-delete' });
+        return noStore(API_ERRORS.messagePinningUnavailable, 503);
       }
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await rowsOf(response);
@@ -438,7 +440,8 @@ export async function handleConversations(request, { env = process.env, fetcher 
           body: JSON.stringify({ pinned: data.pinned, pinned_at: data.pinned ? new Date().toISOString() : null }),
         });
       if (response.status === 400 || response.status === 404) {
-        return noStore('Message pinning is not set up. Apply the dua-messages-pin-delete migration.', 503);
+        logConfigError({ code: 'MESSAGE_PINNING_UNAVAILABLE', migration: 'dua-messages-pin-delete' });
+        return noStore(API_ERRORS.messagePinningUnavailable, 503);
       }
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await rowsOf(response);

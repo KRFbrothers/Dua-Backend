@@ -9,10 +9,10 @@ test('Gemini service failures identify the actual status while bodies stay priva
     [502, /gateway error/, 'upstream_error', true],
     [503, /unavailable/, 'upstream_error', true],
     [504, /timeout/, 'timeout', true],
-    [400, /key invalid|request reject/, 'invalid_request', false],
-    [401, /valid nahi/, 'auth_error', false],
-    [403, /access nahi/, 'auth_error', false],
-    [404, /model available nahi/, 'model_unavailable', false],
+    [400, /rejected the request/, 'invalid_request', false],
+    [401, /authentication is not valid/, 'auth_error', false],
+    [403, /access is currently unavailable/, 'auth_error', false],
+    [404, /model is currently unavailable/, 'model_unavailable', false],
     [418, /request fail/, 'upstream_error', false],
   ]) {
     const response = await geminiUpstreamError(Response.json({ error: { message: 'private-provider-detail', credential: 'fake-secret', prompt: 'private-question' } }, { status }));
@@ -25,7 +25,19 @@ test('Gemini service failures identify the actual status while bodies stay priva
     assert.match(body.error, hint);
     assert.doesNotMatch(JSON.stringify(body), /private-provider-detail|fake-secret|private-question/);
   }
-  assert.deepEqual(log.mock.calls.map(call => call.arguments), [500, 502, 503, 504, 400, 401, 403, 404, 418].map(status => [`[dua-gemini] Upstream request failed (HTTP ${status}).`]));
+  const loggedLines = log.mock.calls.map(call => call.arguments);
+  assert.deepEqual(loggedLines, [
+    ['[dua-gemini] Upstream request failed (HTTP 500).'],
+    ['[dua-gemini] Upstream request failed (HTTP 502).'],
+    ['[dua-gemini] Upstream request failed (HTTP 503).'],
+    ['[dua-gemini] Upstream request failed (HTTP 504).'],
+    ['[dua-gemini] Upstream request failed (HTTP 400).'],
+    ['[dua-gemini] Upstream request failed (HTTP 401).'],
+    ['[dua-gemini] Upstream request failed (HTTP 403).'],
+    ['[dua-gemini] Upstream request failed (HTTP 404).'],
+    ['[dua-config] code=GEMINI_MODEL_UNAVAILABLE env=GEMINI_MODEL'],
+    ['[dua-gemini] Upstream request failed (HTTP 418).'],
+  ]);
 });
 
 test('quota errors retain their retry guidance and safe diagnostic status', async t => {

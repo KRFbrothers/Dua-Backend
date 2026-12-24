@@ -524,7 +524,7 @@ test('Phase 4B: revise returns 503 when Gemini is not configured', async () => {
 test('Phase 4B: revise does not save placeholder text when the model returns nothing', async () => {
   const cases = [
     ['empty text', () => Response.json({ candidates: [{ content: { parts: [{ text: '   ' }] } }] }), 'Artifact revision failed. Retry.'],
-    ['non-OK', () => Response.json({ error: 'unavailable' }, { status: 503 }), 'Gemini service abhi unavailable hai (HTTP 503). Thodi der baad retry karein.'],
+    ['non-OK', () => Response.json({ error: 'unavailable' }, { status: 503 }), 'Gemini is currently unavailable (HTTP 503). Please try again in a moment.'],
     ['thrown request', () => { throw new Error('gemini down'); }, 'Artifact revision failed. Retry.'],
   ];
   for (const [label, gemini, expectedError] of cases) {
