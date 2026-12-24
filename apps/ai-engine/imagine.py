@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
 
+from dua_engine.http_config import supabase_public_config
 from owner_auth import auth_opener
 
 # Nano Banana 2 Lite: cheapest Gemini image model on Vertex (global), ~$0.034 per 1K image. Override with IMAGINE_MODEL.
@@ -66,11 +67,11 @@ def validate(body):
 
 
 def _supabase():
-    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-    key = (os.environ.get("SUPABASE_PUBLISHABLE_KEY") or os.environ.get("SUPABASE_ANON_KEY", "")).strip()
+    config = supabase_public_config()
     bucket = os.environ.get("DUA_FILES_BUCKET", "dua-files").strip()
-    if not url.startswith("https://") or not key:
+    if not config:
         raise ImagineError("Imagine storage is not set up on the Google Cloud engine.", 503)
+    url, key = config
     return url, key, bucket
 
 

@@ -14,6 +14,8 @@ import urllib.request
 import uuid
 from urllib.parse import urlsplit
 
+from dua_engine.http_config import build_no_redirect_opener
+
 WRITE_TOOLS = ("control_device", "open_terminal", "write_terminal", "close_terminal")
 READ_TOOLS = ("automation_targets", "observe_device", "read_terminal")
 NAMES = READ_TOOLS + WRITE_TOOLS
@@ -127,11 +129,6 @@ def validate(name, args):
     return clean
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def call(name, args, owner_id, request_id=None):
     cfg = configuration()
     if cfg is None:
@@ -146,7 +143,7 @@ def call(name, args, owner_id, request_id=None):
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
         # Never retry: after a timeout the effect can be unknown. Never forward credentials through a redirect.
-        with urllib.request.build_opener(NoRedirect).open(req, timeout=25) as response:
+        with build_no_redirect_opener().open(req, timeout=25) as response:
             raw = response.read(MAX_REPLY + 1)
         if len(raw) > MAX_REPLY:
             raise ValueError("Companion response is too large")
