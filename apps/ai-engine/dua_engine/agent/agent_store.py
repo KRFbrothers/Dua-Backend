@@ -227,7 +227,7 @@ def initialize():
 
 
 class SqlPendingStore:
-    def create(self, owner, name, args, request_text='', request_key=None):
+    def create(self, owner, name, args, request_text='', request_key=None, allowed_tools=None, retry_count=0):
         from sqlalchemy import delete, func, insert, select
         from sqlalchemy.exc import IntegrityError
 
@@ -238,7 +238,10 @@ class SqlPendingStore:
         title, details = agent_safety.describe(name, args)
         action = {'id': secrets.token_urlsafe(18), 'owner': owner, 'tool': name, 'args': args,
                   'title': title, 'details': details, 'request_text': str(request_text)[:2000],
-                  'created': now, 'expires': now + agent_safety.APPROVAL_SECONDS}
+                  'created': now, 'expires': now + agent_safety.APPROVAL_SECONDS,
+                  'retry_count': max(int(retry_count or 0), 0)}
+        if allowed_tools is not None:
+            action['allowed_tools'] = allowed_tools
         # Same owner + tool + args (or the caller's key) -> same row, so a repeated create returns the
         # pending action and a create after approval/rejection hits the unique key (409): never a second write.
         key = agent_safety.idempotency_key(owner, name, args, request_key)
