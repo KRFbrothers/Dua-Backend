@@ -54,7 +54,7 @@ test('request origin validates Host against DUA_PUBLIC_ORIGIN or loopback and ne
     const badEnv = { DUA_PUBLIC_ORIGIN: bad };
     assert.equal(configuredPublicOrigin(badEnv), null, bad);
     assert.match(publicOriginProblem(badEnv), /DUA_PUBLIC_ORIGIN must be one exact/);
-    assert.doesNotMatch(publicOriginProblem(badEnv), new RegExp(bad.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.equal(publicOriginProblem(badEnv).includes(bad), false, bad);
     assert.equal(requestOrigin({ host: '127.0.0.1:3000' }, badEnv), null, bad);
   }
 });
