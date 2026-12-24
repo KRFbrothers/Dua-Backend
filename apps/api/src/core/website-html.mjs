@@ -1,6 +1,7 @@
 import { sanitizeWebsiteHtml } from './slides-html.mjs';
 
-export const WEBSITE_HTML_MAX_BYTES = 60 * 1024;
+export const WEBSITE_HTML_MAX_BYTES = 100 * 1024;
+export const WEBSITE_HTML_TOO_LARGE_ERROR = 'The page exceeds the 100 KB limit. Shorten the page and try again. Nothing was saved.';
 
 function unwrapHtmlFence(text) {
   const trimmed = String(text || '').trim();
@@ -8,24 +9,15 @@ function unwrapHtmlFence(text) {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
-function capUtf8(text, maxBytes) {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let low = 0;
-  let high = text.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) low = mid;
-    else high = mid - 1;
-  }
-  const cut = text.slice(0, low);
-  const last = cut.lastIndexOf('>');
-  return last > 0 ? cut.slice(0, last + 1) : cut;
+/** Fence off, sanitize, and reject over WEBSITE_HTML_MAX_BYTES. Returns { html, oversized }. */
+export function prepareWebsiteHtmlResult(raw) {
+  const cleaned = sanitizeWebsiteHtml(unwrapHtmlFence(raw)).trim();
+  if (!/<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(cleaned)) return { html: '', oversized: false };
+  if (Buffer.byteLength(cleaned, 'utf8') > WEBSITE_HTML_MAX_BYTES) return { html: '', oversized: true };
+  return { html: cleaned, oversized: false };
 }
 
-/** Fence off, sanitize, then cap at WEBSITE_HTML_MAX_BYTES. Empty when it is not an HTML page. */
+/** Fence off, sanitize, and reject over WEBSITE_HTML_MAX_BYTES. Empty when it is not an HTML page or too large. */
 export function prepareWebsiteHtml(raw) {
-  const cleaned = sanitizeWebsiteHtml(unwrapHtmlFence(raw)).trim();
-  if (!/<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(cleaned)) return '';
-  const capped = capUtf8(cleaned, WEBSITE_HTML_MAX_BYTES).trim();
-  return /<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(capped) ? capped : '';
+  return prepareWebsiteHtmlResult(raw).html;
 }
