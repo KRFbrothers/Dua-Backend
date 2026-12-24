@@ -289,6 +289,35 @@ def helper_model_callback(adk, cancelled, max_calls, on_limit, limit_text=None):
     return callback
 
 
+HELPER_ERROR_TEXT = ("Helper failed: its model call returned an error. This part is incomplete; use only the "
+                     "results already obtained and do not claim this part is done.")
+
+
+def helper_error_callback(adk, on_error, error_text=None):
+    """ADK on_model_error_callback for one helper: a model error ends only that helper.
+
+    Without it, one helper whose model call still fails after FallbackModel raises out of the whole Workflow:
+    the other helpers' results are lost and the merger never runs (ADK 2.16, checked offline in
+    test_real_adk_one_helper_model_error_keeps_other_helpers_and_merges). The synthetic final response becomes
+    that helper's output, so the merger sees which part failed. A stop (agent_tools.Cancelled) or a cancelled
+    task (asyncio.CancelledError, which ADK also passes to this callback during cleanup) is never swallowed.
+    """
+    from dua_engine.agent import agent_tools
+    reported = False
+
+    def callback(callback_context=None, llm_request=None, error=None, **_):
+        nonlocal reported
+        if not isinstance(error, Exception) or isinstance(error, agent_tools.Cancelled):
+            return None
+        if not reported:
+            reported = True
+            on_error(type(error).__name__)
+        return adk.LlmResponse(content=adk.types.Content(role="model", parts=[adk.types.Part(
+            text=error_text or HELPER_ERROR_TEXT)]))
+
+    return callback
+
+
 def token_cap_callbacks(adk, budget):
     """(gate, meter) wrappers for the token caps shared by the controller, helpers, merger and direct lane:
     the per-request cap (AGENT_RUN_TOKEN_CAP / MAX_RUN_TOTAL_TOKENS) and the per-conversation burn cap
@@ -556,6 +585,10 @@ def _build_helper_waves(ctx, subtasks):
                 limited.add(kind)
                 progress(CHIPS[index], f"{helper_title}: model call limit reached", "done")
 
+            def on_error(error_name, index=i, kind=sub["kind"], helper_title=title):
+                progress(CHIPS[index], f"{helper_title}: failed", "done")
+                ctx["log"](f"[dua-agent] adk helper {kind} model error {error_name}")
+
             call = _make_specialist_call(env, shared, registry, selected_tools, ctx["cancelled"], i, title, "ABC"[i])
             tools = (_facade().make_tools(names, call, documents=True, allowed_tools=selected_tools)
                      if env.get("documents") is not None
@@ -573,7 +606,8 @@ def _build_helper_waves(ctx, subtasks):
                 output_key=f"{sub['kind']}_result",
                 instruction=(lambda t: (lambda _ctx: t))(text),  # noqa: PLC3002
                 before_model_callback=before_cb,
-                after_model_callback=ctx["after_cb"], after_tool_callback=ctx["tool_guard"], tools=tools)
+                after_model_callback=ctx["after_cb"], after_tool_callback=ctx["tool_guard"], tools=tools,
+                on_model_error_callback=helper_error_callback(adk, on_error))
             helpers.append(agent_node)
             current_wave.append(agent_node)
         wave_helpers.append(current_wave)

@@ -816,6 +816,56 @@ def test_real_adk_caps_each_helper_and_still_merges_partial_results(monkeypatch)
     assert ('sub_a', 'Research: done', 'done') not in events
 
 
+def test_real_adk_one_helper_model_error_keeps_other_helpers_and_merges():
+    pytest.importorskip('google.adk')
+    from google.adk.models import BaseLlm, LlmResponse
+    from google.genai import types
+    calls = {'research': 0, 'code': 0, 'merger': 0}
+
+    class OneFails(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            system = str(llm_request.config.system_instruction or '')
+            if 'controller of Dua AI' in system:
+                part = types.Part(text=json.dumps(PLAN))
+            elif 'You research' in system:
+                calls['research'] += 1
+                raise RuntimeError('provider down')
+            elif 'Helper results' in system:
+                calls['merger'] += 1
+                assert agent_adk.HELPER_ERROR_TEXT in system
+                assert 'code part done' in system
+                part = types.Part(text='Code part is done; the research part failed.')
+            else:
+                calls['code'] += 1
+                part = types.Part(text='code part done')
+            yield LlmResponse(content=types.Content(role='model', parts=[part]))
+
+    model, events, logs = OneFails(model='offline'), [], []
+    text, _ = agent_adk.run(make_env(events), 'news and code', model, model,
+                            lambda m, t, json_out=False: types.GenerateContentConfig(max_output_tokens=t),
+                            log=logs.append)
+    assert text == 'Code part is done; the research part failed.'
+    assert calls == {'research': 1, 'code': 1, 'merger': 1}
+    assert ('sub_a', 'Research: failed', 'done') in events
+    assert any('adk helper research model error RuntimeError' in line for line in logs)
+    assert not any('provider down' in line for line in logs)  # no error text in logs
+
+
+def test_helper_error_callback_reports_once_and_never_swallows_a_stop():
+    import asyncio
+
+    from dua_engine.agent import agent_tools
+    failed = []
+    callback = agent_adk.helper_error_callback(callback_sdk(), failed.append)
+    assert callback(error=agent_tools.Cancelled()) is None
+    assert callback(error=asyncio.CancelledError()) is None
+    assert callback(error=None) is None
+    assert failed == []
+    assert callback(error=RuntimeError('x')).content.parts[0].text == agent_adk.HELPER_ERROR_TEXT
+    callback(error=ValueError('y'))
+    assert failed == ['RuntimeError']
+
+
 def callback_sdk():
     return SimpleNamespace(LlmResponse=lambda **kwargs: SimpleNamespace(**kwargs),
                            types=SimpleNamespace(Content=lambda **kwargs: SimpleNamespace(**kwargs),
