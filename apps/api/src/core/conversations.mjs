@@ -674,9 +674,15 @@ export async function prepareConversationChat(request, data, { env = process.env
       .map(a => a.id)
   )].slice(0, MENTION_MAX);
   if (promptIds.length > 0 && !availableAgents.customUnavailable) {
+    // The target agents' instructions must be read: a failed read is retryable, never a reply without them.
+    const promptUnavailable = reason => {
+      console.error('[dua-chat] agent system_prompt load failed', reason);
+      return Object.assign(new Error(`${FEATURE} are temporarily unavailable. Retry.`), { status: 503 });
+    };
+    let promptRes;
     try {
       const idList = promptIds.map(encodeURIComponent).join(',');
-      const promptRes = await fetcher(
+      promptRes = await fetcher(
         `${base}/rest/v1/dua_agents?select=id,system_prompt&owner_id=eq.${encodeURIComponent(convOwnerId)}&id=in.(${idList})&limit=${MENTION_MAX}`,
         {
           method: 'GET',
@@ -685,18 +691,18 @@ export async function prepareConversationChat(request, data, { env = process.env
           signal: request.signal ? AbortSignal.any([request.signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
         }
       );
-      if (promptRes.ok) {
-        const promptRows = await promptRes.json().catch(() => null);
-        if (Array.isArray(promptRows)) {
-          const promptMap = new Map(promptRows.map(r => [r.id, r.system_prompt || '']));
-          targetAgents = targetAgents.map(a => (
-            a && a.kind !== 'team' && promptMap.has(a.id)
-              ? { ...a, systemPrompt: promptMap.get(a.id) }
-              : a
-          ));
-        }
-      }
-    } catch {}
+    } catch (error) {
+      throw promptUnavailable(error?.name || 'Error');
+    }
+    if (!promptRes.ok) throw promptUnavailable(promptRes.status);
+    const promptRows = await promptRes.json().catch(() => null);
+    if (!Array.isArray(promptRows)) throw promptUnavailable('invalid response');
+    const promptMap = new Map(promptRows.map(r => [r.id, r.system_prompt || '']));
+    targetAgents = targetAgents.map(a => (
+      a && a.kind !== 'team' && promptMap.has(a.id)
+        ? { ...a, systemPrompt: promptMap.get(a.id) }
+        : a
+    ));
   }
 
   const isMultiAgent = targetAgents.length > 1;

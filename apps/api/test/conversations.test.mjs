@@ -1154,3 +1154,56 @@ test('prepareConversationChat fetches metadata without prompts first, then lazy-
   assert.equal(defaultPrepared.targetAgents[0].id, 'dua-ai');
 });
 
+
+test('a failed lazy system_prompt load returns a retryable 503 instead of replying without the custom agent instructions', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Prompt failure', agent_id: 'dua-ai' });
+  db.customAgents.push({ id: 'frontend-pro', owner_id: UID, name: 'Frontend Pro', mode: 'build', system_prompt: 'You write clean React.' });
+  const gemini = [url => url.includes(':generateContent'), () => Response.json({ candidates: [{ content: { parts: [{ text: 'Hi.' }] }, finishReason: 'STOP' }] })];
+  const isPromptRead = url => url.startsWith(`${SUPA}/rest/v1/dua_agents`) && new URL(url).searchParams.get('select') === 'id,system_prompt';
+  const body = { model: 'Dua', conversation_id: conv.id, messages: [{ role: 'user', text: '@frontend-pro review this' }] };
+
+  const failures = [
+    ['HTTP 500', () => new Response(null, { status: 500 })],
+    ['HTTP 503', () => Response.json({ message: 'upstream detail' }, { status: 503 })],
+    ['network error', () => { throw new TypeError('fetch failed'); }],
+    ['timeout', () => { throw new DOMException('The operation timed out.', 'TimeoutError'); }],
+    ['malformed JSON', () => new Response('{not json', { status: 200, headers: { 'content-type': 'application/json' } })],
+    ['non-array JSON', () => Response.json({ id: 'frontend-pro', system_prompt: 'You write clean React.' })],
+  ];
+  for (const [label, fail] of failures) {
+    let promptReads = 0;
+    const fetcher = router([[isPromptRead, () => { promptReads++; return fail(); }], ...db.routes, gemini]);
+    const logged = [];
+    const originalError = console.error;
+    console.error = (...args) => logged.push(args.join(' '));
+    let failure = null;
+    try {
+      await prepareConversationChat(call('POST', '/api/chat', body), body, { env, fetcher });
+    } catch (error) {
+      failure = error;
+    } finally {
+      console.error = originalError;
+    }
+    assert.equal(promptReads, 1, `${label}: the lazy system_prompt read ran`);
+    assert.ok(failure, `${label}: preparation fails instead of continuing without the prompt`);
+    assert.equal(failure.status, 503, `${label}: retryable 503`);
+    assert.equal(failure.message, 'Conversations are temporarily unavailable. Retry.', label);
+    assert.equal(db.messages.length, 0, `${label}: nothing written`);
+    assert.equal(logged.some(line => line.includes('agent system_prompt load failed')), true, `${label}: failure logged`);
+    assert.equal(logged.some(line => line.includes(SUPA) || line.includes('user-token')), false, `${label}: log has no URL or token`);
+  }
+
+  // Over HTTP the chat endpoint answers 503 (not a reply) when the lazy prompt read fails.
+  const httpFetcher = router([[isPromptRead, () => new Response(null, { status: 500 })], ...db.routes, gemini]);
+  const res = await handleService(call('POST', '/api/chat', body), { env, fetcher: httpFetcher });
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error, 'Conversations are temporarily unavailable. Retry.');
+  assert.equal(db.messages.length, 0);
+
+  // The same request succeeds once the prompt read is healthy, and the custom instructions are kept.
+  const healthy = router([...db.routes, gemini]);
+  const prepared = await prepareConversationChat(call('POST', '/api/chat', body), body, { env, fetcher: healthy });
+  assert.equal(prepared.targetAgents[0].id, 'frontend-pro');
+  assert.equal(prepared.targetAgents[0].systemPrompt, 'You write clean React.');
+});
