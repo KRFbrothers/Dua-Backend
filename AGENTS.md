@@ -38,7 +38,9 @@ In `apps/api`: `npm ci --ignore-scripts --no-audit --no-fund`, `npm test`, `npm 
 `npm start`. From the root: `python -m pytest -q apps/ai-engine/tests`, `docker build --tag dua-api:local apps/api`,
 and `docker build --tag dua-ai-engine:local apps/ai-engine`. `npm run verify:rls` needs live
 Supabase and never runs in CI. Node floor `24` (`.nvmrc`, `engines` in `apps/api/package.json`); deps
-are `unpdf` and `cfb` only. CI is `.github/workflows/checks.yml`, workflow `Project checks`, four jobs: `google-cloud`,
+are `unpdf` and `cfb` only. Python runtime is pinned to `3.12` in CI (`actions/setup-python` with `pip`
+caching in `google-cloud` and `guardrails` of `.github/workflows/checks.yml`), matching
+`apps/ai-engine/Dockerfile` and `apps/ai-engine/pyproject.toml`. CI is `.github/workflows/checks.yml`, workflow `Project checks`, four jobs: `google-cloud`,
 `backend`, `guardrails` (Gitleaks secret scan, Ruff fatal check, ratchet Ruff/Pyright/ESLint on changed
 files only, `node --check`, report-only `pip-audit`; config in `apps/ai-engine/pyproject.toml`, known fake
 fixtures in `.gitleaksignore`), and `docker` (path-filtered Buildx container builds with GHA cache and

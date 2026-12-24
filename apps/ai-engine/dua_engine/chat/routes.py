@@ -16,6 +16,7 @@ _PRE_STREAM_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="dua-pr
 _SAVE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dua-msg-save")
 PRE_STREAM_MEMORY_TIMEOUT = 6.0
 PRE_STREAM_CHANNEL_TIMEOUT = 10.0
+PRE_STREAM_PROJECT_TIMEOUT = 6.0
 USER_SAVE_SYNC_TIMEOUT = 6.0
 
 
@@ -82,6 +83,17 @@ def register_chat_routes(app):
                 return engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_CONVERSATION_ID}), 400)
         else:
             conversation_id = None
+        if "projectInstructions" in data or "projectMemory" in data:
+            return engine.no_store(jsonify({"error": "Invalid project context."}), 400)
+        project_id = data.get("projectId")
+        if project_id is None:
+            project_id = data.get("project_id")
+        if project_id is not None and project_id != "":
+            from dua_engine.agent import agent_context
+            if not agent_context.valid_project_id(project_id):
+                return engine.no_store(jsonify({"error": "Invalid projectId."}), 400)
+        else:
+            project_id = None
         if data.get("persistence") is not None:
             return jsonify({"error": "Server reply saving is not available on the Google Cloud engine."}), 400
         if data.get("model") is not None and data.get("model") not in engine.APP_MODELS:
@@ -90,12 +102,15 @@ def register_chat_routes(app):
         owner_token = getattr(g, "owner_token", "")
         memories_future = None
         channel_future = None
+        project_future = None
 
         def _cancel_prestream():
             if memories_future is not None:
                 memories_future.cancel()
             if channel_future is not None:
                 channel_future.cancel()
+            if project_future is not None:
+                project_future.cancel()
 
         def _abort(response):
             _cancel_prestream()
@@ -115,8 +130,15 @@ def register_chat_routes(app):
                     channel_future = _PRE_STREAM_POOL.submit(
                         agent_context.load_channel_context, owner_id, owner_token, conversation_id
                     )
+                if project_id and agent_context.supabase_config():
+                    chat_ctx_id = data.get("context", {}).get("id") if isinstance(data.get("context"), dict) else None
+                    project_future = _PRE_STREAM_POOL.submit(
+                        agent_context.load_project_context, owner_id, owner_token, project_id, chat_id=chat_ctx_id
+                    )
             # Custom skill bodies are read with the owner's own token (RLS); starter-only requests skip Supabase.
-            system = engine.system_text(data, engine.custom_skills_for(data, owner_token))
+            # When loading authoritative project context from Supabase, omit client-supplied memory so server notes win.
+            system_data = {**data, "memory": ""} if project_future is not None else data
+            system = engine.system_text(system_data, engine.custom_skills_for(data, owner_token))
         except engine.BadRequest as error:
             return _abort((jsonify({"error": error.message}), error.status))
 
@@ -205,6 +227,22 @@ def register_chat_routes(app):
                 return _abort((jsonify({"error": engine.GENERIC_ERROR}), 502))
             if tools:
                 chat_config["tools"] = tools
+        # Server-verified project context (dua_cloud_snapshots): authoritative project instructions and memory notes.
+        project_ctx = None
+        project_memory_text = None
+        if project_future is not None:
+            from dua_engine.agent import agent_context
+            try:
+                project_ctx = project_future.result(timeout=PRE_STREAM_PROJECT_TIMEOUT)
+            except agent_context.ProjectContextError as error:
+                return _abort(engine.no_store(jsonify({"error": error.message}), error.status))
+            except Exception:  # noqa: BLE001 - fail closed when project lookup fails
+                project_future.cancel()
+                return _abort(engine.no_store(jsonify({"error": "Project could not be loaded. Sync and retry."}), 503))
+            if project_ctx is not None:
+                use_personal_mem = bool(isinstance(data.get("memory"), str) and data["memory"].strip())
+                project_memory_text = agent_context.format_project_context(project_ctx, use_personal_memory=use_personal_mem)
+                system += agent_context.project_context_block(project_ctx, use_personal_memory=use_personal_mem)
         # Scoped Living Memory (global + group:<conversation_id>), read with the owner's token under RLS.
         # A separate system block, so the client "memory" 8192 cap is untouched; fails open to "" within the timeout.
         scoped_memory = ""
@@ -280,7 +318,7 @@ def register_chat_routes(app):
         def _trim_adk_request(raw):
             clean = {}
             for k in ("messages", "attachments", "memory", "personality", "model", "allowedTools",
-                      "conversation_id", "conversationId"):
+                      "conversation_id", "conversationId", "projectId", "project_id"):
                 if k not in raw:
                     continue
                 if k == "attachments" and isinstance(raw[k], list):
@@ -297,10 +335,13 @@ def register_chat_routes(app):
             # Fixed up front so the agent's Trace and the saved reply (dua_messages.trace_id) share one id.
             import uuid
             trace_context = {"trace_id": uuid.uuid4().hex}
+        base_memory = project_memory_text if project_memory_text is not None else (
+            data.get("memory") if isinstance(data.get("memory"), str) else ""
+        )
         owner = {"id": getattr(g, "owner_id", None), "token": getattr(g, "owner_token", ""),
                  "conversation_id": conversation_id,
-                 "memory": "\n\n".join(part for part in (
-                     data.get("memory") if isinstance(data.get("memory"), str) else "", scoped_memory) if part),
+                 "project_id": project_id,
+                 "memory": "\n\n".join(part for part in (base_memory, scoped_memory) if part),
                  "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,
                  "agent_mode": agent_mode,
                  "context_actions": list(context_actions),
