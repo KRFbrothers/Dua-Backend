@@ -19,7 +19,7 @@ function fixture({ ownerId = UID, assigned = ['dua-ai', 'agent-a'], email = 'own
   const teamRunRequests = [];
   const engineCalls = [];
   let providerCalls = 0;
-  const database = [(url, init) => url.startsWith(`${SUPA}/rest/v1/`), (url, init) => {
+  const database = [(url, _init) => url.startsWith(`${SUPA}/rest/v1/`), (url, init) => {
     const parsed = new URL(url);
     const table = parsed.pathname.split('/').at(-1);
     if ((init.method || 'GET') === 'GET') {
@@ -335,6 +335,7 @@ test('team stream error after text sends one error and never falls back', async 
   assert.equal(fx.teamRuns.length, 1);
   assert.equal(fx.teamRuns[0].status, 'failed');
 });
+
 // ---------------------------------------------------------------- one automatic resume (engine TEAM_RUN_RESUME=1)
 const RUN_ID = '7b6f1c2e-4d3a-4f5b-9a8c-1e2d3c4b5a69';
 teamResumeTiming.delayMs = 0;
