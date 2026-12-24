@@ -1,6 +1,5 @@
 // Artifacts and Memory compatibility facade: dispatches /api/artifacts/* and /api/memories/*
-// behind initOwnerSupabase + isAiOwner entry gates and re-exports every domain helper unchanged.
-import { isAiOwner } from './account.mjs';
+// behind initOwnerSupabase (which enforces resolveOwner / isAiOwner) and re-exports every domain helper unchanged.
 import { initOwnerSupabase } from './supabase-handler.mjs';
 import { ID, noStore } from './memory-safety.mjs';
 import { handleArtifactsRoute } from './artifacts-routes.mjs';
@@ -70,8 +69,6 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
     env,
     fetcher,
     feature: resource.feature,
-    // Space Phase 1: owner-only, the same check as ai_access (isAiOwner, DUA_AI_OWNER_USER_ID when set).
-    afterOwner: owner => (!isAiOwner(owner.user, env) ? noStore(`${resource.feature} is only for the owner account.`, 403) : null),
   });
   if (ctx.response) return ctx.response;
   const { owner, base, headers, ownerFilter } = ctx;

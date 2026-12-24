@@ -1,7 +1,7 @@
 // GET /api/graph: the Space Graph View around one artifact or memory (Phase 9, migration 202612250001).
 //
-// Owner-only, like the Space lists (artifacts-memories.mjs): resolveOwner (no friends) then isAiOwner,
-// the same check behind ai_access. The database call is ONE PostgREST RPC, GET
+// Owner-only, like the Space lists (artifacts-memories.mjs): resolveOwner (which enforces isAiOwner,
+// the same check behind ai_access). The database call is ONE PostgREST RPC, GET
 // /rest/v1/rpc/space_graph_view, with the owner's token and the anon key (RLS applies, never a service
 // key). GET makes PostgREST run it in a read-only transaction; the function is STABLE and carries
 // "set statement_timeout = '3000ms'", and it reads the owner from auth.uid(), never from the client.
@@ -13,7 +13,6 @@
 //   400 INVALID_DEPTH (not a whole number, or negative)  400 DEPTH_TOO_DEEP (> 3)
 //   403 FORBIDDEN (not the AI owner)  404 NODE_NOT_FOUND (bad, missing, not owned or soft-deleted focus)
 //   503 GRAPH_TIMEOUT (SQLSTATE 57014, or no answer in time)  500 GRAPH_FAILED (anything else).
-import { isAiOwner } from './account.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 
@@ -56,7 +55,6 @@ export async function handleGraph(request, { env = process.env, fetcher = fetch 
     return fail(status, status === 403 ? 'FORBIDDEN' : status === 401 ? 'UNAUTHORIZED' : 'UNAVAILABLE',
       error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.');
   }
-  if (!isAiOwner(owner.user, env)) return fail(403, 'FORBIDDEN', 'Space is only for the owner account.');
 
   const query = new URL(request.url).searchParams;
   const depth = graphDepth(query.get('depth'));

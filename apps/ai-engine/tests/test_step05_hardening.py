@@ -72,8 +72,9 @@ def test_session_db_is_skipped_outside_production():
     assert response.get_json()["checks"]["session_db"] == {"ok": True, "reason": "skipped_non_prod"}
 
 
-def test_session_db_missing_in_production_is_503():
-    with mock.patch.dict(os.environ, {"ADK_PRODUCTION": "true"}, clear=True), _ready_others():
+@pytest.mark.parametrize("prod_env", [{"ADK_PRODUCTION": "true"}, {"K_SERVICE": "dua-ai-engine"}])
+def test_session_db_missing_in_production_is_503(prod_env):
+    with mock.patch.dict(os.environ, prod_env, clear=True), _ready_others():
         response = _client().get("/readyz")
     body = response.get_json()
     assert response.status_code == 503
@@ -312,11 +313,25 @@ def test_redactor_feed_split_token_and_edge_case_parity():
 
 # ---------------------------------------------------------------- fail-fast production boot
 def test_validate_production_config_is_a_no_op_outside_production(monkeypatch):
-    for name in ("ADK_PRODUCTION", "ADK_SESSION_DB_URL", "DUA_ALLOWED_EMAIL", "DUA_AI_OWNER_USER_ID"):
+    for name in ("ADK_PRODUCTION", "K_SERVICE", "ADK_SESSION_DB_URL", "DUA_ALLOWED_EMAIL", "DUA_AI_OWNER_USER_ID"):
         monkeypatch.delenv(name, raising=False)
+    assert env_config.production() is False
     env_config.validate_production_config()
     monkeypatch.setenv("ADK_PRODUCTION", "0")
+    monkeypatch.setenv("K_SERVICE", "   ")
+    assert env_config.production() is False
     env_config.validate_production_config()
+
+
+def test_k_service_alone_enables_production_checks(monkeypatch):
+    for name in ("ADK_PRODUCTION", "ADK_SESSION_DB_URL", "DUA_ALLOWED_EMAIL", "DUA_AI_OWNER_USER_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("K_SERVICE", "dua-ai-engine")
+    assert env_config.production() is True
+    with pytest.raises(RuntimeError) as error:
+        env_config.validate_production_config()
+    assert "ADK_SESSION_DB_URL" in str(error.value)
+    assert "DUA_ALLOWED_EMAIL or DUA_AI_OWNER_USER_ID" in str(error.value)
 
 
 def test_validate_production_config_names_missing_vars_never_values(monkeypatch):

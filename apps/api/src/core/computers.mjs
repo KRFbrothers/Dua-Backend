@@ -17,15 +17,14 @@
 // A read row lives only while Dua AI waits: it is deleted as soon as the answer is returned (or the wait
 // ends), and rows older than READ_KEEP_MINUTES are deleted on the next owner request.
 //
-// AUTH: owner routes go through resolveOwner (no friends) and then isAiOwner, the same check behind
-// ai_access: Dua AI is 100% owner-only (AGENTS.md 4.8). Helper routes never take a user session: pair
+// AUTH: owner routes go through resolveOwner (which enforces isAiOwner, the same check behind
+// ai_access: Dua AI is 100% owner-only, AGENTS.md 4.8). Helper routes never take a user session: pair
 // needs a live code the owner created, heartbeat needs a token whose hash is stored. dua_computers is
 // service_role only, so every database call here uses SUPABASE_SERVICE_ROLE_KEY and always filters by
 // the verified owner id or by a hash.
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
-import { isAiOwner } from './account.mjs';
 import { memberStore, newInviteCode, normalizeInviteCode, storeCall } from './members.mjs';
 import { clientKeyFromRequest, RequestRateLimiter } from './request-rate-limit.mjs';
 
@@ -383,7 +382,6 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
   } catch (error) {
     return reply({ error: error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.' }, error.status || 503);
   }
-  if (!isAiOwner(owner.user, env)) return reply({ error: 'Computers are only for the owner account.' }, 403);
   if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
   const ownerId = String(owner.user.id).toLowerCase();
   if (!UUID.test(ownerId)) return reply({ error: 'Account verification is unavailable. Retry.' }, 503);

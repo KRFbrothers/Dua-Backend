@@ -6,7 +6,7 @@ import { mockFetch } from './helpers.mjs';
 
 const owner = '11111111-1111-4111-8111-111111111111';
 const env = fetcher => ({ url: 'https://project.supabase.co', key: 'public-anon-key', allowedEmail: 'owner@example.com', fetcher });
-const user = (email = 'owner@example.com') => Response.json({ id: owner, email });
+const user = (email = 'owner@example.com') => Response.json({ id: owner, email, email_confirmed_at: '2026-01-01T00:00:00Z' });
 const chat = id => ({ id, model: 'Dua', draft: 'Keep this draft', updatedAt: 1, title: id, messages: [{ id: id + '-m', role: 'user', text: 'Question', state: 'complete' }] });
 const snapshot = () => ({ format: 'dua-cloud-snapshot', version: 1, memory: ['Prefer Hindi'], chats: [chat('delete-me'), chat('keep-me')] });
 const row = (payload, revision = 3) => Response.json([{ revision, payload }]);

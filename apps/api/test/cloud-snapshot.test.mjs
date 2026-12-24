@@ -9,7 +9,7 @@ import { mockFetch } from './helpers.mjs';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/cloud-snapshot-v1.json', import.meta.url), 'utf8'));
 const fresh = () => structuredClone(fixture);
 const owner = '11111111-1111-4111-8111-111111111111';
-const user = () => Response.json({ id: owner, email: 'owner@example.com' });
+const user = () => Response.json({ id: owner, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
 const environment = fetcher => ({ url: 'https://project.supabase.co', key: 'public-anon-key', allowedEmail: 'owner@example.com', fetcher });
 const request = (method, snapshot) => new Request('https://dua.test/api/cloud', {
   method, headers: { 'content-type': 'application/json', 'x-dua-native': '1', authorization: 'Bearer fake-access' },

@@ -7,12 +7,11 @@
 // the newest thumbs_* row is the current rating.
 //
 // AUTH and PRIVACY: Dua AI is owner-only (AGENTS.md rule 4.8), so only the AI owner reaches this route:
-// resolveOwner (owner only), then isAiOwner. Every read and write uses the owner's own token and
+// resolveOwner (which enforces isAiOwner). Every read and write uses the owner's own token and
 // the anon key, so RLS (dua_feedback_events_*_own, dua_messages_select_own) and the composite foreign key
 // keep a row on the owner's own message. Only ids and statuses are logged, never message text.
 import { readJsonLimited } from './limited-json.mjs';
 import { initOwnerSupabase } from './supabase-handler.mjs';
-import { isAiOwner } from './account.mjs';
 import { RequestRateLimiter } from './request-rate-limit.mjs';
 
 export const FEEDBACK_KINDS = Object.freeze(['thumbs_up', 'thumbs_down', 'thumbs_cleared', 'regenerate']);
@@ -64,7 +63,6 @@ export async function handleFeedback(request, { env = process.env, fetcher = fet
     feature: FEATURE,
     configError: 'Feedback storage is not configured.',
     afterOwner: owner => {
-      if (!isAiOwner(owner.user, env)) return noStore('Only the Dua AI owner can rate replies.', 403);
       const limited = rateLimiter.consume(owner.user.id, MINUTE_LIMIT);
       if (!limited.allowed) return noStore('Too many requests. Retry shortly.', 429, { 'Retry-After': String(limited.retryAfterSeconds) });
       return null;

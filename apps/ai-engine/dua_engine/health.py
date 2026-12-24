@@ -144,7 +144,9 @@ def _check_vertex() -> dict:
 
 
 def _production() -> bool:
-    return (os.environ.get("ADK_PRODUCTION") or "").strip().lower() in ("1", "true", "yes", "on")
+    import env_config
+
+    return env_config.production()
 
 
 def _check_session_db() -> dict:
