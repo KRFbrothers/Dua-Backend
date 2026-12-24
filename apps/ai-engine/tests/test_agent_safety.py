@@ -205,6 +205,89 @@ def test_approve_runs_comments_and_prs(endpoint):
     assert body["status"] == "done" and "pull/3" in body["text"]
 
 
+def test_failed_approval_reissues_retry_approval_and_original_stays_consumed(endpoint, monkeypatch):
+    a = endpoint.store.create("owner-1", "create_issue", {"title": "Bug", "body": "Steps"})
+    real_execute = agent_safety.execute
+    calls = []
+
+    def flaky_execute(action, env):
+        calls.append((action["id"], dict(action["args"])))
+        if len(calls) == 1:
+            return False, "GitHub temporary 502"
+        return real_execute(action, env)
+
+    monkeypatch.setattr(agent_safety, "execute", flaky_execute)
+    first = endpoint.post({"id": a["id"], "decision": "approve"})
+    assert first.status_code == 200
+    body = first.get_json()
+    assert body["status"] == "failed" and body["text"] == "GitHub temporary 502"
+    assert body["retryable"] is True and body["outcomeUncertain"] is False
+    retry_card = body["retryApproval"]
+    assert retry_card["type"] == "approval" and retry_card["id"] != a["id"] and retry_card["tool"] == "create_issue"
+    # Original consumed id stays strictly single-use.
+    assert endpoint.post({"id": a["id"], "decision": "approve"}).status_code == 404
+    # Approving the retry card runs the stored args without re-running the agent loop.
+    second = endpoint.post({"id": retry_card["id"], "decision": "approve"})
+    assert second.status_code == 200 and second.get_json()["status"] == "done" and "#5" in second.get_json()["text"]
+    assert endpoint.deps.github.created == [("Bug", "Steps")]
+    assert calls[1] == (retry_card["id"], {"title": "Bug", "body": "Steps"})
+    assert endpoint.post({"id": retry_card["id"], "decision": "approve"}).status_code == 404
+
+
+def test_unexpected_exception_marks_outcome_uncertain_and_warns_before_retry(endpoint, monkeypatch):
+    a = endpoint.store.create("owner-1", "create_issue", {"title": "Bug", "body": "Steps"})
+
+    def explode(_action, _env):
+        raise RuntimeError("socket reset")
+
+    monkeypatch.setattr(agent_safety, "execute", explode)
+    r = endpoint.post({"id": a["id"], "decision": "approve"})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["status"] == "failed" and body["retryable"] is True and body["outcomeUncertain"] is True
+    assert "check the destination" in body["text"].lower()
+    assert body["retryApproval"]["id"] != a["id"] and body["retryApproval"]["tool"] == "create_issue"
+
+
+def test_retry_approval_reissue_is_capped_at_max_attempts(endpoint, monkeypatch):
+    monkeypatch.setattr(agent_safety, "execute", lambda _action, _env: (False, "upstream timeout"))
+    current_id = endpoint.store.create("owner-1", "create_issue", {"title": "Bug", "body": "Steps"})["id"]
+    seen_ids = {current_id}
+    for _ in range(agent_safety.MAX_RETRY_ATTEMPTS):
+        body = endpoint.post({"id": current_id, "decision": "approve"}).get_json()
+        assert body["status"] == "failed" and body["retryable"] is True and body["outcomeUncertain"] is False
+        next_id = body["retryApproval"]["id"]
+        assert next_id not in seen_ids
+        seen_ids.add(next_id)
+        current_id = next_id
+    final = endpoint.post({"id": current_id, "decision": "approve"}).get_json()
+    assert final["status"] == "failed" and final["retryable"] is False and final["outcomeUncertain"] is False
+    assert "retryApproval" not in final
+
+
+def test_device_automation_retry_sends_fresh_request_id(endpoint, monkeypatch):
+    from dua_engine.automation import agent_automation
+
+    monkeypatch.setattr(agent_automation, "revision", lambda: "rev-1")
+    request_ids = []
+
+    def fake_call(name, args, owner, request_id=None):
+        request_ids.append(request_id)
+        if len(request_ids) == 1:
+            return {"error": "companion timeout"}
+        return {"ok": True}
+
+    monkeypatch.setattr(agent_automation, "call", fake_call)
+    tool_name = agent_automation.WRITE_TOOLS[0]
+    a = endpoint.store.create("owner-1", tool_name, {"__automation_revision": "rev-1"})
+    first = endpoint.post({"id": a["id"], "decision": "approve"}).get_json()
+    assert first["status"] == "failed" and first["retryable"] is True
+    retry_id = first["retryApproval"]["id"]
+    assert retry_id != a["id"]
+    second = endpoint.post({"id": retry_id, "decision": "approve"}).get_json()
+    assert second["status"] == "done" and request_ids == [a["id"], retry_id]
+
+
 def test_reject_drops_the_action_and_tells_the_agent(endpoint):
     a = endpoint.store.create("owner-1", "comment_on_issue", {"number": 1, "body": "x"})
     r = endpoint.post({"id": a["id"], "decision": "reject"})

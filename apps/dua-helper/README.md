@@ -11,8 +11,9 @@ path. Needs Node 24 (the same version as the backend). No packages to install.
 2. On the computer: `node dua-helper.mjs pair DUA-7K3P-QX9M --name "Fareed PC"`
 3. Share a folder: `node dua-helper.mjs share "C:\Users\you\Projects"` (Dua sees the name `Projects`;
    only while `run` is open can Dua AI list it and read text files in it).
-4. Keep Dua updated: `node dua-helper.mjs run`. Leave that window open. Ctrl+C stops it, the app shows
-   the computer as off after about 2 minutes, and nothing can be read any more.
+4. Keep Dua updated: `node dua-helper.mjs run`. Leave that window open. Ctrl+C (or closing it) finishes any
+   active read, tells Dua the computer is off right away, and stops; if the server cannot be reached, the
+   app shows it as off after about 2 minutes.
 
 Other commands: `status` (what is linked and shared), `unshare Projects`, `forget` (deletes the link on this
 computer; remove it in the app too).
@@ -40,6 +41,6 @@ computer; remove it in the app too).
 the computer token and the full folder paths. Treat it like a password: anyone with this file can make Dua
 show the computer as on. Removing the computer in the app makes the token useless at once.
 
-Server side: `POST /api/computers/pair` and `POST /api/computers/heartbeat` in `API_CONTRACT.md`, section
+Server side: `POST /api/computers/pair`, `POST /api/computers/heartbeat` and `POST /api/computers/disconnect` in `API_CONTRACT.md`, section
 "Computers (Phase 1: link and presence)"; `POST /api/computers/reads/next` and `/reads/:id` in the section
 "Computers (Phase 2: read shared folders)".
