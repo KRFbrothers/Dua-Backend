@@ -594,3 +594,141 @@ def test_team_route_key_mode_does_not_set_enterprise_env(client, monkeypatch, st
     assert seen["GOOGLE_GENAI_USE_VERTEXAI"] == "TRUE"
     assert seen["GOOGLE_GENAI_USE_ENTERPRISE"] is None
     assert seen["GOOGLE_CLOUD_LOCATION"] is None
+
+
+# ---------------------------------------------------------------- TEAM_RUN_RESUME=1: a stopped team run goes on
+RUN_ID = "7b6f1c2e-4d3a-4f5b-9a8c-1e2d3c4b5a69"
+
+
+def test_resume_switch_is_off_by_default_and_needs_the_workflow(monkeypatch):
+    monkeypatch.delenv("TEAM_RUN_RESUME", raising=False)
+    monkeypatch.setenv("TEAM_RUN_WORKFLOW", "1")
+    assert team_run.resume_enabled() is False
+    monkeypatch.setenv("TEAM_RUN_RESUME", "1")
+    assert team_run.resume_enabled() is True
+    monkeypatch.delenv("TEAM_RUN_WORKFLOW", raising=False)
+    assert team_run.resume_enabled() is False
+
+
+def test_bad_resume_run_id_is_400_without_model_calls(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    response = client.post("/api/team/run", json=body(resumeRunId="not-a-uuid"))
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Invalid resumeRunId."}
+    assert calls == []
+
+
+def test_resume_run_id_while_resume_is_off_is_502_without_model_calls(client, monkeypatch):
+    calls = use(monkeypatch, json.dumps(TEAM_PLAN))
+    monkeypatch.delenv("TEAM_RUN_RESUME", raising=False)
+    response = client.post("/api/team/run", json=body(resumeRunId=RUN_ID))
+    assert response.status_code == 502
+    assert calls == []
+
+
+class Crash(BaseException):
+    """Stands in for the engine process dying mid run: not an Exception, so nothing in the run catches it."""
+
+
+def resume_team_model(crash=None):
+    """Real-SDK offline model, 50 tokens per call. crash: helper name that waits until the other two helpers have
+    answered, then raises Crash."""
+    import asyncio
+
+    from google.adk.models import BaseLlm, LlmResponse
+    from google.genai import types
+
+    seen, answered = [], {"n": 0}
+
+    class Scripted(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            system = str(llm_request.config.system_instruction or "")
+            seen.append(system)
+            if "lead of the owner's agent team" in system:
+                text = json.dumps(TEAM_PLAN)
+            elif "Helper results" in system:
+                text = "FINAL\nWho did what:\n- Research: prices"
+            else:
+                agent = next(a["name"] for a in AGENTS if system.startswith(f"You are {a['name']}"))
+                if agent == crash:
+                    for _ in range(300):
+                        if answered["n"] >= 2:
+                            break
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.5)  # let the other helpers' events reach the session DB
+                    raise Crash()
+                answered["n"] += 1
+                text = f"{agent} part done"
+            yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]),
+                              usage_metadata=types.GenerateContentResponseUsageMetadata(
+                                  prompt_token_count=30, candidates_token_count=20, total_token_count=50))
+
+    return Scripted(model="scripted"), seen
+
+
+def use_resume(monkeypatch, tmp_path, model):
+    pytest.importorskip("google.adk")
+    pytest.importorskip("sqlalchemy")
+    pytest.importorskip("aiosqlite")
+    from dua_engine.agent import agent_store
+    use_workflow(monkeypatch, model)
+    monkeypatch.setenv("TEAM_RUN_RESUME", "1")
+    monkeypatch.setenv("ADK_SESSION_DB_URL", "sqlite:///" + str(tmp_path / "team.sqlite"))
+    agent_store.initialize()
+    monkeypatch.setattr(team_run, "uuid", SimpleNamespace(uuid4=lambda: RUN_ID, UUID=uuid.UUID))
+
+
+def helper_names(seen):
+    return sorted(a["name"] for system in seen for a in AGENTS if system.startswith(f"You are {a['name']}"))
+
+
+def test_real_adk_resume_reruns_only_the_unfinished_helper(client, monkeypatch, tmp_path):
+    pytest.importorskip("google.adk")
+    model, seen = resume_team_model(crash="Coder")
+    use_resume(monkeypatch, tmp_path, model)
+    with pytest.raises(Crash):
+        client.post("/api/team/run", json=body())
+    assert helper_names(seen) == ["Coder", "Research", "Writer"]
+
+    model, seen = resume_team_model()
+    monkeypatch.setattr("dua_engine.agent.agent_models.resolve", lambda role, default, tiered=True: model)
+    response = client.post("/api/team/run", json=body(resumeRunId=RUN_ID))
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["route"] == "team" and data["answer"].startswith("FINAL")
+    assert not any("lead of the owner's agent team" in system for system in seen)  # no second lead call
+    assert helper_names(seen) == ["Coder"]  # Research and Writer finished before the stop
+    merger = next(system for system in seen if "Helper results" in system)
+    assert "Research part done" in merger and "Writer part done" in merger and "Coder part done" in merger
+    assert data["usage"] == {"total_tokens": 100}  # Coder + merger only
+
+    # A late resume of a merged run sends the saved answer with no model call.
+    model, seen = resume_team_model()
+    monkeypatch.setattr("dua_engine.agent.agent_models.resolve", lambda role, default, tiered=True: model)
+    again = client.post("/api/team/run", json=body(resumeRunId=RUN_ID, stream=True))
+    events = sse_events(again)
+    assert seen == []
+    assert {"type": "team_session", "runId": RUN_ID, "resumable": True} in events
+    assert "".join(e["delta"] for e in events if e["type"] == "text") == data["answer"]
+
+
+def test_real_adk_new_run_sends_team_session_event(client, monkeypatch, tmp_path):
+    pytest.importorskip("google.adk")
+    model, _ = resume_team_model()
+    use_resume(monkeypatch, tmp_path, model)
+    events = sse_events(client.post("/api/team/run", json=body(stream=True)))
+    assert {"type": "team_session", "runId": RUN_ID, "resumable": True} in events
+    assert events[-1]["type"] == "done"
+
+
+def test_real_adk_resume_of_another_owners_run_is_502(client, monkeypatch, tmp_path):
+    pytest.importorskip("google.adk")
+    model, _ = resume_team_model()
+    use_resume(monkeypatch, tmp_path, model)
+    assert client.post("/api/team/run", json=body()).status_code == 200
+    model, seen = resume_team_model()
+    monkeypatch.setattr("dua_engine.agent.agent_models.resolve", lambda role, default, tiered=True: model)
+    monkeypatch.setattr(engine, "verify_owner", lambda _auth="": "owner-2")
+    response = client.post("/api/team/run", json=body(resumeRunId=RUN_ID))
+    assert response.status_code == 502
+    assert seen == []

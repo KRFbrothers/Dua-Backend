@@ -368,6 +368,25 @@ async def append_approval_outcome(owner, task_id, message, state_delta=None):
         await store.close()
 
 
+async def save_state(owner, task_id, state_delta):
+    """Append one system event with a state update to an owned ADK session; None when it is not found."""
+    import uuid
+
+    from google.adk.events import Event, EventActions
+
+    uuid.UUID(task_id)
+    store = service()
+    try:
+        session = await store.get_session(app_name='dua-agent', user_id=owner, session_id=task_id)
+        if session is None:
+            return None
+        await store.append_event(session, Event(invocation_id=str(uuid.uuid4()), author='system',
+                                                actions=EventActions(state_delta=dict(state_delta))))
+        return session
+    finally:
+        await store.close()
+
+
 def status():
     """Read-only deployment diagnostic; never creates tables or exposes a DB URL."""
     if not database_url():

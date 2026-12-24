@@ -154,6 +154,11 @@ async def run_agent_async(adk, agent, message, max_calls, on_thought=None, cance
                 safe = redactor.feed(final=True)
                 if safe and on_text(safe) is False:
                     raise agent_tools.Cancelled()
+            on_state = session_options.get("on_state") if session_options else None
+            if callable(on_state) and database is not None:
+                # Saved state after the run, e.g. a resumed team Workflow reads helpers that finished earlier.
+                saved = await database.get_session(app_name="dua-agent", user_id=user_id, session_id=session.id)
+                on_state(dict(getattr(saved, "state", None) or {}))
             if session_options and database is not None:
                 awaiting_fn = session_options.get("is_awaiting_approval")
                 awaiting = bool(awaiting_fn()) if callable(awaiting_fn) else False
