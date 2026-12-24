@@ -42,14 +42,14 @@ export function userToken(request) {
  * account is refused (the friends part was removed by owner decision on 2026-12-15).
  * Returns {user, token, role: 'owner'} or throws StorageError with a user-facing message.
  */
-export async function resolveOwner(request, { env = {}, fetcher = fetch, feature = 'stored files', auth = null, bypassCache = false } = {}) {
+export async function resolveOwner(request, { env = {}, fetcher = fetch, feature = 'stored files', auth = null, owner: preverifiedOwner = null, bypassCache = false } = {}) {
   const owner = ownerEmail(env.DUA_ALLOWED_EMAIL);
   if (owner === '') throw new StorageError(`Set DUA_ALLOWED_EMAIL (your personal account) before enabling ${feature}.`, 503);
   if (owner === null) throw new StorageError('Allowed account email setup is invalid.', 503);
   const ownerIdProblem = aiOwnerProblem(env);
   if (ownerIdProblem) throw new StorageError(ownerIdProblem, 503);
   const supabaseUrl = String(env.SUPABASE_URL || '').trim().replace(/\/$/, '');
-  const reused = bypassCache ? null : matchVerifiedAuth(auth || getRequestAuth(), request, supabaseUrl);
+  const reused = bypassCache ? null : matchVerifiedAuth(auth || preverifiedOwner || getRequestAuth(), request, supabaseUrl);
   if (reused) {
     if (!isConfirmedNonAnonymousUser(reused.user)) {
       throw new StorageError('A verified owner account is required. Sign in and retry.', 403);

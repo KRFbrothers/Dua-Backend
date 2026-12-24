@@ -103,9 +103,10 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
     headers.set('Retry-After', String(burst.retryAfterSeconds));
     return denied('Too many requests. Wait before trying again.', 429, { retryAfterSeconds: burst.retryAfterSeconds });
   }
+  const verifiedOwner = token ? { user, token, role } : null;
   // The owner's optional daily cap (DUA_DAILY_REQUEST_LIMIT).
   const dailyLimit = hasLimit ? limit : null;
-  if (dailyLimit === null) return { allowed: true, user, token, role, headers, refreshed };
+  if (dailyLimit === null) return { allowed: true, user, token, role, owner: verifiedOwner, headers, refreshed };
 
   const serviceKey = adminKey(env.serviceRoleKey || env.SUPABASE_SERVICE_ROLE_KEY);
   if (!serviceKey) return denied('Daily request usage setup requires its server admin key and migration.', 503);
@@ -125,7 +126,7 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
       headers.set('Retry-After', String(retryAfterSeconds));
       return denied('Daily request limit reached. It resets at midnight UTC.', 429, { retryAfterSeconds });
     }
-    return { allowed: true, user, token, role, headers, refreshed, usage: { used: usage.used, limit: dailyLimit, resetAt: usage.resetAt } };
+    return { allowed: true, user, token, role, owner: verifiedOwner, headers, refreshed, usage: { used: usage.used, limit: dailyLimit, resetAt: usage.resetAt } };
   } catch {
     return denied('Daily request usage storage is unavailable. Retry after checking setup.', 503);
   }

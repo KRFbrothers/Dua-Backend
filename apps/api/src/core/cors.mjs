@@ -11,6 +11,33 @@ export function allowedWebOrigins(env = process.env) {
   return new Set(raw.split(',').map(item => item.trim().replace(/\/$/, '')).filter(item => item && item !== '*'));
 }
 
+/**
+ * Configured canonical public origin (DUA_PUBLIC_ORIGIN):
+ * '' when unset, normalized exact http(s) origin when valid, or null when malformed.
+ */
+export function configuredPublicOrigin(env = process.env) {
+  const raw = String(env?.DUA_PUBLIC_ORIGIN ?? env?.publicOrigin ?? '').trim();
+  if (!raw) return '';
+  if (/[\s*?#]/.test(raw)) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+  if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
+  if (!parsed.hostname) return null;
+  return parsed.origin;
+}
+
+/** A static message (never echoing the configured value) when DUA_PUBLIC_ORIGIN is malformed, else null. */
+export function publicOriginProblem(env = process.env) {
+  return configuredPublicOrigin(env) === null
+    ? 'DUA_PUBLIC_ORIGIN must be one exact http:// or https:// origin with no path, query, fragment or wildcard.'
+    : null;
+}
+
 /** True when the request has no Origin, the API's own origin, or a listed UI origin. */
 export function requestOriginAllowed(request, url, env = process.env) {
   const origin = request.headers.get('origin') || '';

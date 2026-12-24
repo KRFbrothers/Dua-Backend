@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ownsPath } from './file-types.mjs';
 import { validateCloudSnapshot } from './cloud-snapshot.mjs';
-import { requestOriginAllowed, allowedWebOrigins } from './cors.mjs';
+import { requestOriginAllowed, allowedWebOrigins, configuredPublicOrigin } from './cors.mjs';
 import { authRateLimiter } from './request-rate-limit.mjs';
 import { getRequestAuth, setRequestAuth } from './request-logging.mjs';
 const cookieNames={access:'dua_access',refresh:'dua_refresh'};
@@ -331,7 +331,9 @@ export async function handleAccount(req,env={}){
     let parsedUrl;try{parsedUrl=new URL(redirectTarget);}catch{return json({error:'Invalid redirect URL.'},400);}
     if(!['https:','http:'].includes(parsedUrl.protocol))return json({error:'Redirect URL must use http or https.'},400);
     const allowed=allowedWebOrigins(env);
-    if(parsedUrl.origin!==url.origin&&!allowed.has(parsedUrl.origin))return json({error:'Redirect URL is not allowed.'},400);
+    const canonicalOrigin=configuredPublicOrigin(env);
+    if(canonicalOrigin)allowed.add(canonicalOrigin);
+    if(!allowed.has(parsedUrl.origin))return json({error:'Redirect URL is not allowed.'},400);
    }
    const recoverBody={email};
    if(redirectTarget)recoverBody.redirect_to=redirectTarget;
