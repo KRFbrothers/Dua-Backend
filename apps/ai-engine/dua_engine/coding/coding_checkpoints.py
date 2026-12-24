@@ -83,8 +83,6 @@ def save(workspace, owner):
         raise
     except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable; check init-db and the private database configuration.") from None
-    finally:
-        db.dispose()
 
 
 def load(owner, checkpoint_id, repository):
@@ -120,8 +118,6 @@ def load(owner, checkpoint_id, repository):
         raise
     except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable.") from None
-    finally:
-        db.dispose()
 
 
 def list_owned(owner, repository):
@@ -137,5 +133,3 @@ def list_owned(owner, repository):
         return {"checkpoints": [dict(row) for row in rows]}
     except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable.") from None
-    finally:
-        db.dispose()

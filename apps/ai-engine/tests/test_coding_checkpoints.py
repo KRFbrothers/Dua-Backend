@@ -229,7 +229,7 @@ def test_save_new_update_quota_revision_conflict_and_disposal(monkeypatch):
     assert conn.driver_sql == ["SET LOCAL statement_timeout = '5000ms'"]
     assert locked == [("owner-a", "coding-workspaces")]
     assert [s.kind for s in seen] == ["delete", "select", "insert"]
-    assert eng.disposed is True
+    assert eng.disposed is False
 
     # Quota reached (20)
     _, eng_quota, _ = _install_fake_sqlalchemy(
@@ -238,7 +238,7 @@ def test_save_new_update_quota_revision_conflict_and_disposal(monkeypatch):
     )
     with pytest.raises(coding.CodingError, match="quota reached"):
         coding_checkpoints.save(_fake_workspace(), "owner-a")
-    assert eng_quota.disposed is True
+    assert eng_quota.disposed is False
 
     # Optimistic revision conflict on update (rowcount == 0)
     _, eng_conflict, _ = _install_fake_sqlalchemy(
@@ -247,16 +247,16 @@ def test_save_new_update_quota_revision_conflict_and_disposal(monkeypatch):
     )
     with pytest.raises(coding.CodingError, match="changed elsewhere or expired"):
         coding_checkpoints.save(_fake_workspace(checkpoint_id=CHECKPOINT_ID, revision=2), "owner-a")
-    assert eng_conflict.disposed is True
+    assert eng_conflict.disposed is False
 
-    # Unexpected storage exception becomes CodingError and still disposes engine
+    # Unexpected storage exception becomes CodingError; the shared cached engine stays open
     _, eng_err, _ = _install_fake_sqlalchemy(
         monkeypatch,
         execute_fn=lambda stmt: (_ for _ in ()).throw(RuntimeError("db down")),
     )
     with pytest.raises(coding.CodingError, match="storage is unavailable"):
         coding_checkpoints.save(_fake_workspace(), "owner-a")
-    assert eng_err.disposed is True
+    assert eng_err.disposed is False
 
 
 def test_save_rejects_oversized_serialized_payload(monkeypatch):
@@ -280,7 +280,7 @@ def test_load_validates_id_version_base_revision_and_storage_errors(monkeypatch)
     _, eng_none, _ = _install_fake_sqlalchemy(monkeypatch, execute_fn=lambda stmt: _FakeResult(rows=[]))
     with pytest.raises(coding.CodingError, match="not found or expired"):
         coding_checkpoints.load("owner-a", CHECKPOINT_ID, REPO)
-    assert eng_none.disposed is True
+    assert eng_none.disposed is False
 
     valid_files = [{"path": "src/a.py", "content": "x = 1\n"}]
     base_row = {
@@ -320,7 +320,7 @@ def test_load_validates_id_version_base_revision_and_storage_errors(monkeypatch)
     )
     with pytest.raises(coding.CodingError, match="storage is unavailable"):
         coding_checkpoints.load("owner-a", CHECKPOINT_ID, REPO)
-    assert eng_err.disposed is True
+    assert eng_err.disposed is False
 
 
 def test_list_owned_returns_rows_and_handles_storage_error(monkeypatch):
@@ -328,14 +328,14 @@ def test_list_owned_returns_rows_and_handles_storage_error(monkeypatch):
     row = {"id": CHECKPOINT_ID, "revision": 1, "base_sha": BASE_SHA, "updated": 100.0, "expires": 200.0}
     _, eng, _ = _install_fake_sqlalchemy(monkeypatch, execute_fn=lambda stmt: _FakeResult(rows=[row]))
     assert coding_checkpoints.list_owned("owner-a", REPO) == {"checkpoints": [row]}
-    assert eng.disposed is True
+    assert eng.disposed is False
 
     _, eng_err, _ = _install_fake_sqlalchemy(
         monkeypatch, execute_fn=lambda stmt: (_ for _ in ()).throw(RuntimeError("down"))
     )
     with pytest.raises(coding.CodingError, match="storage is unavailable"):
         coding_checkpoints.list_owned("owner-a", REPO)
-    assert eng_err.disposed is True
+    assert eng_err.disposed is False
 
 
 # ---------------------------------------------------------------- Real SQLite integration (when SQLAlchemy is installed)
