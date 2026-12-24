@@ -493,7 +493,7 @@ def test_evaluation_cli_writes_a_report_and_fails_missing_answers(tmp_path):
 
 
 def test_tool_schema_cached_single_wrapper_validation_and_configured_registry_cache(monkeypatch):
-    import pydantic
+    pydantic = pytest.importorskip('pydantic')
 
     from dua_engine.agent import agent_toolkit, agent_tools
 
