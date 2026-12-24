@@ -5,7 +5,7 @@ ENV PYTHONUNBUFFERED=1 PORT=8080 DUA_BUILD_SHA=$DUA_BUILD_SHA \
     ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=""
 WORKDIR /app
 COPY requirements*.txt ./
-RUN python -m pip install --no-cache-dir -r "$REQUIREMENTS" \
+RUN python -m pip install --no-cache-dir --require-hashes -r "$REQUIREMENTS" \
     && python -m pip check \
     && python -m compileall -q "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 RUN groupadd --gid 10001 dua && useradd --uid 10001 --gid dua --no-create-home dua
