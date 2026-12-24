@@ -1,6 +1,8 @@
 """Device boundary tests: fake displays/PTYs, no device control, Docker or provider calls."""
 import asyncio
 import base64
+import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,9 +13,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dua_engine.automation.agent_automation as automation
 from dua_engine.agent import agent_safety, agent_tools
+from dua_engine.automation import automation_terminal
 from dua_engine.automation.automation_companion import Companion, create_app
 from dua_engine.automation.automation_drivers import Android, Browser, point, public_url
-from dua_engine.automation.automation_terminal import MAX_SESSIONS, Session, Terminals
+from dua_engine.automation.automation_terminal import MAX_SESSIONS, Session, Terminals, cleanup_orphans
 
 OWNER = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
@@ -345,13 +348,146 @@ def test_terminal_profile_requires_digest():
         Session(OWNER, "python", "python:latest", spawn=Mock())
 
 
+def _flag_values(args, flag):
+    """Return values for a CLI flag whether passed as `--flag=val` or `--flag val`."""
+    values = []
+    prefix = flag + "="
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == flag and index + 1 < len(args):
+            values.append(args[index + 1])
+            index += 2
+            continue
+        if item.startswith(prefix):
+            values.append(item[len(prefix):])
+        index += 1
+    return values
+
+
 def test_terminal_container_isolated(monkeypatch):
+    monkeypatch.delenv("DUA_SANDBOX_RUNTIME", raising=False)
+    monkeypatch.setenv("HOST_SECRET_SHOULD_NOT_LEAK", "top-secret")
     monkeypatch.setattr(Session, "pump", lambda s: None)
+    rm_calls = []
+
+    def fake_run(argv, **kwargs):
+        rm_calls.append((list(argv), kwargs))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(automation_terminal.subprocess, "run", fake_run)
     spawn = Mock(return_value=Mock())
     session = Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=spawn)
     args = spawn.call_args.args[1]
-    assert args[args.index("--network") + 1] == "none"
-    assert args[args.index("--user") + 1] == "10001:10001"
-    assert "--read-only" in args and "--pull=never" in args
+    spawn_env = spawn.call_args.kwargs["env"]
+
+    assert _flag_values(args, "--host") == ["unix:///var/run/docker.sock"]
+    config_dirs = _flag_values(args, "--config")
+    assert len(config_dirs) == 1
+    config_dir = Path(config_dirs[0])
+    assert config_dir.is_dir()
+    assert config_dir.stat().st_mode & 0o077 == 0
+    assert json.loads((config_dir / "config.json").read_text(encoding="utf-8")) == {"auths": {}, "proxies": {}}
+
+    assert spawn_env == {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+    assert "HOST_SECRET_SHOULD_NOT_LEAK" not in spawn_env
+
+    assert _flag_values(args, "--pull") == ["never"]
+    assert _flag_values(args, "--network") == ["none"]
+    assert _flag_values(args, "--ipc") == ["none"]
+    assert _flag_values(args, "--user") == ["10001:10001"]
+    assert _flag_values(args, "--cap-drop") == ["ALL"]
+    assert _flag_values(args, "--security-opt") == ["no-new-privileges:true"]
+    assert _flag_values(args, "--cgroupns") == ["private"]
+    assert _flag_values(args, "--cpus") == ["1"]
+    assert _flag_values(args, "--memory") == ["512m"]
+    assert _flag_values(args, "--memory-swap") == _flag_values(args, "--memory")
+    assert _flag_values(args, "--pids-limit") == ["128"]
+    ulimits = set(_flag_values(args, "--ulimit"))
+    assert "nofile=1024:1024" in ulimits
+    assert f"fsize={128 * 1048576}:{128 * 1048576}" in ulimits
+    assert "core=0:0" in ulimits
+    assert _flag_values(args, "--log-driver") == ["none"]
+    assert "--no-healthcheck" in args
+    assert "--read-only" in args and "--init" in args
+    assert _flag_values(args, "--workdir") == ["/workspace"]
+    assert _flag_values(args, "--entrypoint") == ["/bin/sh"]
+    assert _flag_values(args, "--runtime") == []
     assert "-v" not in args and "--mount" not in args
+
+    tmpfs_mounts = {spec.split(":", 1)[0]: set(spec.split(":", 1)[1].split(",")) for spec in _flag_values(args, "--tmpfs")}
+    assert {"rw", "noexec", "nosuid", "nodev", "uid=10001", "gid=10001"} <= tmpfs_mounts["/tmp"]
+    assert {"rw", "nosuid", "nodev", "uid=10001", "gid=10001"} <= tmpfs_mounts["/workspace"]
     assert session.name.startswith("dua-auto-")
+
+    session.close()
+    assert not config_dir.exists()
+    assert len(rm_calls) == 1
+    rm_argv, rm_kwargs = rm_calls[0]
+    assert rm_argv == ["docker", "--host=unix:///var/run/docker.sock", "--config", str(config_dir), "rm", "-f", session.name]
+    assert rm_kwargs["env"] == {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+
+
+def test_terminal_runtime_runsc_and_invalid_rejected(monkeypatch):
+    monkeypatch.setattr(Session, "pump", lambda s: None)
+    monkeypatch.setattr(automation_terminal.subprocess, "run", Mock())
+    monkeypatch.setenv("DUA_SANDBOX_RUNTIME", "runsc")
+    spawn = Mock(return_value=Mock())
+    session = Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=spawn)
+    try:
+        args = spawn.call_args.args[1]
+        assert _flag_values(args, "--runtime") == ["runsc"]
+    finally:
+        session.close()
+
+    monkeypatch.setenv("DUA_SANDBOX_RUNTIME", "runc")
+    spawn_invalid = Mock()
+    with pytest.raises(ValueError, match="DUA_SANDBOX_RUNTIME"):
+        Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=spawn_invalid)
+    assert not spawn_invalid.called
+
+
+def test_terminal_cleans_temp_config_on_startup_failure(monkeypatch):
+    monkeypatch.delenv("DUA_SANDBOX_RUNTIME", raising=False)
+    monkeypatch.setattr(automation_terminal.subprocess, "run", Mock())
+
+    # 1) expect_exact fails -> Session.close removes temp config dir
+    proc = Mock()
+    proc.expect_exact.side_effect = RuntimeError("prompt timeout")
+    spawn = Mock(return_value=proc)
+    with pytest.raises(ValueError, match="Terminal could not start"):
+        Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=spawn)
+    config_dir = Path(_flag_values(spawn.call_args.args[1], "--config")[0])
+    assert not config_dir.exists()
+
+    # 2) spawn itself raises -> temp config dir is still cleaned up
+    seen_dirs = []
+
+    def failing_spawn(_cmd, args, **_kwargs):
+        seen_dirs.append(Path(_flag_values(args, "--config")[0]))
+        raise OSError("docker missing")
+
+    with pytest.raises(OSError, match="docker missing"):
+        Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=failing_spawn)
+    assert len(seen_dirs) == 1 and not seen_dirs[0].exists()
+
+
+def test_cleanup_orphans_uses_isolated_cli_and_cleans_config_dir(monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((list(argv), kwargs, Path(_flag_values(argv, "--config")[0]).is_dir()))
+        if "ps" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"a1b2c3d4e5f6\n")
+        return subprocess.CompletedProcess(argv, 0, stdout=b"")
+
+    monkeypatch.setattr(automation_terminal.subprocess, "run", fake_run)
+    cleanup_orphans()
+    assert len(calls) == 2
+    for argv, kwargs, existed_during_call in calls:
+        assert existed_during_call
+        assert _flag_values(argv, "--host") == ["unix:///var/run/docker.sock"]
+        assert kwargs["env"] == {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+        assert not Path(_flag_values(argv, "--config")[0]).exists()
+    assert calls[0][0][4:] == ["ps", "-aq", "--filter", "label=" + automation_terminal.LABEL]
+    assert calls[1][0][4:] == ["rm", "-f", "a1b2c3d4e5f6"]

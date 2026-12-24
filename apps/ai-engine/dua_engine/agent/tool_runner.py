@@ -450,7 +450,13 @@ class AgentRun:
     def _handle_search_documents(self, _name, args, _command_progress):
         if self.env.get("documents") is None:
             return {"error": "Document retrieval is not configured."}
-        return {"matches": self.env["documents"].search(args.get("query"))}
+        project_id = self.env.get("project_id")
+        include_unscoped = bool(args.get("include_unscoped")) if project_id else False
+        return {"matches": self.env["documents"].search(
+            args.get("query"),
+            project_id=project_id,
+            include_unscoped=include_unscoped,
+        )}
 
     def _handle_fetch_url(self, _name, args, _command_progress):
         page = self.env["fetch"](str(args.get("url", "")))

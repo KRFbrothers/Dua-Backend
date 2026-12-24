@@ -23,6 +23,7 @@ cold start.
 from __future__ import annotations
 
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -35,9 +36,69 @@ health = Blueprint("dua_health", __name__)
 
 _STARTED = time.monotonic()
 _TIMEOUT = 4.0
+_READY_CACHE_TTL_SECONDS = 10.0
+_UNHEALTHY_CACHE_TTL_SECONDS = 3.0
+
+_READY_CACHE_LOCK = threading.Lock()
+_READY_CACHE_COND = threading.Condition(_READY_CACHE_LOCK)
+_READY_CACHE: tuple[float, dict[str, dict]] | None = None
+_READY_GENERATION = 0
+_READY_IN_FLIGHT = False
 
 
 _OPENER = build_no_redirect_opener()
+
+
+def _copy_checks(checks: dict[str, dict]) -> dict[str, dict]:
+    return {name: dict(value) for name, value in checks.items()}
+
+
+def _reset_readiness_cache() -> None:
+    """Clear the in-process readiness cache (for unit tests)."""
+    global _READY_CACHE, _READY_GENERATION, _READY_IN_FLIGHT
+    with _READY_CACHE_COND:
+        _READY_CACHE = None
+        _READY_GENERATION += 1
+        _READY_IN_FLIGHT = False
+        _READY_CACHE_COND.notify_all()
+
+
+def _cached_readiness_checks() -> dict[str, dict]:
+    """Return cached readiness checks with single-flight locking across threads."""
+    global _READY_CACHE, _READY_GENERATION, _READY_IN_FLIGHT
+    with _READY_CACHE_COND:
+        while True:
+            now = time.monotonic()
+            if _READY_CACHE is not None and now < _READY_CACHE[0]:
+                return _copy_checks(_READY_CACHE[1])
+            if not _READY_IN_FLIGHT:
+                _READY_IN_FLIGHT = True
+                break
+            seen_generation = _READY_GENERATION
+            while _READY_IN_FLIGHT:
+                _READY_CACHE_COND.wait()
+            if _READY_CACHE is not None and (
+                _READY_GENERATION != seen_generation or time.monotonic() < _READY_CACHE[0]
+            ):
+                return _copy_checks(_READY_CACHE[1])
+
+    checks: dict[str, dict] | None = None
+    try:
+        checks = {
+            "supabase": _check_supabase(),
+            "vertex": _check_vertex(),
+            "session_db": _check_session_db(),
+        }
+        return _copy_checks(checks)
+    finally:
+        with _READY_CACHE_COND:
+            if checks is not None:
+                ready = all(value.get("ok") for value in checks.values())
+                ttl = _READY_CACHE_TTL_SECONDS if ready else _UNHEALTHY_CACHE_TTL_SECONDS
+                _READY_CACHE = (time.monotonic() + ttl, checks)
+                _READY_GENERATION += 1
+            _READY_IN_FLIGHT = False
+            _READY_CACHE_COND.notify_all()
 
 
 def _no_store(payload, status: int):
@@ -135,7 +196,7 @@ def healthz():
 @health.route("/readyz", methods=["GET"])
 def readyz():
     """Readiness. Checks the dependencies this service actually needs."""
-    checks = {"supabase": _check_supabase(), "vertex": _check_vertex(), "session_db": _check_session_db()}
+    checks = _cached_readiness_checks()
     failed = [name for name, value in checks.items() if not value.get("ok")]
     ready = not failed
     payload = {

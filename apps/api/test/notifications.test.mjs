@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { handleService } from '../src/server/service-handler.mjs';
 import { buildFcmV1Payload, getGoogleOAuth2AccessToken, sendFcmV1Message, dispatchPushNotification } from '../src/core/notifications.mjs';
-import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
+import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
 
 const env = { ...filesEnv, FCM_PROJECT_ID: 'test-dua-firebase' };
 
