@@ -15,8 +15,7 @@
 //   PATCH  /api/chat-channels/:id { title?, group?, icon?, color?, subtitle? } -> { channel }
 //   GET    /api/chat-channels/:id/rules               -> { rules }
 //   DELETE /api/chat-channels/:id/rules/:ruleId       -> 204
-import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase, isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
 import { UUID } from './conversations.mjs';
 
@@ -60,22 +59,18 @@ export function sortChannels(channels) {
   });
 }
 
-function upstreamFailure(status) {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore('This account cannot use channels.', 403);
-  if (status === 404) return noStore('Channels are not set up. Apply the 202701020001_dua_chat_channels migration (see SUPABASE.md).', 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore('Channels are temporarily unavailable. Retry.', 502);
-}
-
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const upstreamFailure = createUpstreamFailure({
+  forbidden: 'This account cannot use channels.',
+  notFound: 'Channels are not set up. Apply the 202701020001_dua_chat_channels migration (see SUPABASE.md).',
+  fallback: 'Channels are temporarily unavailable. Retry.',
+});
 
 /**
  * Reads the editable channel fields from a body. `requireTitle` is true on create. Returns
  * { channel, title } with only the fields that were sent, or { error }.
  */
 export function channelFields(data, { requireTitle = false } = {}) {
-  if (!isObject(data)) return { error: 'Invalid request.' };
+  if (!isPlainObject(data)) return { error: 'Invalid request.' };
   const channel = {};
   let title;
   if (data.title !== undefined || requireTitle) {
@@ -121,39 +116,20 @@ export async function handleChatChannels(request, { env = process.env, fetcher =
 
   let data;
   if (request.method === 'POST' || request.method === 'PATCH') {
-    try { data = await readJsonLimited(request, MAX_BODY); }
-    catch (error) { return noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400); }
+    const parsed = await readJsonBody(request, MAX_BODY);
+    if (parsed.response) return parsed.response;
+    data = parsed.data;
   }
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-
-  // The anon (publishable) key only: a secret or service-role key is refused, never used.
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore(`${FEATURE} storage is not configured.`, 503);
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (table, path, init = {}) => fetcher(`${base}/rest/v1/${table}${path}`, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-  });
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE });
+  if (ctx.response) return ctx.response;
+  const { owner, db, ownerFilter, rowsOf } = ctx;
   const write = (table, path, method, body) => db(table, path, {
     method,
     headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
     body: JSON.stringify(body),
   });
   const me = owner.user.id;
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(me)}`;
-  const rowsOf = async response => {
-    const rows = await response.json().catch(() => null);
-    return Array.isArray(rows) ? rows : null;
-  };
 
   /** The owner's channel rows, or a Response on failure. */
   const readChannels = async () => {
