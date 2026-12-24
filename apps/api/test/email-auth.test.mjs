@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { handleAccount } from '../src/core/account.mjs';
 import { handleService } from '../src/server/service-handler.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
-import { handleService } from '../src/server/service-handler.mjs';
 import { mockFetch } from './helpers.mjs';
 
 const id='11111111-1111-4111-8111-111111111111';
