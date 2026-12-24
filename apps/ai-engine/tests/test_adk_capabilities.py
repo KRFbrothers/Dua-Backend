@@ -490,3 +490,80 @@ def test_evaluation_cli_writes_a_report_and_fails_missing_answers(tmp_path):
     assert adk_cli.main(['evaluate','--cases',str(cases),'--responses',str(responses),'--output',str(report)])==1
     result=json.loads(report.read_text())
     assert result['passed']==1 and result['cases']==2
+
+
+def test_tool_schema_cached_single_wrapper_validation_and_configured_registry_cache(monkeypatch):
+    pydantic = pytest.importorskip('pydantic')
+
+    from dua_engine.agent import agent_toolkit, agent_tools
+
+    # 1. pydantic.create_model runs once per Tool across repeated validate() calls
+    create_calls = []
+    real_create = pydantic.create_model
+
+    def tracked_create(*a, **k):
+        create_calls.append(a[0])
+        return real_create(*a, **k)
+
+    monkeypatch.setattr(pydantic, 'create_model', tracked_create)
+
+    def echo_metric(label: str, count: int = 1):
+        return {'label': label, 'count': count}
+
+    tool = agent_toolkit.Tool(echo_metric, kind='research', limit=10)
+    assert tool.validate({'label': 'a', 'count': 2}) == {'label': 'a', 'count': 2}
+    assert tool.validate({'label': 'b'}) == {'label': 'b', 'count': 1}
+    assert tool.validate({'label': 'c', 'count': 3}) == {'label': 'c', 'count': 3}
+    assert len(create_calls) == 1
+
+    # Invalid annotation still raises ValueError lazily inside validate()
+    def untyped_tool(x):
+        return {'x': x}
+
+    bad = agent_toolkit.Tool(untyped_tool, kind='research')
+    with pytest.raises(ValueError, match='explicitly typed'):
+        bad.validate({'x': 1})
+
+    # 2. Registry.wrappers + AgentRun.run_tool_timed validates once per ADK custom tool call,
+    # while direct Tool.run(args) still validates by default.
+    registry = agent_toolkit.Registry([tool])
+    validate_calls = []
+    orig_validate = agent_toolkit.Tool.validate
+
+    def tracked_validate(self, args):
+        validate_calls.append(self.name)
+        return orig_validate(self, args)
+
+    monkeypatch.setattr(agent_toolkit.Tool, 'validate', tracked_validate)
+    run = agent_tools.AgentRun({'custom_tools': registry, 'enqueue': lambda *a: True})
+
+    async def adk_call(name, args, validated=False):
+        return run.run_tool_timed(name, args, validated=validated)
+
+    wrapped = registry.wrappers('research', adk_call)[0]
+    assert asyncio.run(wrapped(label='hello', count=4)) == {'label': 'hello', 'count': 4}
+    assert validate_calls == ['echo_metric']
+
+    # Direct Tool.run keeps strict validation enabled by default
+    validate_calls.clear()
+    with pytest.raises(pydantic.ValidationError):
+        tool.run({'label': 'hello', 'count': 'not-an-int'})
+    assert validate_calls == ['echo_metric']
+
+    # 3. configured() caches Registry by ADK_TOOL_MODULES and resets on cache_clear()
+    agent_toolkit.configured.cache_clear()
+    monkeypatch.setenv('ADK_TOOL_MODULES', 'adk_examples.text_tools')
+    first = agent_toolkit.configured()
+    second = agent_toolkit.configured()
+    assert first is second and 'word_count' in first.tools
+
+    monkeypatch.setenv('ADK_TOOL_MODULES', '')
+    empty = agent_toolkit.configured()
+    assert empty is not first and not empty.tools
+
+    monkeypatch.setenv('ADK_TOOL_MODULES', 'adk_examples.text_tools')
+    assert agent_toolkit.configured() is first
+    agent_toolkit.configured.cache_clear()
+    rebuilt = agent_toolkit.configured()
+    assert rebuilt is not first and 'word_count' in rebuilt.tools
+
