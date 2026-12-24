@@ -100,7 +100,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  // Account and cloud routes: owner-locked by DUA_ALLOWED_EMAIL inside handleAccount (session, features and logout stay open).
  if(path==='/api/auth/reset-password'||path==='/api/cloud'||path==='/api/cloud/chat'||/^\/api\/account\/(session|refresh|logout|features|google-token|email-login|email-signup|password|reset-password|phone|profile|delete)$/.test(path)) {
   const handler=path==='/api/cloud'&&request.method==='GET'?handleCloudRead:handleAccount;
-  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,aiOwnerUserId:env.DUA_AI_OWNER_USER_ID,webOrigins:env.WEB_ORIGINS,DUA_AUTH_CACHE_TTL_SECONDS:env.DUA_AUTH_CACHE_TTL_SECONDS,fetcher});
+  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,aiOwnerUserId:env.DUA_AI_OWNER_USER_ID,webOrigins:env.WEB_ORIGINS,NODE_ENV:env.NODE_ENV,K_SERVICE:env.K_SERVICE,DUA_AUTH_MINUTE_LIMIT:env.DUA_AUTH_MINUTE_LIMIT,authRateLimiter:env.authRateLimiter,DUA_AUTH_CACHE_TTL_SECONDS:env.DUA_AUTH_CACHE_TTL_SECONDS,fetcher});
  }
  // Stored files: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), checked inside handleFiles.
  if(path.startsWith('/api/files/'))return handleFiles(request,{env,fetcher});
@@ -159,6 +159,11 @@ const validTurn=m=>!!m&&typeof m==='object'&&!Array.isArray(m)&&typeof m.role===
 // The engine reads only `text`; turn `content` (string or parts array) into text and drop `content`.
 const normalizeTurn=({content,...m})=>typeof m.text==='string'?m:{...m,text:typeof content==='string'?content:content.filter(p=>p&&typeof p.text==='string').map(p=>p.text).join('')};
 const noStore=(error,status)=>Response.json({error},{status,headers:{'Cache-Control':'no-store'}});
+const engineDeadlineMs=(mode,env)=>mode==='agent'?agentDeadlineMs(env):chatDeadlineMs(env);
+const fetchAborted=(error,signal)=>Boolean(error?.name==='TimeoutError'||error?.name==='AbortError'||signal?.aborted);
+const engineFetchError=(error,signal)=>fetchAborted(error,signal)
+ ?noStore('Chat engine response stopped or timed out. Try again.',504)
+ :noStore('Chat engine is not reachable. Try again.',502);
 const SKILL_ID=/^[a-z0-9][a-z0-9-]{0,63}$/;
 function duaAgentSkills(data,mode){
  if(!Object.prototype.hasOwnProperty.call(data,'skills'))return undefined;
@@ -203,8 +208,9 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  try{headers=await resolveEngineHeaders(env,bearer,{accept:'text/event-stream, application/json',native:true,fetcher,incoming:request.headers});}
  catch(error){return withAccess(noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503),access);}
  let upstream;
- try{upstream=await fetcher(target,{method:'POST',headers,body:JSON.stringify(payload),signal:AbortSignal.any([request.signal,AbortSignal.timeout(chatDeadlineMs(env))])});}
- catch{return withAccess(noStore('Chat engine is not reachable. Try again.',502),access);}
+ const signal=AbortSignal.any([request.signal,AbortSignal.timeout(engineDeadlineMs(mode,env))]);
+ try{upstream=await fetcher(target,{method:'POST',headers,body:JSON.stringify(payload),signal});}
+ catch(error){return withAccess(engineFetchError(error,signal),access);}
  const type=upstream.headers.get('content-type')||'';
  if(type.includes('text/event-stream')&&upstream.body)
   return withAccess(new Response(upstream.body,{status:upstream.status,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'}}),access);
@@ -274,8 +280,9 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  let outgoing=JSON.stringify(data);
  if(Buffer.byteLength(outgoing,'utf8')>NATIVE_AGENT_MAX_BYTES){delete data.agents;outgoing=JSON.stringify(data);}
  let upstream;
- try{upstream=await fetcher(target,{method:'POST',headers,body:outgoing,redirect:'error',signal:AbortSignal.any([request.signal,AbortSignal.timeout(agentDeadlineMs(env))])});}
- catch{return withAccess(noStore('Chat engine is not reachable. Try again.',502),access);}
+ const signal=AbortSignal.any([request.signal,AbortSignal.timeout(engineDeadlineMs(data.mode,env))]);
+ try{upstream=await fetcher(target,{method:'POST',headers,body:outgoing,redirect:'error',signal});}
+ catch(error){return withAccess(engineFetchError(error,signal),access);}
  const type=upstream.headers.get('content-type')||'';
  if(type.includes('text/event-stream')&&upstream.body)
   return withAccess(new Response(upstream.body,{status:upstream.status,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'}}),access);
