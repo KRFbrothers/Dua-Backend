@@ -216,11 +216,10 @@ test('SVG data URLs and SVG animation/foreign-content elements are blocked', () 
 
   for (const out of [prepareWebsiteHtml(wrap(fullSvg, cssSvg)), prepareSlidesHtml(deck(fullSvg, cssSvg))]) {
     assert.notEqual(out, '');
-    assert.equal(/<(animate|animatemotion|animatetransform|set|mpath|foreignobject|use|handler|script)\b/i.test(out), false);
+    assert.equal(/<(svg|circle|animate|animatemotion|animatetransform|set|mpath|foreignobject|use|handler|script)\b/i.test(out), false);
     assert.equal(/data:image\/svg\+xml/i.test(out), false);
     assert.match(out, /src="data:image\/png;base64,AAAA"/);
     assert.match(out, /url\(data:image\/webp;base64,BBBB\)/);
-    assert.match(out, /<circle cx="10" cy="10" r="5"><\/circle>/);
   }
 });
 
@@ -234,10 +233,10 @@ test('valid title and style are preserved while nested closing tags and SVG styl
   const trickyBody = '<svg><style><img src=x onerror=alert(1)></style></svg><div style="background:&#117;rl(https://evil.example/a.png)">x</div>';
   const webOut = prepareWebsiteHtml(wrap(trickyBody, trickyHead));
   assert.notEqual(webOut, '');
-  assert.equal(/<img\b/i.test(webOut), false);
-  assert.equal((webOut.match(/<\/style>/gi) || []).length, 2);
+  assert.equal(/<(svg|img)\b/i.test(webOut), false);
+  assert.equal((webOut.match(/<\/style>/gi) || []).length, 1);
   assert.equal(webOut.includes('evil.example'), false);
-  assert.match(webOut, /<svg><style>&lt;img /);
+  assert.equal(webOut.includes('<img'), false);
 });
 
 test('prepareWebsiteHtml rejects oversized title or style blocks without slicing them open', () => {
@@ -293,4 +292,113 @@ test('safe viewport directives and non-viewport meta tags pass through intact', 
 
   assert.equal(sanitizeSlidesHtml(html), html);
   assert.equal(sanitizeWebsiteHtml(html), html);
+});
+
+test('foreign-namespace and active container tags are stripped with their contents in slides and website HTML', () => {
+  const payload = '<section><p>before</p></section>'
+    + '<svg><circle r="5"/><text>svg-inner</text></svg>'
+    + '<math><mtext><style><img src=x onerror=alert(1)></style>math-inner</mtext></math>'
+    + '<foreignobject><p>foreign-inner</p></foreignobject>'
+    + '<template><script>alert(1)</script><p>template-inner</p></template>'
+    + '<noscript><img src=x onerror=alert(1)>noscript-inner</noscript>'
+    + '<noembed>noembed-inner</noembed>'
+    + '<noframes>noframes-inner</noframes>'
+    + '<iframe src="https://evil.example">iframe-inner</iframe>'
+    + '<object data="https://evil.example"><param name="a" value="b">object-inner</object>'
+    + '<embed src="https://evil.example">embed-inner</embed>'
+    + '<embed src="https://evil.example/void">'
+    + '<applet code="Evil.class">applet-inner</applet>'
+    + '<section><p>after</p></section>';
+
+  for (const out of [sanitizeSlidesHtml(wrap(payload)), sanitizeWebsiteHtml(wrap(payload))]) {
+    assert.notEqual(out, '');
+    assert.equal(
+      /<(svg|math|foreignobject|template|noscript|noembed|noframes|iframe|object|embed|applet|script|img|param)\b/i.test(out),
+      false,
+    );
+    for (const leaked of [
+      'svg-inner', 'math-inner', 'foreign-inner', 'template-inner',
+      'noscript-inner', 'noembed-inner', 'noframes-inner', 'iframe-inner',
+      'object-inner', 'embed-inner', 'applet-inner', 'alert(1)',
+    ]) {
+      assert.equal(out.includes(leaked), false, `expected ${leaked} to be stripped`);
+    }
+    assert.match(out, /<section><p>before<\/p><\/section>/);
+    assert.match(out, /<section><p>after<\/p><\/section>/);
+  }
+});
+
+test('nested blocked container tags drop cleanly without leaking inner markup or fail closed when unclosed', () => {
+  const nested = '<svg><svg></svg><script>x</script>svg-leak</svg>'
+    + '<svg><svg/><script>y</script>svg-self-leak</svg>'
+    + '<math><math></math>math-leak</math>'
+    + '<template><template></template><p>template-leak</p></template>'
+    + '<p>kept</p>';
+
+  for (const sanitize of [sanitizeSlidesHtml, sanitizeWebsiteHtml]) {
+    const out = sanitize(wrap(nested));
+    assert.notEqual(out, '');
+    assert.equal(/<(svg|math|template|script)\b/i.test(out), false);
+    assert.equal(out.includes('leak'), false);
+    assert.match(out, /<p>kept<\/p>/);
+    assert.equal(sanitize(out), out);
+  }
+
+  const unclosedNested = wrap('<p>head</p><svg><svg>unclosed</svg><script>alert(1)</script><p>tail</p>');
+  for (const sanitize of [sanitizeSlidesHtml, sanitizeWebsiteHtml]) {
+    const out = sanitize(unclosedNested);
+    assert.equal(/<(svg|script)\b/i.test(out), false);
+    assert.equal(out.includes('alert(1)'), false);
+    assert.equal(out.includes('tail'), false);
+    assert.match(out, /<p>head<\/p>/);
+  }
+});
+
+test('CSS < characters are stripped inside style bodies and style attributes to block tag breakouts', () => {
+  const styleHead = '<style>body{content:"< /style><script>alert(1)</script>";color:navy}.x{content:"<img src=x>"}</style>';
+  const styleBody = '<p style="content:\'<script>alert(2)</script>\';color:green">ok</p>';
+  for (const sanitize of [sanitizeSlidesHtml, sanitizeWebsiteHtml]) {
+    const out = sanitize(wrap(styleBody, styleHead));
+    assert.notEqual(out, '');
+    const styleMatch = out.match(/<style>([\s\S]*?)<\/style>/i);
+    assert.ok(styleMatch);
+    assert.equal(styleMatch[1].includes('<'), false);
+    assert.equal(/<script\b|<img\b/i.test(out), false);
+    assert.match(out, /color:navy/);
+    assert.match(out, /color:green/);
+    assert.equal(sanitize(out), out);
+  }
+});
+
+test('data:image/svg+xml URLs are blocked in attributes and CSS while raster data URLs and safe anchors pass', () => {
+  const head = '<style>.bad{background:url(data:image/svg+xml;utf8,<svg/>)}.good{background:url(data:image/gif;base64,R0lGODlh)}</style>';
+  const body = '<a href="data:image/svg+xml;base64,PHN2Zz4=">bad</a>'
+    + '<img src="data:image/svg+xml;base64,PHN2Zz4=" alt="Blocked SVG">'
+    + '<img src="data:image/jpeg;base64,/9j/4AAQ" alt="Photo">'
+    + '<a href="#slide-2">Next</a>';
+
+  for (const sanitize of [sanitizeSlidesHtml, sanitizeWebsiteHtml]) {
+    const out = sanitize(wrap(body, head));
+    assert.equal(/data:image\/svg\+xml/i.test(out), false);
+    assert.match(out, /url\(data:image\/gif;base64,R0lGODlh\)/);
+    assert.match(out, /src="data:image\/jpeg;base64,\/9j\/4AAQ"/);
+    assert.match(out, /href="#slide-2"/);
+    assert.match(out, /Blocked SVG/);
+    assert.equal(sanitize(out), out);
+  }
+});
+
+test('standalone SVG sanitizer preserves benign svg while dropping math, template, object, embed, and applet with content', () => {
+  const dirty = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
+    + '<circle cx="5" cy="5" r="4"/>'
+    + '<math><mtext>bad-math</mtext></math>'
+    + '<template><script>alert(1)</script>bad-template</template>'
+    + '<object data="https://evil.example">bad-object</object>'
+    + '<embed src="https://evil.example"/>'
+    + '<applet code="Evil.class">bad-applet</applet>'
+    + '</svg>';
+  const out = prepareSvgContent(dirty);
+  assert.match(out, /<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 10 10">/);
+  assert.match(out, /<circle cx="5" cy="5" r="4"\/>/);
+  assert.doesNotMatch(out, /<(math|template|object|embed|applet|script)\b|bad-math|bad-template|bad-object|bad-applet/i);
 });

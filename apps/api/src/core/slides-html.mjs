@@ -15,13 +15,20 @@ export const SLIDES_MIN = 5;
 export const SLIDES_MAX = 10;
 export const SVG_MAX_BYTES = 200_000;
 
-const DROP_WITH_CONTENT = new Set(['script', 'foreignobject', 'iframe', 'noembed', 'noframes', 'xmp', 'plaintext', 'noscript']);
+const SVG_DROP_WITH_CONTENT = new Set([
+  'script', 'math', 'foreignobject', 'template', 'noscript', 'noembed', 'noframes',
+  'iframe', 'object', 'embed', 'applet', 'xmp', 'plaintext',
+]);
+const DROP_WITH_CONTENT = new Set(['svg', ...SVG_DROP_WITH_CONTENT]);
+const NESTABLE_DROP_TAGS = new Set(['svg', 'math', 'foreignobject', 'template', 'object', 'applet']);
+const BLOCKED_HTML_TAG = /<(script|svg|math|foreignobject|template|noscript|noembed|noframes|iframe|object|embed|applet|xmp|plaintext)\b/i;
+const BLOCKED_SVG_TAG = /<(script|math|foreignobject|template|noscript|noembed|noframes|iframe|object|embed|applet|xmp|plaintext)\b|\bsrcdoc\b/i;
 const RCDATA_TAGS = new Set(['title', 'textarea']);
 const DROP_TAG = new Set([
-  'frame', 'frameset', 'object', 'embed', 'applet', 'link', 'base', 'form',
+  'frame', 'frameset', 'link', 'base', 'form',
   'animate', 'animatemotion', 'animatetransform', 'set', 'mpath', 'use', 'handler', 'listener',
 ]);
-const SVG_DROP_TAG = new Set(['frame', 'frameset', 'object', 'embed', 'applet', 'link', 'base', 'form', 'meta', 'handler', 'listener', 'mpath']);
+const SVG_DROP_TAG = new Set(['frame', 'frameset', 'link', 'base', 'form', 'meta', 'handler', 'listener', 'mpath']);
 const SVG_ANIMATION_TAGS = new Set(['animate', 'set', 'animatetransform', 'animatemotion', 'animatecolor']);
 const URL_ATTRS = new Set(['src', 'href', 'action', 'formaction', 'poster', 'srcset', 'data', 'xlink:href', 'background', 'ping', 'cite', 'longdesc', 'manifest', 'codebase']);
 const SAFE_URL = /^(#[\w-]*|data:image\/(png|jpe?g|gif|webp)[;,])/i;
@@ -79,7 +86,7 @@ function cleanCss(css, { website = false, svg = false } = {}) {
   const safeUrl = svg ? SAFE_SVG_URL : SAFE_URL;
   let out = String(css || '').replace(/\\/g, '');
   out = out.replace(/<\/\s*style\b/gi, '');
-  out = out.replace(/<(?=[a-z/!?])/gi, '&lt;');
+  out = out.replace(/</g, '');
   out = out.replace(/@import\b[^;]*;?/gi, '');
   if (website || svg) out = out.replace(/expression\s*\([^)]*\)/gi, '');
   out = out.replace(/url\s*\(\s*(["']?)([^)"']*)\1\s*\)/gi, (match, _q, value) => (safeUrl.test(value.trim()) ? match : 'none'));
@@ -259,8 +266,37 @@ function rawCloseEnd(source, close) {
   return end < 0 ? source.length : end;
 }
 
+/** Start index of the matching closing tag `</tagName` for nestable container tags, or -1 if unclosed. */
+function findNestedClose(lower, tagName, fromIndex) {
+  const openNeedle = `<${tagName}`;
+  let depth = 1;
+  let pos = fromIndex;
+  while (pos < lower.length) {
+    let openIdx = lower.indexOf(openNeedle, pos);
+    while (openIdx >= 0) {
+      const after = lower[openIdx + openNeedle.length] || '';
+      if (!after || /[\t\n\f\r />]/.test(after)) break;
+      openIdx = lower.indexOf(openNeedle, openIdx + openNeedle.length);
+    }
+    const closeIdx = findRawClose(lower, tagName, pos);
+    if (closeIdx < 0) return -1;
+    if (openIdx >= 0 && openIdx < closeIdx) {
+      const openEnd = tagEnd(lower, openIdx);
+      if (openEnd < 0) return -1;
+      if (!/\/\s*>$/.test(lower.slice(openIdx, openEnd))) depth += 1;
+      pos = openEnd;
+      continue;
+    }
+    depth -= 1;
+    if (depth === 0) return closeIdx;
+    pos = rawCloseEnd(lower, closeIdx);
+  }
+  return -1;
+}
+
 function sanitizeOnce(source, { website = false, svg = false } = {}) {
   const lower = source.toLowerCase();
+  const dropWithContent = svg ? SVG_DROP_WITH_CONTENT : DROP_WITH_CONTENT;
   const dropTag = svg ? SVG_DROP_TAG : DROP_TAG;
   let out = '';
   let i = 0;
@@ -293,16 +329,22 @@ function sanitizeOnce(source, { website = false, svg = false } = {}) {
     i = end;
     if (!tag.name) continue;
     if (tag.closing) {
-      if (!DROP_WITH_CONTENT.has(tag.name) && !dropTag.has(tag.name) && !RCDATA_TAGS.has(tag.name) && tag.name !== 'style') {
+      if (!dropWithContent.has(tag.name) && !dropTag.has(tag.name) && !RCDATA_TAGS.has(tag.name) && tag.name !== 'style') {
         out += `</${svg ? tag.rawName : tag.name}>`;
       }
       continue;
     }
-    if (DROP_WITH_CONTENT.has(tag.name)) {
+    if (dropWithContent.has(tag.name)) {
       if (tag.name === 'plaintext') { i = source.length; break; }
       if (svg && tag.selfClosing) continue;
-      const close = findRawClose(lower, tag.name, i);
-      if (close < 0) { i = source.length; break; }
+      const close = NESTABLE_DROP_TAGS.has(tag.name)
+        ? findNestedClose(lower, tag.name, i)
+        : findRawClose(lower, tag.name, i);
+      if (close < 0) {
+        if (tag.name === 'embed') continue;
+        i = source.length;
+        break;
+      }
       i = rawCloseEnd(source, close);
       continue;
     }
@@ -340,7 +382,7 @@ export function sanitizeSlidesHtml(html) {
   let source = String(html || '');
   for (let pass = 0; pass < 8; pass += 1) {
     const next = sanitizeOnce(source).replace(/https?:\/\/[^\s"'<>)]*/gi, '');
-    if (next === source) return /<(script|foreignobject|iframe)\b|https?:\/\//i.test(next) ? '' : next;
+    if (next === source) return BLOCKED_HTML_TAG.test(next) || /https?:\/\//i.test(next) ? '' : next;
     source = next;
   }
   return '';
@@ -351,7 +393,7 @@ export function sanitizeWebsiteHtml(html) {
   let source = String(html || '');
   for (let pass = 0; pass < 8; pass += 1) {
     const next = sanitizeOnce(source, { website: true });
-    if (next === source) return /<(script|foreignobject|iframe)\b/i.test(next) ? '' : next;
+    if (next === source) return BLOCKED_HTML_TAG.test(next) ? '' : next;
     source = next;
   }
   return '';
@@ -363,7 +405,7 @@ export function sanitizeSvg(svg) {
   for (let pass = 0; pass < 8; pass += 1) {
     const next = sanitizeOnce(source, { svg: true });
     if (next === source) {
-      return /<(script|foreignobject|iframe|object|embed)\b|\bsrcdoc\b/i.test(next) ? '' : next;
+      return BLOCKED_SVG_TAG.test(next) ? '' : next;
     }
     source = next;
   }
@@ -426,7 +468,7 @@ export function normalizeHtmlMetadata(html, { title = '', defaultLang = 'en', fa
     if (!BCP47_LANG.test(existingLang)) {
       const attrs = parsed.attrs.filter(([n]) => n.toLowerCase() !== 'lang');
       attrs.push(['lang', lang]);
-      const rebuilt = `<html${attrs.map(([n, v]) => ` ${n.toLowerCase()}="${v.replace(/"/g, '&quot;')}"`).join('')}>`;
+      const rebuilt = `<html${attrs.map(([n, v]) => ` ${n.toLowerCase()}="${escapeAttr(v)}"`).join('')}>`;
       out = out.slice(0, htmlTag.start) + rebuilt + out.slice(htmlTag.end);
       htmlTag = { start: htmlTag.start, end: htmlTag.start + rebuilt.length, raw: rebuilt };
     }
