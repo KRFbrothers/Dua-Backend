@@ -159,8 +159,8 @@ test('Multi-turn Brave search rewrites follow-up queries and falls back on timeo
   );
   const body = await res.json();
   assert.equal(fetcher.calls.length, 3);
-  assert.match(fetcher.calls[0].url, /generativelanguage\.googleapis\.com/);
-  assert.match(fetcher.calls[1].url, /api\.search\.brave\.com/);
+  assert.equal(new URL(fetcher.calls[0].url).hostname, 'generativelanguage.googleapis.com');
+  assert.equal(new URL(fetcher.calls[1].url).hostname, 'api.search.brave.com');
   assert.equal(new URL(fetcher.calls[1].url).searchParams.get('q'), 'Perplexity AI vs Google Gemini comparison');
   assert.deepEqual(body.queries, ['Perplexity AI vs Google Gemini comparison']);
 
@@ -208,6 +208,7 @@ test('POST /api/chat persists dua_messages.sources, falls back on 400/403, and G
 
   const supaFetcher = async (url, init = {}) => {
     const u = String(url);
+    const { hostname } = new URL(u);
     const method = init.method || 'GET';
     if (u.endsWith('/auth/v1/user')) return Response.json({ id: OWNER_ID, email: 'owner@example.com' });
     if (u.includes('/rest/v1/dua_conversations')) return Response.json([{ id: CONV_ID, owner_id: OWNER_ID, agent_id: 'dua-ai', title: 'Research' }]);
@@ -251,7 +252,7 @@ test('POST /api/chat persists dua_messages.sources, falls back on 400/403, and G
         },
       ]);
     }
-    if (u.includes('generativelanguage.googleapis.com')) {
+    if (hostname === 'generativelanguage.googleapis.com') {
       return Response.json(geminiText('Grounded answer', {
         webSearchQueries: ['grounded query'],
         groundingChunks: [{ web: { uri: 'https://docs.example/page', title: 'Docs' } }],
