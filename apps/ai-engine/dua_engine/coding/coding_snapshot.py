@@ -80,15 +80,17 @@ def pack(files):
     if total > MAX_SOURCE_BYTES:
         raise coding.CodingError("Source snapshot exceeds the runner byte limit.")
     output = io.BytesIO()
-    with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as compressed:
-        with tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
-            for name, (raw, mode) in sorted(files.items()):
-                if not coding.valid_path(name) or len(raw) > MAX_SOURCE_FILE_BYTES:
-                    raise coding.CodingError("Invalid or oversized source snapshot file.")
-                member = tarfile.TarInfo(name)
-                member.size, member.mode = len(raw), (0o755 if mode == "100755" else 0o644)
-                member.uid = member.gid = 10001
-                archive.addfile(member, io.BytesIO(raw))
+    with (
+        gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive,
+    ):
+        for name, (raw, mode) in sorted(files.items()):
+            if not coding.valid_path(name) or len(raw) > MAX_SOURCE_FILE_BYTES:
+                raise coding.CodingError("Invalid or oversized source snapshot file.")
+            member = tarfile.TarInfo(name)
+            member.size, member.mode = len(raw), (0o755 if mode == "100755" else 0o644)
+            member.uid = member.gid = 10001
+            archive.addfile(member, io.BytesIO(raw))
     data = output.getvalue()
     if len(data) > MAX_ARCHIVE_BYTES:
         raise coding.CodingError("Compressed source snapshot exceeds the runner limit.")

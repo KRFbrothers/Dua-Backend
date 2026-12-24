@@ -7,10 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_tools as agent_tools
-import dua_engine.coding.coding_agent as coding_agent
-import dua_engine.coding.coding_terminal as coding_terminal
-import dua_engine.coding.coding_ui as coding_ui
+from dua_engine.agent import agent_tools
+from dua_engine.coding import coding_agent, coding_terminal, coding_ui
 
 
 def relay(monkeypatch):
@@ -22,7 +20,7 @@ def relay(monkeypatch):
 
 
 def snapshot(output="", state="running"):
-    return dict(output=output, state=state, profile="python", truncated=False)
+    return {"output": output, "state": state, "profile": "python", "truncated": False}
 
 
 def test_live_snapshots_hold_split_secrets_and_private_key_blocks(monkeypatch):
@@ -99,6 +97,7 @@ def test_runner_progress_is_emitted_only_after_identity_checks(monkeypatch, tamp
                 return {}
             if method == "POST":
                 self.payload = payload
+            assert self.payload is not None
             result = {key: self.payload[key] for key in ("id", "base_sha", "snapshot_sha256")}
             result.update(state="running" if method == "POST" else "succeeded", output="first\n", exit_code=0)
             if method == "POST" and tamper:
@@ -123,13 +122,15 @@ def test_timed_command_uses_one_activity_for_live_and_final_events(monkeypatch):
 
     def command(name, args, command_progress=None):
         callbacks.append(command_progress)
+        assert command_progress is not None
         command_progress(snapshot("working\n"))
-        return dict(state="succeeded", output="done\n", exit_code=0)
+        return {"state": "succeeded", "output": "done\n", "exit_code": 0}
 
     agent.coding = SimpleNamespace(lock=threading.RLock(), workspace=None, run_tool=command)
     monkeypatch.setattr(agent_tools, "call_with_deadline", lambda fn, *a, **kw: fn())
     result = agent.run_tool_timed("run_command", {"argv": ["python", "main.py"]})
     callbacks[0](snapshot("late\n"))
+    assert result is not None
     assert result["exit_code"] == 0
     assert [e["terminal"]["state"] for e in events] == ["preparing", "running", "succeeded"]
     assert len({e["terminal"]["id"] for e in events}) == 1

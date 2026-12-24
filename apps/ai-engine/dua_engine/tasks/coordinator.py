@@ -123,7 +123,7 @@ def run_agent_step(agent, prompt, inputs, complete, search):
             findings = search(job)
         except StepFailure:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - any search provider or SDK error stops research cleanly
             raise StepFailure("Search failed. Research stopped before any document was written.")
         findings = clip(findings, MAX_OUTPUT)
         if not findings:

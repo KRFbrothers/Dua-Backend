@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-import dua_engine.coding.coding_agent as coding_agent
+from dua_engine.coding import coding_agent
 
 PRECHECK_SECONDS = 20
 # Total CI waiting per request (both waits together), so a request stays inside Cloud Run's 900 s limit.
@@ -51,7 +51,8 @@ def precheck(files):
             for path, original in paths:
                 try:
                     done = subprocess.run([sys.executable, "-m", "py_compile", path], capture_output=True, text=True,
-                                          timeout=PRECHECK_SECONDS, cwd=root, env={"PATH": os.environ.get("PATH", "")})
+                                          timeout=PRECHECK_SECONDS, cwd=root, env={"PATH": os.environ.get("PATH", "")},
+                                          check=False)
                 except subprocess.TimeoutExpired:
                     problems.append(f"{original}: compile check timed out")
                     continue
@@ -80,7 +81,7 @@ class PrFlow:
         self.github, self.emit, self.progress, self.request_text = github, emit, progress, request_text
         self.clock, self.sleep = clock, sleep
         self.test = enabled() if test is None else test
-        self.pr = None  # {"number", "url", "branch", "sha", "title"}
+        self.pr: dict[str, str] | None = None  # {"number", "url", "branch", "sha", "title"}
         self.prechecks = 0
         self.fixed = False
         self.ci = None
@@ -117,7 +118,7 @@ class PrFlow:
             status = dict(status, state="still_running" if status.get("state") in ("pending", "none") else status["state"])
         self.ci_left -= self.clock() - started
         self.progress("ci", f"CI: {status['state'].replace('_', ' ')}", "done")
-        coding_agent_log(f"ci {self.pr['url']}: {status['state']}")
+        coding_agent_log(f"ci {self.pr['url'] if self.pr else 'no pull request'}: {status['state']}")
         self.ci = status
         return status
 

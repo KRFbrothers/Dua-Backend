@@ -92,7 +92,7 @@ class Client:
             if error.code == 429:
                 raise coding.CodingError("Coding runner is busy. Try the command again later.") from None
             raise coding.CodingError("Coding runner refused the request or is unavailable.") from None
-        except (OSError, ValueError):
+        except (OSError, TypeError, ValueError):
             raise coding.CodingError("Coding runner could not be reached or returned invalid data.") from None
 
 

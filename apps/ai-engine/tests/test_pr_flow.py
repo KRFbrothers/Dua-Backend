@@ -1,12 +1,10 @@
 import os
 import sys
 
-import pytest
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_tools as agent_tools  # noqa: E402
-import dua_engine.coding.coding_agent as ca  # noqa: E402
-import dua_engine.coding.pr_flow as pr_flow  # noqa: E402
+import dua_engine.coding.coding_agent as ca
+from dua_engine.agent import agent_tools
+from dua_engine.coding import pr_flow
 
 SHA = "a" * 40
 REPO = "KRFbrothers/Dua-ai"
@@ -64,24 +62,24 @@ def test_precheck_compiles_python_and_parses_json():
 def test_flag_off_keeps_old_behaviour():
     gh = FakeGitHub(ci=[FAIL])
     f, _ = flow(gh, test=False)
-    done, result, text = f.propose(BAD)  # no pre-check, no CI wait
-    assert done and "pull/7" in text and gh.opened
+    done, _, text = f.propose(BAD)  # no pre-check, no CI wait
+    assert done and text is not None and "pull/7" in text and gh.opened
 
 
 def test_precheck_failure_goes_back_to_model_then_stops():
     gh = FakeGitHub(ci=[OK])
     f, _ = flow(gh)
     done, result, _ = f.propose(BAD)
-    assert not done and "Pre-check failed" in result["error"] and not gh.opened
+    assert not done and result is not None and "Pre-check failed" in result["error"] and not gh.opened
     done, _, text = f.propose(BAD)
-    assert done and "no pull request" in text and not gh.opened
+    assert done and text is not None and "no pull request" in text and not gh.opened
 
 
 def test_ci_success_reports():
     gh = FakeGitHub(ci=[PENDING, OK])
     f, events = flow(gh)
     done, _, text = f.propose(GOOD)
-    assert done and "CI: all checks passed" in text
+    assert done and text is not None and "CI: all checks passed" in text
     assert any(e[0] == "ci" and "Waiting for CI" in e[1] for e in events)
 
 
@@ -89,10 +87,10 @@ def test_ci_failure_allows_one_fix_on_same_branch():
     gh = FakeGitHub(ci=[FAIL, FAIL, OK])
     f, _ = flow(gh)
     done, result, _ = f.propose(GOOD)
-    assert not done and result["ci"] == "failure" and result["failed_checks"][0]["name"] == "Backend tests"
+    assert not done and result is not None and result["ci"] == "failure" and result["failed_checks"][0]["name"] == "Backend tests"
     gh.ci = [OK]
     done, _, text = f.propose(GOOD)
-    assert done and gh.fixes and gh.fixes[0][1] == gh.opened[0][1] and "one fix pushed" in text and "passed" in text
+    assert done and gh.fixes and gh.fixes[0][1] == gh.opened[0][1] and text is not None and "one fix pushed" in text and "passed" in text
     done, _, text = f.propose(GOOD)  # no third attempt
     assert done and len(gh.fixes) == 1
 
@@ -101,7 +99,7 @@ def test_ci_wait_is_bounded(monkeypatch):
     gh = FakeGitHub(ci=[PENDING])
     f, _ = flow(gh)
     done, _, text = f.propose(GOOD)
-    assert done and "still running" in text
+    assert done and text is not None and "still running" in text
 
 
 def test_falls_back_to_actions_then_reports_missing_permission():
@@ -128,7 +126,7 @@ def test_allowlist_permits_only_safe_ci_and_branch_updates():
 def test_old_loop_prechecks_then_waits_for_approval_without_opening_a_pr(monkeypatch):
     """Since the approval guard, the loop never opens the PR itself: a failing pre-check goes back to the model, a
     passing change becomes ONE pending action, and GitHub is untouched until the owner approves."""
-    import dua_engine.agent.agent_safety as agent_safety
+    from dua_engine.agent import agent_safety
     monkeypatch.setenv("AGENT_TEST_CODE", "1")
     gh = FakeGitHub(ci=[OK])
     bad = {"title": "t", "description": "d", "files": [{"path": "a.py", "content": "def broken(:\n"}]}

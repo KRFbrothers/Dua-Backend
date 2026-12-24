@@ -3,13 +3,13 @@
 Versions and seed shape are checked, not arbitrary dependency correctness or the
 absence of all secrets. Operators must review the upstream images/public seed.
 """
-from pathlib import Path
 import os
 import re
 import stat
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 
 def verify(profile, images):

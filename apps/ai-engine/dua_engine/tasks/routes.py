@@ -42,7 +42,8 @@ def register_task_routes(app):
             return engine.no_store(jsonify({"error": "Invalid request."}), 400)
         agent = data.get("agent")
         prompt = data.get("prompt")
-        inputs = data.get("inputs") if isinstance(data.get("inputs"), dict) else {}
+        raw_inputs = data.get("inputs")
+        inputs = raw_inputs if isinstance(raw_inputs, dict) else {}
         if not isinstance(agent, str) or not isinstance(prompt, str):
             return engine.no_store(jsonify({"error": "Invalid request."}), 400)
         if len(prompt) > 4000:
@@ -71,7 +72,7 @@ def register_task_routes(app):
             output = run_agent_step(agent, prompt, limited, complete, None if os.environ.get("CHAT_WEB_SEARCH", "1") == "0" else search)
         except StepFailure as error:
             return engine.no_store(jsonify({"status": "failed", "error": error.message}))
-        except Exception:
+        except Exception:  # noqa: BLE001 - HTTP route boundary: any provider failure returns a generic 502
             app.logger.warning("task step failed")
             return engine.no_store(jsonify({"error": "Dua AI could not finish this step."}), 502)
         return engine.no_store(jsonify({"status": "completed", "output": output}))

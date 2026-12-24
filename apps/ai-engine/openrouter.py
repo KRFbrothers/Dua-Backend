@@ -3,6 +3,7 @@
 The key comes only from the OPENROUTER_API_KEY environment variable (Secret Manager on Cloud Run).
 Only curated `:free` model ids can be used, so a request can never pick a paid model.
 """
+import http.client
 import json
 import os
 import threading
@@ -53,7 +54,7 @@ def models(opener=None, clock=time.monotonic):
     try:
         live = _live_ids(opener or urllib.request.urlopen)
         chosen = [m for m in CURATED if m["id"] in live] or list(CURATED)
-    except Exception:
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError):
         chosen = list(CURATED)
     with _lock:
         _cache.update(at=clock(), models=chosen)
@@ -122,9 +123,13 @@ def stream(model_id, system, messages, enqueue, reasoning=False, opener=None):
             choice = (chunk.get("choices") or [{}])[0]
             delta = choice.get("delta") or {}
             thinking = delta.get("reasoning")
-            if reasoning and isinstance(thinking, str) and thinking:
-                if not enqueue("event", {"type": "thinking", "delta": thinking}):
-                    return
+            if (
+                reasoning
+                and isinstance(thinking, str)
+                and thinking
+                and not enqueue("event", {"type": "thinking", "delta": thinking})
+            ):
+                return
             text = delta.get("content")
             if isinstance(text, str) and text:
                 sent = True
