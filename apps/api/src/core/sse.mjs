@@ -99,7 +99,13 @@ export function eventStreamResponse(run, { signal, heartbeatMs = 15000, headers 
         if (closed) return;
         try { controller.enqueue(encoder.encode(text)); } catch { closed = true; }
       };
-      const send = event => write(formatEvent(event));
+      let emittedText = false;
+      const send = event => {
+        if (event?.type === 'text' && typeof event.delta === 'string' && event.delta.trim()) {
+          emittedText = true;
+        }
+        write(formatEvent(event));
+      };
       // An initial comment flushes headers through proxies before the provider answers.
       write(': stream\n\n');
       timer = setInterval(() => write(': ping\n\n'), heartbeatMs);
@@ -107,7 +113,14 @@ export function eventStreamResponse(run, { signal, heartbeatMs = 15000, headers 
         try { await run(send, combined); }
         catch (error) {
           onUnexpected?.(error);
-          send(sseErrorEvent({ message: 'Connection failed while replying. Partial reply kept; retry.', status: 502, code: 'stream_interrupted', retryable: true }));
+          send(sseErrorEvent({
+            message: emittedText
+              ? 'Connection failed while replying. Partial reply kept; retry.'
+              : 'Connection failed while replying. Retry.',
+            status: 502,
+            code: 'stream_interrupted',
+            retryable: true,
+          }));
         } finally {
           clearInterval(timer);
           if (!closed) { closed = true; try { controller.close(); } catch {} }
