@@ -145,17 +145,41 @@ jobs:
         continue-on-error: true
         run: /tmp/dua-ci-lint/bin/pip-audit -r apps/ai-engine/requirements.txt
 
-      - name: Node syntax check (api src and test)
-        run: find apps/api/src apps/api/test -name '*.mjs' -print0 | xargs -0 -n1 node --check
+      - name: Node syntax check (all JS directories)
+        run: find apps/api/src apps/api/test apps/api/scripts apps/dua-helper scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
 
       # Minimal ESM check, no config file and no devDependency: undefined names and unused variables.
-      - name: ESLint on changed api source files
-        if: github.event_name == 'pull_request'
+      - name: ESLint on changed JS files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA"...HEAD -- 'apps/api/src/*.mjs' 'apps/api/src/**/*.mjs')
-          if [ "${#files[@]}" -eq 0 ]; then echo "No changed api .mjs files."; exit 0; fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            DIFF_BASE="$BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              DIFF_BASE="$BEFORE_SHA"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              DIFF_BASE="HEAD~1"
+            else
+              echo "No parent commit available for push diff; skipping ESLint."
+              exit 0
+            fi
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            DIFF_BASE="HEAD~1"
+          else
+            echo "No diff base available for event $EVENT_NAME; skipping ESLint."
+            exit 0
+          fi
+          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "${DIFF_BASE}...HEAD" -- \
+            'apps/api/src/*.mjs' 'apps/api/src/**/*.mjs' \
+            'apps/api/test/*.mjs' 'apps/api/test/**/*.mjs' \
+            'apps/api/scripts/*.mjs' 'apps/api/scripts/**/*.mjs' \
+            'apps/dua-helper/*.mjs' 'apps/dua-helper/**/*.mjs' \
+            'scripts/*.mjs' 'scripts/**/*.mjs')
+          if [ "${#files[@]}" -eq 0 ]; then echo "No changed JS .mjs files."; exit 0; fi
           printf 'Checking %s\n' "${files[@]}"
-          npx --yes eslint@9 --no-config-lookup \
+          npx --yes eslint@9.39.5 --no-config-lookup \
             --rule '{"no-undef":"error","no-unused-vars":["error",{"argsIgnorePattern":"^_","varsIgnorePattern":"^_","caughtErrors":"none","ignoreRestSiblings":true}]}' \
             --global 'process,console,Buffer,URL,URLSearchParams,fetch,Request,Response,Headers,AbortController,AbortSignal,TextEncoder,TextDecoder,setTimeout,clearTimeout,setInterval,clearInterval,setImmediate,clearImmediate,queueMicrotask,structuredClone,crypto,performance,Blob,FormData,File,ReadableStream,WritableStream,TransformStream,atob,btoa,globalThis,EventTarget,Event,WebSocket,DOMException,BroadcastChannel,MessageChannel,navigator' \
             "${files[@]}"

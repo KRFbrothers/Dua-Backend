@@ -41,8 +41,9 @@ Supabase and never runs in CI. Node floor `24` (`.nvmrc`, `engines` in `apps/api
 are `unpdf` and `cfb` only. Python runtime is pinned to `3.12` in CI (`actions/setup-python` with `pip`
 caching in `google-cloud` and `guardrails` of `.github/workflows/checks.yml`), matching
 `apps/ai-engine/Dockerfile` and `apps/ai-engine/pyproject.toml`. CI is `.github/workflows/checks.yml`, workflow `Project checks`, four jobs: `google-cloud`,
-`backend`, `guardrails` (`node scripts/check-duplicate-files.mjs`, Gitleaks secret scan, Ruff fatal check, ratchet Ruff/Pyright/ESLint on changed
-files only, `node --check`, report-only `pip-audit`; config in `apps/ai-engine/pyproject.toml`, known fake
+`backend`, `guardrails` (`node scripts/check-duplicate-files.mjs`, Gitleaks secret scan, Ruff fatal check, ratchet Ruff/Pyright on changed
+files only, `node --check` across `apps/api/src`, `apps/api/test`, `apps/api/scripts`, `apps/dua-helper`, and `scripts`,
+pinned `eslint@9.39.5` on changed `.mjs` files across those directories on PRs and pushes to `main`, report-only `pip-audit`; config in `apps/ai-engine/pyproject.toml`, known fake
 fixtures in `.gitleaksignore`), and `docker` (path-filtered Buildx container builds with GHA cache and
 `push: false` for `apps/api` and `apps/ai-engine`; builds both on `main` pushes and manual dispatch).
 `deploy.yml` (`Deploy`) is manual only (rule 4.13), and CodeQL runs from `.github/workflows/codeql.yml` (advanced setup, codeql-action v4; GitHub's default setup must be off). `FACT:` `google-adk[mcp]` is `~=2.16.0` in `requirements.txt` and `2.16.0` (with `mcp` `2.3.0`) in
