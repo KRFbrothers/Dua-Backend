@@ -19,8 +19,7 @@
 // view in GET /api/agents and GET /api/agents/:id was removed with the friends part (2026-12-15).
 // Personal agents stay private to their owner.
 import { readFileSync } from 'node:fs';
-import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase, isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { extractReply } from './adapters.mjs';
 import { geminiModel } from './gemini.mjs';
@@ -199,21 +198,11 @@ export const presentTrigger = row => ({
   createdAt: row.created_at,
 });
 
-function upstreamFailure(status, feature = 'Agents and skills') {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore(`This account cannot use ${feature}.`, 403);
-  if (status === 409) return noStore('That id is already used.', 409);
-  if (status === 404) return noStore(`${feature} storage is not set up. Apply the dua-agents-skills migration.`, 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore(`${feature} are temporarily unavailable. Retry.`, 502);
-}
-
-async function readBody(request) {
-  try { return { data: await readJsonLimited(request, MAX_BODY) }; }
-  catch (error) { return { response: noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400) }; }
-}
-
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const upstreamFailure = createUpstreamFailure({
+  defaultFeature: 'Agents and skills',
+  conflict: 'That id is already used.',
+  notFound: feature => `${feature} storage is not set up. Apply the dua-agents-skills migration.`,
+});
 
 export async function handleAgentsSkills(request, { env = process.env, fetcher = fetch } = {}) {
   const url = new URL(request.url);
@@ -275,30 +264,13 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
   }
   if (!allowedMethods || !allowedMethods.includes(request.method)) return noStore('Method not allowed.', 405);
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'agents' ? 'Agents' : 'Skills' });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) {
-    return noStore(`${resource === 'agents' ? 'Agents' : 'Skills'} storage is not configured.`, 503);
-  }
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (table, path, init = {}) => fetcher(`${base}/rest/v1/${table}${path}`, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+  const ctx = await initOwnerSupabase(request, {
+    env,
+    fetcher,
+    feature: resource === 'agents' ? 'Agents' : 'Skills',
   });
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
-  const rowsOf = async response => {
-    const rows = await response.json().catch(() => null);
-    return Array.isArray(rows) ? rows : null;
-  };
+  if (ctx.response) return ctx.response;
+  const { owner, db, ownerFilter, rowsOf } = ctx;
 
   try {
     if (resource === 'agents' && (catalogRoute || installRoute)) {
@@ -338,9 +310,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
       // POST /api/agents
       if (parts.length === 2 && request.method === 'POST') {
-        const { data, response: invalid } = await readBody(request);
+        const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
         if (invalid) return invalid;
-        if (!isObject(data)) return noStore('Invalid request.', 400);
+        if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
         const name = typeof data.name === 'string' ? data.name.trim() : '';
         if (!name || name.length > 100) return noStore('Invalid name.', 400);
@@ -441,9 +413,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
           // POST /api/agents/:id/instructions
           if (parts.length === 4 && request.method === 'POST') {
-            const { data, response: invalid } = await readBody(request);
+            const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
             if (invalid) return invalid;
-            if (!isObject(data)) return noStore('Invalid request.', 400);
+            if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
             const instruction = typeof data.instruction === 'string' ? data.instruction.trim() : '';
             if (!instruction || instruction.length > 20000) return noStore('Invalid instruction.', 400);
@@ -484,9 +456,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
             // PUT /api/agents/:id/instructions/:instructionId
             if (request.method === 'PUT') {
-              const { data, response: invalid } = await readBody(request);
+              const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
               if (invalid) return invalid;
-              if (!isObject(data)) return noStore('Invalid request.', 400);
+              if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
               const patch = {};
               if (data.instruction !== undefined) {
@@ -539,9 +511,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
           // POST /api/agents/:id/triggers
           if (parts.length === 4 && request.method === 'POST') {
-            const { data, response: invalid } = await readBody(request);
+            const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
             if (invalid) return invalid;
-            if (!isObject(data)) return noStore('Invalid request.', 400);
+            if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
             const triggerType = typeof data.triggerType === 'string' ? data.triggerType.trim().toLowerCase() : '';
             if (!TRIGGER_TYPES.has(triggerType)) return noStore('Invalid triggerType. Must be schedule, webhook, or missed_summary.', 400);
@@ -610,9 +582,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
             // PUT /api/agents/:id/triggers/:triggerId
             if (request.method === 'PUT') {
-              const { data, response: invalid } = await readBody(request);
+              const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
               if (invalid) return invalid;
-              if (!isObject(data)) return noStore('Invalid request.', 400);
+              if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
               const patch = {};
               if (data.triggerType !== undefined) {
@@ -762,9 +734,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
       // PUT /api/agents/:id
       if (request.method === 'PUT') {
         if (isOfficial && !isDuaAiOwner(owner.user.id, env)) return noStore('Only the Dua AI owner can edit Dua AI.', 403);
-        const { data, response: invalid } = await readBody(request);
+        const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
         if (invalid) return invalid;
-        if (!isObject(data)) return noStore('Invalid request.', 400);
+        if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
         const now = new Date().toISOString();
         const patch = { updated_at: now };
@@ -905,9 +877,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
       // POST /api/skills
       if (parts.length === 2 && request.method === 'POST') {
-        const { data, response: invalid } = await readBody(request);
+        const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
         if (invalid) return invalid;
-        if (!isObject(data)) return noStore('Invalid request.', 400);
+        if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
         const title = typeof data.title === 'string' ? data.title.trim() : '';
         if (!title || title.length > 100) return noStore('Invalid title.', 400);
@@ -970,9 +942,9 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
 
       // PUT /api/skills/:id
       if (request.method === 'PUT') {
-        const { data, response: invalid } = await readBody(request);
+        const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
         if (invalid) return invalid;
-        if (!isObject(data)) return noStore('Invalid request.', 400);
+        if (!isPlainObject(data)) return noStore('Invalid request.', 400);
 
         const now = new Date().toISOString();
         const patch = { updated_at: now };
@@ -1163,9 +1135,9 @@ async function handleSkillCatalog(request, { url, parts, db, rowsOf, ownerFilter
   }
 
   // POST /api/skills/install { slug }
-  const { data, response: invalid } = await readBody(request);
+  const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
-  if (!isObject(data)) return noStore('Invalid request.', 400);
+  if (!isPlainObject(data)) return noStore('Invalid request.', 400);
   const slug = typeof data.slug === 'string' ? data.slug.trim() : '';
   if (!SLUG_REGEX.test(slug)) return noStore('Invalid slug.', 400);
   if (starterMap.has(slug)) return noStore('That slug is a starter skill. Use PUT /api/skills/:id to customize it.', 409);
@@ -1315,9 +1287,9 @@ async function handleAgentCatalog(request, { url, parts, db, rowsOf, ownerFilter
   }
 
   // POST /api/agents/install { slug }
-  const { data, response: invalid } = await readBody(request);
+  const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
-  if (!isObject(data)) return noStore('Invalid request.', 400);
+  if (!isPlainObject(data)) return noStore('Invalid request.', 400);
   const slug = typeof data.slug === 'string' ? data.slug.trim() : '';
   if (!SLUG_REGEX.test(slug)) return noStore('Invalid slug.', 400);
   if (isReservedAgentSlug(slug)) {
@@ -1346,9 +1318,9 @@ async function handleGeneratePrompt(request, { env = process.env, fetcher = fetc
   const access = await guardChatAccess(request, { env, fetcher });
   if (!access.allowed) return access.response;
 
-  const { data, response: invalid } = await readBody(request);
+  const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
-  if (!isObject(data) || typeof data.description !== 'string' || !data.description.trim() || data.description.length > 2000) {
+  if (!isPlainObject(data) || typeof data.description !== 'string' || !data.description.trim() || data.description.length > 2000) {
     return noStore('Invalid description.', 400);
   }
 
@@ -1384,9 +1356,9 @@ async function handleGenerateSkill(request, { env = process.env, fetcher = fetch
   const access = await guardChatAccess(request, { env, fetcher });
   if (!access.allowed) return access.response;
 
-  const { data, response: invalid } = await readBody(request);
+  const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
-  if (!isObject(data) || typeof data.description !== 'string' || !data.description.trim() || data.description.length > 2000) {
+  if (!isPlainObject(data) || typeof data.description !== 'string' || !data.description.trim() || data.description.length > 2000) {
     return noStore('Invalid description.', 400);
   }
 
