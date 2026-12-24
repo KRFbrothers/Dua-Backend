@@ -52,13 +52,21 @@ pull request, because there is nothing to pass.
 
 ## 4. What CI runs
 
-`.github/workflows/checks.yml` runs on every pull request and on push to `main`:
+`.github/workflows/checks.yml` (`Project checks`) runs on every pull request, on push to `main`, and on manual dispatch:
 
 | Job | Command |
 |---|---|
 | `google-cloud` | `pytest` on `apps/ai-engine/tests`, mocked and then with the real ADK SDK |
 | `backend` | `npm run test:ci` in `apps/api` |
 | `guardrails` | `node scripts/check-duplicate-files.mjs`, Gitleaks secret scan, Ruff, Pyright/ESLint on changed files, `node --check`, report-only `pip-audit` |
+| `docker` | Path-filtered Docker Buildx builds (`push: false`) for `apps/api` and `apps/ai-engine` on PRs; builds both on `main` and manual dispatch |
+
+To verify container builds locally before pushing:
+
+```bash
+docker build --tag dua-api:local apps/api
+docker build --tag dua-ai-engine:local apps/ai-engine
+```
 
 The duplicate-file check in `guardrails` fails when the same fact gets a second home: a file name that
 appears twice, two byte-identical files, a second doc claiming a topic that already has a canonical

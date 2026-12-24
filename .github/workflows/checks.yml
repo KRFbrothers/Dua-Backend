@@ -159,3 +159,60 @@ jobs:
             --rule '{"no-undef":"error","no-unused-vars":["error",{"argsIgnorePattern":"^_","varsIgnorePattern":"^_","caughtErrors":"none","ignoreRestSiblings":true}]}' \
             --global 'process,console,Buffer,URL,URLSearchParams,fetch,Request,Response,Headers,AbortController,AbortSignal,TextEncoder,TextDecoder,setTimeout,clearTimeout,setInterval,clearInterval,setImmediate,clearImmediate,queueMicrotask,structuredClone,crypto,performance,Blob,FormData,File,ReadableStream,WritableStream,TransformStream,atob,btoa,globalThis,EventTarget,Event,WebSocket,DOMException,BroadcastChannel,MessageChannel,navigator' \
             "${files[@]}"
+
+  docker:
+    name: Docker build (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Detect changed services
+        id: changes
+        run: |
+          set -euo pipefail
+          api=false
+          ai_engine=false
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
+            if grep -qE '^(apps/api/|\.github/workflows/checks\.yml$)' <<< "$changed"; then
+              api=true
+            fi
+            if grep -qE '^(apps/ai-engine/|\.github/workflows/checks\.yml$)' <<< "$changed"; then
+              ai_engine=true
+            fi
+          else
+            api=true
+            ai_engine=true
+          fi
+          echo "api=${api}" >> "$GITHUB_OUTPUT"
+          echo "ai_engine=${ai_engine}" >> "$GITHUB_OUTPUT"
+          echo "Docker build targets: api=${api}, ai_engine=${ai_engine}"
+      - name: Set up Docker Buildx
+        if: steps.changes.outputs.api == 'true' || steps.changes.outputs.ai_engine == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build Node API image
+        if: steps.changes.outputs.api == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/api
+          file: apps/api/Dockerfile
+          push: false
+          load: false
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+      - name: Build Python engine image
+        if: steps.changes.outputs.ai_engine == 'true'
+        # The engine Dockerfile defaults to REQUIREMENTS=requirements-adapters-lock.txt
+        # and runs python -m pip check during the build.
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/ai-engine
+          file: apps/ai-engine/Dockerfile
+          push: false
+          load: false
+          cache-from: type=gha,scope=ai-engine
+          cache-to: type=gha,mode=max,scope=ai-engine
