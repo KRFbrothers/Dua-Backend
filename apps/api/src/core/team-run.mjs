@@ -76,63 +76,99 @@ function sendFailure({ stream, send, body, status }) {
   return json({ error: message, ...(body?.maintenance === true ? { maintenance: true } : {}), ...(body?.paused ? { paused: body.paused } : {}) }, status);
 }
 
-async function relayStream(response, { send, signal, requestSignal, timeout, conversationChat, commitReply, recordTeamRun }) {
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Wait before the one automatic resume, so the stopped engine run frees its lock first (tests set 0).
+export const teamResumeTiming = { delayMs: 1500 };
+
+async function relayStream(response, { send, signal, requestSignal, timeout, conversationChat, commitReply, recordTeamRun, resume }) {
   let text = '';
   let textSent = false;
   let route = null;
-  try {
-    for await (const record of readSse(response.body)) {
-      signal.throwIfAborted();
-      let event;
-      try { event = JSON.parse(record.data); }
-      catch { throw Object.assign(new Error('Invalid team-run event.'), { status: 502 }); }
-      if (event.type === 'plan') {
-        route = validRoute(event.route) || route;
-        send({ type: 'team_plan', route: event.route ?? null, plan: planItems(event.plan) });
-      } else if (event.type === 'agent_done') {
-        const agentId = event.agent_id ?? event.agentId;
-        const agent = conversationChat.targetAgents.find(target => target.id === agentId);
-        send({ type: 'team_step', agentId, agentName: event.agent_name ?? event.agentName ?? agent?.name, status: event.status });
-      } else if (event.type === 'text') {
-        if (typeof event.delta === 'string') text += event.delta;
-        textSent = true;
-        send(event);
-      } else if (event.type === 'error') {
-        await recordTeamRun({ status: 'failed', route });
-        send({ type: 'error', message: upstreamMessage(event), status: Number.isInteger(event.status) ? event.status : 502 });
-        return true;
-      } else if (event.type === 'done') {
-        const usage = { totalTokens: totalTokens(event.usage) };
-        await recordTeamRun({
-          status: event.code === 'token_limit' ? 'token_limit' : 'done',
-          route: validRoute(event.route) || route,
-          totalTokens: usage.totalTokens,
-        });
-        const notice = event.code === 'token_limit' ? null : await commitReply(conversationChat, {
-          text,
-          agentId: conversationChat.targetAgents[0].id,
-          model: 'team-run',
-          usage,
-        }, signal);
-        if (notice) send({ type: 'notice', message: notice });
-        send({ type: 'done', usage });
-        return true;
+  let runId = null;
+  let resumed = false;
+  let planSent = false;
+  const stepsSent = new Set();
+  // One automatic resume: only when the engine said this run is saved (TEAM_RUN_RESUME=1), no reply text reached
+  // the app yet (so nothing is shown twice), and neither the app nor the 120 s limit stopped the request.
+  const canResume = () => Boolean(resume && runId && !resumed && !textSent && !requestSignal.aborted && !timeout.aborted);
+  for (;;) {
+    let failure = null;
+    try {
+      for await (const record of readSse(response.body)) {
+        signal.throwIfAborted();
+        let event;
+        try { event = JSON.parse(record.data); }
+        catch { throw Object.assign(new Error('Invalid team-run event.'), { status: 502 }); }
+        if (event.type === 'team_session') {
+          if (typeof event.runId === 'string' && UUID.test(event.runId)) runId = event.runId;
+        } else if (event.type === 'plan') {
+          route = validRoute(event.route) || route;
+          if (!planSent) send({ type: 'team_plan', route: event.route ?? null, plan: planItems(event.plan) });
+          planSent = true;
+        } else if (event.type === 'agent_done') {
+          const agentId = event.agent_id ?? event.agentId;
+          const agent = conversationChat.targetAgents.find(target => target.id === agentId);
+          const key = `${agentId}:${event.status}`;
+          if (!stepsSent.has(key)) {
+            stepsSent.add(key);
+            send({ type: 'team_step', agentId, agentName: event.agent_name ?? event.agentName ?? agent?.name, status: event.status });
+          }
+        } else if (event.type === 'text') {
+          if (typeof event.delta === 'string') text += event.delta;
+          textSent = true;
+          send(event);
+        } else if (event.type === 'error') {
+          await recordTeamRun({ status: 'failed', route });
+          send({ type: 'error', message: upstreamMessage(event), status: Number.isInteger(event.status) ? event.status : 502 });
+          return true;
+        } else if (event.type === 'done') {
+          const usage = { totalTokens: totalTokens(event.usage) };
+          await recordTeamRun({
+            status: event.code === 'token_limit' ? 'token_limit' : 'done',
+            route: validRoute(event.route) || route,
+            totalTokens: usage.totalTokens,
+          });
+          const notice = event.code === 'token_limit' ? null : await commitReply(conversationChat, {
+            text,
+            agentId: conversationChat.targetAgents[0].id,
+            model: 'team-run',
+            usage,
+          }, signal);
+          if (notice) send({ type: 'notice', message: notice });
+          send({ type: 'done', usage });
+          if (resumed) console.warn('[team-run] resumed run finished');
+          return true;
+        }
       }
+    } catch (error) {
+      if (requestSignal.aborted) return true;
+      failure = error;
     }
-  } catch (error) {
-    if (requestSignal.aborted) return true;
+    if (canResume()) {
+      resumed = true;
+      console.warn('[team-run] stream stopped early; resuming saved run');
+      await response.body?.cancel().catch(() => {});
+      const next = await resume(runId).catch(() => null);
+      if (next) {
+        response = next;
+        continue;
+      }
+      console.warn('[team-run] resume failed');
+    }
+    if (failure) {
+      await recordTeamRun({ status: 'failed', route });
+      if (!textSent) return fallback(timeout.aborted ? 504 : failure?.status || 502);
+      send({ type: 'error', message: 'Team run connection dropped mid-reply. Partial reply kept; retry.', status: 502 });
+      return true;
+    }
+    if (!textSent) {
+      await recordTeamRun({ status: 'failed', route });
+      return fallback(502);
+    }
     await recordTeamRun({ status: 'failed', route });
-    if (!textSent) return fallback(timeout.aborted ? 504 : error?.status || 502);
-    send({ type: 'error', message: 'Team run connection dropped mid-reply. Partial reply kept; retry.', status: 502 });
+    send({ type: 'error', message: 'Team run ended before the reply was complete. Partial reply kept; retry.', status: 502 });
     return true;
   }
-  if (!textSent) {
-    await recordTeamRun({ status: 'failed', route });
-    return fallback(502);
-  }
-  await recordTeamRun({ status: 'failed', route });
-  send({ type: 'error', message: 'Team run ended before the reply was complete. Partial reply kept; retry.', status: 502 });
-  return true;
 }
 
 /** Attempts one engine team run; null means the existing provider path should continue. */
@@ -228,7 +264,23 @@ export async function tryTeamRun({ request, data, env = process.env, fetcher = f
     return sendFailure({ stream, send, body: failure, status: response.status });
   }
 
-  if (stream) return relayStream(response, { send, signal: upstreamSignal, requestSignal: signal, timeout, conversationChat, commitReply, recordTeamRun });
+  // Same request again with the engine's saved run id: the engine skips the lead and helpers that already finished.
+  const resume = async runId => {
+    await new Promise(resolve => setTimeout(resolve, teamResumeTiming.delayMs));
+    upstreamSignal.throwIfAborted();
+    const next = await fetcher(target, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...body, resumeRunId: runId }),
+      redirect: 'error',
+      signal: upstreamSignal,
+    });
+    if (next.ok && next.body) return next;
+    await next.body?.cancel().catch(() => {});
+    return null;
+  };
+
+  if (stream) return relayStream(response, { send, signal: upstreamSignal, requestSignal: signal, timeout, conversationChat, commitReply, recordTeamRun, resume });
 
   const result = await responseJson(response, 1024 * 1024);
   if (typeof result?.answer !== 'string') {

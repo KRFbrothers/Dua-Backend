@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { handleChat } from '../src/core/providers.mjs';
 import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
 import { readEvents, sse, sseResponse } from './helpers.mjs';
+import { teamResumeTiming } from '../src/core/team-run.mjs';
 
 const CONVERSATION_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const agents = [
@@ -18,7 +19,7 @@ function fixture({ ownerId = UID, assigned = ['dua-ai', 'agent-a'], email = 'own
   const teamRunRequests = [];
   const engineCalls = [];
   let providerCalls = 0;
-  const database = [(url, init) => url.startsWith(`${SUPA}/rest/v1/`), (url, init) => {
+  const database = [(url, _init) => url.startsWith(`${SUPA}/rest/v1/`), (url, init) => {
     const parsed = new URL(url);
     const table = parsed.pathname.split('/').at(-1);
     if ((init.method || 'GET') === 'GET') {
@@ -331,6 +332,93 @@ test('team stream error after text sends one error and never falls back', async 
   assert.equal(fx.engineCalls.length, 1);
   assert.equal(fx.providerCalls(), 0);
   assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 0);
+  assert.equal(fx.teamRuns.length, 1);
+  assert.equal(fx.teamRuns[0].status, 'failed');
+});
+
+// ---------------------------------------------------------------- one automatic resume (engine TEAM_RUN_RESUME=1)
+const RUN_ID = '7b6f1c2e-4d3a-4f5b-9a8c-1e2d3c4b5a69';
+teamResumeTiming.delayMs = 0;
+
+// Sends the chunks, then fails the next read, like an engine instance that stops mid-run. (error() in start
+// would drop chunks that were not read yet.)
+function brokenStream(chunks) {
+  const encoder = new TextEncoder();
+  const queue = [...chunks];
+  const body = new ReadableStream({
+    pull(controller) {
+      if (queue.length) controller.enqueue(encoder.encode(queue.shift()));
+      else controller.error(new Error('engine instance stopped'));
+    }
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+const startOfRun = [
+  sse({ type: 'plan', route: 'team', plan: [{ agent_id: 'agent-a', agent_name: 'Agent A', task: 'Research.' }] }),
+  sse({ type: 'team_session', runId: RUN_ID, resumable: true }),
+  sse({ type: 'agent_done', agent_id: 'agent-a', status: 'done' }),
+];
+
+test('team stream that stops before any text resumes once with resumeRunId and saves one reply', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a'],
+    team: (_url, _init, call) => call.body.resumeRunId
+      ? sseResponse([
+        ...startOfRun,
+        sse({ type: 'text', delta: 'Merged answer.' }),
+        sse({ type: 'done', route: 'team', usage: { total_tokens: 5 } }),
+      ])
+      : brokenStream(startOfRun),
+  });
+  const response = await handleChat(chat(requestBody({ stream: true })), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+  const events = await readEvents(response);
+
+  assert.equal(fx.engineCalls.length, 2);
+  assert.equal(fx.engineCalls[0].body.resumeRunId, undefined);
+  assert.equal(fx.engineCalls[1].body.resumeRunId, RUN_ID);
+  assert.equal(fx.engineCalls[1].body.message, fx.engineCalls[0].body.message);
+  assert.deepEqual(events, [
+    { type: 'team_plan', route: 'team', plan: [{ agentId: 'agent-a', agentName: 'Agent A', task: 'Research.' }] },
+    { type: 'team_step', agentId: 'agent-a', agentName: 'Agent A', status: 'done' },
+    { type: 'text', delta: 'Merged answer.' },
+    { type: 'done', usage: { totalTokens: 5 } },
+  ]);
+  assert.equal(fx.providerCalls(), 0);
+  assert.equal(fx.messages.filter(row => row.role === 'assistant').length, 1);
+  assert.deepEqual(fx.teamRuns.map(({ status }) => status), ['done']);
+});
+
+test('team stream without a team_session id does not resume', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a'],
+    team: () => brokenStream([sse({ type: 'agent_done', agent_id: 'agent-a', status: 'done' })]),
+  });
+  const response = await handleChat(chat(requestBody({ stream: true })), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+  await response.text();
+  assert.equal(fx.engineCalls.length, 1);
+  assert.equal(fx.teamRuns[0].status, 'failed');
+});
+
+test('team stream that stops after reply text does not resume, so nothing is shown twice', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a'],
+    team: () => brokenStream([...startOfRun, sse({ type: 'text', delta: 'Partial.' })]),
+  });
+  const response = await handleChat(chat(requestBody({ stream: true })), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+  const events = await readEvents(response);
+  assert.equal(fx.engineCalls.length, 1);
+  assert.deepEqual(events.at(-1), { type: 'error', message: 'Team run connection dropped mid-reply. Partial reply kept; retry.', status: 502 });
+});
+
+test('a resume that also stops ends with one error and no third engine call', async () => {
+  const fx = fixture({
+    assigned: ['dua-ai', 'agent-a'],
+    team: () => brokenStream(startOfRun),
+  });
+  const response = await handleChat(chat(requestBody({ stream: true })), { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher });
+  await response.text();
+  assert.equal(fx.engineCalls.length, 2);
   assert.equal(fx.teamRuns.length, 1);
   assert.equal(fx.teamRuns[0].status, 'failed');
 });
