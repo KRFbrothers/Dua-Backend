@@ -13,9 +13,10 @@
 //   node dua-helper.mjs run          (keep this window open; Dua shows the computer as on and can read shared folders)
 //   node dua-helper.mjs forget       (deletes the local link; remove the computer in the app too)
 //
-// Server side: handleComputers in apps/api/src/core/computers.mjs (POST /api/computers/pair and
-// POST /api/computers/heartbeat in API_CONTRACT.md, section "Computers (Phase 1: link and presence)";
-// POST /api/computers/reads/next and /reads/:id in the section "Computers (Phase 2: read shared folders)").
+// Server side: handleComputers in apps/api/src/core/computers.mjs (POST /api/computers/pair,
+// POST /api/computers/heartbeat and POST /api/computers/disconnect in API_CONTRACT.md, section
+// "Computers (Phase 1: link and presence)"; POST /api/computers/reads/next and /reads/:id in
+// the section "Computers (Phase 2: read shared folders)").
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile, chmod } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -45,6 +46,10 @@ const MAX_PATH = 1000;
 /** A folder with more names than this is only partly listed, folders first, and marked truncated. */
 const MAX_SCANNED = 5000;
 const REQUEST_TIMEOUT_MS = 15_000;
+/** Grace period to finish an active read response when SIGINT or SIGTERM arrives. */
+export const SHUTDOWN_GRACE_MS = 3_000;
+/** Timeout for the explicit backend disconnect call during graceful shutdown. */
+export const SHUTDOWN_DISCONNECT_TIMEOUT_MS = 2_000;
 const TOKEN = /^duapc_[A-Za-z0-9_-]{43}$/;
 // Same rule as cleanLabel in computers.mjs: no control characters and no slashes.
 const BAD_TEXT = /[\u0000-\u001f\u007f/\\]/g;
@@ -146,12 +151,14 @@ export async function saveConfig(config, home = defaultHome()) {
   configCache.delete(file);
 }
 
-async function post(fetcher, server, path, body, token) {
+async function post(fetcher, server, path, body, token, { signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const response = await fetcher(server + path, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: requestSignal,
   });
   let data = null;
   try { data = await response.json(); } catch { data = null; }
@@ -218,7 +225,7 @@ export async function unshare(nameOrPath, { home = defaultHome() } = {}) {
 }
 
 /** One heartbeat: folder names only. Returns { ok, stop, message, wakeup? }; stop means the link is gone. */
-export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) {
+export async function heartbeat({ home = defaultHome(), fetcher = fetch, signal } = {}) {
   let config;
   try { config = await loadConfig(home); } catch (error) {
     if (!error.code) throw error;
@@ -227,7 +234,8 @@ export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) 
   if (!config) return { ok: false, stop: true, message: 'Link this computer first with "pair".' };
   const folders = [...new Set(config.folders.map(entry => entry.name))];
   let result;
-  try { result = await post(fetcher, config.server, '/api/computers/heartbeat', { folders }, config.token); } catch {
+  try { result = await post(fetcher, config.server, '/api/computers/heartbeat', { folders }, config.token, { signal }); } catch {
+    if (signal?.aborted) return { ok: true, stop: true, message: 'Stopped.' };
     return { ok: false, stop: false, message: `Cannot reach Dua right now. Trying again in ${HEARTBEAT_SECONDS} seconds.` };
   }
   if (result.status === 200) {
@@ -241,8 +249,26 @@ export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) 
   return { ok: false, stop: false, message: `Dua had a problem (status ${result.status}). Trying again in ${HEARTBEAT_SECONDS} seconds.` };
 }
 
-function abortableSleep(ms, signal, sleep) {
-  if (sleep) return sleep(ms);
+/** Tells Dua this computer is stopping so it shows as off right away. Best-effort and bounded by timeoutMs. */
+export async function disconnect({ home = defaultHome(), fetcher = fetch, timeoutMs = SHUTDOWN_DISCONNECT_TIMEOUT_MS, signal } = {}) {
+  let config;
+  try { config = await loadConfig(home); } catch { config = null; }
+  if (!config) return { ok: false, message: 'Stopped.' };
+  let result;
+  try {
+    result = await post(fetcher, config.server, '/api/computers/disconnect', {}, config.token, { signal, timeoutMs });
+  } catch {
+    return { ok: false, message: 'Stopped. Could not reach Dua right now; it will show this computer as off in a couple of minutes.' };
+  }
+  if (result.status === 200) return { ok: true, message: 'Stopped. Dua shows this computer as off.' };
+  if (result.status === 401) {
+    return { ok: false, unlinked: true, message: 'This computer was removed in the app. Run "forget", then pair again.' };
+  }
+  return { ok: false, message: 'Stopped. Could not reach Dua right now; it will show this computer as off in a couple of minutes.' };
+}
+
+export function abortableSleep(ms, signal, sleep) {
+  if (sleep) return sleep(ms, signal);
   return new Promise(done => {
     if (signal?.aborted) { done(); return; }
     const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); done(); }, ms);
@@ -502,7 +528,8 @@ export function createWakeupCoordinator({
 /** Sends a startup heartbeat, then stays silent while Realtime is healthy (waking on probes) or beats every 60 s. */
 export async function run({ home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, coordinator } = {}) {
   while (!signal?.aborted) {
-    const beat = await heartbeat({ home, fetcher });
+    const beat = await heartbeat({ home, fetcher, signal });
+    if (signal?.aborted) break;
     log(`${new Date().toLocaleTimeString()}  ${beat.message}`);
     if (beat.stop) {
       coordinator?.close();
@@ -720,7 +747,7 @@ export async function answerRead(config, read, platform = process.platform) {
   } catch (error) { return { error: error instanceof ReadRefused ? error.message : 'The computer could not do that.' }; }
 }
 
-async function fetchAndAnswerReads({ home, fetcher, log, platform, state }) {
+async function fetchAndAnswerReads({ home, fetcher, log, platform, state, signal, drainSignal }) {
   let config;
   try { config = await loadConfig(home); } catch (error) {
     // Another program can lock the file for a moment (common on Windows). Damaged settings have no code and stop here.
@@ -732,16 +759,19 @@ async function fetchAndAnswerReads({ home, fetcher, log, platform, state }) {
   state.locked = false;
   if (!config) return { stop: { ok: false, stop: true, message: 'Link this computer first with "pair".' } };
   let next;
-  try { next = await post(fetcher, config.server, '/api/computers/reads/next', {}, config.token); } catch { next = null; }
+  try { next = await post(fetcher, config.server, '/api/computers/reads/next', {}, config.token, { signal }); } catch { next = null; }
+  if (signal?.aborted) return { locked: false, count: 0 };
   if (next?.status === 401) {
     return { stop: { ok: false, stop: true, message: 'This computer was removed in the app. Run "forget", then pair again.' } };
   }
   const reads = next?.status === 200 && Array.isArray(next.data?.reads) ? next.data.reads : [];
   for (const read of reads) {
+    if (drainSignal?.aborted) break;
     if (typeof read?.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(read.id)) continue;
     const answer = await answerRead(config, read, platform);
+    if (drainSignal?.aborted) break;
     let saved = null;
-    try { saved = await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token); } catch { /* the owner's request ends on its own */ }
+    try { saved = await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token, { signal: drainSignal }); } catch { /* the owner's request ends on its own */ }
     const outcome = saved?.status !== 200 ? `not delivered (${saved ? `status ${saved.status}` : 'no connection'})` : answer.error ? 'refused' : 'answered';
     log(`${new Date().toLocaleTimeString()}  ${read.kind} "${String(read.folder).slice(0, 100)}": ${outcome}`);
   }
@@ -754,7 +784,7 @@ async function fetchAndAnswerReads({ home, fetcher, log, platform, state }) {
  * back to adaptive HTTP polling while Realtime is disconnected.
  */
 export async function serveReads({
-  home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, platform = process.platform,
+  home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, drainSignal, platform = process.platform,
   coordinator, wakeup, WebSocket: WebSocketImpl = globalThis.WebSocket,
   fallbackSchedule = FALLBACK_POLL_SCHEDULE_MS, reconnectSchedule,
 } = {}) {
@@ -793,7 +823,7 @@ export async function serveReads({
             continue;
           }
           if (event === 'wakeup' || event === 'healthy') {
-            const first = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+            const first = await fetchAndAnswerReads({ home, fetcher, log, platform, state, signal, drainSignal });
             if (first.stop) return first.stop;
             let remainingBurstMs = event === 'wakeup' || first.count > 0 ? READ_BURST_MS : 0;
             while (remainingBurstMs > 0 && !signal?.aborted && activeCoordinator.isHealthy()) {
@@ -802,7 +832,7 @@ export async function serveReads({
                 abortableSleep(READ_BURST_POLL_MS, signal, sleep).then(() => 'timeout'),
               ]);
               if (burstEvent === 'abort' || burstEvent === 'disconnected') break;
-              const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+              const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state, signal, drainSignal });
               if (step.stop) return step.stop;
               if (step.count > 0 || burstEvent === 'wakeup' || activeCoordinator.consumePendingWakeup()) {
                 remainingBurstMs = READ_BURST_MS;
@@ -814,7 +844,7 @@ export async function serveReads({
           continue;
         }
         // Realtime is configured but currently disconnected: adaptive HTTP fallback polling.
-        const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+        const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state, signal, drainSignal });
         if (step.stop) return step.stop;
         if (step.count > 0) fallbackIndex = 0;
         const delay = fallbackSchedule[Math.min(fallbackIndex, fallbackSchedule.length - 1)];
@@ -826,14 +856,14 @@ export async function serveReads({
         if (event === 'abort') break;
         if (event === 'healthy') {
           fallbackIndex = 0;
-          const catchup = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+          const catchup = await fetchAndAnswerReads({ home, fetcher, log, platform, state, signal, drainSignal });
           if (catchup.stop) return catchup.stop;
         }
         continue;
       }
 
       // Legacy polling mode (when server has no Realtime wakeup configured).
-      const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+      const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state, signal, drainSignal });
       if (step.stop) return step.stop;
       await abortableSleep(READ_POLL_SECONDS * 1000, signal, sleep);
     }
@@ -852,7 +882,11 @@ const HELP = `Dua helper (tells Dua this computer is on; while "run" is open Dua
   run                                      keep Dua ready via Realtime wakeup (falls back to polling; Ctrl+C stops)
   forget                                   delete the link on this computer`;
 
-export async function main(argv = process.argv.slice(2), { log = console.log, home = defaultHome(), fetcher = fetch, WebSocket: WebSocketImpl = globalThis.WebSocket, signal } = {}) {
+export async function main(argv = process.argv.slice(2), {
+  log = console.log, home = defaultHome(), fetcher = fetch, WebSocket: WebSocketImpl = globalThis.WebSocket,
+  signal, shutdownGraceMs = SHUTDOWN_GRACE_MS, disconnectTimeoutMs = SHUTDOWN_DISCONNECT_TIMEOUT_MS,
+  exit = code => process.exit(code),
+} = {}) {
   const { positionals, values } = parseArgs({
     args: argv, allowPositionals: true, strict: true,
     options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
@@ -866,23 +900,64 @@ export async function main(argv = process.argv.slice(2), { log = console.log, ho
   else if (command === 'forget') result = await forget({ home });
   else if (command === 'run') {
     const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
+    const drainController = new AbortController();
+    const disconnectController = new AbortController();
+    let stopping = false;
+    let forcedExit = false;
+    let graceTimer = null;
+
+    const cleanupSignals = () => {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      signal?.removeEventListener('abort', onExternalAbort);
+    };
+
+    const onExternalAbort = () => {
+      controller.abort();
+      drainController.abort();
+      disconnectController.abort();
+    };
     signal?.addEventListener('abort', onExternalAbort, { once: true });
-    const onSigint = () => { controller.abort(); log('Stopped. Dua will show this computer as off in a few minutes.'); process.exit(0); };
-    process.once('SIGINT', onSigint);
+
+    const onSignal = sig => {
+      if (stopping) {
+        forcedExit = true;
+        drainController.abort();
+        disconnectController.abort();
+        cleanupSignals();
+        exit(sig === 'SIGTERM' ? 143 : 130);
+        return;
+      }
+      stopping = true;
+      controller.abort();
+      graceTimer = setTimeout(() => drainController.abort(), shutdownGraceMs);
+    };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+
     const coordinator = createWakeupCoordinator({ WebSocketImpl, signal: controller.signal });
     // Startup heartbeat registers folders and fetches Realtime wakeup config; serveReads answers read-only file requests.
     try {
       const [beat, reads] = await Promise.all([
         run({ home, fetcher, log, signal: controller.signal, coordinator }).finally(() => controller.abort()),
-        serveReads({ home, fetcher, log, signal: controller.signal, coordinator }).finally(() => controller.abort()),
+        serveReads({ home, fetcher, log, signal: controller.signal, drainSignal: drainController.signal, coordinator }).finally(() => controller.abort()),
       ]);
+      clearTimeout(graceTimer);
+      graceTimer = null;
+      if (forcedExit) return 130;
       if (!reads.ok && reads.message) log(reads.message);
-      return beat.ok && reads.ok ? 0 : 1;
+      if (!beat.ok || !reads.ok) return 1;
+      if (stopping) {
+        const disconnected = await disconnect({ home, fetcher, timeoutMs: disconnectTimeoutMs, signal: disconnectController.signal });
+        if (!forcedExit) log(disconnected.message);
+        return disconnected.unlinked ? 1 : 0;
+      }
+      return 0;
     } finally {
       coordinator.close();
-      process.off('SIGINT', onSigint);
-      signal?.removeEventListener('abort', onExternalAbort);
+      cleanupSignals();
     }
   } else { log(HELP); return command && !values.help ? 1 : 0; }
   log(result.message);
