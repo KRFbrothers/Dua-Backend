@@ -1,0 +1,93 @@
+"""SSE wire formatting and Gemini stream chunk parsing helpers."""
+import json
+import re
+
+SSE_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Accel-Buffering": "no",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def _engine():
+    import app as engine
+    return engine
+
+
+def sse(event):
+    return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+def finish_truncated(response_or_chunk):
+    try:
+        reason = response_or_chunk.candidates[0].finish_reason
+        return getattr(reason, "name", str(reason)) == "MAX_TOKENS"
+    except (AttributeError, IndexError, TypeError):
+        return False
+
+
+# Compatibility name for existing callers.
+is_truncated = finish_truncated
+
+
+def chat_chunk_text(chunk, include_code=False):
+    """Preserve plain-chat part order, rendering hosted code/results as Markdown."""
+    engine = _engine()
+    try:
+        parts = chunk.candidates[0].content.parts or []
+    except (AttributeError, IndexError, TypeError):
+        parts = []
+    if not include_code or not any(getattr(p, "executable_code", None) is not None
+                                   or getattr(p, "code_execution_result", None) is not None for p in parts):
+        return engine.chunk_text(chunk)
+    rendered = []
+
+    def block(text, language):
+        # Tool output can contain backticks; keep the whole payload inside its fence.
+        fence = "`" * max(3, max((len(m.group()) + 1 for m in re.finditer(r"`+", text)), default=3))
+        return "\n\n" + fence + language + "\n" + text + "\n" + fence + "\n\n"
+
+    for part in parts:
+        if getattr(part, "thought", False):
+            continue
+        code = getattr(part, "executable_code", None)
+        result = getattr(part, "code_execution_result", None)
+        if code is not None:
+            language = getattr(code, "language", None)
+            language = re.sub(r"[^a-z0-9]", "", str(getattr(language, "name", language) or "python").lower())[:20]
+            rendered.append(block(str(getattr(code, "code", "") or ""), language))
+        elif result is not None:
+            outcome = getattr(result, "outcome", None)
+            rendered.append("\n\nCode result (" + str(getattr(outcome, "name", outcome) or "unknown") + "):"
+                            + block(str(getattr(result, "output", "") or ""), "text"))
+        else:
+            rendered.append(getattr(part, "text", None) or "")
+    return "".join(rendered)
+
+
+def merge_chat_sources(sources, response):
+    """Use the Agent parser and a request-wide HTTPS URL deduplication/cap."""
+    engine = _engine()
+    seen = {source["url"] for source in sources}
+    for source in engine.grounding_sources(response):
+        if len(sources) >= engine.AGENT_MAX_SOURCES:
+            break
+        if source["url"] not in seen:
+            seen.add(source["url"])
+            sources.append({**source, "id": len(sources) + 1})
+
+
+def chunk_thoughts(chunk):
+    """Thought-summary text from a Gemini stream chunk (parts with thought=True); never part of the answer."""
+    try:
+        parts = chunk.candidates[0].content.parts or []
+    except (AttributeError, IndexError, TypeError):
+        return ""
+    return "".join(p.text for p in parts if getattr(p, "thought", False) is True and isinstance(getattr(p, "text", None), str))
+
+
+def chunk_text(chunk):
+    try:
+        return chunk.text or ""
+    except (AttributeError, ValueError):  # blocked or empty candidate
+        return ""

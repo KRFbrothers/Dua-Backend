@@ -29,19 +29,10 @@ def _table():
     return metadata.tables["dua_coding_workspaces"]
 
 
-def _db_errors():
-    errors: tuple[type[BaseException], ...] = (OSError, ValueError, TypeError, ImportError)
-    try:
-        from sqlalchemy.exc import SQLAlchemyError
-    except ImportError:
-        return errors
-    return (*errors, SQLAlchemyError)
-
-
 def _engine():
     try:
         return agent_store.engine()
-    except _db_errors():
+    except Exception:  # noqa: BLE001 - any engine/config failure becomes a safe message
         raise coding.CodingError("Private workspace checkpoint database configuration is unavailable.") from None
 
 
@@ -90,10 +81,8 @@ def save(workspace, owner):
         return {"id": checkpoint_id, "revision": revision, "saved": True, "expires": now + TTL_SECONDS}
     except coding.CodingError:
         raise
-    except _db_errors():
+    except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable; check init-db and the private database configuration.") from None
-    finally:
-        db.dispose()
 
 
 def load(owner, checkpoint_id, repository):
@@ -127,10 +116,8 @@ def load(owner, checkpoint_id, repository):
         return {"id": row["id"], "revision": row["revision"], "base_sha": row["base_sha"], "files": files, "pr_target": target}
     except coding.CodingError:
         raise
-    except _db_errors():
+    except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable.") from None
-    finally:
-        db.dispose()
 
 
 def list_owned(owner, repository):
@@ -144,7 +131,5 @@ def list_owned(owner, repository):
                 table.c.owner == owner, table.c.repository == repository, table.c.expires > time.time()).order_by(
                 table.c.updated.desc()).limit(MAX_WORKSPACES)).mappings().all()
         return {"checkpoints": [dict(row) for row in rows]}
-    except _db_errors():
+    except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable.") from None
-    finally:
-        db.dispose()
