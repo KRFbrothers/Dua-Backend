@@ -376,6 +376,29 @@ function unwrapHtmlFence(text) {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
+/** Validates and sanitizes slides HTML, returning `{ html }` or `{ html: '', error }`. */
+export function validateSlidesHtml(raw, options = {}) {
+  const cleaned = sanitizeSlidesHtml(unwrapHtmlFence(raw)).trim();
+  if (!/<html[\s>]|<body[\s>]/i.test(cleaned)) {
+    return { html: '', error: 'Slides HTML must include <html> or <body> document tags.' };
+  }
+  const safeTitle = typeof options?.title === 'string'
+    ? options.title.replace(/https?:\/\/[^\s"'<>)]*/gi, '')
+    : '';
+  const normalized = normalizeHtmlMetadata(cleaned, {
+    title: safeTitle,
+    defaultLang: options?.defaultLang,
+    fallbackTitle: 'Untitled presentation',
+  }).trim();
+  if (Buffer.byteLength(normalized, 'utf8') > SLIDES_HTML_MAX_BYTES) {
+    return { html: '', error: `Slides HTML exceeds the ${Math.round(SLIDES_HTML_MAX_BYTES / 1024)} KB size limit.` };
+  }
+  const slides = (normalized.match(/<section[\s>]/gi) || []).length;
+  if (slides < SLIDES_MIN || slides > SLIDES_MAX) {
+    return { html: '', error: `Slides HTML must contain between ${SLIDES_MIN} and ${SLIDES_MAX} <section> slides (found ${slides}).` };
+  }
+  return { html: normalized };
+}
 function findStartTag(html, tagName, fromIndex = 0) {
   const re = new RegExp(`<${tagName}(?=[\\s/>])`, 'gi');
   re.lastIndex = fromIndex;
@@ -480,17 +503,5 @@ export function prepareSvgContent(raw) {
 
 /** Fence off, cleaned, normalized metadata, 5 to 10 slides, at most SLIDES_HTML_MAX_BYTES. '' means nothing may be saved. */
 export function prepareSlidesHtml(raw, options = {}) {
-  const cleaned = sanitizeSlidesHtml(unwrapHtmlFence(raw)).trim();
-  if (!/<html[\s>]|<body[\s>]/i.test(cleaned)) return '';
-  const safeTitle = typeof options?.title === 'string'
-    ? options.title.replace(/https?:\/\/[^\s"'<>)]*/gi, '')
-    : '';
-  const normalized = normalizeHtmlMetadata(cleaned, {
-    title: safeTitle,
-    defaultLang: options?.defaultLang,
-    fallbackTitle: 'Untitled presentation',
-  }).trim();
-  if (Buffer.byteLength(normalized, 'utf8') > SLIDES_HTML_MAX_BYTES) return '';
-  const slides = (normalized.match(/<section[\s>]/gi) || []).length;
-  return slides >= SLIDES_MIN && slides <= SLIDES_MAX ? normalized : '';
+  return validateSlidesHtml(raw, options).html;
 }

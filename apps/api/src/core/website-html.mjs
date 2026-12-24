@@ -22,6 +22,16 @@ export function prepareWebsiteHtmlResult(raw, options = {}) {
   return { html: normalized, oversized: false };
 }
 
+/** Validates and sanitizes website HTML, returning `{ html }` or `{ html: '', error, oversized? }`. */
+export function validateWebsiteHtml(raw, options = {}) {
+  const prepared = prepareWebsiteHtmlResult(raw, options);
+  if (prepared.oversized) return { html: '', error: WEBSITE_HTML_TOO_LARGE_ERROR, oversized: true };
+  if (!prepared.html) {
+    return { html: '', error: 'Website HTML must include <!DOCTYPE html>, <html>, or <body> document tags.' };
+  }
+  return { html: prepared.html };
+}
+
 /** Fence off, sanitize, normalize metadata, and reject over WEBSITE_HTML_MAX_BYTES. Empty when it is not an HTML page or too large. */
 export function prepareWebsiteHtml(raw, options = {}) {
   return prepareWebsiteHtmlResult(raw, options).html;

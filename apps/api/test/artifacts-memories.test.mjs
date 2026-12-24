@@ -523,18 +523,18 @@ test('Phase 4B: revise returns 503 when Gemini is not configured', async () => {
 
 test('Phase 4B: revise does not save placeholder text when the model returns nothing', async () => {
   const cases = [
-    ['empty text', () => Response.json({ candidates: [{ content: { parts: [{ text: '   ' }] } }] })],
-    ['non-OK', () => Response.json({ error: 'unavailable' }, { status: 503 })],
-    ['thrown request', () => { throw new Error('gemini down'); }],
+    ['empty text', () => Response.json({ candidates: [{ content: { parts: [{ text: '   ' }] } }] }), 'Artifact revision failed. Retry.'],
+    ['non-OK', () => Response.json({ error: 'unavailable' }, { status: 503 }), 'Gemini service abhi unavailable hai (HTTP 503). Thodi der baad retry karein.'],
+    ['thrown request', () => { throw new Error('gemini down'); }, 'Artifact revision failed. Retry.'],
   ];
-  for (const [label, gemini] of cases) {
+  for (const [label, gemini, expectedError] of cases) {
     const { artifacts, versions, routes } = studioStore();
     const fetcher = router([...routes, [url => url.includes(':generateContent'), gemini]]);
     artifacts.push({ owner_id: UID, artifact_id: 'art_doc_3', title: 'Notes', type: 'Code', timestamp: 'Today', size_bytes: 10, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
 
     const res = await handleService(call('POST', '/api/artifacts/art_doc_3/revise', { instruction: 'Rewrite the introduction' }), { env, fetcher });
     assert.equal(res.status, 502, label);
-    assert.equal((await res.json()).error, 'Artifact revision failed. Retry.', label);
+    assert.equal((await res.json()).error, expectedError, label);
     assert.equal(versions.length, 0, label);
     assert.equal(artifacts[0].size_bytes, 10, label);
     assert.equal(artifacts[0].updated_at_ms, 1000, label);
