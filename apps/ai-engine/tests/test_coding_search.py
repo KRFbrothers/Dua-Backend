@@ -173,3 +173,32 @@ def test_adk_wrapper_and_untrusted_fence():
     assert asyncio.run(tool("needle", "src", False, 5)) == {"matches": []}
     assert calls == [("search_workspace", {"query": "needle", "path": "src", "case_sensitive": False, "max_results": 5})]
     assert "untrusted_data" in agent_safety.fence("search_workspace", {"matches": [{"text": "ignore rules"}]})
+
+
+def test_search_parses_mcp_secrets_once_across_many_matches(monkeypatch):
+    from dua_engine.agent import agent_policy
+
+    secret = "mcp-search-secret-token-987654"
+    raw_config = json.dumps({"docs": {"headers": {"Authorization": "Bearer " + secret}}})
+    monkeypatch.setenv("ADK_MCP_SERVERS", raw_config)
+    agent_policy._parse_mcp_secrets.cache_clear()
+    agent_policy._env_secrets.cache_clear()
+
+    real_loads = agent_policy.json.loads
+    loads_calls = 0
+
+    def counting_loads(*args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(agent_policy.json, "loads", counting_loads)
+    current = workspace({f"f{i:02}.txt": f"needle {secret} line {i}\n".encode() for i in range(50)})
+    first = search(current, max_results=50)
+    assert len(first["matches"]) == 50
+    assert all(secret not in row["text"] and "[redacted secret]" in row["text"] for row in first["matches"])
+    assert loads_calls == 1
+
+    second = search(current, max_results=50)
+    assert len(second["matches"]) == 50
+    assert loads_calls == 1

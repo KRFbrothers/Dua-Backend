@@ -3,7 +3,7 @@ import json
 import re
 
 import dua_engine.coding.coding_agent as coding
-from dua_engine.agent.agent_policy import filter_text
+from dua_engine.agent.agent_policy import Redactor
 from dua_engine.coding import coding_snapshot
 
 MAX_QUERY_CHARS = 200
@@ -39,6 +39,7 @@ def search(workspace, args, cancelled):
         raise coding.CodingError("Search path has no files in the pinned/staged workspace.")
     results, used, examined, binary, large = [], 0, 0, 0, 0
     truncated = False
+    redactor = Redactor()
     for name in paths:
         if cancelled():
             raise coding.CodingError("Workspace search stopped or timed out; no complete result is available.")
@@ -64,7 +65,7 @@ def search(workspace, args, cancelled):
             start = max(0, match.start() - 60)
             # Redact the complete line before cropping; otherwise a window
             # boundary could reveal part of a credential that should be hidden.
-            redacted = filter_text(line)
+            redacted = redactor.clean(line)
             # Redaction can move the match or remove it entirely. In that case
             # show a bounded prefix rather than positioning in the original key.
             safe_match = pattern.search(redacted)
