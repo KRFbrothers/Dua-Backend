@@ -279,9 +279,8 @@ code edit belong in the same pull request.
 ## 11. What is not here
 
 Named in older files but not present: `archive/`, `apps/android/`. There is no formatter in CI;
-lint, type checking, secret scanning, dependency audit, and container builds run in
-`.github/workflows/checks.yml` (`guardrails` and `docker` jobs), and `duplicate-files.yml` runs
-`scripts/check-duplicate-files.mjs`.
+lint, type checking, secret scanning, dependency audit, the duplicate-file check, and container builds run in
+`.github/workflows/checks.yml` (`guardrails` and `docker` jobs).
 
 ---
 
