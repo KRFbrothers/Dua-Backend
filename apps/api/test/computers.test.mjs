@@ -5,7 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { handleService } from '../src/server/service-handler.mjs';
-import { cleanFolders, pairCodeHash, tokenHash, presentComputer, ONLINE_SECONDS, MAX_COMPUTERS } from '../src/core/computers.mjs';
+import { cleanFolders, handleComputers, pairCodeHash, pairRateLimiter, tokenHash, presentComputer, ONLINE_SECONDS, MAX_COMPUTERS } from '../src/core/computers.mjs';
+import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { normalizeInviteCode } from '../src/core/members.mjs';
 import { filesEnv } from './files-helpers.mjs';
 import { MIGRATIONS } from './migration-tables.mjs';
@@ -72,15 +73,15 @@ function supabase() {
     }
     throw Error('Unexpected method ' + method);
   };
-  return { fetcher, rows, calls };
+  return { fetcher, rows, calls, pairRateLimiter: new RequestRateLimiter() };
 }
 
-const request = (path, { method = 'GET', token, body } = {}) => new Request('https://dua.test' + path, {
+const request = (path, { method = 'GET', token, body, headers = {} } = {}) => new Request('https://dua.test' + path, {
   method,
-  headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
+  headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...(body ? { 'content-type': 'application/json' } : {}), ...headers },
   ...(body ? { body: JSON.stringify(body) } : {}),
 });
-const send = (fake, path, options) => handleService(request(path, options), { env, fetcher: fake.fetcher });
+const send = (fake, path, options) => handleService(request(path, options), { env: { ...env, pairRateLimiter: fake.pairRateLimiter, ...(options?.env || {}) }, fetcher: fake.fetcher });
 
 async function pairOne(fake, name = 'Fareed PC') {
   const made = await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
@@ -201,7 +202,7 @@ test('the Dua helper pairs, reports folder names and stops after removal, agains
   const root = await mkdtemp(join(tmpdir(), 'dua-helper-e2e-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, 'settings');
-  const toService = (url, init) => handleService(new Request(url, init), { env, fetcher: fake.fetcher });
+  const toService = (url, init) => handleService(new Request(url, init), { env: { ...env, pairRateLimiter: fake.pairRateLimiter }, fetcher: fake.fetcher });
   const made = await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
   const { code } = await made.json();
   const linked = await helperPair(code.toLowerCase(), { name: 'Fareed/PC', server: 'https://dua.test', home, fetcher: toService, platform: 'win32' });
@@ -256,4 +257,115 @@ test('POST /api/computers/disconnect marks the computer offline immediately and 
   // Removing the computer revokes the token for disconnect as well.
   assert.equal((await send(fake, `/api/computers/${computer.id}`, { method: 'DELETE', token: 'owner-token' })).status, 200);
   assert.equal((await send(fake, '/api/computers/disconnect', { method: 'POST', token })).status, 401);
+});
+
+test('POST /api/computers/pair rate-limits repeated attempts per IP before querying Supabase and isolates other IPs', async () => {
+  assert.ok(pairRateLimiter instanceof RequestRateLimiter);
+  let now = 1000;
+  const fake = supabase();
+  const limiter = new RequestRateLimiter({ clock: () => now });
+  const testEnv = { ...env, DUA_PAIR_MINUTE_LIMIT: '3' };
+
+  const made = await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
+  assert.equal(made.status, 201);
+  const { code } = await made.json();
+  fake.calls.length = 0;
+
+  // Three attempts from one client IP reach Supabase (403 on wrong code).
+  for (let i = 0; i < 3; i++) {
+    const res = await handleComputers(
+      request('/api/computers/pair', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '198.51.100.1, 203.0.113.10' },
+        body: { code: 'DUA-AAAA-2222', name: 'Probe', platform: 'linux' },
+      }),
+      { env: testEnv, fetcher: fake.fetcher, pairRateLimiter: limiter },
+    );
+    assert.equal(res.status, 403);
+  }
+  assert.equal(fake.calls.length, 3);
+
+  // Fourth attempt from the same IP is throttled with 429 + Retry-After + no-store and does NOT hit Supabase.
+  const blocked = await handleComputers(
+    request('/api/computers/pair', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.10' },
+      body: { code, name: 'Probe', platform: 'linux' },
+    }),
+    { env: testEnv, fetcher: fake.fetcher, pairRateLimiter: limiter },
+  );
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.headers.get('cache-control'), 'no-store');
+  const retryAfter = Number(blocked.headers.get('retry-after'));
+  assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1, `expected positive Retry-After, got ${blocked.headers.get('retry-after')}`);
+  const blockedBody = await blocked.json();
+  assert.equal(blockedBody.retryAfter, retryAfter);
+  assert.equal(fake.calls.length, 3, 'throttled request must not call Supabase');
+
+  // A different client IP is unaffected and pairs successfully with the live code.
+  const otherIp = await handleComputers(
+    request('/api/computers/pair', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.20' },
+      body: { code, name: 'Real PC', platform: 'linux' },
+    }),
+    { env: testEnv, fetcher: fake.fetcher, pairRateLimiter: limiter },
+  );
+  assert.equal(otherIp.status, 201);
+  assert.equal(fake.calls.length, 4);
+
+  // Advancing the clock refills the first IP's bucket.
+  now += 60_000;
+  const afterWindow = await handleComputers(
+    request('/api/computers/pair', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.10' },
+      body: { code: 'DUA-AAAA-2222', name: 'Probe', platform: 'linux' },
+    }),
+    { env: testEnv, fetcher: fake.fetcher, pairRateLimiter: limiter },
+  );
+  assert.equal(afterWindow.status, 403);
+});
+
+test('POST /api/computers/pair falls back to DUA_AUTH_MINUTE_LIMIT, rejects invalid limits with 503, and falls back invalid X-Forwarded-For to unknown', async () => {
+  const fake = supabase();
+  const limiter = new RequestRateLimiter({ clock: () => 5000 });
+  const authLimitEnv = { ...env, DUA_AUTH_MINUTE_LIMIT: '2' };
+
+  for (let i = 0; i < 2; i++) {
+    const res = await handleComputers(
+      request('/api/computers/pair', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': 'bad header!@#' },
+        body: { code: 'DUA-AAAA-2222', name: 'Probe', platform: 'linux' },
+      }),
+      { env: authLimitEnv, fetcher: fake.fetcher, pairRateLimiter: limiter },
+    );
+    assert.equal(res.status, 403);
+  }
+
+  // Omitting X-Forwarded-For shares the 'unknown' bucket with malformed X-Forwarded-For.
+  const unknownBlocked = await handleComputers(
+    request('/api/computers/pair', {
+      method: 'POST',
+      body: { code: 'DUA-AAAA-2222', name: 'Probe', platform: 'linux' },
+    }),
+    { env: authLimitEnv, fetcher: fake.fetcher, pairRateLimiter: limiter },
+  );
+  assert.equal(unknownBlocked.status, 429);
+
+  // Invalid limit configuration fails closed with 503 before touching Supabase.
+  fake.calls.length = 0;
+  for (const bad of ['0', '-5', 'abc', '100001']) {
+    const res = await handleComputers(
+      request('/api/computers/pair', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '203.0.113.99' },
+        body: { code: 'DUA-AAAA-2222', name: 'Probe', platform: 'linux' },
+      }),
+      { env: { ...env, DUA_PAIR_MINUTE_LIMIT: bad }, fetcher: fake.fetcher, pairRateLimiter: new RequestRateLimiter() },
+    );
+    assert.equal(res.status, 503, `expected 503 for DUA_PAIR_MINUTE_LIMIT=${bad}`);
+  }
+  assert.equal(fake.calls.length, 0);
 });
