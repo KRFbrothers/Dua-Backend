@@ -244,7 +244,7 @@ function pausedVoice(config, switches) {
   return { ...config, tts: { enabled: false, reason: PAUSED.voice, providers: [], defaultProvider: null }, live: { ...config.live, enabled: false, reason: PAUSED.voice } };
 }
 
-export async function handleChat(request, { env = process.env, fetcher = fetch, pageReader, deadlineAt, role } = {}) {
+export async function handleChat(request, { env = process.env, fetcher = fetch, pageReader, deadlineAt, role, auth = null } = {}) {
   const startedAt = Date.now();
   const url = new URL(request.url);
   if (url.pathname === '/api/config' && request.method === 'GET') {
@@ -268,21 +268,21 @@ export async function handleChat(request, { env = process.env, fetcher = fetch, 
   if (invalid) return json({ error: invalid[0] }, invalid[1]);
   let prepared;
   if (data.persistence) {
-    try { prepared = await prepareReplySave(request, data, { env, fetcher }); }
+    try { prepared = await prepareReplySave(request, data, { env, fetcher, auth }); }
     catch (error) { return json({ error: error.message || 'Server reply save setup failed. Sync and retry.' }, error.status || 503); }
   }
   let conversationChat;
   if (data.conversation_id) {
-    try { conversationChat = await prepareConversationChat(request, data, { env, fetcher }); }
+    try { conversationChat = await prepareConversationChat(request, data, { env, fetcher, auth }); }
     catch (error) { return json({ error: error.message || 'Conversations storage is temporarily unavailable. Retry.' }, error.status || 502); }
   }
   // Phase 3 note: global memory injection for standalone /api/chat (no conversation_id) is handled
   // inside prepareConversationChat for conversation-linked chats. Standalone non-conversation chats
   // that want global memory should pass it via the data.memory field from the client's cloud snapshot.
-  try { await resolveProjectContext(request, data, { env, fetcher, cloud: prepared?.cloud }); }
+  try { await resolveProjectContext(request, data, { env, fetcher, cloud: prepared?.cloud, auth }); }
   catch (error) { return json({ error: error.message || 'Project could not be loaded. Sync and retry.' }, error.status || 502); }
-  if (prepared) return savedReplyStream(signal => generateValidatedChat(new Request(request.url, { headers: request.headers, signal }), data, { env, fetcher, pageReader, startedAt, role }), prepared, { signal: request.signal, startedAt, deadlineAt });
-  return generateValidatedChat(request, data, { env, fetcher, pageReader, startedAt, conversationChat, role });
+  if (prepared) return savedReplyStream(signal => generateValidatedChat(new Request(request.url, { headers: request.headers, signal }), data, { env, fetcher, pageReader, startedAt, role, auth }), prepared, { signal: request.signal, startedAt, deadlineAt });
+  return generateValidatedChat(request, data, { env, fetcher, pageReader, startedAt, conversationChat, role, auth });
 }
 
 const withAgentPersonality = (data, agent) => {
@@ -290,9 +290,9 @@ const withAgentPersonality = (data, agent) => {
   return personality ? { ...data, personality } : data;
 };
 
-async function generateValidatedChat(request, data, { env, fetcher, pageReader, startedAt, conversationChat, role }) {
+async function generateValidatedChat(request, data, { env, fetcher, pageReader, startedAt, conversationChat, role, auth = null }) {
   const provider = definitions.find(item => item.name === data.model);
-  if (data.mode === 'build') return handleBuildChat(request, data, provider, { env, fetcher, startedAt, conversationChat });
+  if (data.mode === 'build') return handleBuildChat(request, data, provider, { env, fetcher, startedAt, conversationChat, auth });
   let parts;
   try { parts = attachmentParts(data.attachments); }
   catch (error) { return json({ error: error.message }, error.status || 400); }
@@ -306,7 +306,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   if (data.xSearch === true && !xSearchAvailable(env)) return json({ error: 'X search is turned off on this server. Turn X off and retry.' }, 403);
   const search = searchPlan(provider, data, env, definitions);
   const firstAgent = conversationChat?.targetAgents?.[0];
-  const reply = (signal, sendEvent) => generateChatReply(request, firstAgent ? withAgentPersonality(data, firstAgent) : data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent });
+  const reply = (signal, sendEvent) => generateChatReply(request, firstAgent ? withAgentPersonality(data, firstAgent) : data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent, auth });
   const runProviderStream = async (send, streamSignal) => {
     if (conversationChat?.isMultiAgent) {
       // Phase 4A: Multi-Agent Group Chat parallel streaming
@@ -332,7 +332,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
           });
         };
 
-        const agentReply = (sig, sEvent) => generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: sig, sendEvent: sEvent });
+        const agentReply = (sig, sEvent) => generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: sig, sendEvent: sEvent, auth });
 
         const failed = await agentReply(streamSignal, agentSend);
         if (failed) {
@@ -450,7 +450,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
 
       await Promise.allSettled(remainingAgents.map(async agent => {
         const agentData = withAgentPersonality(data, agent);
-        const extraRes = await generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: request.signal });
+        const extraRes = await generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: request.signal, auth });
         if (!extraRes.ok) return;
         const extraBody = await extraRes.json().catch(() => null);
         if (!extraBody?.text) return;
@@ -472,7 +472,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
 }
 
 /** Slow preparation and provider work: JSON replies retain HTTP errors; open streams send error events. */
-async function generateChatReply(request, data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent }) {
+async function generateChatReply(request, data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent, auth = null }) {
   // Long context: compute the context window slice up front so web, summary, and file preparation run concurrently.
   const previousSummary = data.context?.summary?.trim() || '';
   const { keepFrom } = planContext(data.messages, contextBudget(provider.prefix, env), { summaryChars: previousSummary.length, lowWater: data.context !== undefined });
@@ -483,7 +483,7 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
   const summaryPromise = shouldSummarise
     ? summariseTurns({ provider, model, key: env[provider.key], env, fetcher, signal, previous: previousSummary, turns: data.messages.slice(0, keepFrom) })
     : Promise.resolve(previousSummary);
-  const filesPromise = resolveChatFiles({ messages, provider, attachmentTypes: storedFileTypes(provider, env), request, env, fetcher, signal });
+  const filesPromise = resolveChatFiles({ messages, provider, attachmentTypes: storedFileTypes(provider, env), request, env, fetcher, signal, auth });
   const [webResult, summaryResult, filesResult] = await Promise.allSettled([webPromise, summaryPromise, filesPromise]);
 
   if (webResult.status === 'rejected') {
@@ -584,12 +584,12 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
  * signed-in owner (DUA_ALLOWED_EMAIL), then loads the repository before replying, so setup, access and
  * repository errors return a clear HTTP status. Attachments, web search and Run code are not used here.
  */
-async function handleBuildChat(request, data, provider, { env, fetcher, startedAt, conversationChat }) {
+async function handleBuildChat(request, data, provider, { env, fetcher, startedAt, conversationChat, auth = null }) {
   const signal = request.signal;
   const configured = new Set(providerConfiguration(env).filter(item => item.configured).map(item => item.name));
   const config = buildConfiguration(env, configured);
   if (!config.enabled) return json({ error: config.reason }, 503);
-  try { await resolveOwner(request, { env, fetcher, feature: 'Build mode' }); }
+  try { await resolveOwner(request, { env, fetcher, feature: 'Build mode', auth }); }
   catch (error) {
     if (aborted(error, signal)) return json({ error: 'Request stopped.' }, 504);
     return json({ error: error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.' }, error instanceof StorageError ? error.status : 503);

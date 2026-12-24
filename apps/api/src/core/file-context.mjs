@@ -43,14 +43,14 @@ function decodeText(bytes, name, maxChars) {
  * DUA_HISTORY_FILES (default 4): how many earlier files are re-attached in full; older ones become a short note
  * (audio transcripts are always included because the app already holds them as text).
  */
-export async function resolveChatFiles({ messages, provider, attachmentTypes, request, env = {}, fetcher = fetch, signal }) {
+export async function resolveChatFiles({ messages, provider, attachmentTypes, request, env = {}, fetcher = fetch, signal, auth = null }) {
   const turnParts = new Map();
   const transcripts = [];
   if (!hasFiles(messages)) return { turnParts, transcripts };
   const config = storageConfig(env);
   if (!config.enabled) throw new FileContextError('Stored files are not configured on this server. Attach a smaller file (up to 2 MB) instead.', 503);
   let owner;
-  try { owner = await resolveOwner(request, { env, fetcher }); }
+  try { owner = await resolveOwner(request, { env, fetcher, auth }); }
   catch (error) { throw new FileContextError(error.message, error.status || 401); }
   const last = messages.length - 1;
   const historyLimit = envInteger(env, 'DUA_HISTORY_FILES', 4, 0, 20);

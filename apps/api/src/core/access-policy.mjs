@@ -1,5 +1,6 @@
-import { aiOwnerProblem, handleAccount, isAiOwner } from './account.mjs';
+import { accountCapabilities, aiOwnerProblem, extractRequestToken, handleAccount, isAiOwner, matchVerifiedAuth } from './account.mjs';
 import { chatRateLimiter } from './request-rate-limit.mjs';
+import { getRequestAuth, setRequestAuth } from './request-logging.mjs';
 
 const json = (body, status, headers = new Headers()) => {
   headers.set('Cache-Control', 'no-store');
@@ -36,7 +37,7 @@ export function ownerLockProblem(env = process.env) {
  * limit and the optional owner daily cap (DUA_DAILY_REQUEST_LIMIT) apply. Always owner-only: the old
  * `ownerOnly` option is ignored (true is the only behaviour), so no caller can admit a friend.
  */
-export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher || fetch, rateLimiter = chatRateLimiter } = {}) {
+export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher || fetch, rateLimiter = chatRateLimiter, auth = null } = {}) {
   const owner = String(env.allowedEmail || env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase();
   const loginValue = String(env.requireLogin ?? env.DUA_REQUIRE_LOGIN ?? '').trim().toLowerCase();
   const requireLogin = loginValue === 'true' || loginValue === '1';
@@ -58,31 +59,53 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
   if (!requireLogin && !owner && !ownerIdSet && !hasLimit && env.DUA_MINUTE_REQUEST_LIMIT === undefined) return { allowed: true, user: null, headers };
 
   const settings = { ...env, url: env.url || env.SUPABASE_URL, key: env.key || env.SUPABASE_ANON_KEY, fetcher };
-  const session = await handleAccount(new Request(new URL('/api/account/session', request.url), { headers: request.headers, signal: request.signal }), settings);
-  for (const cookie of session.headers.getSetCookie?.() || []) headers.append('Set-Cookie', cookie);
-  let details;
-  try { details = await session.json(); } catch { return denied('Account verification is unavailable. Retry.', 503); }
-  if (!session.ok) return denied('Account verification failed. Sign in and retry.', session.status);
-  if (!details.configured) return denied('Supabase login setup is required for this access policy.', 503);
-  if (!details.user) {
-    console.warn('[dua-access] Unauthenticated AI request rejected (401).');
-    return denied('Authentication required. Sign in from Profile before using online AI.', 401);
+  const normalizedUrl = String(settings.url || '').trim().replace(/\/$/, '');
+  const reused = matchVerifiedAuth(auth || getRequestAuth(), request, normalizedUrl);
+  let user, token, refreshed = false;
+  if (reused) {
+    if (!accountCapabilities(settings).configured) return denied('Supabase login setup is required for this access policy.', 503);
+    user = reused.user;
+    token = reused.token;
+    refreshed = Boolean(reused.refreshed);
+  } else {
+    const session = await handleAccount(new Request(new URL('/api/account/session', request.url), { headers: request.headers, signal: request.signal }), { ...settings, allowTokenCache: true });
+    const setCookies = session.headers.getSetCookie?.() || [];
+    for (const cookie of setCookies) headers.append('Set-Cookie', cookie);
+    let details;
+    try { details = await session.json(); } catch { return denied('Account verification is unavailable. Retry.', 503); }
+    if (!session.ok) return denied('Account verification failed. Sign in and retry.', session.status);
+    if (!details.configured) return denied('Supabase login setup is required for this access policy.', 503);
+    if (!details.user) {
+      console.warn('[dua-access] Unauthenticated AI request rejected (401).');
+      return denied('Authentication required. Sign in from Profile before using online AI.', 401);
+    }
+    user = details.user;
+    token = extractRequestToken(request);
+    for (const cookie of setCookies) {
+      if (cookie.startsWith('dua_access=')) {
+        token = cookie.split(';')[0].slice('dua_access='.length);
+        refreshed = true;
+      }
+    }
   }
   // Owner only. With no owner configured at all (local development only) any signed-in account passes.
-  const isOwner = (!owner && !ownerIdSet) || isAiOwner(details.user, env);
+  const isOwner = (!owner && !ownerIdSet) || isAiOwner(user, env);
   if (!isOwner) {
     console.warn('[dua-access] AI request from non-owner account rejected (403).');
     return denied('Dua AI is only for the owner account.', 403);
   }
   const role = 'owner';
-  const burst = rateLimiter.consume(JSON.stringify([settings.url, details.user.id]), minuteLimit);
+  if (token && normalizedUrl) {
+    setRequestAuth({ user, token, role, url: normalizedUrl, refreshed });
+  }
+  const burst = rateLimiter.consume(JSON.stringify([settings.url, user.id]), minuteLimit);
   if (!burst.allowed) {
     headers.set('Retry-After', String(burst.retryAfterSeconds));
     return denied('Too many requests. Wait before trying again.', 429, { retryAfterSeconds: burst.retryAfterSeconds });
   }
   // The owner's optional daily cap (DUA_DAILY_REQUEST_LIMIT).
   const dailyLimit = hasLimit ? limit : null;
-  if (dailyLimit === null) return { allowed: true, user: details.user, role, headers };
+  if (dailyLimit === null) return { allowed: true, user, token, role, headers, refreshed };
 
   const serviceKey = adminKey(env.serviceRoleKey || env.SUPABASE_SERVICE_ROLE_KEY);
   if (!serviceKey) return denied('Daily request usage setup requires its server admin key and migration.', 503);
@@ -90,7 +113,7 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
     const response = await fetcher(String(settings.url).replace(/\/$/, '') + '/rest/v1/rpc/dua_consume_daily_request', {
       method: 'POST',
       headers: { apikey: serviceKey, Authorization: 'Bearer ' + serviceKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ account_id: details.user.id, daily_limit: dailyLimit }),
+      body: JSON.stringify({ account_id: user.id, daily_limit: dailyLimit }),
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]), redirect: 'error'
     });
     if (!response.ok) return denied('Daily request usage storage is unavailable. Retry after checking setup.', 503);
@@ -102,7 +125,7 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
       headers.set('Retry-After', String(retryAfterSeconds));
       return denied('Daily request limit reached. It resets at midnight UTC.', 429, { retryAfterSeconds });
     }
-    return { allowed: true, user: details.user, role, headers, usage: { used: usage.used, limit: dailyLimit, resetAt: usage.resetAt } };
+    return { allowed: true, user, token, role, headers, refreshed, usage: { used: usage.used, limit: dailyLimit, resetAt: usage.resetAt } };
   } catch {
     return denied('Daily request usage storage is unavailable. Retry after checking setup.', 503);
   }

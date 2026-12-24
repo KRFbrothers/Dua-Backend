@@ -5,8 +5,8 @@ import { geminiModel } from './gemini.mjs';
 import { isObject, noStore, ok, readBody } from './agent-shared.mjs';
 
 /** AI generator for agent system prompts in Node using configured provider. */
-export async function handleGeneratePrompt(request, { env = process.env, fetcher = fetch } = {}) {
-  const access = await guardChatAccess(request, { env, fetcher });
+export async function handleGeneratePrompt(request, { env = process.env, fetcher = fetch, auth = null } = {}) {
+  const access = await guardChatAccess(request, { env, fetcher, auth });
   if (!access.allowed) return access.response;
 
   const { data, response: invalid } = await readBody(request);
@@ -43,8 +43,8 @@ export async function handleGeneratePrompt(request, { env = process.env, fetcher
 }
 
 /** AI generator for skill definitions in Node using configured provider. */
-export async function handleGenerateSkill(request, { env = process.env, fetcher = fetch } = {}) {
-  const access = await guardChatAccess(request, { env, fetcher });
+export async function handleGenerateSkill(request, { env = process.env, fetcher = fetch, auth = null } = {}) {
+  const access = await guardChatAccess(request, { env, fetcher, auth });
   if (!access.allowed) return access.response;
 
   const { data, response: invalid } = await readBody(request);

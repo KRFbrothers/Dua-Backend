@@ -165,7 +165,7 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
     const kind = artifactKind(currentArtifact);
 
     if ((kind === 'website' || kind === 'slides') && !latestRow) {
-      const access = await guardChatAccess(request, { env, fetcher });
+      const access = await guardChatAccess(request, { env, fetcher, auth: owner });
       if (!access.allowed) return access.response;
       const page = await generateWebsitePage(instruction, owner.token, {
         env, fetcher, signal: request.signal, incoming: request.headers, kind,
@@ -177,7 +177,7 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
     }
 
     if (!env.GEMINI_API_KEY) return noStore('AI revision is not configured on this server.', 503);
-    const access = await guardChatAccess(request, { env, fetcher });
+    const access = await guardChatAccess(request, { env, fetcher, auth: owner });
     if (!access.allowed) return access.response;
 
     let revisedContent = '';

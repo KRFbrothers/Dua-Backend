@@ -572,13 +572,13 @@ export function usageTokenCount(usage) {
  * (@mention or group members). Nothing is written here: the caller runs its remaining checks, then
  * calls saveUserMessage() just before generation, and commitAssistantMessage() after the reply.
  */
-export async function prepareConversationChat(request, data, { env = process.env, fetcher = fetch } = {}) {
+export async function prepareConversationChat(request, data, { env = process.env, fetcher = fetch, auth = null } = {}) {
   const conversationId = (data.conversation_id || data.conversationId)?.toLowerCase();
   if (!conversationId || !UUID.test(conversationId)) {
     throw Object.assign(new Error('Invalid conversation_id.'), { status: 400 });
   }
 
-  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE });
+  const ctx = await initOwnerSupabase(request, { env, fetcher, feature: FEATURE, auth });
   if (ctx.response) {
     throw Object.assign(new Error(ctx.error.message), { status: ctx.error.status });
   }
