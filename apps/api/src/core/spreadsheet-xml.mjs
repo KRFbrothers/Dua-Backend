@@ -34,6 +34,7 @@ export function spreadsheetZip(input) {
   const cache = new Map();
   return {
     has: name => entries.has(name),
+    names: () => [...entries.keys()],
     read(name) {
       if (cache.has(name)) return cache.get(name);
       const e = entries.get(name);

@@ -8,6 +8,7 @@
 import { fileKind, ownsPath } from './file-types.mjs';
 import { storageConfig, resolveOwner, signDownloads, downloadSigned, StorageError } from './storage.mjs';
 import { spreadsheetToText, sheetLimits } from './sheets.mjs';
+import { officeDocumentToText } from './office-docs.mjs';
 import { transcribe } from './transcribe.mjs';
 import { uploadGeminiFile, ProviderFileError } from './gemini-files.mjs';
 import { envInteger } from './adapters.mjs';
@@ -122,6 +123,7 @@ export function resetFileContextCache() {
 }
 
 const sheetCacheKey = (ref, limits) => JSON.stringify(['sheet', ref.path, ref.mimeType, ref.name, limits.rows, limits.cols, limits.chars, limits.sheets]);
+const documentCacheKey = (ref, maxChars) => JSON.stringify(['document', ref.path, ref.mimeType, ref.name, maxChars]);
 const textCacheKey = (ref, maxChars) => JSON.stringify(['text', ref.path, ref.mimeType, ref.name, maxChars]);
 const pdfTextCacheKey = (ref, maxChars) => JSON.stringify(['pdf-text', ref.path, ref.mimeType, ref.name, maxChars]);
 const inlineCacheKey = ref => JSON.stringify(['inline', ref.path, ref.mimeType]);
@@ -147,7 +149,7 @@ function decodeText(bytes, name, maxChars) {
 }
 
 /**
- * Returns {turnParts: Map<messageIndex, part[]>, transcripts: [{path, transcript}]}.
+ * Returns {turnParts: Map<messageIndex, part[]>, transcripts: [{path, transcript}], omittedFiles: string[]}.
  * attachmentTypes: MIME types the selected provider accepts natively (providers.mjs).
  * DUA_HISTORY_FILES (default 4): how many earlier files are re-attached in full; older ones become a short note
  * (audio transcripts are always included because the app already holds them as text).
@@ -155,7 +157,7 @@ function decodeText(bytes, name, maxChars) {
 export async function resolveChatFiles({ messages, provider, attachmentTypes, request, env = {}, fetcher = fetch, signal, auth = null, cache = fileContextCache, now }) {
   const turnParts = new Map();
   const transcripts = [];
-  if (!hasFiles(messages)) return { turnParts, transcripts };
+  if (!hasFiles(messages)) return { turnParts, transcripts, omittedFiles: [] };
   const config = storageConfig(env);
   if (!config.enabled) throw new FileContextError('Stored files are not configured on this server. Attach a smaller file (up to 2 MB) instead.', 503);
   let owner;
@@ -197,6 +199,13 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
     }
     if (kind === 'sheet') {
       const key = sheetCacheKey(ref, limits);
+      const cached = cache.get(key, timestamp);
+      if (cached !== undefined) job.cachedText = cached;
+      else { job.cacheKey = key; pathsToSign.add(ref.path); }
+      continue;
+    }
+    if (kind === 'document') {
+      const key = documentCacheKey(ref, textChars);
       const cached = cache.get(key, timestamp);
       if (cached !== undefined) job.cachedText = cached;
       else { job.cacheKey = key; pathsToSign.add(ref.path); }
@@ -251,11 +260,11 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
       cache.set(inlineCacheKey(ref), { data, byteLength: bytes.length, mimeType: ref.mimeType }, { path: ref.path, bytes: dataBytes, now: timestamp });
     }
   };
+  const omittedFiles = [];
   const cacheGeminiFile = (ref, file) => {
     const metaBytes = Buffer.byteLength(file.uri, 'utf8') + Buffer.byteLength(file.mimeType, 'utf8');
     cache.set(geminiFileCacheKey(ref), { uri: file.uri, mimeType: file.mimeType }, { path: ref.path, bytes: metaBytes, ttlMs: GEMINI_FILE_TTL_MS, now: timestamp });
   };
-
   try {
     const signedUrls = pathsToSign.size
       ? await signDownloads(config, owner.token, [...pathsToSign], PROVIDER_URL_SECONDS, { fetcher, signal })
@@ -281,6 +290,12 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
       if (kind === 'sheet') {
         if (job.cachedText !== undefined) return [{ text: job.cachedText }];
         const text = spreadsheetToText(await download(ref), { name: ref.name, mimeType: ref.mimeType, limits }).text;
+        cache.set(job.cacheKey, text, { path: ref.path, bytes: Buffer.byteLength(text, 'utf8'), now: timestamp });
+        return [{ text }];
+      }
+      if (kind === 'document') {
+        if (job.cachedText !== undefined) return [{ text: job.cachedText }];
+        const text = officeDocumentToText(await download(ref), { name: ref.name, mimeType: ref.mimeType, maxChars: textChars }).text;
         cache.set(job.cacheKey, text, { path: ref.path, bytes: Buffer.byteLength(text, 'utf8'), now: timestamp });
         return [{ text }];
       }
@@ -349,12 +364,15 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
       }
     }));
     results.sort((a, b) => a.job.index - b.job.index || a.job.position - b.job.position);
-    for (const { job, parts } of results) turnParts.set(job.index, [...(turnParts.get(job.index) || []), ...parts]);
+    for (const { job, parts } of results) {
+      turnParts.set(job.index, [...(turnParts.get(job.index) || []), ...parts]);
+      if (!job.full) omittedFiles.push(job.ref.name);
+    }
   } catch (error) {
     if (error instanceof FileContextError) throw error;
     if (error instanceof StorageError || error instanceof ProviderFileError) throw new FileContextError(error.message, error.status);
     if (error?.status === 422) throw new FileContextError(error.message, 422);
     throw error;
   }
-  return { turnParts, transcripts };
+  return { turnParts, transcripts, omittedFiles };
 }
