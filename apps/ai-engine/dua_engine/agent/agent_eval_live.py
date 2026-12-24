@@ -15,7 +15,6 @@ tools are not reachable. The report holds case ids, check names, pass/fail and t
 or answer text (AGENTS.md rule 4.20).
 """
 import json
-import os
 import re
 from pathlib import Path
 
@@ -114,8 +113,9 @@ def run_gate(entries, run_turn, attempts=1):
 
 
 def engine_turn(prompt):
-    """One owner-less Agent turn through app.agent_producer (the /api/chat agent path) with a private Trace."""
-    os.environ.setdefault('AGENT_ENGINE', 'adk')
+    """One owner-less Agent turn through app.agent_producer (the /api/chat agent path) with a private Trace.
+
+    The caller sets AGENT_ENGINE=adk (adk_cli live-eval refuses without it); this never changes the environment."""
     import app as engine
     from dua_engine.agent.agent_observability import Trace
 

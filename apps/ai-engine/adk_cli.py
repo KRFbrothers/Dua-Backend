@@ -141,6 +141,8 @@ def main(argv=None):
             return 0 if report['passed']==report['cases'] else 1
         elif args.command=='live-eval':
             from dua_engine.agent import agent_eval_live
+            if os.environ.get('AGENT_ENGINE','').strip().lower()!='adk':
+                raise ValueError('Set AGENT_ENGINE=adk so the gate runs the same agent path as the deployed engine')
             entries,attempts=agent_eval_live.load_gate(args.gate)
             # No write tool may be reachable from a gate run: never hand the agent a GitHub token.
             os.environ.pop('GITHUB_TOKEN',None)

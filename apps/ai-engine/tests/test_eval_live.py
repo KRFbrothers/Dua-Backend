@@ -211,6 +211,7 @@ def test_cli_live_eval_drops_github_token_and_exits_1_on_failure(tmp_path, monke
         tokens.append(__import__('os').environ.get('GITHUB_TOKEN'))
         return {'text': '', 'tools': [], 'approval_required': False, 'usage': {}}
     monkeypatch.setenv('GITHUB_TOKEN', 'ghp_not_for_the_gate')
+    monkeypatch.setenv('AGENT_ENGINE', 'adk')
     monkeypatch.setattr(agent_eval_live, 'engine_turn', fake_turn)
     output, summary = tmp_path / 'r.json', tmp_path / 's.md'
     assert adk_cli.main(['live-eval', '--output', str(output), '--summary', str(summary)]) == 1
@@ -219,8 +220,29 @@ def test_cli_live_eval_drops_github_token_and_exits_1_on_failure(tmp_path, monke
     assert summary.read_text().startswith('### Live eval gate: FAILED')
 
 
-def test_cli_live_eval_bad_gate_is_exit_2(tmp_path, capsys):
+def test_cli_live_eval_needs_the_adk_engine(tmp_path, monkeypatch, capsys):
     import adk_cli
+    called = []
+    monkeypatch.delenv('AGENT_ENGINE', raising=False)
+    monkeypatch.setattr(agent_eval_live, 'engine_turn', lambda prompt: called.append(prompt))
+    assert adk_cli.main(['live-eval', '--output', str(tmp_path / 'r.json')]) == 2
+    assert called == []
+    capsys.readouterr()
+
+
+def test_engine_turn_leaves_the_environment_unchanged(monkeypatch):
+    import os
+
+    import app
+    monkeypatch.setattr(app, 'agent_producer', lambda *a, **k: (lambda enqueue: enqueue('done')))
+    before = dict(os.environ)
+    agent_eval_live.engine_turn('hi')
+    assert dict(os.environ) == before
+
+
+def test_cli_live_eval_bad_gate_is_exit_2(tmp_path, monkeypatch, capsys):
+    import adk_cli
+    monkeypatch.setenv('AGENT_ENGINE', 'adk')
     bad = tmp_path / 'g.json'
     bad.write_text('{"version": 3}')
     assert adk_cli.main(['live-eval', '--gate', str(bad), '--output', str(tmp_path / 'r.json')]) == 2
