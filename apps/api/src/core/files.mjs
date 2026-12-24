@@ -14,6 +14,7 @@ import { storedType, fileKind, ownsPath, STORED_TYPES, STORED_MIME_TYPES } from 
 import { storageConfig, resolveOwner, signUpload, signDownload, downloadSigned, listOwnerFiles, removeFiles, removeOwnerFiles, StorageError } from './storage.mjs';
 import { transcribe } from './transcribe.mjs';
 import { ProviderFileError } from './gemini-files.mjs';
+import { invalidateFileContextCache, invalidateOwnerFileContextCache } from './file-context.mjs';
 
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 export const PREVIEW_URL_SECONDS = 600;
@@ -108,10 +109,18 @@ export async function handleFiles(request, { env = process.env, fetcher = fetch 
       const requested = [...new Set(body.paths)];
       const removable = requested.filter(path => !referenced.has(path));
       const retained = requested.length - removable.length;
-      const deleted = removable.length ? await removeFiles(config, token, removable, { fetcher, signal }) : 0;
+      const deleted = removable.length
+        ? await (async () => {
+          try { return await removeFiles(config, token, removable, { fetcher, signal }); }
+          finally { invalidateFileContextCache(removable); }
+        })()
+        : 0;
       return json({ deleted, ...(retained ? { retained } : {}) });
     }
-    if (action === 'delete-all') return json({ deleted: await removeOwnerFiles(config, token, user.id.toLowerCase(), { fetcher, signal }) });
+    if (action === 'delete-all') {
+      try { return json({ deleted: await removeOwnerFiles(config, token, user.id.toLowerCase(), { fetcher, signal }) }); }
+      finally { invalidateOwnerFileContextCache(user.id); }
+    }
     const files = await listOwnerFiles(config, token, user.id.toLowerCase(), { fetcher, signal, requireComplete: action === 'usage' });
     if (action === 'list') return json({ files: files.filter(file => ownsPath(file.path, user.id)).map(file => {
       const name = file.path.slice(file.path.lastIndexOf('/') + 1);
