@@ -7,10 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_adk as agent_adk
-import dua_engine.agent.agent_tools as agent_tools
-import dua_engine.coding.coding_agent as coding_agent
-import dua_engine.coding.coding_plan as coding_plan
+from dua_engine.agent import agent_adk, agent_tools
+from dua_engine.coding import coding_agent, coding_plan
 
 
 def args(status="in_progress"):
@@ -54,9 +52,11 @@ def test_plan_tool_needs_no_github_read_and_emits_redacted_coding_event(monkeypa
     agent.coding = coding_agent.CodingSession(github, lambda _: True)
     result = agent.run_tool_timed("update_plan", dict(args(), explanation="private-credential-value"))
     assert agent.coding.workspace is None and agent.pending == []
+    assert isinstance(result, dict) and isinstance(result["plan"], dict)
     assert result["plan"]["revision"] == 1
     assert events == [{"type": "coding", "plan": dict(result["plan"], explanation="[redacted secret]")}]
-    assert agent.run_tool_timed("update_plan", {"steps": []}).get("error")
+    refused = agent.run_tool_timed("update_plan", {"steps": []})
+    assert refused is not None and refused.get("error")
     assert len(events) == 1 and agent.coding.plan.revision == 1
 
 

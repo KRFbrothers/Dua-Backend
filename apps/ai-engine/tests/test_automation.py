@@ -1,9 +1,8 @@
 """Device boundary tests: fake displays/PTYs, no device control, Docker or provider calls."""
 import asyncio
 import base64
-import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,8 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dua_engine.automation.agent_automation as automation
-import dua_engine.agent.agent_safety as agent_safety
-import dua_engine.agent.agent_tools as agent_tools
+from dua_engine.agent import agent_safety, agent_tools
 from dua_engine.automation.automation_companion import Companion, create_app
 from dua_engine.automation.automation_drivers import Android, point, public_url
 from dua_engine.automation.automation_terminal import MAX_SESSIONS, Session, Terminals
@@ -69,7 +67,7 @@ def test_tools_hidden_without_config(monkeypatch):
 
 def test_configured_tools_and_adk_wrappers(configured):
     assert set(automation.NAMES) <= {t["name"] for t in agent_tools.declarations(False)}
-    import dua_engine.agent.agent_adk as agent_adk
+    from dua_engine.agent import agent_adk
     async def call(name, args):
         return {"name": name, "args": args}
     tools = {f.__name__: f for f in agent_adk.make_tools(("current_time",), call)}
@@ -168,7 +166,7 @@ def test_configuration_change_invalidates_approval(configured, monkeypatch):
 def test_approval_preview_preserves_newlines_and_complete_input(configured):
     text = "print('hello')\n" + "a" * 2000
     args = agent_safety.prepare("write_terminal", {"session_id": "session123", "text": text})
-    title, details = agent_safety.describe("write_terminal", args)
+    _title, details = agent_safety.describe("write_terminal", args)
     assert len(details) <= 12
     shown = "".join(line.split(": ", 1)[1] for line in details if line.startswith("text"))
     import json

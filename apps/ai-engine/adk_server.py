@@ -3,7 +3,6 @@ import os
 import re
 import sys
 
-
 # Audit M3 (engine concurrency): ENGINE_CONCURRENCY is how many requests one engine instance serves at once.
 # Every streamed chat/agent reply holds one thread until it ends (up to AGENT_MAX_SECONDS = 600 s).
 # deploy-adk.sh sets ENGINE_CONCURRENCY and the Cloud Run revision concurrency (--concurrency) from the same
@@ -30,7 +29,7 @@ def gunicorn_threads(env=None):
 
 
 def main():
-    import dua_engine.agent.agent_models as agent_models,dua_engine.agent.agent_store as agent_store,dua_engine.agent.agent_toolkit as agent_toolkit
+    from dua_engine.agent import agent_models, agent_store, agent_toolkit
     agent_models.check_adapters()
     agent_toolkit.configured()
     port=int(os.environ.get('PORT','8080'))
@@ -46,6 +45,6 @@ def main():
 
 if __name__=='__main__':
     try:main()
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - top-level startup boundary must never leak config or DB URLs
         print('ADK startup failed ('+type(error).__name__+'); check server configuration.',file=sys.stderr)
         raise SystemExit(1)

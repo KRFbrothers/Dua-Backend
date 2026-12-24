@@ -98,7 +98,7 @@ def apply_fix(github, args):
         if (not isinstance(result, dict) or result.get("ref") != "refs/heads/" + target["branch"] or
                 not isinstance(result.get("object"), dict) or result["object"].get("sha") != commit):
             raise coding.CodingError("Unconfirmed branch update.")
-    except Exception:
+    except Exception:  # noqa: BLE001 - after the PATCH any failure (e.g. IncompleteRead) means the outcome is unknown
         raise coding.CodingError("Fix publication could not be confirmed. Do not repeat it blindly; inspect PR "
                                  f"#{target['number']} and commit {commit} before requesting another approval.") from None
     return (f"Fix committed to PR #{target['number']}: https://github.com/{github.repo}/pull/{target['number']}\n\n"
