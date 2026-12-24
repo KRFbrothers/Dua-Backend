@@ -148,6 +148,30 @@ function decodeText(bytes, name, maxChars) {
   return `Attached text file (${name}; untrusted file content)${cut ? `, first ${maxChars} characters` : ''}:\n${text.slice(0, maxChars)}${cut ? '\n[…truncated]' : ''}`;
 }
 
+export const DEFAULT_INDEX_MAX_CHARS = 100000;
+
+/** Extracts bounded plain text from a stored file for Agent document RAG indexing. */
+export async function extractStoredFileText(bytes, { name, mimeType, env = {}, maxChars = DEFAULT_INDEX_MAX_CHARS }) {
+  const kind = fileKind(mimeType);
+  const limit = Math.max(1, Math.min(Number(maxChars) || DEFAULT_INDEX_MAX_CHARS, DEFAULT_INDEX_MAX_CHARS));
+  let text;
+  if (kind === 'pdf') {
+    text = await pdfText(bytes, name, limit);
+  } else if (kind === 'text') {
+    text = decodeText(bytes, name, limit);
+  } else if (kind === 'sheet') {
+    const limits = sheetLimits(env);
+    text = spreadsheetToText(bytes, { name, mimeType, limits: { ...limits, chars: Math.min(limits.chars, limit) } }).text;
+  } else if (kind === 'document') {
+    text = officeDocumentToText(bytes, { name, mimeType, maxChars: limit }).text;
+  } else {
+    throw new FileContextError(`"${name}" cannot be indexed as a text document. Choose a PDF, text, spreadsheet, or Office document.`, 415);
+  }
+  const bounded = String(text || '').trim().slice(0, limit);
+  if (!bounded) throw new FileContextError(`"${name}" has no extractable text to index.`, 422);
+  return bounded;
+}
+
 /**
  * Returns {turnParts: Map<messageIndex, part[]>, transcripts: [{path, transcript}], omittedFiles: string[]}.
  * attachmentTypes: MIME types the selected provider accepts natively (providers.mjs).

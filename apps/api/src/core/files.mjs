@@ -2,6 +2,7 @@
 //   POST /api/files/sign        {name, mimeType, size}  -> {path, uploadUrl, headers, expiresIn, maxBytes, kind, mimeType}
 //   POST /api/files/restore-sign {path, mimeType, size}  -> insert-only owner-path signed upload
 //   POST /api/files/transcribe  {path, name, mimeType, size} -> {transcript, provider}
+//   POST /api/files/index       {path, name, mimeType, size?, projectId?, id?} -> {id, name, chunks, indexed, project_id?, file_path?}
 //   POST /api/files/url         {path}                  -> {url, expiresIn}           (preview / open)
 //   POST /api/files/delete      {paths: [...]}          -> {deleted}
 //   POST /api/files/delete-all  {}                      -> {deleted}
@@ -14,7 +15,12 @@ import { storedType, fileKind, ownsPath, STORED_TYPES, STORED_MIME_TYPES } from 
 import { storageConfig, resolveOwner, signUpload, signDownload, downloadSigned, listOwnerFiles, removeFiles, removeOwnerFiles, StorageError } from './storage.mjs';
 import { transcribe } from './transcribe.mjs';
 import { ProviderFileError } from './gemini-files.mjs';
-import { invalidateFileContextCache, invalidateOwnerFileContextCache } from './file-context.mjs';
+import { extractStoredFileText, FileContextError, invalidateFileContextCache, invalidateOwnerFileContextCache } from './file-context.mjs';
+import { validProjectId } from './projects.mjs';
+import { killSwitches, PAUSED } from './kill-switches.mjs';
+import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 export const PREVIEW_URL_SECONDS = 600;
@@ -104,8 +110,13 @@ export function validateUploadRequest(body, maxBytes) {
 export async function handleFiles(request, { env = process.env, fetcher = fetch } = {}) {
   const url = new URL(request.url);
   const action = url.pathname.replace(/^\/api\/files\//, '');
-  if (!['sign', 'restore-sign', 'transcribe', 'url', 'delete', 'delete-all', 'usage', 'list'].includes(action)) return json({ error: 'Not found.' }, 404);
+  if (!['sign', 'restore-sign', 'transcribe', 'index', 'url', 'delete', 'delete-all', 'usage', 'list'].includes(action)) return json({ error: 'Not found.' }, 404);
   if (['usage', 'list'].includes(action) ? request.method !== 'GET' : request.method !== 'POST') return json({ error: 'Method not allowed.' }, 405);
+  if (action === 'index') {
+    const switches = killSwitches(env);
+    if (switches.maintenance.enabled) return json({ error: switches.maintenance.message, maintenance: true }, 503);
+    if (switches.agent) return json({ error: PAUSED.agent, paused: 'agent' }, 503);
+  }
   const config = storageConfig(env);
   if (!config.enabled) return json({ error: 'Stored files are not configured. Set Supabase settings and apply the dua-files migration.' }, 503);
   try {
@@ -160,6 +171,58 @@ export async function handleFiles(request, { env = process.env, fetcher = fetch 
       });
       return json({ transcript: result.text, provider: result.provider });
     }
+    if (action === 'index') {
+      const allowedKeys = new Set(['path', 'name', 'mimeType', 'size', 'projectId', 'project_id', 'id']);
+      if (Object.keys(body).some(k => !allowedKeys.has(k)) ||
+          typeof body.path !== 'string' || !ownsPath(body.path, user.id) ||
+          typeof body.name !== 'string' || !body.name.trim() || body.name.length > 200 || /[\u0000-\u001f\u007f]/.test(body.name)) {
+        return json({ error: 'Invalid file reference.' }, 400);
+      }
+      if (body.size !== undefined && (!Number.isSafeInteger(body.size) || body.size <= 0)) return json({ error: 'Invalid file size.' }, 400);
+      if (body.size !== undefined && body.size > config.maxBytes) return json({ error: 'File is larger than the storage limit.' }, 413);
+      const rawProjectId = body.projectId ?? body.project_id;
+      if (rawProjectId !== undefined && rawProjectId !== null && rawProjectId !== '' && !validProjectId(rawProjectId)) {
+        return json({ error: 'Invalid projectId.' }, 400);
+      }
+      const projectId = rawProjectId ? String(rawProjectId) : undefined;
+      if (body.id !== undefined && body.id !== null && (typeof body.id !== 'string' || !UUID_RE.test(body.id))) {
+        return json({ error: 'Invalid document id.' }, 400);
+      }
+      const mimeType = storedType(body.mimeType, body.name);
+      if (!mimeType || !['pdf', 'text', 'sheet', 'document'].includes(fileKind(mimeType))) {
+        return json({ error: 'Choose a PDF, text, spreadsheet, or Office document to index.' }, 415);
+      }
+      const target = engineEndpoint(env, '/api/agent/documents');
+      if (!target) return json({ error: 'Chat engine is not configured.' }, 503);
+      let engineHeaders;
+      try { engineHeaders = await resolveEngineHeaders(env, token, { native: true, fetcher, incoming: request.headers }); }
+      catch (error) { return json({ error: error instanceof EngineAuthError ? error.message : 'Chat engine authentication is unavailable. Try again.' }, 503); }
+      const signedUrl = await signDownload(config, token, body.path, PREVIEW_URL_SECONDS, { fetcher, signal });
+      const bytes = await downloadSigned(signedUrl, config.maxBytes, { fetcher, signal });
+      const text = await extractStoredFileText(bytes, { name: body.name.trim(), mimeType, env });
+      const payload = {
+        name: body.name.trim(),
+        text,
+        file_path: body.path,
+        ...(projectId ? { project_id: projectId } : {}),
+        ...(body.id ? { id: body.id } : {}),
+      };
+      const upstream = await fetcher(target, {
+        method: 'POST',
+        headers: engineHeaders,
+        body: JSON.stringify(payload),
+        redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
+      });
+      let result = null;
+      try { result = await readJsonLimited(upstream, 1024 * 1024); } catch {}
+      if (!upstream.ok) {
+        const message = typeof result?.error === 'string' && result.error.trim() ? result.error.slice(0, 300) : 'Document indexing failed. Retry.';
+        return json({ error: message }, upstream.status);
+      }
+      if (!result || typeof result !== 'object') return json({ error: 'Document indexing failed. Retry.' }, 502);
+      return json(result, upstream.status);
+    }
     if (action === 'delete') {
       if (!Array.isArray(body.paths) || !body.paths.length || body.paths.length > 500 || body.paths.some(path => !ownsPath(path, user.id))) return json({ error: 'Invalid file list.' }, 400);
       // Old APKs also queue per-file deletes when clearing cached chats. Keep server references alive.
@@ -209,7 +272,7 @@ export async function handleFiles(request, { env = process.env, fetcher = fetch 
     }
     return json({ files: files.length, bytes: files.reduce((sum, file) => sum + file.size, 0), maxBytes: config.maxBytes, bucket: config.bucket });
   } catch (error) {
-    if (error instanceof StorageError || error instanceof ProviderFileError) return json({ error: error.message }, error.status);
+    if (error instanceof StorageError || error instanceof ProviderFileError || error instanceof FileContextError) return json({ error: error.message }, error.status);
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || request.signal.aborted) return json({ error: 'File storage request timed out. Retry.' }, 504);
     return json({ error: 'File storage request failed. Retry.' }, 502);
   }

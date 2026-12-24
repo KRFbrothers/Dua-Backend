@@ -251,8 +251,11 @@ ISSUE_TOOLS = [
 RUNNER_TOOLS = ("list_runner_profiles", "run_command", "import_command_changes")
 CHECKPOINT_TOOLS = ("checkpoint_workspace", "list_workspaces", "restore_workspace")
 SEARCH_DOCUMENTS_TOOL = {"name": "search_documents",
-                         "description": "Search the owner's indexed documents. Cite the returned [D:document:chunk] IDs exactly.",
-                         "parameters": {"type": O, "properties": {"query": {"type": S}}, "required": ["query"]}}
+                         "description": "Search the owner's indexed documents (scoped to the active project when in a project). Cite the returned [D:document:chunk] IDs exactly.",
+                         "parameters": {"type": O, "properties": {
+                             "query": {"type": S},
+                             "include_unscoped": {"type": "BOOLEAN", "description": "Set true only if explicitly asked to include unscoped documents outside the active project."},
+                         }, "required": ["query"]}}
 
 
 def hidden_tools():

@@ -472,7 +472,7 @@ export async function verifyCrossTenant({ env = process.env, fetcher = fetch } =
     add('storage.objects', 'Z3 bucket is private', 'public = false', bucket.status === 200 ? `public = ${bucket.rows?.public}` : `HTTP ${bucket.status}`, isPrivate,
       bucket.status === 200 && bucket.rows?.public === true ? 'LEAK: the dua-files bucket is public.' : undefined);
 
-    // Z4: service_role-only RPCs must refuse direct authenticated calls (202701090001).
+    // Z4: service_role-only RPCs must refuse direct authenticated calls (202701090002).
     for (const [rpc, body] of [
       ['dua_end_voice_session', { owner: userA.id, session_id: randomUUID() }],
       ['dua_workflow_deliver', { p_owner: userA.id, p_id: randomUUID(), p_event: `rls-${runId}` }],

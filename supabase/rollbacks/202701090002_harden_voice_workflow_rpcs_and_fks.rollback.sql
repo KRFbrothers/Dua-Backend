@@ -1,6 +1,6 @@
--- Rollback of 202701090001_harden_voice_workflow_rpcs_and_fks.sql.
+-- Rollback of 202701090002_harden_voice_workflow_rpcs_and_fks.sql.
 --
--- Warning: rolling back reopens the privilege and cross-tenant FK gaps closed by 202701090001.
+-- Warning: rolling back reopens the privilege and cross-tenant FK gaps closed by 202701090002.
 -- Roll back `apps/api` in the same window so `dua_end_voice_session` and `dua_workflow_deliver`
 -- signatures and grants stay aligned. Cross-owner conversation links nulled by the forward
 -- migration are not restored. Safe to run twice.

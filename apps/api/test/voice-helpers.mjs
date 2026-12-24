@@ -51,7 +51,7 @@ export function liveWorld({ usedSeconds = 0, rpcMissing = false, secret, email }
     }],
     [SUPA + '/rest/v1/rpc/dua_end_voice_session', (url, init, call) => {
       if (rpcMissing) return missing();
-      // 202701090001: service_role-only with an explicit owner argument.
+      // 202701090002: service_role-only with an explicit owner argument.
       if (call.headers.get('authorization') !== 'Bearer ' + voiceEnv.SUPABASE_SERVICE_ROLE_KEY || call.headers.get('apikey') !== voiceEnv.SUPABASE_SERVICE_ROLE_KEY)
         return Response.json({ code: '42501', message: 'permission denied for function dua_end_voice_session' }, { status: 403 });
       if (call.json.owner !== UID) return Response.json({ code: '42501', message: 'Sign in required' }, { status: 400 });

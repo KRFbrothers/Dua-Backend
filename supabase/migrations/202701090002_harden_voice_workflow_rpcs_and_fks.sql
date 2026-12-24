@@ -20,7 +20,7 @@
 -- Deploy `apps/api` in the same window as applying this migration in the Supabase SQL Editor
 -- (never `supabase db push`). Safe to run again.
 --
--- Rollback: supabase/rollbacks/202701090001_harden_voice_workflow_rpcs_and_fks.rollback.sql
+-- Rollback: supabase/rollbacks/202701090002_harden_voice_workflow_rpcs_and_fks.rollback.sql
 
 begin;
 set local lock_timeout = '10s';
