@@ -18,6 +18,7 @@ PRE_STREAM_MEMORY_TIMEOUT = 6.0
 PRE_STREAM_CHANNEL_TIMEOUT = 10.0
 PRE_STREAM_PROJECT_TIMEOUT = 6.0
 USER_SAVE_SYNC_TIMEOUT = 6.0
+STOP_POLL_SECONDS = 2.0  # how often a running reply checks for the owner's Stop (STOP_POLL_MS in dua-api)
 
 
 def register_chat_routes(app):
@@ -83,6 +84,13 @@ def register_chat_routes(app):
                 return engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_CONVERSATION_ID}), 400)
         else:
             conversation_id = None
+        # The client's own id for this reply, so its Stop button can name it (agent_context.run_stopped).
+        run_id = data.get("runId")
+        if run_id is not None:
+            from dua_engine.agent import agent_context
+            if not agent_context.valid_conversation_id(run_id):
+                return engine.no_store(jsonify({"error": "Invalid runId."}), 400)
+            run_id = run_id.lower()
         if "projectInstructions" in data or "projectMemory" in data:
             return engine.no_store(jsonify({"error": "Invalid project context."}), 400)
         project_id = data.get("projectId")
@@ -471,6 +479,27 @@ def register_chat_routes(app):
 
             worker = engine.threading.Thread(target=vertex_stream, name="dua-vertex-stream", daemon=True)
             worker.start()
+
+            def watch_stop():
+                # The owner's Stop is read from storage: a closed connection does not reliably reach this
+                # process, and the stop request may land on another instance.
+                from dua_engine.agent import agent_context
+                while not stopped.wait(STOP_POLL_SECONDS):
+                    answer = agent_context.run_stopped(owner_id, owner_token, conversation_id, run_id)
+                    if answer is None:
+                        return
+                    if answer:
+                        app.logger.info("chat stopped by the owner")
+                        stopped.set()
+                        try:
+                            chunks.put(("stopped", None), timeout=30)  # wakes the loop below
+                        except engine.queue.Full:
+                            pass
+                        return
+
+            if run_id and conversation_id and owner_id and owner_token:
+                engine.threading.Thread(target=watch_stop, name="dua-stop-watch", daemon=True).start()
+            user_stopped = False
             truncated = False
             sent = False
             plain_grounding = {"sources": [], "queries": [], "citations": []}
@@ -496,6 +525,9 @@ def register_chat_routes(app):
                     except engine.queue.Empty:
                         yield from keepalive()
                         continue
+                    if kind == "stopped":
+                        user_stopped = True
+                        return
                     if kind == "error":
                         info = chunk if isinstance(chunk, dict) else {}
                         event = {
@@ -609,6 +641,9 @@ def register_chat_routes(app):
                 # the wait and stops the worker immediately.
                 if stream_done:
                     worker.join(timeout=15)
+                elif user_stopped:
+                    # The agent loop checks `stopped` about once a second: give it CPU to end its model call.
+                    worker.join(timeout=5)
 
         return Response(stream_with_context(events()), headers=engine.SSE_HEADERS,
                         content_type="text/event-stream; charset=utf-8")

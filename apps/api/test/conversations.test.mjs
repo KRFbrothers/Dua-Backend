@@ -1620,3 +1620,75 @@ test('commitAssistantMessage falls back to inserting without status on 400 or 40
     assert.equal('status' in postedBodies[1], false);
   }
 });
+
+const RUN = 'cccccccc-0000-4000-8000-000000000001';
+
+test('POST /api/conversations/:id/stop names the run to end, for the owner only', async () => {
+  const db = database();
+  const mine = db.addConversation({ id: C1 });
+  const foreign = db.addConversation({ id: C2, owner_id: OTHER });
+  const fetcher = router(db.routes);
+  const stop = (id, body, options) => handleService(call('POST', `/api/conversations/${id}/stop`, body, options), { env, fetcher });
+
+  const res = await stop(mine.id, { runId: RUN.toUpperCase() });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await res.json(), { stopped: true });
+  assert.equal(mine.stopped_run_id, RUN);
+
+  assert.equal((await stop(foreign.id, { runId: RUN })).status, 404);
+  assert.equal(foreign.stopped_run_id, undefined);
+  assert.equal((await stop(mine.id, { runId: RUN }, { token: null })).status, 401);
+  for (const body of [{}, { runId: 'nope' }, { runId: 7 }, { runId: RUN, extra: 1 }]) {
+    assert.equal((await stop(mine.id, body)).status, 400);
+  }
+  assert.equal((await handleService(call('GET', `/api/conversations/${mine.id}/stop`), { env, fetcher })).status, 405);
+});
+
+test('stop answers 503 before its migration is applied', async () => {
+  const db = database();
+  db.addConversation({ id: C1 });
+  const fetcher = router([
+    [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_conversations`) && init.method === 'PATCH',
+      () => Response.json({ code: 'PGRST204' }, { status: 400 })],
+    ...db.routes,
+  ]);
+  const res = await handleService(call('POST', `/api/conversations/${C1}/stop`, { runId: RUN }), { env, fetcher });
+  assert.equal(res.status, 503);
+  assert.match((await res.json()).error, /202701090003_dua_conversation_stopped_run/);
+});
+
+test('the owner stop ends a streamed reply whose connection is still open and keeps the partial text', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1 });
+  let providerAborted = false;
+  const fetcher = router([
+    [url => url.includes(':streamGenerateContent'), (url, init) => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(sse({ candidates: [{ content: { parts: [{ text: 'Halfway answer.' }] } }] })));
+        init.signal.addEventListener('abort', () => { providerAborted = true; controller.error(init.signal.reason); }, { once: true });
+        // An older stopped run must not end this one; the right id does, on a later check.
+        conv.stopped_run_id = C2;
+        setTimeout(() => { conv.stopped_run_id = RUN; }, 2500);
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } })],
+    ...db.routes,
+  ]);
+  const started = Date.now();
+  const res = await handleChat(call('POST', '/api/chat', {
+    model: 'Dua', stream: true, conversation_id: conv.id, runId: RUN.toUpperCase(), messages: [{ role: 'user', text: 'Write a long guide' }],
+  }), { env, fetcher });
+  assert.equal(res.status, 200);
+  const events = await readEvents(res);
+  assert.ok(Date.now() - started >= 2500, 'an older stopped run ended the reply');
+  assert.equal(providerAborted, true);
+  assert.equal(events.some(e => e.type === 'done'), false);
+  assert.deepEqual(db.messages.map(m => [m.role, m.status]), [['user', undefined], ['assistant', 'partial']]);
+  assert.equal(db.messages[1].content, 'Halfway answer.');
+});
+
+test('validateChat accepts a UUID runId only', () => {
+  const body = { model: 'Dua', messages: [{ role: 'user', text: 'Hi' }] };
+  assert.equal(validateChat({ ...body, runId: RUN }), null);
+  assert.deepEqual(validateChat({ ...body, runId: 'nope' }), ['Invalid runId.', 400]);
+});

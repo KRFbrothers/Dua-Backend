@@ -448,6 +448,31 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
             return False
 
 
+def run_stopped(owner_id, owner_token, conversation_id, run_id, timeout=5.0, opener=None):
+    """True once the owner stopped this run (`POST /api/conversations/:id/stop` on dua-api), else False.
+
+    None means Stop can never be read here (no storage, no token, or the column of migration
+    202701090003 is missing), so the caller stops asking. Any other failure is False: a storage
+    problem must not end a reply the owner did not stop.
+    """
+    config = supabase_config()
+    if not config or not owner_id or not owner_token or not valid_conversation_id(conversation_id):
+        return None
+    url, key = config
+    request = Request(
+        f"{url}/rest/v1/dua_conversations?select=stopped_run_id&id=eq.{conversation_id.lower()}"
+        f"&owner_id=eq.{quote(owner_id, safe='')}&limit=1", method="GET",
+        headers={"apikey": key, "Authorization": "Bearer " + owner_token, "Accept": "application/json"})
+    try:
+        with (opener or auth_opener).open(request, timeout=timeout) as response:
+            rows = json.loads(response.read(4096))
+        return bool(rows) and rows[0].get("stopped_run_id") == run_id
+    except HTTPError as error:
+        return None if error.code == 400 else False
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # Artifacts v2: the same rules as apps/api/src/core/artifact-autosave.mjs (detectArtifact). Change both together.
 # Same kinds and labels as ARTIFACT_KIND_LABELS in apps/api/src/core/artifact-autosave.mjs (dua_artifacts_kind_check).
 ARTIFACT_KIND_LABELS = {"website": "Website", "slides": "Slides", "document": "Document", "image": "Image",

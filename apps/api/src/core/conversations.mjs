@@ -24,6 +24,7 @@
 //   GET    /api/conversations/:id/pins                   -> { messages }
 //   PUT    /api/conversations/:id/pin  { pinned }        -> { conversation }
 //   PUT    /api/conversations/:id/archive  { archived }  -> { conversation }
+//   POST   /api/conversations/:id/stop  { runId }       -> { stopped: true }
 //   GET    /api/conversations/:id/export?format=markdown|json -> attachment
 //   DELETE /api/conversations/:id                        -> 204
 import { createUpstreamFailure, initOwnerSupabase, isPlainObject, readJsonBody } from './supabase-handler.mjs';
@@ -54,6 +55,9 @@ export const EXPORT_PAGE_SIZE = 500;
 export const EXPORT_MAX_PAGES = 20;
 export const EXPORT_MAX_BYTES = 10 * 1024 * 1024;
 const SEARCH_ARCHIVE_MIGRATION = '202701080002_dua_conversation_search_archive';
+const STOP_MIGRATION = '202701090003_dua_conversation_stopped_run';
+// How often a running reply checks whether the owner pressed Stop (the engine's STOP_POLL_SECONDS).
+export const STOP_POLL_MS = 2000;
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,archived_at,last_message_preview,last_message_at,created_at';
 export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,status,sources,created_at';
 export const MAX_MESSAGE_VERSIONS = 20;
@@ -220,7 +224,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
   const versionAction = parts[7] || '';
   const isSearchRoute = parts.length === 3 && id === 'search';
   if (parts.length >= 3 && !isSearchRoute && !UUID.test(id)) return noStore('Not found.', 404);
-  if (parts.length === 4 && !['messages', 'pin', 'pins', 'agents', 'archive', 'export'].includes(action)) return noStore('Not found.', 404);
+  if (parts.length === 4 && !['messages', 'pin', 'pins', 'agents', 'archive', 'export', 'stop'].includes(action)) return noStore('Not found.', 404);
   if (parts.length === 5 && !((action === 'agents' && AGENT_ID.test(subId)) || (action === 'messages' && UUID.test(subId)))) return noStore('Not found.', 404);
   if (parts.length === 6 && !(action === 'messages' && UUID.test(subId) && ['pin', 'versions'].includes(tailAction))) return noStore('Not found.', 404);
   if (parts.length === 8 && !(action === 'messages' && UUID.test(subId) && tailAction === 'versions' && UUID.test(versionId) && versionAction === 'select')) return noStore('Not found.', 404);
@@ -231,6 +235,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
       action === 'messages' ? ['GET', 'POST', 'DELETE'] :
       action === 'pin' || action === 'archive' ? ['PUT'] :
       action === 'pins' || action === 'export' ? ['GET'] :
+      action === 'stop' ? ['POST'] :
       ['GET', 'POST']
     ) :
     parts.length === 5 ? (action === 'messages' ? ['DELETE', 'PATCH'] : ['DELETE']) :
@@ -674,6 +679,28 @@ export async function handleConversations(request, { env = process.env, fetcher 
       return ok({ conversation: presentConversation(rows[0], owner.user.id) });
     }
 
+    // Stop: names the run to end. The process writing that reply polls this value (watchStoppedRun here,
+    // agent_context.run_stopped in the engine), because it may be another instance than this one.
+    if (action === 'stop') {
+      const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
+      if (invalid) return invalid;
+      if (!isPlainObject(data) || Object.keys(data).some(k => k !== 'runId') || typeof data.runId !== 'string' || !UUID.test(data.runId)) {
+        return noStore('Invalid runId.', 400);
+      }
+      const response = await db('dua_conversations', `?select=id&${conversationFilter}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({ stopped_run_id: data.runId.toLowerCase() }),
+      });
+      if (response.status === 400 || response.status === 404) {
+        return noStore(`Stopping a reply is not set up. Apply the ${STOP_MIGRATION} migration.`, 503);
+      }
+      if (!response.ok) return upstreamFailure(response.status);
+      const rows = await rowsOf(response);
+      if (!rows || !rows.length) return noStore('That conversation was not found.', 404);
+      return ok({ stopped: true });
+    }
+
     if (action === 'export') {
       const rawFormat = url.searchParams.get('format');
       const format = rawFormat === null || rawFormat === '' ? 'markdown' : rawFormat.toLowerCase();
@@ -777,6 +804,31 @@ export async function handleConversations(request, { env = process.env, fetcher 
     if (error instanceof Response) return error;
     return noStore(`${FEATURE} are temporarily unavailable. Retry.`, 502);
   }
+}
+
+/**
+ * Aborts `signal` once the owner stops run `runId` of this conversation (POST /api/conversations/:id/stop).
+ * A closed connection is not enough: it does not reliably reach this process. A failed read means "not
+ * stopped"; a 400 (column not migrated yet) ends the watch. Call end() when the reply is finished.
+ */
+export function watchStoppedRun({ db, conversationId, ownerFilter, runId, pollMs = STOP_POLL_MS }) {
+  const stop = new AbortController();
+  let ended = false;
+  let timer;
+  const check = async () => {
+    try {
+      const response = await db('dua_conversations',
+        `?select=stopped_run_id&id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}&limit=1`, { method: 'GET' });
+      if (response.status === 400) return;
+      const rows = response.ok ? await response.json() : null;
+      if (ended) return;
+      if (Array.isArray(rows) && rows[0]?.stopped_run_id === runId) { stop.abort(); return; }
+    } catch { /* A read that failed says nothing about Stop: try again. */ }
+    if (!ended) schedule();
+  };
+  const schedule = () => { timer = setTimeout(check, pollMs); timer.unref?.(); };
+  schedule();
+  return { signal: stop.signal, end() { ended = true; clearTimeout(timer); } };
 }
 
 /**
@@ -1165,6 +1217,7 @@ export async function prepareConversationChat(request, data, { env = process.env
     isMultiAgent,
     // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
     labelReplies: !regenerateTarget && mentionedAgents.length > 0,
+    watchStop: (runId, pollMs) => watchStoppedRun({ db, conversationId, ownerFilter, runId, pollMs }),
     saveUserMessage,
     async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null, status = 'completed', sources = null }, signal) {
       const messageStatus = status === 'partial' ? 'partial' : 'completed';
