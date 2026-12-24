@@ -211,6 +211,8 @@ class AgentRun:
             import hashlib
             digest = hashlib.sha256(json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             options["request_key"] = str(run_id) + ":" + name + ":" + digest
+            if env.get("adk_run_id"):
+                options["run_id"] = env["adk_run_id"]
         action = (agent_safety.STORE if store is None else store).create(env.get("owner_id"), name, stored,
                                                                          env.get("request_text", ""), **options)
         self.pending.append(action)

@@ -3,6 +3,7 @@ import os
 import uuid
 from typing import Any
 
+from dua_engine.core.error_catalog import log_config_error
 from dua_engine.core.routing import (
     ADK_UNAVAILABLE,
     CODING_NOT_SET_UP,
@@ -92,6 +93,8 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "adk_run_id": owner.get("adk_run_id"), "adk_resume": owner.get("adk_resume", False),
         "adk_saved_session": owner.get("adk_saved_session"),
         "adk_request": owner.get("adk_request", {}),
+        "adk_approval_message": owner.get("adk_approval_message"),
+        "adk_lease_held": bool(owner.get("adk_lease_held", False)),
         "allowed_tools": owner.get("allowed_tools"),
         "canvas_links": owner.get("canvas_links", False),
         "channel": owner.get("channel"), "channel_rule_events": owner.get("channel_rule_events", False),
@@ -122,7 +125,12 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         import kill_switches
         if adk_result is None and not kill_switches.legacy_loop_enabled():
             # Unified ADK runtime: the old loop runs only with DUA_ENABLE_LEGACY_LOOP=1 (rollback).
-            engine.app.logger.info("agent: adk could not start; legacy loop is off")
+            log_config_error(
+                "AGENT_START_UNAVAILABLE",
+                env_vars=("DUA_ENABLE_LEGACY_LOOP",),
+                detail="adk_start_failed_legacy_loop_off",
+                logger=engine.app.logger,
+            )
             adk_result = (ADK_UNAVAILABLE, None)
     if adk_result is not None:
         text, run = adk_result

@@ -20,6 +20,7 @@ import { DEFAULT_MODELS, PROVIDER_NAMES, ImagineError, xaiImageRequest, geminiIm
   parseXaiImages, parseGeminiImages, parseXaiVideoStatus, callProvider, downloadMedia, sniffImageType } from './imagine-providers.mjs';
 import { consumeImagine, readImagineUsage } from './imagine-usage.mjs';
 import { signJob, verifyJob } from './imagine-jobs.mjs';
+import { API_ERRORS, logConfigError } from './error-catalog.mjs';
 
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 export const IMAGE_ASPECTS = Object.freeze(['auto', '1:1', '3:4', '4:3', '9:16', '16:9']);
@@ -236,7 +237,10 @@ async function statusAction(body, ctx) {
     notice: `This video is larger than the ${Math.floor(ctx.storage.maxBytes / 1048576)} MB storage limit, so it was not saved to your storage. Save it to the gallery now; the provider link expires.` });
   try { await uploadObject(ctx.storage, ctx.token, job.p, bytes, 'video/mp4', { ...ctx.io, allowExisting: true }); }
   catch (error) {
-    if (error instanceof StorageError && error.status === 415) throw new ImagineError('Storage does not accept MP4 videos yet. Run the Phase 3 migration (supabase/migrations/202610090001_dua_imagine.sql) in the Supabase SQL editor.', 503);
+    if (error instanceof StorageError && error.status === 415) {
+      logConfigError({ code: 'IMAGINE_VIDEO_STORAGE_UNAVAILABLE', migration: 'supabase/migrations/202610090001_dua_imagine.sql' });
+      throw new ImagineError(API_ERRORS.imagineVideoStorageUnavailable, 503);
+    }
     throw error;
   }
   const url = await signDownload(ctx.storage, ctx.token, job.p, RESULT_URL_SECONDS, ctx.io);

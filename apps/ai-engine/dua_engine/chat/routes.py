@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Response, g, jsonify, request, stream_with_context
 
+from dua_engine.core.error_catalog import ENGINE_ERRORS, log_config_error
+
 _PRE_STREAM_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="dua-prestream")
 _SAVE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dua-msg-save")
 PRE_STREAM_MEMORY_TIMEOUT = 6.0
@@ -53,14 +55,19 @@ def register_chat_routes(app):
 
             from dua_engine.agent import agent_adk, agent_store
             if not agent_store.database_url() or not agent_adk.enabled():
-                return engine.no_store(jsonify({"error": "Durable ADK sessions are not configured."}), 503)
+                log_config_error(
+                    "RESUMABLE_SESSIONS_UNCONFIGURED",
+                    env_vars=("ADK_SESSION_DB_URL",),
+                    logger=app.logger,
+                )
+                return engine.no_store(jsonify({"error": ENGINE_ERRORS.RESUMABLE_SESSIONS_UNAVAILABLE}), 503)
             try:
                 if not isinstance(resume_id, str):
                     raise TypeError()
                 saved = asyncio.run(agent_store.get_task(g.owner_id, resume_id))
                 if saved is None or saved.state.get("dua_schema") != 1 or not saved.state.get("dua_request"):
                     return engine.no_store(jsonify({"error": "Owned task not found."}), 404)
-                if saved.state.get("dua_answer"):
+                if saved.state.get("dua_answer") and not saved.state.get("dua_awaiting_approval"):
                     return engine.no_store(jsonify({"error": "This task already completed. No work was repeated."}), 409)
                 data = {**saved.state["dua_request"], "mode": "agent", "stream": True}
             except (ValueError, TypeError):
@@ -73,7 +80,7 @@ def register_chat_routes(app):
         if conversation_id is not None and conversation_id != "":
             from dua_engine.agent import agent_context
             if not agent_context.valid_conversation_id(conversation_id):
-                return engine.no_store(jsonify({"error": "Invalid conversation_id."}), 400)
+                return engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_CONVERSATION_ID}), 400)
         else:
             conversation_id = None
         if "projectInstructions" in data or "projectMemory" in data:
@@ -90,7 +97,7 @@ def register_chat_routes(app):
         if data.get("persistence") is not None:
             return jsonify({"error": "Server reply saving is not available on the Google Cloud engine."}), 400
         if data.get("model") is not None and data.get("model") not in engine.APP_MODELS:
-            return jsonify({"error": "Supported model select karein."}), 400
+            return jsonify({"error": ENGINE_ERRORS.UNSUPPORTED_MODEL}), 400
         owner_id = getattr(g, "owner_id", None)
         owner_token = getattr(g, "owner_token", "")
         memories_future = None
@@ -139,33 +146,33 @@ def register_chat_routes(app):
         # Dua AI composer mode (Teamily-style Auto / Instant / Agentic); Agent mode only, default "auto".
         agent_mode = data.get("agentMode", "auto")
         if "agentMode" in data and (not agent or agent_mode not in engine.AGENT_MODES):
-            return _abort(engine.no_store(jsonify({"error": "agentMode must be auto, instant or agentic in Agent mode."}), 400))
+            return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_AGENT_MODE}), 400))
         # Dua AI composer Quick Actions Memory / Recall (#4); Agent mode only.
         context_actions = data.get("contextActions", [])
         if "contextActions" in data and (
                 not agent or not isinstance(context_actions, list) or len(context_actions) > len(engine.CONTEXT_ACTIONS) or
                 any(action not in engine.CONTEXT_ACTIONS for action in context_actions) or
                 len(set(context_actions)) != len(context_actions)):
-            return _abort(engine.no_store(jsonify({"error": "contextActions must list remember and/or recall in Agent mode."}), 400))
+            return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_CONTEXT_ACTIONS}), 400))
         if "remember" in context_actions and not memory_enabled:
             return _abort(engine.no_store(jsonify({"error": "remember context action is not allowed when temporary is true or useMemory is false."}), 400))
         # Dua AI chat info drawer "Reply language" (#7); Agent mode only, one of engine.REPLY_LANGUAGES.
         reply_language = data.get("replyLanguage")
         if "replyLanguage" in data and (not agent or reply_language not in engine.REPLY_LANGUAGES):
-            return _abort(engine.no_store(jsonify({"error": "replyLanguage must be one of the supported languages in Agent mode."}), 400))
+            return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_REPLY_LANGUAGE}), 400))
         # Dua AI composer Think pill (Low / Medium / High); Agent mode only. Absent: the engine picks the level.
         thinking_hint = data.get("thinkingLevel")
         if "thinkingLevel" in data and (not agent or thinking_hint not in engine.THINKING_LEVELS):
-            return _abort(engine.no_store(jsonify({"error": "thinkingLevel must be low, medium or high in Agent mode."}), 400))
+            return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_THINKING_LEVEL}), 400))
         allowed_tools = None
         if "allowedTools" in data:
             selected = data.get("allowedTools")
             if not agent:
-                return _abort(engine.no_store(jsonify({"error": "allowedTools is only valid for Agent mode."}), 400))
+                return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.TOOLS_REQUIRE_AGENT_MODE}), 400))
             if (not isinstance(selected, list) or len(selected) > 128 or
                     any(not isinstance(name, str) or not name or len(name) > 64 for name in selected) or
                     len(set(selected)) != len(selected)):
-                return _abort(engine.no_store(jsonify({"error": "allowedTools must be a list of unique tool IDs."}), 400))
+                return _abort(engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_ALLOWED_TOOLS}), 400))
             allowed_tools = set(selected)
             try:
                 import kill_switches
@@ -271,7 +278,8 @@ def register_chat_routes(app):
                         raise
                     response = chat_model.generate_content(contents, **chat_config)  # pyright: ignore[reportOptionalMemberAccess]
                 text = engine.chat_chunk_text(response, include_code)
-                sources = engine.grounding_sources(response)
+                grounding = engine.grounding_metadata(response)
+                sources = grounding["sources"]
             except Exception as error:
                 app.logger.exception("api chat failed")
                 info = engine.classify_upstream_error(error)
@@ -291,6 +299,10 @@ def register_chat_routes(app):
             result = {"text": text + engine.sources_footer(sources)}
             if sources:
                 result["sources"] = sources
+                if grounding["queries"]:
+                    result["queries"] = grounding["queries"]
+                if grounding["citations"]:
+                    result["citations"] = grounding["citations"]
             notice = engine.unsupported_notice(data)
             if notice:
                 result["notice"] = notice
@@ -378,7 +390,7 @@ def register_chat_routes(app):
             reply_agent = "dua-ai" if agent else None
             reply_trace = trace_context.get("trace_id") if agent else None
 
-            def save_reply(text, status="completed"):
+            def save_reply(text, status="completed", sources=None):
                 try:
                     user_saved = bool(future.result(timeout=USER_SAVE_SYNC_TIMEOUT))
                 except Exception:  # noqa: BLE001 - fail open if user-turn save timed out or failed
@@ -386,16 +398,15 @@ def register_chat_routes(app):
                 if not user_saved:
                     return
                 author = auto_agent[0] if auto_agent else reply_agent
+                extra = {}
                 if status == "partial":
-                    saved = agent_context.save_conversation_message(
-                        save_owner[0], save_owner[1], conversation_id, "assistant", text,
-                        agent_id=author, trace_id=reply_trace, status="partial",
-                    )
-                else:
-                    saved = agent_context.save_conversation_message(
-                        save_owner[0], save_owner[1], conversation_id, "assistant", text,
-                        agent_id=author, trace_id=reply_trace,
-                    )
+                    extra["status"] = "partial"
+                if sources is not None:
+                    extra["sources"] = sources
+                saved = agent_context.save_conversation_message(
+                    save_owner[0], save_owner[1], conversation_id, "assistant", text,
+                    agent_id=author, trace_id=reply_trace, **extra,
+                )
                 if saved and status != "partial" and not space_artifact_saved:
                     # Artifacts v2: a page, image or long document in the reply goes into the library,
                     # unless save_space_artifact already saved it in this request (no second copy).
@@ -460,7 +471,8 @@ def register_chat_routes(app):
             worker.start()
             truncated = False
             sent = False
-            plain_sources = []
+            plain_grounding = {"sources": [], "queries": [], "citations": []}
+            emitted_sources = None
             reply_parts = []
             stream_done = False
 
@@ -516,6 +528,12 @@ def register_chat_routes(app):
                             auto_agent.append(chunk["agentId"])
                         if chunk.get("type") == "space_artifact_saved":
                             space_artifact_saved.append(True)
+                        if chunk.get("type") == "sources" and isinstance(chunk.get("sources"), list) and chunk["sources"]:
+                            emitted_sources = {
+                                "sources": chunk["sources"],
+                                "queries": chunk.get("queries") if isinstance(chunk.get("queries"), list) else [],
+                                "citations": chunk.get("citations") if isinstance(chunk.get("citations"), list) else [],
+                            }
                         if chunk.get("type") == "text" and isinstance(chunk.get("delta"), str):
                             reply_parts.append(chunk["delta"])
                         yield engine.sse(chunk)
@@ -523,7 +541,7 @@ def register_chat_routes(app):
                     truncated = truncated or engine.finish_truncated(chunk)
                     thought = ""
                     if not agent and not use_free:
-                        engine.merge_chat_sources(plain_sources, chunk)
+                        engine.merge_chat_grounding(plain_grounding, chunk)
                         thought = engine.chunk_thoughts(chunk) if engine.CHAT_THINKING_EVENTS != "0" else ""
                         if thought:
                             yield engine.sse({"type": "thinking", "delta": thought})
@@ -544,9 +562,19 @@ def register_chat_routes(app):
                         "retryable": True,
                     })
                     return
-                if plain_sources:
-                    yield engine.sse({"type": "sources", "sources": plain_sources})
-                    footer = engine.sources_footer(plain_sources)
+                if plain_grounding["sources"]:
+                    sources_event = {"type": "sources", "sources": plain_grounding["sources"]}
+                    if plain_grounding["queries"]:
+                        sources_event["queries"] = plain_grounding["queries"]
+                    if plain_grounding["citations"]:
+                        sources_event["citations"] = plain_grounding["citations"]
+                    emitted_sources = {
+                        "sources": plain_grounding["sources"],
+                        "queries": plain_grounding["queries"],
+                        "citations": plain_grounding["citations"],
+                    }
+                    yield engine.sse(sources_event)
+                    footer = engine.sources_footer(plain_grounding["sources"])
                     reply_parts.append(footer)
                     yield engine.sse({"type": "text", "delta": footer})
                 if truncated:
@@ -564,7 +592,7 @@ def register_chat_routes(app):
                 if save_reply is not None and reply_text.strip():
                     reply_status = "completed" if stream_done else "partial"
                     try:
-                        save_reply(reply_text, status=reply_status)
+                        save_reply(reply_text, status=reply_status, sources=emitted_sources)
                     except Exception:
                         app.logger.exception("post-stream save_reply failed")
                 elif user_save_future is not None:

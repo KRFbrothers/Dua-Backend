@@ -130,7 +130,7 @@ def test_smoke_resume_probe_shape_is_accepted(smoke, monkeypatch):
     status, body = smoke.http_json("https://candidate.run.app/api/chat", {"resumeRun": "11111111-2222-4333-8444-555555555555"},
                                    {"Authorization": "Bearer " + TOKEN, "x-dua-native": "1"})
     # Not a shape error: without durable storage configured the handler says so explicitly.
-    assert status == 503 and "Durable ADK sessions" in body["error"]
+    assert status == 503 and "Resumable agent sessions" in body["error"] and "ADK" not in body["error"]
 
 
 # ---------------------------------------------------------------- why the first real smoke had no runId
@@ -164,8 +164,10 @@ def test_durable_run_id_only_for_split_agent_plans(monkeypatch, split, expect_ru
         # Rollback mode: one-part questions (like 17 x 23) use the plain loop: no durable run, no runId.
         assert result is None and sessions == []
     else:
-        # Unified runtime: one-part questions answer in the ADK direct lane, still with no durable run or runId.
-        assert result is not None and result[0] == "DIRECT" and sessions == []
+        # Unified runtime: direct-lane runs also persist a resumable ADK session and emit runId.
+        assert result is not None and result[0] == "DIRECT" and sessions == [
+            {"type": "agent_session", "runId": "11111111-2222-4333-8444-555555555555", "resumable": True}
+        ]
 
 
 @pytest.mark.parametrize("emit_run_id", [False, True])

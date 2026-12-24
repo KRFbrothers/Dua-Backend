@@ -18,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request
 
+from dua_engine.core.error_catalog import ENGINE_ERRORS
 from dua_engine.http_config import build_no_redirect_opener
 from env_config import env_int
 
@@ -113,11 +114,9 @@ MAX_ISSUE_COMMENTS = 20
 # Optional cumulative per-run token cap (input + output, all model steps of one Agent run).
 # AGENT_RUN_TOKEN_CAP wins when set; MAX_RUN_TOTAL_TOKENS is the older name and still works.
 # 0 or unset = off (no behaviour change). Missing usage metadata counts as 0.
-TOKEN_CAP_NOTE = ("Note: this run reached its token limit (MAX_RUN_TOTAL_TOKENS), so I stopped early. "
-                  "The answer above covers only what was done so far.")
+TOKEN_CAP_NOTE = ENGINE_ERRORS.RUN_TOKEN_CAP_NOTE
 # Optional cumulative cap per conversation (AGENT_SESSION_TOKEN_CAP, all Agent runs of one conversation).
-SESSION_TOKEN_CAP_NOTE = ("Note: this conversation reached its token limit (AGENT_SESSION_TOKEN_CAP), so I stopped "
-                          "before calling the model again. Start a new conversation to continue.")
+SESSION_TOKEN_CAP_NOTE = ENGINE_ERRORS.SESSION_TOKEN_CAP_NOTE
 SESSION_TTL_SECONDS = 24 * 3600
 SESSION_MAX_KEYS = 512
 

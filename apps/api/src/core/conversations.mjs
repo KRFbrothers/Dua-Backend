@@ -29,8 +29,10 @@
 import { createUpstreamFailure, initOwnerSupabase, isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } from './artifacts-memories.mjs';
 import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
+import { API_ERRORS, logConfigError } from './error-catalog.mjs';
 import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId, isTeamAgentId, loadTeamAgents } from './agents-skills.mjs';
 import { mentionsDisabled } from './kill-switches.mjs';
+import { normalizeStoredSources } from './native-search.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -53,7 +55,7 @@ export const EXPORT_MAX_PAGES = 20;
 export const EXPORT_MAX_BYTES = 10 * 1024 * 1024;
 const SEARCH_ARCHIVE_MIGRATION = '202701080002_dua_conversation_search_archive';
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,archived_at,last_message_preview,last_message_at,created_at';
-export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,status,created_at';
+export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,status,sources,created_at';
 export const MAX_MESSAGE_VERSIONS = 20;
 const MESSAGE_VERSION_COLUMNS = 'id,message_id,version_number,content,model,token_count,usage,created_at';
 const MAX_GROUP_MESSAGE = 4000;
@@ -132,6 +134,7 @@ const presentMessage = row => ({
   tokenCount: row.token_count ?? null,
   usage: row.usage ?? null,
   status: row.status === 'partial' ? 'partial' : 'completed',
+  sources: row.sources ?? null,
   createdAt: row.created_at,
   // Constant for old apps: every message is the owner's or an agent's (shared groups were removed).
   senderId: null,
@@ -350,7 +353,8 @@ export async function handleConversations(request, { env = process.env, fetcher 
         `?select=${MESSAGE_COLUMNS},pinned,pinned_at&conversation_id=eq.${encodeURIComponent(id.toLowerCase())}&${messageOwnerFilter}&pinned=eq.true&order=pinned_at.desc,created_at.desc&limit=${PINS_LIMIT}`,
         { method: 'GET' });
       if (response.status === 400 || response.status === 404) {
-        return noStore('Message pinning is not set up. Apply the dua-messages-pin-delete migration.', 503);
+        logConfigError({ code: 'MESSAGE_PINNING_UNAVAILABLE', migration: 'dua-messages-pin-delete' });
+        return noStore(API_ERRORS.messagePinningUnavailable, 503);
       }
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await rowsOf(response);
@@ -436,7 +440,8 @@ export async function handleConversations(request, { env = process.env, fetcher 
           body: JSON.stringify({ pinned: data.pinned, pinned_at: data.pinned ? new Date().toISOString() : null }),
         });
       if (response.status === 400 || response.status === 404) {
-        return noStore('Message pinning is not set up. Apply the dua-messages-pin-delete migration.', 503);
+        logConfigError({ code: 'MESSAGE_PINNING_UNAVAILABLE', migration: 'dua-messages-pin-delete' });
+        return noStore(API_ERRORS.messagePinningUnavailable, 503);
       }
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await rowsOf(response);
@@ -1161,7 +1166,7 @@ export async function prepareConversationChat(request, data, { env = process.env
     // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
     labelReplies: !regenerateTarget && mentionedAgents.length > 0,
     saveUserMessage,
-    async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null, status = 'completed' }, signal) {
+    async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null, status = 'completed', sources = null }, signal) {
       const messageStatus = status === 'partial' ? 'partial' : 'completed';
       // Partial commits happen after a client abort or stream failure, so use a fresh bounded timeout
       // signal instead of composing with an already-aborted request signal.
@@ -1175,6 +1180,7 @@ export async function prepareConversationChat(request, data, { env = process.env
       const tokenCount = usageTokenCount(usage);
       const modelStr = model ? String(model).slice(0, 120) : null;
       const usageObj = usage && typeof usage === 'object' ? usage : null;
+      const storedSources = normalizeStoredSources(sources);
       const writeSignal = buildCommitSignal();
 
       let saved = null;
@@ -1287,6 +1293,7 @@ export async function prepareConversationChat(request, data, { env = process.env
           token_count: tokenCount,
           usage: usageObj,
           status: messageStatus,
+          ...(storedSources ? { sources: storedSources } : {}),
         };
         const postAssistantRow = row => fetcher(`${base}/rest/v1/dua_messages`, {
           method: 'POST',
@@ -1299,12 +1306,16 @@ export async function prepareConversationChat(request, data, { env = process.env
           redirect: 'error',
           signal: writeSignal,
         });
-        let saveRes = await postAssistantRow(assistantRow);
-        // Pre-migration fallback: if dua_messages.status is missing (400) or lacks its insert grant (403),
-        // retry once without status so replies are never dropped before 202701070003 is applied.
-        if (saveRes.status === 400 || saveRes.status === 403) {
-          const { status: _omittedStatus, ...fallbackRow } = assistantRow;
-          saveRes = await postAssistantRow(fallbackRow);
+        let currentRow = assistantRow;
+        let saveRes = await postAssistantRow(currentRow);
+        // Pre-migration fallback: drop optional columns one by one (`sources` then `status`) on
+        // HTTP 400 (unknown column) or 403 (missing insert grant) so replies are never dropped.
+        for (const optionalCol of ['sources', 'status']) {
+          if (saveRes.ok || (saveRes.status !== 400 && saveRes.status !== 403)) break;
+          if (!(optionalCol in currentRow)) continue;
+          const { [optionalCol]: _omitted, ...nextRow } = currentRow;
+          currentRow = nextRow;
+          saveRes = await postAssistantRow(currentRow);
         }
         if (!saveRes.ok) {
           const failure = upstreamFailure(saveRes.status);

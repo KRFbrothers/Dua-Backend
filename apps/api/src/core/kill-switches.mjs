@@ -3,6 +3,7 @@
  * DUA_DISABLE_AGENT and DUA_DISABLE_IMAGINE are shared with the engine.
  * DUA_DISABLE_VOICE is API-only; device voice keeps working.
  * DUA_DISABLE_MENTIONS is API-only and disables mention parsing only for the exact value '1'.
+ * DUA_DISABLE_QUERY_REWRITE is API-only and disables multi-turn Brave query rewriting only for the exact value '1'.
  * DUA_DISABLE_CHANNEL_RULES is shared: the API worker leaves channel rules out of a scheduled run.
  * DUA_DISABLE_MCP, DUA_ENABLE_LEGACY_LOOP, DUA_ENABLE_SKILL_ROUTER_SHADOW,
  * DUA_DISABLE_REPLY_SUGGESTIONS, DUA_DISABLE_COMPUTER_READS and DUA_DISABLE_AUTO_AGENT are engine-only; the API does not read them.
@@ -26,6 +27,10 @@ export function maintenanceMessage(env = {}) {
 
 export function mentionsDisabled(env = {}) {
   return env.DUA_DISABLE_MENTIONS === '1';
+}
+
+export function queryRewriteDisabled(env = {}) {
+  return env.DUA_DISABLE_QUERY_REWRITE === '1';
 }
 
 export function killSwitches(env = {}) {

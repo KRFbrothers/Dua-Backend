@@ -87,7 +87,8 @@ test('DUA_SEARCH_PREFER_BRAVE=1 keeps Brave for every provider; Claude and Kimi 
   assert.match(preferred.calls[0].url, /api\.search\.brave\.com/);
   assert.equal(preferred.calls[1].body.tools, undefined);
   assert.match(JSON.stringify(preferred.calls[1].body.contents.at(-1)), /External source material/);
-  assert.deepEqual(result.sources, [{ id: 1, title: 'Brave result', url: 'https://news.example/a', domain: 'news.example' }]);
+  assert.deepEqual(result.sources, [{ id: 1, title: 'Brave result', url: 'https://news.example/a', snippet: 'Snippet', domain: 'news.example' }]);
+  assert.deepEqual(result.queries, ['Who won the match yesterday?']);
   const claude = mockFetch(brave(), Response.json({ content: [{ type: 'text', text: 'Claude [1]' }] }));
   await handleChat(chatRequest(ask('Claude', { web: 'search' })), { env: { ...env, BRAVE_SEARCH_API_KEY: 'k' }, fetcher: claude });
   assert.match(claude.calls[0].url, /brave/);

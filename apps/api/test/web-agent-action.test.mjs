@@ -1,14 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handleWebAgentAction } from '../src/core/web-agent-action.mjs';
+import { handleWebAgentAction, handleWebAgentActions } from '../src/core/web-agent-action.mjs';
+import { handleService } from '../src/server/service-handler.mjs';
 const origin = 'https://dua.test';
 const env = { DUA_ALLOWED_EMAIL: process.env.DUA_TEST_OWNER_EMAIL || 'owner@example.invalid', DUA_ENGINE_URL: 'https://engine.test' };
 const id = 'a'.repeat(24);
 const req = (data = { id, decision: 'approve' }, headers = {}) => new Request(origin + '/api/web/agent/action', {
   method: 'POST', headers: { origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', cookie: 'dua_access=old-access', ...headers }, body: JSON.stringify(data)
 });
+const inboxReq = (headers = {}) => new Request(origin + '/api/web/agent/actions', {
+  method: 'GET', headers: { origin, 'sec-fetch-site': 'same-origin', cookie: 'dua_access=old-access', ...headers }
+});
 const session = () => Response.json({ configured: true, user: { email: env.DUA_ALLOWED_EMAIL } });
 const run = (request, options = {}) => handleWebAgentAction(request, { env, sessionHandler: async () => session(), ...options });
+const runInbox = (request, options = {}) => handleWebAgentActions(request, { env, sessionHandler: async () => session(), ...options });
 
 test('rejects cross-origin requests before auth or execution', async () => {
   let calls = 0;
@@ -73,6 +78,80 @@ test('lost or invalid execution responses have unknown outcome and are never ret
     assert.ok(!body.error.includes('private detail')); assert.equal(calls, 1);
   }
 });
+test('forwards optional rejection feedback, resume flag, and resumed response fields', async () => {
+  const response = await run(req({ id, decision: 'reject', feedback: 'Use a draft instead', resume: true }), {
+    fetcher: async (url, init) => {
+      assert.equal(String(url), 'https://engine.test/api/agent/action');
+      assert.deepEqual(JSON.parse(init.body), { id, decision: 'reject', feedback: 'Use a draft instead', resume: true });
+      return Response.json({
+        status: 'rejected',
+        text: 'You declined: Create issue.',
+        runId: '11111111-2222-4333-8444-555555555555',
+        resumedText: 'Okay, I drafted it instead.',
+        pendingActions: [{ id: 'b'.repeat(24), tool: 'comment_on_issue', title: 'Comment' }],
+      });
+    }
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    status: 'rejected',
+    text: 'You declined: Create issue.',
+    runId: '11111111-2222-4333-8444-555555555555',
+    resumedText: 'Okay, I drafted it instead.',
+    pendingActions: [{ id: 'b'.repeat(24), tool: 'comment_on_issue', title: 'Comment' }],
+  });
+});
+
+test('rejects invalid feedback length and non-boolean resume', async () => {
+  assert.equal((await run(req({ id, decision: 'reject', feedback: 'x'.repeat(1001) }))).status, 400);
+  assert.equal((await run(req({ id, decision: 'reject', feedback: 123 }))).status, 400);
+  assert.equal((await run(req({ id, decision: 'approve', resume: 'yes' }))).status, 400);
+});
+
+test('streams SSE through POST /api/web/agent/action when Accept: text/event-stream is requested', async () => {
+  const response = await run(req({ id, decision: 'approve' }, { accept: 'text/event-stream' }), {
+    fetcher: async (_url, init) => {
+      assert.ok(String(init.headers.Accept || '').includes('text/event-stream'));
+      return new Response('data: {"type":"action","status":"done"}\n\ndata: {"type":"done"}\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' }
+      });
+    }
+  });
+  assert.equal(response.status, 200);
+  assert.ok((response.headers.get('content-type') || '').includes('text/event-stream'));
+  const text = await response.text();
+  assert.ok(text.includes('"type":"action"') && text.includes('"type":"done"'));
+});
+
+test('GET /api/web/agent/actions lists owner pending approvals and enforces same-origin, owner auth, and kill switches', async () => {
+  assert.equal((await runInbox(inboxReq({ origin: 'https://other.test' }))).status, 403);
+  assert.equal((await runInbox(inboxReq({ 'sec-fetch-site': 'cross-site' }))).status, 403);
+  assert.equal((await runInbox(inboxReq(), { env: { ...env, DUA_DISABLE_AGENT: '1' } })).status, 503);
+  assert.equal((await runInbox(inboxReq(), { sessionHandler: async () => Response.json({ configured: true, user: null }) })).status, 401);
+  assert.equal((await runInbox(inboxReq(), { sessionHandler: async () => Response.json({ configured: true, user: { email: 'other@example.invalid' } }) })).status, 403);
+
+  const response = await runInbox(inboxReq(), {
+    fetcher: async (url, init) => {
+      assert.equal(String(url), 'https://engine.test/api/agent/actions');
+      assert.equal(init.method, 'GET');
+      assert.equal(init.headers.Authorization, 'Bearer old-access');
+      return Response.json({ actions: [{ id, tool: 'create_issue', title: 'Create a GitHub issue', details: ['Title: Bug'], expiresIn: 3500 }] });
+    }
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const body = await response.json();
+  assert.equal(body.actions.length, 1);
+  assert.equal(body.actions[0].id, id);
+
+  // Wired through handleService
+  const wired = await handleService(new Request(origin + '/api/web/agent/actions', {
+    method: 'POST', headers: { origin, 'sec-fetch-site': 'same-origin' }
+  }), { env });
+  assert.equal(wired.status, 405);
+});
+
 test('forwards retryApproval, retryable, and outcomeUncertain on failed responses without leaking extra fields', async () => {
   const retryId = 'b'.repeat(24);
   const response = await run(req(), {
@@ -114,6 +193,7 @@ test('forwards retryApproval, retryable, and outcomeUncertain on failed response
     },
   });
 });
+
 test('forwards non-retryable failed responses without retryApproval', async () => {
   const response = await run(req(), {
     fetcher: async () => Response.json({
