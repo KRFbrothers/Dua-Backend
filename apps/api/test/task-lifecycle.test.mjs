@@ -31,6 +31,19 @@ function store() {
   let seq = 0;
   const fetcher = router([
     [(url) => url.startsWith(ENGINE + '/api/tasks/'), async () => Response.json({ title: 'T', agents, steps: planSteps })],
+    [(url) => url.includes('/rpc/dua_task_events_append'), async (url, init) => {
+      const body = JSON.parse(init.body);
+      seq += 1;
+      events.push({
+        owner_id: body.p_owner,
+        task_id: body.p_task,
+        seq,
+        event: body.p_event,
+        step_id: body.p_step_id,
+        detail: body.p_detail,
+      });
+      return Response.json(seq);
+    }],
     [(url) => url.includes('/rpc/dua_task_events_next_seq'), async () => Response.json(++seq)],
     [(url) => url.startsWith(SUPA + '/rest/v1/dua_task_events'), (url, init) => {
       if ((init.method || 'GET') === 'POST') { events.push(JSON.parse(init.body)); return new Response(null, { status: 201 }); }
@@ -51,6 +64,7 @@ function store() {
       if (key) list = list.filter(r => r.idempotency_key === decodeURIComponent(key[1]));
       if (url.includes('status=eq.running')) list = list.filter(r => r.status === 'running');
       if (method === 'GET') {
+        if (url.includes('select=task_id,started_at_ms&')) return Response.json(list.map(r => ({ task_id: r.task_id, started_at_ms: r.started_at_ms })));
         if (url.includes('select=task_id&')) return Response.json(list.map(r => ({ task_id: r.task_id })));
         return Response.json(list);
       }
@@ -135,13 +149,15 @@ test('a reused idempotency key returns the original task instead of a duplicate'
   assert.equal(rows.length, 1);
 });
 
-test('the event trail records created, started and cancelled in order', async () => {
+test('the event trail records created, started and cancelled in order using the atomic append RPC', async () => {
   const { events, fetcher } = store();
   const { task } = await (await handleService(call('POST', '/api/tasks', { prompt: 'x' }), { env, fetcher })).json();
   await handleService(call('POST', `/api/tasks/${task.id}/start`), { env, fetcher });
   await handleService(call('POST', `/api/tasks/${task.id}/cancel`), { env, fetcher });
   assert.deepEqual(events.map(e => e.event), ['created', 'started', 'cancelled']);
   assert.deepEqual(events.map(e => e.seq), [1, 2, 3]);
+  assert.equal(fetcher.calls.filter(c => c.url.includes('/rpc/dua_task_events_append')).length, 3);
+  assert.equal(fetcher.calls.filter(c => c.url.includes('/rpc/dua_task_events_next_seq')).length, 0);
 });
 
 test('GET /events returns the trail and rejects a POST', async () => {
