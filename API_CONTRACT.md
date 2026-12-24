@@ -161,12 +161,15 @@ Owner storage. `POST` bodies are JSON.
 | `POST /api/files/restore-sign` | `{ "path": "", "mimeType": "", "size": 1 }` | same upload shape |
 | `POST /api/files/url` | `{ "path": "" }` | `{ "url": "", "expiresIn": 600 }` |
 | `POST /api/files/transcribe` | `{ "path": "", "name": "", "mimeType": "", "size": 1 }` | `{ "transcript": "", "provider": "" }` |
+| `POST /api/files/index` | `{ "path": "", "name": "", "mimeType": "", "size": 1, "projectId": "", "id": "" }` | `{ "id": "", "name": "", "chunks": 1, "indexed": true, "project_id": "", "file_path": "" }` |
 | `POST /api/files/delete` | `{ "paths": [""] }` | `{ "deleted": 1 }` |
 | `POST /api/files/delete-all` | `{}` | `{ "deleted": 1 }` |
 | `GET /api/files/usage` | none | `{ "files": 0, "bytes": 0, "maxBytes": 0, "bucket": "dua-files" }` |
 | `GET /api/files/list` | none | `{ "files": [{ "path": "", "name": "", "mimeType": "", "size": 0 }], "truncated": false }` |
 
 Stored uploads (`POST /api/files/sign`, `GET /api/config` `files.types`) accept images (`JPEG`, `PNG`, `WebP`), `PDF`, Office documents (`DOCX`, `PPTX` — extracted to bounded plain text server-side on `POST /api/chat`, returning `422` for invalid, encrypted, oversized, or DTD-containing archives), spreadsheets (`XLSX`, `XLS`, `ODS`, `CSV`), UTF-8 text and source-code types (`TXT`, `TSV`, `MD`, `JSON`, `XML`, `YAML`, `TOML`, `HTML`, `CSS`, `JS`, `PY`, `JAVA`, `KT`, `C`, `H`, `CPP`, `GO`, `RS`, `SWIFT`, `SQL`, `SH`, `LOG`, matching `TEXT_TYPES` in `attachments.mjs`), and audio (`M4A`, `AAC`, `MP3`, `WAV`, `OGG`, `OPUS`, `WEBM`, `FLAC`). Storage object paths remain `<owner_uuid>/<random_uuid>.<ext>` (1-to-5 character extensions). `POST /api/files/sign` persists the trimmed original filename in owner-scoped `dua_file_metadata`; `GET /api/files/list` returns the saved `name` and `mimeType`, falling back to the UUID basename for legacy objects without metadata. `POST /api/files/delete` and `POST /api/files/delete-all` clean up matching metadata rows.
+
+`POST /api/files/index` (owner-only; paused with `503` when `DUA_DISABLE_AGENT` or `DUA_MAINTENANCE` is on) downloads an owned PDF, text/code, spreadsheet, or Office document (`DOCX`/`PPTX`) from `dua-files`, extracts bounded plain text (up to 100,000 characters) with the server's existing extractors, and indexes it into the engine's `POST /api/agent/documents` tagged with `file_path` and optional `project_id` (from `projectId` or `project_id`). Re-indexing the same `(project_id, file_path)` updates its chunks in place; the same `file_path` may be linked and indexed across multiple projects. Projects in `/api/cloud` snapshots may reference up to 50 stored source files (verbatim prompt attachment on plain `/api/chat` stays bounded to 3 files).
 
 ### Imagine and voice
 
@@ -917,7 +920,9 @@ Telegram Bot two-way chat requires `DUA_TELEGRAM_ENABLED=1`, `DUA_WORKFLOW_OWNER
 
 Leave these for a UI that is hosted on the API origin. A separate UI uses the engine instead.
 
-`POST /api/web/chat` body matches engine chat (`model`, `mode`, `messages`, `skills`). Response is the engine SSE stream.
+`POST /api/web/chat` body matches engine chat (`model`, `mode`, `messages`, `skills`, optional `projectId` and `context`). When `projectId` is present, Node resolves the owner's authoritative project instructions and memory notes from `/api/cloud` (rejecting client-supplied `projectInstructions`/`projectMemory` with `400`, missing or archived projects with `409`) and forwards `projectId` and server-resolved memory to the engine. Response is the engine SSE stream.
+
+`POST /api/agent/chat` (native Dua AI gateway) likewise validates optional `projectId`, resolves server-stored project instructions and memory notes from `/api/cloud` (never trusting client `projectInstructions`/`projectMemory`), and forwards `projectId` and server-resolved memory to the engine.
 
 `POST /api/web/agent/action` body `{ "id": "", "decision": "approve"|"reject", "feedback"?: "", "resume"?: true }`. `feedback` is optional on rejection (max 1000 chars); `resume` defaults to `true` when the approval is linked to a durable ADK `runId`. Returns the engine action JSON (`status`, `text`, plus optional `runId`, `resumedText`, `pendingActions`) or streams SSE when `Accept: text/event-stream` is sent.
 
@@ -969,10 +974,13 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
   "openrouter": null,
   "resumeRun": null,
   "conversation_id": null,
+  "projectId": null,
   "temporary": false,
   "useMemory": true
 }
 ```
+
+`projectId` (optional string matching `^[A-Za-z0-9_-]{1,100}$`, also accepted as `project_id`) scopes a chat or Agent turn to one of the owner's projects from `dua_cloud_snapshots`. Invalid values or client-supplied `projectInstructions`/`projectMemory` return `400` (`Cache-Control: no-store`). When Supabase is configured on the engine, `POST /api/chat` reads the owner's snapshot with their bearer token (RLS), rejects missing, archived, or conflicting-chat projects with `409`, and injects the server-stored project instructions and project memory notes into the system prompt (replacing untrusted client `memory`). In Agent mode, `project_id` is passed into tool execution so `search_documents` returns only chunks matching that `project_id` (plus unscoped documents only when `include_unscoped: true` is explicitly passed). Omitting `projectId` preserves existing behavior.
 
 `temporary` (optional boolean, default `false`) and `useMemory` (optional boolean, default `true`) control per-turn privacy (`Cache-Control: no-store` on errors). Non-boolean values return `400` (`Invalid temporary option.` / `Invalid useMemory option.`). Combining `temporary: true` with `conversation_id` / `conversationId`, `persistence`, or `resumeRun` returns `400`. When `temporary: true`, the engine skips `load_scoped_memories`, `save_conversation_message`, and `save_chat_artifact`. When `useMemory: false`, the engine skips `load_scoped_memories` while still saving turns for a valid `conversation_id`. In Agent mode, `contextActions` containing `"remember"` is rejected with `400` `{ "error": "remember context action is not allowed when temporary is true or useMemory is false." }` when `temporary: true` or `useMemory: false`.
 
@@ -1032,9 +1040,9 @@ The engine router is server-side only and does not change any request or respons
 | `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject", "feedback"?: "", "resume"?: true }` (`feedback` max 1000 chars on reject; `resume` defaults to `true` when `runId` exists) | JSON `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "", "runId"?: "", "resumedText"?: "", "pendingActions"?: [] }` (on `failed`: also `"retryable": true|false`, `"outcomeUncertain": true|false`, and optional `"retryApproval"` approval card with a fresh single-use `id`, capped at 3 retries per chain) or SSE stream (`action`, resumed agent events, `done`) when `Accept: text/event-stream` is sent |
 | `GET /api/agent/notes/status` | none | `{ "enabled": false, "ready": false, "reason": "" }` |
 | `POST /api/agent/notes/reindex` | `{ "offset": 0, "limit": 20 }` | `{ "indexed": 0, "nextOffset": 0, "more": false }` |
-| `GET /api/agent/documents` | none | `{ "documents": [{ "id": "", "name": "", "kind": "document" }] }` |
-| `POST /api/agent/documents` | `{ "name": "", "text": "", "id": "" }` or `{ "query": "" }` | `{ "id": "", "name": "", "chunks": 1, "indexed": true }` or `{ "matches": [{ "id": "", "name": "", "chunk": 0, "text": "", "citation": "", "score": 0 }] }` |
-| `DELETE /api/agent/documents` | `{ "id": "uuid" }` | `{ "deleted": true }` |
+| `GET /api/agent/documents` | optional query `project_id` (or `projectId`), `file_path` (or `filePath`) | `{ "documents": [{ "id": "", "name": "", "kind": "document", "project_id": null, "file_path": null }] }` |
+| `POST /api/agent/documents` | `{ "name": "", "text": "", "id": "", "project_id": "", "file_path": "" }` or `{ "query": "", "project_id": "", "include_unscoped": false }` (camelCase aliases `projectId`, `filePath`, `includeUnscoped` also accepted) | `{ "id": "", "name": "", "chunks": 1, "indexed": true, "project_id": "", "file_path": "" }` or `{ "matches": [{ "id": "", "name": "", "chunk": 0, "text": "", "citation": "", "score": 0, "project_id": "", "file_path": "" }] }` |
+| `DELETE /api/agent/documents` | `{ "id": "uuid" }` or `{ "project_id": "", "file_path": "" }` (either or both) | `{ "deleted": true }` or `{ "deleted": true, "count": 1 }` |
 | `GET /api/agent/workspaces` | none | `{ "checkpoints": [{ "id": "", "revision": 0, "base_sha": "", "updated": 0, "expires": 0 }] }` |
 | `POST /api/imagine/image` | same image body as the Node route | same stored-image JSON the Node route returns |
 

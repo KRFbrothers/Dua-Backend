@@ -57,8 +57,8 @@ def _transform_propose_changes(args: dict[str, Any]) -> tuple[dict[str, Any] | N
 BUILTIN_TOOL_SPECS: tuple[ToolWrapperSpec, ...] = (
     ToolWrapperSpec(
         "search_documents",
-        "Search the owner's indexed documents. Cite the returned [D:document:chunk] IDs exactly.",
-        (("query", str, _EMPTY),),
+        "Search the owner's indexed documents (scoped to the active project when in a project). Cite the returned [D:document:chunk] IDs exactly.",
+        (("query", str, _EMPTY), ("include_unscoped", bool, False)),
     ),
     ToolWrapperSpec(
         "google_search",
