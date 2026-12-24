@@ -1010,7 +1010,7 @@ The engine router is server-side only and does not change any request or respons
 
 The Node task API calls these. A UI can also call them with the owner bearer token.
 
-`POST /api/tasks/plan` body `{ "prompt": "", "team": null }`. Response:
+`POST /api/tasks/plan` body `{ "prompt": "", "team": null }`. When `team` is provided, tools are limited to `["search"]` and step count to 12; disallowed tools return `400`. Response:
 
 ```json
 {
@@ -1024,4 +1024,4 @@ The Node task API calls these. A UI can also call them with the owner bearer tok
 }
 ```
 
-`POST /api/tasks/step` body `{ "agent": "research"|"checker"|"writer", "prompt": "", "inputs": { "research": "", "check": "" } }`. Response `{ "status": "completed", "output": "" }` or `{ "status": "failed", "error": "" }`. Any other agent id is refused.
+`POST /api/tasks/step` body `{ "agent": "research"|"checker"|"writer"|"<custom>", "prompt": "", "inputs": { "research": "", "check": "" }, "agentSpec": { "id": "", "name": "", "tools": [], "can": "", "cannot": "" } }`. Response `{ "status": "completed", "output": "" }` or `{ "status": "failed", "error": "" }`. Outputs preserve Markdown newlines. Custom agents require a matching validated `agentSpec` (tools limited to `["search"]`, reserved input keys such as `memory` blocked); any other agent id without a valid spec is refused.
