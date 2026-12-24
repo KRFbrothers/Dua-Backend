@@ -210,7 +210,7 @@ test('POST /api/chat persists dua_messages.sources, falls back on 400/403, and G
     const u = String(url);
     const { hostname } = new URL(u);
     const method = init.method || 'GET';
-    if (u.endsWith('/auth/v1/user')) return Response.json({ id: OWNER_ID, email: 'owner@example.com' });
+    if (u.endsWith('/auth/v1/user')) return Response.json({ id: OWNER_ID, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.includes('/rest/v1/dua_conversations')) return Response.json([{ id: CONV_ID, owner_id: OWNER_ID, agent_id: 'dua-ai', title: 'Research' }]);
     if (u.includes('/rest/v1/dua_conversation_agents')) return Response.json([]);
     if (u.includes('/rest/v1/dua_agents')) return Response.json([]);
