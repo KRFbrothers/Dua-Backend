@@ -296,6 +296,40 @@ test('auto-save writes nothing when website sanitization leaves no page', async 
   assert.deepEqual(calls, []);
 });
 
+test('auto-save sanitizes inline SVG blocks before storing the artifact and version', async () => {
+  const { calls, fetcher, finished } = autosaveFetcher();
+  const dirtySvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">'
+    + '<title>Logo</title><circle cx="50" cy="50" r="40" fill="url(#g1)"/>'
+    + '<foreignObject><iframe srcdoc="inert-marker"></iframe></foreignObject>'
+    + '<script>alert(1)</script><use href="https://evil.example/sprite.svg#a"/>'
+    + '<set attributeName="href" to="javascript:alert(1)"/></svg>';
+  triggerArtifactAutoSave({
+    assistantText: 'Here is the logo:\n```svg\n' + dirtySvg + '\n```',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await finished;
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].body.kind, 'image');
+  assert.equal(calls[0].body.size_bytes, Buffer.byteLength(calls[1].body.content, 'utf8'));
+  const saved = calls[1].body.content;
+  assert.doesNotMatch(saved, /foreignObject|iframe|srcdoc|inert-marker|script|onload|evil\.example|javascript:/i);
+  assert.match(saved, /<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 100 100">/);
+  assert.match(saved, /<circle cx="50" cy="50" r="40" fill="url\(#g1\)"\/>/);
+});
+
+test('auto-save skips saving when inline SVG sanitization yields empty content', async () => {
+  const calls = [];
+  const fetcher = async (url, init) => { calls.push({ url: String(url), body: JSON.parse(init.body) }); return new Response(null, { status: 201 }); };
+  const brokenSvg = '<svg><script>alert(1)</svg>';
+  triggerArtifactAutoSave({
+    assistantText: '```svg\n' + brokenSvg + '\n```',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls, []);
+});
+
 test('auto-save silently skips oversized website HTML blocks over 100 KB', async () => {
   const calls = [];
   const fetcher = async (url, init) => { calls.push({ url: String(url), body: JSON.parse(init.body) }); return new Response(null, { status: 201 }); };

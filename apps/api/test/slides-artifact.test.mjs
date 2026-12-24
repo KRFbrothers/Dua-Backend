@@ -249,6 +249,97 @@ test('slides revise injects artifact title and lang for both initial generation 
   assert.equal(versions.length, 2);
 });
 
+test('POST /api/artifacts/:id/edit and /restore sanitize slides HTML and reject invalid decks with 400', async () => {
+  const { artifacts, versions, routes } = studioStore();
+  artifacts.push(slidesArtifact('sld_test'));
+  const v1Id = '11111111-0000-4000-8000-000000000201';
+  const legacyDirtyDeck = deck(5, '<iframe srcdoc="inert-marker"></iframe><script>alert(1)</script>');
+  versions.push({ id: v1Id, owner_id: UID, artifact_id: 'sld_test', version_num: 1, content: legacyDirtyDeck, prompt_note: 'Legacy', created_at: '2026-12-15T00:00:00Z' });
+  const fetcher = router(routes);
+
+  const editRes = await handleService(call('POST', '/api/artifacts/sld_test/edit', { content: legacyDirtyDeck }), { env: websiteEnv, fetcher });
+  assert.equal(editRes.status, 201);
+  const edited = (await editRes.json()).version.content;
+  assert.doesNotMatch(edited, /<iframe|srcdoc|inert-marker|<script/i);
+  assert.equal((edited.match(/<section>/g) || []).length, 5);
+
+  const badEdit = await handleService(call('POST', '/api/artifacts/sld_test/edit', { content: deck(2, '<iframe srcdoc="x"></iframe>') }), { env: websiteEnv, fetcher });
+  assert.equal(badEdit.status, 400);
+  assert.equal((await badEdit.json()).error, 'This slides deck could not be saved.');
+
+  const restoreRes = await handleService(call('POST', '/api/artifacts/sld_test/restore', { versionId: v1Id }), { env: websiteEnv, fetcher });
+  assert.equal(restoreRes.status, 201);
+  const restored = (await restoreRes.json()).version.content;
+  assert.doesNotMatch(restored, /<iframe|srcdoc|inert-marker|<script/i);
+  assert.equal((restored.match(/<section>/g) || []).length, 5);
+});
+
+test('POST /api/artifacts/:id/edit and /restore sanitize inline SVG image artifacts and reject broken SVG', async () => {
+  const { artifacts, versions, routes } = studioStore();
+  artifacts.push({ owner_id: UID, artifact_id: 'img_svg', title: 'Diagram', type: 'Image', kind: 'image', timestamp: 'Today', size_bytes: 0, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
+  const v1Id = '11111111-0000-4000-8000-000000000202';
+  const dirtySvg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/><foreignObject><iframe srcdoc="inert-marker"></iframe></foreignObject><script>x()</script></svg>';
+  versions.push({ id: v1Id, owner_id: UID, artifact_id: 'img_svg', version_num: 1, content: dirtySvg, prompt_note: 'Legacy', created_at: '2026-12-15T00:00:00Z' });
+  const fetcher = router(routes);
+
+  const editRes = await handleService(call('POST', '/api/artifacts/img_svg/edit', { content: dirtySvg }), { env: websiteEnv, fetcher });
+  assert.equal(editRes.status, 201);
+  const edited = (await editRes.json()).version.content;
+  assert.doesNotMatch(edited, /foreignObject|iframe|srcdoc|inert-marker|script/i);
+  assert.match(edited, /<circle r="10"\/>/);
+
+  const badEdit = await handleService(call('POST', '/api/artifacts/img_svg/edit', { content: '<script>alert(1)</script>' }), { env: websiteEnv, fetcher });
+  assert.equal(badEdit.status, 400);
+
+  const restoreRes = await handleService(call('POST', '/api/artifacts/img_svg/restore', { versionId: v1Id }), { env: websiteEnv, fetcher });
+  assert.equal(restoreRes.status, 201);
+  const restored = (await restoreRes.json()).version.content;
+  assert.doesNotMatch(restored, /foreignObject|iframe|srcdoc|inert-marker|script/i);
+});
+
+test('PUT and PATCH /api/artifacts/:id validate and sanitize stored versions on kind change', async () => {
+  const { artifacts, versions, routes } = studioStore();
+  // Extend studioStore versions route to support PATCH on dua_artifact_versions.
+  const patchableRoutes = routes.map(([match, handler]) => [match, (url, init) => {
+    if (url.startsWith(`${SUPA}/rest/v1/dua_artifact_versions`) && init.method === 'PATCH') {
+      const q = new URL(url).searchParams;
+      const vid = q.get('id')?.replace('eq.', '');
+      const idx = versions.findIndex(v => String(v.id) === vid);
+      if (idx >= 0) versions[idx] = { ...versions[idx], ...JSON.parse(init.body) };
+      return new Response(null, { status: 204 });
+    }
+    return handler(url, init);
+  }]);
+  const fetcher = router(patchableRoutes);
+
+  // 1. Code artifact with non-HTML content cannot be re-kinded to website or slides.
+  artifacts.push({ owner_id: UID, artifact_id: 'code_1', title: 'Snippet', type: 'Code', kind: 'code', timestamp: 'Today', size_bytes: 20, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
+  versions.push({ id: '11111111-0000-4000-8000-000000000301', owner_id: UID, artifact_id: 'code_1', version_num: 1, content: '<script>alert(1)</script>', prompt_note: 'Code', created_at: '2026-12-15T00:00:00Z' });
+
+  const badPut = await handleService(call('PUT', '/api/artifacts/code_1', { kind: 'website' }), { env: websiteEnv, fetcher });
+  assert.equal(badPut.status, 400);
+  assert.equal(artifacts[0].kind, 'code');
+
+  const badPatch = await handleService(call('PATCH', '/api/artifacts/code_1', { kind: 'slides' }), { env: websiteEnv, fetcher });
+  assert.equal(badPatch.status, 400);
+  assert.equal(artifacts[0].kind, 'code');
+
+  const badImgPatch = await handleService(call('PATCH', '/api/artifacts/code_1', { kind: 'image' }), { env: websiteEnv, fetcher });
+  assert.equal(badImgPatch.status, 400);
+  assert.equal(artifacts[0].kind, 'code');
+
+  // 2. Other artifact with dirty HTML page sanitizes stored versions when re-kinded to website.
+  artifacts.push({ owner_id: UID, artifact_id: 'oth_1', title: 'Draft', type: 'File', kind: 'other', timestamp: 'Today', size_bytes: 100, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
+  versions.push({ id: '11111111-0000-4000-8000-000000000302', owner_id: UID, artifact_id: 'oth_1', version_num: 1, content: '<!DOCTYPE html><html><body><h1>Hi</h1><iframe srcdoc="inert-marker"></iframe></body></html>', prompt_note: 'Draft', created_at: '2026-12-15T00:00:00Z' });
+
+  const okPatch = await handleService(call('PATCH', '/api/artifacts/oth_1', { kind: 'website' }), { env: websiteEnv, fetcher });
+  assert.equal(okPatch.status, 200);
+  assert.equal((await okPatch.json()).artifact.kind, 'website');
+  const storedV = versions.find(v => v.artifact_id === 'oth_1');
+  assert.doesNotMatch(storedV.content, /iframe|srcdoc|inert-marker/i);
+  assert.match(storedV.content, /<h1>Hi<\/h1>/);
+});
+
 function assertHasWcagBaseline(prompt) {
   assert.match(prompt, /lang/i);
   assert.match(prompt, /<title>/i);

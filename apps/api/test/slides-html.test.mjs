@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeHtmlMetadata, prepareSlidesHtml, sanitizeSlidesHtml, sanitizeWebsiteHtml } from '../src/core/slides-html.mjs';
+import {
+  isInlineSvg,
+  normalizeHtmlMetadata,
+  prepareSlidesHtml,
+  prepareSvgContent,
+  sanitizeSlidesHtml,
+  sanitizeSvg,
+  sanitizeWebsiteHtml,
+} from '../src/core/slides-html.mjs';
 import { prepareWebsiteHtml, WEBSITE_HTML_MAX_BYTES } from '../src/core/website-html.mjs';
 
 const wrap = (body, head = '') => `<!DOCTYPE html><html><head>${head}</head><body>${body}</body></html>`;
@@ -115,6 +123,33 @@ test('normalizeHtmlMetadata ensures valid lang and non-empty escaped title and i
 
   const noHtmlTag = normalizeHtmlMetadata('<!DOCTYPE html><body><svg><title>Icon</title></svg></body>', { title: 'Doc Title' });
   assert.equal(noHtmlTag, '<!DOCTYPE html><html lang="en"><head><title>Doc Title</title></head><body><svg><title>Icon</title></svg></body></html>');
+});
+
+test('SVG sanitizer strips active tags, handlers, external use, unsafe animate/set, and unsafe URLs while keeping benign graphics', () => {
+  const dirty = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 120 120" onload="alert(1)">'
+    + '<defs><linearGradient id="g1"><stop offset="0%" stop-color="#087C45"/></linearGradient></defs>'
+    + '<circle cx="60" cy="60" r="50" fill="url(#g1)" stroke="url(https://evil.example/a.svg#s)"/>'
+    + '<use href="#g1"/><use xlink:href="https://evil.example/sprite.svg#x"/>'
+    + '<animate attributeName="opacity" from="0" to="1" dur="1s"/>'
+    + '<animate attributeName="href" to="javascript:alert(1)"/>'
+    + '<set attributeName="onmouseover" to="alert(1)"/>'
+    + '<foreignObject><iframe srcdoc="inert-marker"></iframe></foreignObject>'
+    + '<script>alert(1)</script><iframe src="https://evil.example"></iframe><object data="https://evil.example"></object><embed src="https://evil.example"/>'
+    + '<a xlink:href="javascript:alert(1)"><text>bad</text></a>'
+    + '<style>@import url("https://evil.example/a.css");circle{fill:url(#g1);background:url(https://evil.example/b.png)}</style>'
+    + '</svg>';
+
+  const out = prepareSvgContent(dirty);
+  assert.doesNotMatch(out, /foreignObject|iframe|srcdoc|inert-marker|<script|<object|<embed|onload|evil\.example|javascript:|@import|onmouseover/i);
+  assert.match(out, /<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" xmlns:xlink="http:\/\/www\.w3\.org\/1999\/xlink" viewBox="0 0 120 120">/);
+  assert.match(out, /<linearGradient id="g1">/);
+  assert.match(out, /fill="url\(#g1\)"/);
+  assert.match(out, /<use href="#g1"\/>/);
+  assert.match(out, /<animate attributeName="opacity" from="0" to="1" dur="1s"\/>/);
+  assert.equal(isInlineSvg('<svg><circle r="1"/></svg>'), true);
+  assert.equal(isInlineSvg('![Sunset](https://cdn.example/a.png)'), false);
+  assert.equal(prepareSvgContent('<script>alert(1)</script>'), '');
+  assert.equal(sanitizeSvg('<svg><foreignObject><iframe srcdoc="x"></iframe></foreignObject></svg>'), '<svg></svg>');
 });
 
 test('RCDATA title and textarea breakouts are neutralized in website and slides HTML', () => {
@@ -259,4 +294,3 @@ test('safe viewport directives and non-viewport meta tags pass through intact', 
   assert.equal(sanitizeSlidesHtml(html), html);
   assert.equal(sanitizeWebsiteHtml(html), html);
 });
-
