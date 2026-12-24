@@ -11,6 +11,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from dua_engine import docker_sandbox
+
 OUTPUT_LIMIT = 64_000
 IDLE_SECONDS = 900
 LIFETIME_SECONDS = 3600
@@ -28,6 +30,7 @@ class Session:
     def __init__(self, owner, profile, image, spawn=None, clock=time.monotonic):
         if not re.fullmatch(r"[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}", image):
             raise ValueError("Terminal image must be pinned by SHA-256 digest")
+        runtime = docker_sandbox.validate_runtime()
         if spawn is None:
             import pexpect
             spawn = pexpect.spawn
@@ -37,15 +40,38 @@ class Session:
         self.created = self.touched = clock()
         self.lock = threading.RLock()
         self.buffer, self.start, self.end, self.closed = bytearray(), 0, 0, False
+        self.process: Any = None
         from dua_engine.agent.agent_policy import Redactor
         self.redactor = Redactor()
-        args = ["run", "--pull=never", "--rm", "--init", "-it", "--name", self.name, "--label", LABEL,
-                "--network", "none", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges", "--pids-limit", "128", "--memory", "512m", "--cpus", "1",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001",
-                "--tmpfs", "/workspace:rw,nosuid,size=128m,uid=10001,gid=10001", "--workdir", "/workspace",
-                "--env", "TERM=dumb", "--env", "PS1=dua$ ", "--entrypoint", "/bin/sh", image, "-i"]
-        self.process = spawn("docker", args, encoding=None, timeout=1, dimensions=(24, 100))
+        self._config_dir = docker_sandbox.create_client_config(prefix="dua-auto-docker-")
+        args = [
+            *docker_sandbox.cli_prefix(self._config_dir),
+            "run", "--rm", "-it",
+            *docker_sandbox.container_flags(
+                name=self.name,
+                label=LABEL,
+                cpus=1,
+                memory_mib=512,
+                pids=128,
+                file_mib=128,
+                workdir="/workspace",
+                entrypoint="/bin/sh",
+                runtime=runtime,
+                tmpfs=[
+                    docker_sandbox.tmpfs_spec("/tmp", 64, executable=False, mode="0700"),
+                    docker_sandbox.tmpfs_spec("/workspace", 128, executable=True, mode="0700"),
+                ],
+                env={"TERM": "dumb", "PS1": "dua$ "},
+            ),
+            image, "-i",
+        ]
+        try:
+            self.process = spawn("docker", args, encoding=None, timeout=1, dimensions=(24, 100),
+                                 env=docker_sandbox.cli_env())
+        except Exception:
+            docker_sandbox.cleanup_client_config(self._config_dir)
+            self._config_dir = None
+            raise
         try:
             self.process.expect_exact(b"dua$ ", timeout=8)
         except Exception:  # noqa: BLE001 - any startup failure (incl. ExceptionPexpect) must remove the container
@@ -103,6 +129,8 @@ class Session:
             if self.closed:
                 return
             self.closed = True
+            config_dir = getattr(self, "_config_dir", None)
+            self._config_dir = None
             final = self.redactor.feed(final=True).encode()
             self.buffer.extend(final)
             self.end += len(final)
@@ -111,14 +139,25 @@ class Session:
             self.start = self.end - len(self.buffer)
         # Remove container even when the PTY/HTTP client vanished. Names are generated, never supplied by a model.
         try:
-            subprocess.run(["docker", "rm", "-f", self.name], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        try:
-            self.process.close(force=True)
-        except OSError:
-            pass
+            try:
+                if config_dir is not None:
+                    subprocess.run(docker_sandbox.cli_command(config_dir, "rm", "-f", self.name),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env=docker_sandbox.cli_env(), timeout=10, check=False)
+                else:
+                    with docker_sandbox.client_config_dir(prefix="dua-auto-close-") as temp_config:
+                        subprocess.run(docker_sandbox.cli_command(temp_config, "rm", "-f", self.name),
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env=docker_sandbox.cli_env(), timeout=10, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if self.process is not None:
+                try:
+                    self.process.close(force=True)
+                except OSError:
+                    pass
+        finally:
+            docker_sandbox.cleanup_client_config(config_dir)
 
 
 class Terminals:
@@ -170,8 +209,16 @@ class Terminals:
 
 def cleanup_orphans():
     """Run only at startup on a dedicated single-instance companion Docker daemon."""
-    result = subprocess.run(["docker", "ps", "-aq", "--filter", "label=" + LABEL], capture_output=True, timeout=10, check=True)
-    ids = result.stdout.decode().split()
-    if ids and all(re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
-        subprocess.run(["docker", "rm", "-f", *ids], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=20, check=True)
+    with docker_sandbox.client_config_dir(prefix="dua-auto-cleanup-") as config_dir:
+        env = docker_sandbox.cli_env()
+        result = subprocess.run(
+            docker_sandbox.cli_command(config_dir, "ps", "-aq", "--filter", "label=" + LABEL),
+            stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=10, check=True,
+        )
+        ids = result.stdout.decode().split()
+        if ids and all(re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
+            subprocess.run(
+                docker_sandbox.cli_command(config_dir, "rm", "-f", *ids),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=env, timeout=20, check=True,
+            )

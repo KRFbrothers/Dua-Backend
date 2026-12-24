@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from flask import Flask, jsonify, request
 
 import dua_engine.coding.coding_agent as coding
+from dua_engine import docker_sandbox
 from dua_engine.coding import coding_artifacts, coding_profiles, coding_snapshot
 from dua_engine.coding.coding_terminal import FINAL_STATES, JOB_ID, MAX_OUTPUT_BYTES, validate_command
 
@@ -35,9 +36,12 @@ RESULT_TTL = 900
 def settings():
     token = os.environ.get("DUA_CODING_RUNNER_TOKEN", "").strip()
     image = os.environ.get("DUA_SANDBOX_IMAGE", "").strip()
-    runtime = os.environ.get("DUA_SANDBOX_RUNTIME", "").strip()
+    try:
+        runtime = docker_sandbox.validate_runtime()
+    except ValueError:
+        runtime = None
     if (len(token) < 32 or not token.isascii() or any(c.isspace() for c in token) or
-            runtime not in ("", "runsc")):
+            runtime is None):
         raise coding.CodingError("Runner requires a dedicated token, locally installed digest-pinned image and optional runsc runtime.")
     configured = coding_profiles.images(image, os.environ.get("DUA_SANDBOX_IMAGES_JSON", "").strip())
     return {"token": token, "images": configured, "runtime": runtime}
@@ -73,17 +77,19 @@ class Job:
 def docker(config_dir, *args, timeout=15):
     # Explicit local socket/config prevents inherited contexts, TLS selectors,
     # credential helpers or Docker proxy defaults entering sandbox containers.
-    return subprocess.run(["docker", "--host=unix:///var/run/docker.sock", "--config", str(config_dir), *args],
+    return subprocess.run(docker_sandbox.cli_command(config_dir, *args),
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=timeout, check=False)
+                          env=docker_sandbox.cli_env(), timeout=timeout, check=False)
 
 
 def collect_exports(client_config, name, paths, files, job):
     """Read bounded collector output while the container's tmpfs still exists."""
-    process = subprocess.Popen(["docker", "--host=unix:///var/run/docker.sock", "--config", str(client_config),
-        "exec", name, "/usr/local/bin/python", "-I", "-S", "-c", coding_artifacts.COLLECTOR, json.dumps(paths)],
+    process = subprocess.Popen(
+        docker_sandbox.cli_command(client_config, "exec", name, "/usr/local/bin/python", "-I", "-S", "-c",
+                                   coding_artifacts.COLLECTOR, json.dumps(paths)),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"})
+        env=docker_sandbox.cli_env(),
+    )
     selector, output, started = selectors.DefaultSelector(), bytearray(), time.monotonic()
     try:
         if process.stdout is None:
@@ -131,8 +137,7 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
             source, client_config = root / "source", root / "docker"
             source.mkdir(mode=0o755)
             source.chmod(0o755)
-            client_config.mkdir(mode=0o700)
-            (client_config / "config.json").write_text('{"auths":{},"proxies":{}}')
+            docker_sandbox.write_client_config(client_config)
             for path, (raw, mode) in files.items():
                 if job.cancel.is_set():
                     job.finish("cancelled")
@@ -146,23 +151,31 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
                 with destination.open("xb") as handle:
                     handle.write(raw)
                 destination.chmod(0o755 if mode == "100755" else 0o644)
-            options = ["create", "--name", name, "--label", LABEL + "=1", "--pull=never",
-                       "--network=none", "--ipc=none", "--read-only", "--user=10001:10001", "--init",
-                       "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--cgroupns=private",
-                       f"--cpus={limits['cpus']}", f"--memory={limits['memoryMiB']}m",
-                       f"--memory-swap={limits['memoryMiB']}m", f"--pids-limit={limits['pids']}",
-                       "--ulimit=nofile=1024:1024", f"--ulimit=fsize={limits['fileMiB'] * 1048576}:{limits['fileMiB'] * 1048576}", "--ulimit=core=0:0",
-                       "--log-driver=none", "--no-healthcheck", "--stop-timeout=2", "--hostname=dua-sandbox",
-                       "--mount", f"type=bind,source={source},target=/input,readonly",
-                       "--tmpfs", f"/workspace:rw,exec,nosuid,nodev,size={limits['workspaceMiB'] * 1048576},uid=10001,gid=10001,mode=0700",
-                       "--tmpfs", f"/tmp:rw,exec,nosuid,nodev,size={limits['tempMiB'] * 1048576},uid=10001,gid=10001,mode=0700",
-                       "--workdir=/workspace", "--entrypoint=/usr/bin/timeout"]
+            tmpfs = [
+                docker_sandbox.tmpfs_spec("/workspace", limits["workspaceMiB"], executable=True, mode="0700"),
+                docker_sandbox.tmpfs_spec("/tmp", limits["tempMiB"], executable=True, mode="0700"),
+            ]
             if limits["cacheMiB"]:
-                options += ["--tmpfs", f"/cache:rw,exec,nosuid,nodev,size={limits['cacheMiB'] * 1048576},uid=10001,gid=10001,mode=0700"]
-            for key, value in coding_profiles.environment(profile).items():
-                options += ["--env", key + "=" + value]
-            if config["runtime"]:
-                options += ["--runtime", config["runtime"]]
+                tmpfs.append(docker_sandbox.tmpfs_spec("/cache", limits["cacheMiB"], executable=True, mode="0700"))
+            options = [
+                "create",
+                *docker_sandbox.container_flags(
+                    name=name,
+                    label=LABEL + "=1",
+                    cpus=limits["cpus"],
+                    memory_mib=limits["memoryMiB"],
+                    pids=limits["pids"],
+                    file_mib=limits["fileMiB"],
+                    workdir="/workspace",
+                    entrypoint="/usr/bin/timeout",
+                    runtime=config["runtime"],
+                    stop_timeout=2,
+                    hostname="dua-sandbox",
+                    mounts=[f"type=bind,source={source},target=/input,readonly"],
+                    tmpfs=tmpfs,
+                    env=coding_profiles.environment(profile),
+                ),
+            ]
             # Keep tmpfs alive briefly for collection after docker exec exits.
             # The independent lifetime still stops all processes on host crash.
             bootstrap = coding_profiles.bootstrap(profile)
@@ -198,10 +211,12 @@ def execute(job, files, argv, cwd, seconds, config, export_paths):
                 if job.cancel.is_set():
                     job.finish("cancelled")
                     return
-                process = subprocess.Popen(["docker", "--host=unix:///var/run/docker.sock", "--config", str(client_config),
-                    "exec", "--workdir", "/workspace/" + cwd, name, "/usr/bin/timeout", "--signal=KILL", str(seconds),
-                    *argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"})
+                process = subprocess.Popen(
+                    docker_sandbox.cli_command(client_config, "exec", "--workdir", "/workspace/" + cwd, name,
+                                               "/usr/bin/timeout", "--signal=KILL", str(seconds), *argv),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    env=docker_sandbox.cli_env(),
+                )
                 started = time.monotonic()
                 selector = selectors.DefaultSelector()
                 try:
