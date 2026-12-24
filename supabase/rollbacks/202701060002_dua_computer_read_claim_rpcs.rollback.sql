@@ -1,4 +1,4 @@
--- Rollback for supabase/migrations/202701060001_dua_computer_read_claim_rpcs.sql.
+-- Rollback for supabase/migrations/202701060002_dua_computer_read_claim_rpcs.sql.
 -- Safe to run twice. Computers routes fall back to the multi-call REST path on 404.
 
 begin;

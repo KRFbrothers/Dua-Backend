@@ -11,7 +11,7 @@
 -- preserving service_role isolation on public.dua_computers and public.dua_computer_reads.
 -- Additive only: no existing table, column, policy or function changes.
 -- Apply by the owner, one file at a time, in the Supabase SQL Editor (AGENTS.md 4.12).
--- Rollback: supabase/rollbacks/202701060001_dua_computer_read_claim_rpcs.rollback.sql.
+-- Rollback: supabase/rollbacks/202701060002_dua_computer_read_claim_rpcs.rollback.sql.
 
 begin;
 set local lock_timeout = '10s';

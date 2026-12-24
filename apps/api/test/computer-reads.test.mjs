@@ -372,3 +372,22 @@ test('POST /api/computers/heartbeat claims and returns waiting reads in one Supa
   const second = await send(fake, '/api/computers/heartbeat', { method: 'POST', token: TOKEN, body: { folders: ['Projects'] } });
   assert.deepEqual((await second.json()).reads, []);
 });
+
+test('after explicit disconnect, GET /api/computers is offline and readFiles returns 409 immediately without probing or queuing', async () => {
+  const fake = supabase({ online: true });
+  const disc = await send(fake, '/api/computers/disconnect', { method: 'POST', token: TOKEN, body: {} });
+  assert.equal(disc.status, 200);
+  assert.equal((await disc.json()).computer.online, false);
+
+  const started = Date.now();
+  const listed = await (await send(fake, '/api/computers', { token: 'owner-token' })).json();
+  assert.equal(listed.computers[0].online, false);
+  const res = await files(fake, { action: 'list', folder: 'Projects', path: '' });
+  const elapsed = Date.now() - started;
+
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).offline, true);
+  assert.equal(fake.broadcasts.length, 0, 'explicitly disconnected computer is not probed over Realtime');
+  assert.equal(fake.tables.dua_computer_reads.length, 0, 'nothing is queued when disconnected');
+  assert.ok(elapsed < 500, `expected immediate 409 without probe wait, got ${elapsed}ms`);
+});

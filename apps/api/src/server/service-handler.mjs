@@ -98,9 +98,9 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(path==='/api/setup')return handleSetup(request,{env,fetcher});
  if(path==='/api/config')return handleChat(request,{env,fetcher});
  // Account and cloud routes: owner-locked by DUA_ALLOWED_EMAIL inside handleAccount (session, features and logout stay open).
- if(path==='/api/auth/reset-password'||path==='/api/cloud'||path==='/api/cloud/chat'||/^\/api\/account\/(session|refresh|logout|features|google-token|email-login|email-signup|password|reset-password|phone|profile|delete)$/.test(path)) {
+ if(path==='/api/auth/reset-password'||path==='/api/cloud'||path==='/api/cloud/chat'||/^\/api\/account\/(session|refresh|logout|features|google-token|email-login|password|reset-password|phone|profile|delete)$/.test(path)) {
   const handler=path==='/api/cloud'&&request.method==='GET'?handleCloudRead:handleAccount;
-  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,aiOwnerUserId:env.DUA_AI_OWNER_USER_ID,webOrigins:env.WEB_ORIGINS,fetcher});
+  return handler(request,{url:env.SUPABASE_URL,key:env.SUPABASE_ANON_KEY,serviceRoleKey:env.SUPABASE_SERVICE_ROLE_KEY,filesBucket:env.DUA_FILES_BUCKET,allowedEmail:env.DUA_ALLOWED_EMAIL,aiOwnerUserId:env.DUA_AI_OWNER_USER_ID,webOrigins:env.WEB_ORIGINS,NODE_ENV:env.NODE_ENV,K_SERVICE:env.K_SERVICE,DUA_AUTH_MINUTE_LIMIT:env.DUA_AUTH_MINUTE_LIMIT,authRateLimiter:env.authRateLimiter,fetcher});
  }
  // Stored files: owner-only (Supabase sign-in + DUA_ALLOWED_EMAIL), checked inside handleFiles.
  if(path.startsWith('/api/files/'))return handleFiles(request,{env,fetcher});
