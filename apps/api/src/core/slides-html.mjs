@@ -13,27 +13,39 @@
 export const SLIDES_HTML_MAX_BYTES = 100 * 1024;
 export const SLIDES_MIN = 5;
 export const SLIDES_MAX = 10;
+export const SVG_MAX_BYTES = 200_000;
 
-const DROP_WITH_CONTENT = new Set(['script']);
+const DROP_WITH_CONTENT = new Set(['script', 'foreignobject']);
 const DROP_TAG = new Set(['iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'link', 'base', 'form', 'noscript']);
+const SVG_DROP_TAG = new Set([...DROP_TAG, 'meta', 'handler', 'listener']);
+const SVG_ANIMATION_TAGS = new Set(['animate', 'set', 'animatetransform', 'animatemotion', 'animatecolor']);
 const URL_ATTRS = new Set(['src', 'href', 'action', 'formaction', 'poster', 'srcset', 'data', 'xlink:href', 'background', 'ping', 'cite', 'longdesc', 'manifest', 'codebase']);
 const SAFE_URL = /^(#[\w-]*|data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,])/i;
+const SAFE_SVG_URL = /^(#[\w-]+|data:image\/(png|jpe?g|gif|webp)[;,])/i;
+const SAFE_SVG_FRAGMENT = /^#[\w-]+$/;
+const UNSAFE_SVG_ANIM_VALUE = /(?:javascript:|vbscript:|data:|https?:|\/\/|url\s*\(|expression\s*\()/i;
+const SVG_XMLNS_ALLOWED = new Map([
+  ['xmlns', 'http://www.w3.org/2000/svg'],
+  ['xmlns:xlink', 'http://www.w3.org/1999/xlink'],
+]);
 
-function cleanCss(css, website = false) {
+function cleanCss(css, { website = false, svg = false } = {}) {
+  const safeUrl = svg ? SAFE_SVG_URL : SAFE_URL;
   let out = String(css || '').replace(/\\/g, '');
   out = out.replace(/@import\b[^;]*;?/gi, '');
-  if (website) out = out.replace(/expression\s*\([^)]*\)/gi, '');
-  out = out.replace(/url\s*\(\s*(["']?)([^)"']*)\1\s*\)/gi, (match, _q, value) => (SAFE_URL.test(value.trim()) ? match : 'none'));
+  if (website || svg) out = out.replace(/expression\s*\([^)]*\)/gi, '');
+  out = out.replace(/url\s*\(\s*(["']?)([^)"']*)\1\s*\)/gi, (match, _q, value) => (safeUrl.test(value.trim()) ? match : 'none'));
   out = out.replace(/(?:image-set|src|expression|-moz-binding|behavior)\s*\(/gi, 'none(');
   return out;
 }
 
 function parseTag(raw) {
-  // raw is "<name ...>" or "<name .../>". Returns { name, attrs, closing }.
+  // raw is "<name ...>" or "<name .../>". Returns { name, rawName, attrs, closing, selfClosing }.
   const closing = raw.startsWith('</');
+  const selfClosing = !closing && /\/\s*>$/.test(raw);
   let i = closing ? 2 : 1;
-  let name = '';
-  while (i < raw.length && /[A-Za-z0-9:-]/.test(raw[i])) name += raw[i++];
+  let rawName = '';
+  while (i < raw.length && /[A-Za-z0-9:-]/.test(raw[i])) rawName += raw[i++];
   const attrs = [];
   while (i < raw.length) {
     while (i < raw.length && /[\s/]/.test(raw[i])) i += 1;
@@ -57,17 +69,56 @@ function parseTag(raw) {
     }
     attrs.push([attr, value]);
   }
-  return { name: name.toLowerCase(), attrs, closing };
+  return { name: rawName.toLowerCase(), rawName, attrs, closing, selfClosing };
 }
 
-function rebuildTag(tag, website = false) {
+function isUnsafeSvgUse(tag) {
+  if (tag.name !== 'use') return false;
+  for (const [attrName, value] of tag.attrs) {
+    const lower = attrName.toLowerCase();
+    if ((lower === 'href' || lower === 'xlink:href') && !SAFE_SVG_FRAGMENT.test(value.trim())) return true;
+  }
+  return false;
+}
+
+function isUnsafeSvgAnimation(tag) {
+  if (!SVG_ANIMATION_TAGS.has(tag.name)) return false;
+  let hasAttrName = false;
+  for (const [attrName, value] of tag.attrs) {
+    const lower = attrName.toLowerCase();
+    const trimmed = value.trim();
+    if (lower === 'attributename') {
+      hasAttrName = true;
+      const target = trimmed.toLowerCase();
+      if (!target || !/^[a-z][a-z0-9:_-]*$/.test(target)) return true;
+      if (target.startsWith('on') || target === 'style' || target === 'srcdoc' || target === 'xmlns' || target.startsWith('xmlns:') || URL_ATTRS.has(target) || target.endsWith(':href')) {
+        return true;
+      }
+    }
+    if ((lower === 'from' || lower === 'to' || lower === 'by' || lower === 'values' || lower === 'path') && UNSAFE_SVG_ANIM_VALUE.test(trimmed)) {
+      return true;
+    }
+  }
+  if ((tag.name === 'animate' || tag.name === 'set') && !hasAttrName) return true;
+  return false;
+}
+
+function rebuildTag(tag, { website = false, svg = false } = {}) {
   const kept = [];
   const seen = new Set();
   let safeAnchorHref = false;
+  const safeUrl = svg ? SAFE_SVG_URL : SAFE_URL;
   for (const [attrName, value] of tag.attrs) {
     const lower = attrName.toLowerCase();
     if (!/^[a-z_:][a-z0-9_:.-]*$/.test(lower)) continue;
-    if (lower.startsWith('on') || lower === 'srcdoc' || lower === 'xmlns' || lower.startsWith('xmlns:')) continue;
+    if (lower.startsWith('on') || lower === 'srcdoc') continue;
+    if (lower === 'xmlns' || lower.startsWith('xmlns:')) {
+      if (svg && tag.name === 'svg' && SVG_XMLNS_ALLOWED.get(lower) === value.trim() && !seen.has(lower)) {
+        seen.add(lower);
+        kept.push([lower, value.trim()]);
+      }
+      continue;
+    }
     if (website && tag.name === 'a' && (lower === 'rel' || lower === 'target')) continue;
     if (website && tag.name === 'a' && lower === 'href') {
       const href = value.trim();
@@ -77,17 +128,21 @@ function rebuildTag(tag, website = false) {
       kept.push([lower, value]);
       continue;
     }
-    if (URL_ATTRS.has(lower) && !SAFE_URL.test(value.trim())) continue;
+    if (URL_ATTRS.has(lower) && !safeUrl.test(value.trim())) continue;
     if (website && tag.name === 'a') {
       if (seen.has(lower)) continue;
       seen.add(lower);
     }
-    if (lower === 'style') kept.push([lower, cleanCss(value, website)]);
-    else kept.push([lower, value]);
+    const outName = svg ? attrName : lower;
+    if (lower === 'style') kept.push([outName, cleanCss(value, { website, svg })]);
+    else if (svg && /url\s*\(/i.test(value)) kept.push([outName, cleanCss(value, { svg: true })]);
+    else kept.push([outName, value]);
   }
   if (website && tag.name === 'a' && safeAnchorHref) kept.push(['rel', 'noopener noreferrer'], ['target', '_blank']);
   const text = kept.map(([n, v]) => ` ${n}="${v.replace(/"/g, '&quot;')}"`).join('');
-  return `<${tag.name}${text}>`;
+  const tagName = svg ? tag.rawName : tag.name;
+  const suffix = svg && tag.selfClosing ? '/>' : '>';
+  return `<${tagName}${text}${suffix}`;
 }
 
 /** Closing index (just after '>') of the tag that starts at `start`, honouring quotes. -1 when it never closes. */
@@ -102,8 +157,9 @@ function tagEnd(source, start) {
   return -1;
 }
 
-function sanitizeOnce(source, website = false) {
+function sanitizeOnce(source, { website = false, svg = false } = {}) {
   const lower = source.toLowerCase();
+  const dropTag = svg ? SVG_DROP_TAG : DROP_TAG;
   let out = '';
   let i = 0;
   while (i < source.length) {
@@ -117,10 +173,10 @@ function sanitizeOnce(source, website = false) {
       continue;
     }
     if (next === '!' || next === '?') {
-      // <!doctype html> is kept in one fixed form; any other declaration is dropped.
+      // <!doctype html> is kept in one fixed form for HTML; any other declaration is dropped.
       const end = tagEnd(source, lt);
       if (end < 0) break;
-      if (/^<!doctype\s+html\s*>$/i.test(source.slice(lt, end))) out += '<!DOCTYPE html>';
+      if (!svg && /^<!doctype\s+html\s*>$/i.test(source.slice(lt, end))) out += '<!DOCTYPE html>';
       i = end;
       continue;
     }
@@ -135,23 +191,36 @@ function sanitizeOnce(source, website = false) {
     i = end;
     if (!tag.name) continue;
     if (tag.closing) {
-      if (!DROP_WITH_CONTENT.has(tag.name) && !DROP_TAG.has(tag.name)) out += `</${tag.name}>`;
+      if (!DROP_WITH_CONTENT.has(tag.name) && !dropTag.has(tag.name)) {
+        out += `</${svg ? tag.rawName : tag.name}>`;
+      }
       continue;
     }
     if (DROP_WITH_CONTENT.has(tag.name)) {
+      if (tag.selfClosing) continue;
       const close = lower.indexOf(`</${tag.name}`, i);
       if (close < 0) { i = source.length; break; }
       const closeEnd = source.indexOf('>', close);
       i = closeEnd < 0 ? source.length : closeEnd + 1;
       continue;
     }
-    if (DROP_TAG.has(tag.name)) continue;
-    if (tag.name === 'meta' && tag.attrs.some(([n]) => n.toLowerCase() === 'http-equiv')) continue;
-    out += rebuildTag(tag, website);
-    if (tag.name === 'style') {
+    if (dropTag.has(tag.name)) continue;
+    if (!svg && tag.name === 'meta' && tag.attrs.some(([n]) => n.toLowerCase() === 'http-equiv')) continue;
+    if (svg && (isUnsafeSvgUse(tag) || isUnsafeSvgAnimation(tag))) {
+      if (!tag.selfClosing) {
+        const close = lower.indexOf(`</${tag.name}`, i);
+        if (close >= 0) {
+          const closeEnd = source.indexOf('>', close);
+          i = closeEnd < 0 ? source.length : closeEnd + 1;
+        }
+      }
+      continue;
+    }
+    out += rebuildTag(tag, { website, svg });
+    if (tag.name === 'style' && !tag.selfClosing) {
       const close = lower.indexOf('</style', i);
       const cssEnd = close < 0 ? source.length : close;
-      out += cleanCss(source.slice(i, cssEnd), website);
+      out += cleanCss(source.slice(i, cssEnd), { website, svg });
       i = cssEnd;
     }
   }
@@ -163,7 +232,7 @@ export function sanitizeSlidesHtml(html) {
   let source = String(html || '');
   for (let pass = 0; pass < 8; pass += 1) {
     const next = sanitizeOnce(source).replace(/https?:\/\/[^\s"'<>)]*/gi, '');
-    if (next === source) return /<script|https?:\/\//i.test(next) ? '' : next;
+    if (next === source) return /<(script|foreignobject|iframe)\b|https?:\/\//i.test(next) ? '' : next;
     source = next;
   }
   return '';
@@ -173,8 +242,21 @@ export function sanitizeSlidesHtml(html) {
 export function sanitizeWebsiteHtml(html) {
   let source = String(html || '');
   for (let pass = 0; pass < 8; pass += 1) {
-    const next = sanitizeOnce(source, true);
-    if (next === source) return next;
+    const next = sanitizeOnce(source, { website: true });
+    if (next === source) return /<(script|foreignobject|iframe)\b/i.test(next) ? '' : next;
+    source = next;
+  }
+  return '';
+}
+
+/** Sanitizer only for inline SVG markup: repeated until stable, '' when it never settles. */
+export function sanitizeSvg(svg) {
+  let source = String(svg || '');
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = sanitizeOnce(source, { svg: true });
+    if (next === source) {
+      return /<(script|foreignobject|iframe|object|embed)\b|\bsrcdoc\b/i.test(next) ? '' : next;
+    }
     source = next;
   }
   return '';
@@ -184,6 +266,27 @@ function unwrapHtmlFence(text) {
   const trimmed = String(text || '').trim();
   const fenced = trimmed.match(/^```(?:html)?\s*([\s\S]*?)\s*```$/i);
   return fenced ? fenced[1].trim() : trimmed;
+}
+
+function unwrapSvgFence(text) {
+  const trimmed = String(text || '').trim();
+  const fenced = trimmed.match(/^```(?:svg|xml)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+/** True when an image artifact's content looks like inline SVG / XML markup rather than a markdown link. */
+export function isInlineSvg(raw) {
+  const unwrapped = unwrapSvgFence(raw);
+  return unwrapped.startsWith('<') || /<svg[\s>]/i.test(unwrapped);
+}
+
+/** Fence off, sanitized, bounded, and containing a valid <svg>...</svg> root. '' means nothing may be saved. */
+export function prepareSvgContent(raw) {
+  const cleaned = sanitizeSvg(unwrapSvgFence(raw)).trim();
+  if (!cleaned) return '';
+  if (Buffer.byteLength(cleaned, 'utf8') > SVG_MAX_BYTES) return '';
+  if (!/^<svg[\s>]/i.test(cleaned) || (!/<\/svg>$/i.test(cleaned) && !/^<svg\b[^>]*\/>$/i.test(cleaned))) return '';
+  return cleaned;
 }
 
 /** Fence off, cleaned, 5 to 10 slides, at most SLIDES_HTML_MAX_BYTES. '' means nothing may be saved. */
