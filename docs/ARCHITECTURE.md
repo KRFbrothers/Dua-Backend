@@ -280,8 +280,7 @@ code edit belong in the same pull request.
 
 Named in older files but not present: `archive/`, `apps/android/`. There is no linter, no formatter, no
 type checker, no build step, no secret scan and no dependency audit in CI. (`build.yml` runs tests
-plus Docker image builds without pushing, and `duplicate-files.yml` runs
-`scripts/check-duplicate-files.mjs`.)
+plus Docker image builds without pushing.)
 
 ---
 
