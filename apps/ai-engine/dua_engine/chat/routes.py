@@ -283,7 +283,8 @@ def register_chat_routes(app):
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
                  "adk_saved_session": saved,
                  "trace_context": trace_context,
-                 "adk_request": _trim_adk_request(data)}
+                 "adk_request": _trim_adk_request(data),
+                 "built_contents": contents}
 
         # Save this turn in the owner's conversation (dua_messages) when the app sent a conversation_id:
         # the user turn starts asynchronously alongside the stream, and the reply waits for its outcome
