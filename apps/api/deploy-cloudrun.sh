@@ -220,33 +220,86 @@ join_csv() { local IFS=,; printf '%s' "$*"; }
 deploy_args=(--update-env-vars="$(join_csv "${settings[@]}")" --update-secrets="$(join_csv "${secret_refs[@]}")")
 (( ${#remove_env[@]} )) && deploy_args+=(--remove-env-vars="$(join_csv "${remove_env[@]}")")
 (( ${#remove_secrets[@]} )) && deploy_args+=(--remove-secrets="$(join_csv "${remove_secrets[@]}")")
-echo "Deploying dua-api in us-central1; application owner authentication remains required..."
+echo "Staging dua-api candidate revision in us-central1 at 0% traffic (tag api-candidate); application owner authentication remains required..."
 # Phase 3 items 8.1, 8.2: probe the real endpoints instead of Cloud Run's default TCP check.
 # Liveness never touches the network, so a slow Supabase cannot restart a healthy revision.
 # Readiness returns 503 when Supabase is unreachable, so traffic moves to a healthy one.
 gcloud run deploy "$service" --project "$PROJECT_ID" --region "$region" --image "$image" \
   --service-account "$runtime_account" --port=8080 --timeout=900s --min-instances=0 --max="${api_max}" \
+  --no-traffic --tag api-candidate \
   --startup-probe="httpGet.path=/healthz,httpGet.port=8080,initialDelaySeconds=5,timeoutSeconds=3,periodSeconds=5,failureThreshold=12" \
   --liveness-probe="httpGet.path=/healthz,httpGet.port=8080,timeoutSeconds=3,periodSeconds=30,failureThreshold=3" \
   --allow-unauthenticated "${deploy_args[@]}" --quiet
-url="$(gcloud run services describe "$service" --project "$PROJECT_ID" --region "$region" --format='value(status.url)')"
-echo "dua-api URL:"
-echo "$url"
-# Smoke check (audit H-5): the new revision must answer /readyz with 200 (Supabase reachable).
+describe_json="$(gcloud run services describe "$service" --project "$PROJECT_ID" --region "$region" --format=json)"
+candidate_info_raw="$(printf '%s' "$describe_json" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+status = data.get("status")
+if not isinstance(status, dict):
+    sys.exit(1)
+candidate = status.get("latestCreatedRevisionName") or ""
+service_url = status.get("url") or ""
+candidate_url = ""
+for entry in status.get("traffic") or []:
+    if isinstance(entry, dict) and entry.get("tag") == "api-candidate":
+        rev = entry.get("revisionName") or ""
+        if not rev or rev == candidate:
+            candidate_url = entry.get("url") or ""
+            break
+print(candidate)
+print(candidate_url)
+print(service_url)
+')" || {
+  echo "Failed to parse gcloud run services describe output for $service." >&2
+  exit 1
+}
+mapfile -t candidate_info <<< "$candidate_info_raw"
+candidate="${candidate_info[0]:-}"
+candidate_url="${candidate_info[1]:-}"
+url="${candidate_info[2]:-}"
+candidate="${candidate%$'\r'}"
+candidate_url="${candidate_url%$'\r'}"
+candidate_url="${candidate_url%/}"
+url="${url%$'\r'}"
+if [[ ! "$candidate" =~ ^[a-z][a-z0-9-]{0,62}$ ]]; then
+  echo "Failed to resolve status.latestCreatedRevisionName for $service from gcloud run services describe; live traffic was not shifted." >&2
+  exit 1
+fi
+if [[ ! "$candidate_url" =~ ^https://[^[:space:]]+$ ]]; then
+  echo "Failed to resolve api-candidate tagged URL for revision ${candidate} from gcloud run services describe; live traffic was not shifted." >&2
+  exit 1
+fi
+echo "dua-api candidate revision: ${candidate}"
+echo "dua-api candidate URL: ${candidate_url}"
+# Smoke check (audit H-5): the staged candidate must answer /readyz with 200 (Supabase reachable)
+# before any live traffic shifts to it.
 # /healthz is not used here: Cloud Run's front end answers 404 for it from outside.
 # DUA_SKIP_SMOKE_CHECK=1 skips it, for example where the deployer has no network to run.app.
 if [[ "${DUA_SKIP_SMOKE_CHECK:-0}" == 1 ]]; then
-  echo "Smoke check skipped (DUA_SKIP_SMOKE_CHECK=1)."
+  echo "Smoke check skipped (DUA_SKIP_SMOKE_CHECK=1): readiness verification skipped; promoting ${candidate} to 100% traffic."
 else
   code=""
   for attempt in 1 2 3 4 5 6; do
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${url}/readyz" || true)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${candidate_url}/readyz" || true)"
     [[ "$code" == 200 ]] && break
-    sleep "${DUA_SMOKE_RETRY_SECONDS:-5}"
+    (( attempt < 6 )) && sleep "${DUA_SMOKE_RETRY_SECONDS:-5}"
   done
   if [[ "$code" != 200 ]]; then
-    echo "Smoke check failed: ${url}/readyz answered '${code:-no response}' after 6 tries. Check the revision logs, then roll back with: gcloud run services update-traffic $service --region $region --to-revisions=<previous>=100" >&2
+    echo "Smoke check failed: ${candidate_url}/readyz answered '${code:-no response}' after 6 tries for candidate revision ${candidate}. Live traffic was not shifted. Inspect logs: gcloud logging read \"resource.type=cloud_run_revision AND resource.labels.revision_name=${candidate}\" --project \"${PROJECT_ID}\" --limit=50" >&2
     exit 1
   fi
-  echo "Smoke check passed: /readyz 200."
+  echo "Smoke check passed: ${candidate_url}/readyz 200."
 fi
+echo "Promoting ${candidate} to 100% traffic..."
+gcloud run services update-traffic "$service" --project "$PROJECT_ID" --region "$region" \
+  --to-revisions="${candidate}=100" --quiet
+if [[ -n "$url" ]]; then
+  echo "dua-api URL:"
+  echo "$url"
+fi
+echo "dua-api promoted: ${candidate} now serves 100% traffic."

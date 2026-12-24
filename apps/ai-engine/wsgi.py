@@ -1,7 +1,5 @@
 """Gunicorn entry point: the Flask engine wrapped with UI CORS middleware."""
-import os
-
-from env_config import validate_production_config
+from env_config import production, validate_production_config
 
 
 def validate_engine_preflight():
@@ -11,7 +9,7 @@ def validate_engine_preflight():
     agent_models.check_adapters()
     agent_toolkit.configured()
     db_url = agent_store.database_url()
-    if (os.environ.get('K_SERVICE') or os.environ.get('ADK_PRODUCTION') == '1') and db_url:
+    if production() and db_url:
         from sqlalchemy.engine import make_url
 
         if make_url(db_url).get_backend_name() != 'postgresql':
@@ -21,8 +19,8 @@ def validate_engine_preflight():
 
 
 # Fail fast before the app is built: a production revision missing its session DB or owner
-# lock must not start and take traffic. A no-op unless ADK_PRODUCTION is truthy, so tests
-# that import this module (without that variable) are unaffected.
+# lock must not start and take traffic. A no-op unless ADK_PRODUCTION is truthy or K_SERVICE is set, so tests
+# that import this module (without those variables) are unaffected.
 validate_production_config()
 validate_engine_preflight()
 

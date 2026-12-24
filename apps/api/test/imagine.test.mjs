@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { handleImagine, imagineConfiguration, publicImagineConfiguration, validateImageRequest, validateVideoRequest } from '../src/core/imagine.mjs';
-import { xaiImageRequest, geminiImageRequest, xaiVideoRequest, parseXaiVideoStatus, providerFailure, sniffImageType, POLICY_MESSAGE } from '../src/core/imagine-providers.mjs';
+import { xaiImageRequest, geminiImageRequest, xaiVideoRequest, parseXaiVideoStatus, providerFailure, sniffImageType, POLICY_MESSAGE, downloadMedia, ImagineError } from '../src/core/imagine-providers.mjs';
 import { signJob, verifyJob } from '../src/core/imagine-jobs.mjs';
 import { validateCloudSnapshot } from '../src/core/cloud-snapshot.mjs';
 import { handleService } from '../src/server/service-handler.mjs';
@@ -352,4 +353,112 @@ test('cloud snapshots keep Imagine media references on model turns and reject an
   assert.throws(() => validateCloudSnapshot(snapshot([{ path: '../x', mimeType: 'image/jpeg' }])));
   assert.throws(() => validateCloudSnapshot(snapshot([{ path: `${UID}/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg`, mimeType: 'image/jpeg', data: 'bytes' }])));
   assert.throws(() => validateCloudSnapshot(snapshot(new Array(5).fill({ path: `${UID}/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg`, mimeType: 'image/jpeg' }))));
+});
+
+function fakeMediaRequest(handler) {
+  const calls = [];
+  const request = (options, onResponse) => {
+    calls.push(options);
+    const req = new EventEmitter();
+    req.destroyed = false;
+    req.destroy = () => { req.destroyed = true; };
+    req.end = () => {
+      queueMicrotask(() => {
+        if (req.destroyed) return;
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.headers = { 'content-type': 'video/mp4' };
+        res.destroy = () => { res.destroyed = true; };
+        handler(options, req, res, onResponse);
+      });
+    };
+    return req;
+  };
+  request.calls = calls;
+  return request;
+}
+
+function sendMedia(res, onResponse, chunks, { statusCode = 200, headers = { 'content-type': 'video/mp4' } } = {}) {
+  res.statusCode = statusCode;
+  res.headers = headers;
+  onResponse(res);
+  queueMicrotask(() => {
+    if (res.destroyed) return;
+    for (const chunk of chunks) {
+      if (res.destroyed) return;
+      res.emit('data', Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    if (!res.destroyed) res.emit('end');
+  });
+}
+
+test('downloadMedia pins public DNS, allows presigned query params, and follows up to 3 public HTTPS redirects', async () => {
+  const publicDns = async () => [{ address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 }, { address: '93.184.216.34', family: 4 }];
+  const lookedUp = [];
+  let hop = 0;
+  const request = fakeMediaRequest((options, _req, res, onResponse) => {
+    options.lookup(options.hostname, {}, (err, address, family) => {
+      assert.ifError(err);
+      lookedUp.push({ host: options.hostname, address, family });
+      hop += 1;
+      if (hop <= 3) {
+        return sendMedia(res, onResponse, [], {
+          statusCode: 302,
+          headers: { location: `https://cdn${hop}.vidgen.x.ai/video.mp4?token=sig${hop}&X-Amz-Signature=abc` },
+        });
+      }
+      return sendMedia(res, onResponse, [MP4], { statusCode: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(MP4.length) } });
+    });
+  });
+  const bytes = await downloadMedia('https://vidgen.x.ai/v.mp4?X-Amz-Credential=cred&X-Amz-Signature=sig&token=presigned', 1024 * 1024, { resolve: publicDns, request });
+  assert.deepEqual(bytes, MP4);
+  assert.equal(lookedUp.length, 4);
+  assert.deepEqual(lookedUp[0], { host: 'vidgen.x.ai', address: '93.184.216.34', family: 4 });
+  assert.deepEqual(lookedUp[3], { host: 'cdn3.vidgen.x.ai', address: '93.184.216.34', family: 4 });
+});
+
+test('downloadMedia rejects HTTP downgrades, private/local redirects, private DNS, and >3 redirect loops', async () => {
+  const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+  for (const location of ['http://vidgen.x.ai/v.mp4', 'https://127.0.0.1/v.mp4', 'https://metadata.internal/v.mp4', 'https://169.254.169.254/latest']) {
+    const req = fakeMediaRequest((_o, _r, res, onResponse) => sendMedia(res, onResponse, [], { statusCode: 302, headers: { location } }));
+    await assert.rejects(
+      () => downloadMedia('https://vidgen.x.ai/start.mp4', 1024 * 1024, { resolve: publicDns, request: req }),
+      err => err instanceof ImagineError && err.status === 502,
+      `Expected ImagineError for redirect to ${location}`
+    );
+  }
+  let loopHops = 0;
+  const loopReq = fakeMediaRequest((_o, _r, res, onResponse) => {
+    loopHops += 1;
+    sendMedia(res, onResponse, [], { statusCode: 302, headers: { location: `https://vidgen.x.ai/r/${loopHops}` } });
+  });
+  await assert.rejects(
+    () => downloadMedia('https://vidgen.x.ai/r/0', 1024 * 1024, { resolve: publicDns, request: loopReq }),
+    err => err instanceof ImagineError && err.status === 502
+  );
+  assert.equal(loopHops, 4);
+
+  let connected = false;
+  await assert.rejects(
+    () => downloadMedia('https://vidgen.x.ai/v.mp4', 1024 * 1024, {
+      resolve: async () => [{ address: '10.0.0.5', family: 4 }],
+      request: fakeMediaRequest(() => { connected = true; }),
+    }),
+    err => err instanceof ImagineError && err.status === 502
+  );
+  assert.equal(connected, false);
+
+  const oversize = await downloadMedia('https://vidgen.x.ai/big.mp4', 8, {
+    resolve: publicDns,
+    request: fakeMediaRequest((_o, _r, res, onResponse) => sendMedia(res, onResponse, [Buffer.alloc(16, 1)], { statusCode: 200, headers: {} })),
+  });
+  assert.equal(oversize, null);
+
+  await assert.rejects(
+    () => downloadMedia('https://vidgen.x.ai/expired.mp4', 1024, {
+      resolve: publicDns,
+      request: fakeMediaRequest((_o, _r, res, onResponse) => sendMedia(res, onResponse, [], { statusCode: 403, headers: {} })),
+    }),
+    err => err instanceof ImagineError && err.status === 410
+  );
 });

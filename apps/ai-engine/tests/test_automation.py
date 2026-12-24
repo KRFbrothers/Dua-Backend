@@ -1,6 +1,8 @@
 """Device boundary tests: fake displays/PTYs, no device control, Docker or provider calls."""
 import asyncio
 import base64
+import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,9 +13,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dua_engine.automation.agent_automation as automation
 from dua_engine.agent import agent_safety, agent_tools
+from dua_engine.automation import automation_terminal
 from dua_engine.automation.automation_companion import Companion, create_app
-from dua_engine.automation.automation_drivers import Android, point, public_url
-from dua_engine.automation.automation_terminal import MAX_SESSIONS, Session, Terminals
+from dua_engine.automation.automation_drivers import Android, Browser, point, public_url
+from dua_engine.automation.automation_terminal import MAX_SESSIONS, Session, Terminals, cleanup_orphans
 
 OWNER = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
@@ -130,11 +133,11 @@ def test_companion_http_auth_no_private_errors(companion):
     body = {"owner": OWNER, "tool": "automation_targets", "args": {}}
     assert client.post("/v1/tool", json=body).status_code == 401
     response = client.post("/v1/tool", json=body, headers={"Authorization": "Bearer " + TOKEN})
-    assert response.status_code == 200 and response.json["targets"][0]["id"] == "desktop"
+    assert response.status_code == 200 and response.json is not None and response.json["targets"][0]["id"] == "desktop"
     assert response.headers["Cache-Control"] == "no-store"
     body["owner"] = OTHER
     response = client.post("/v1/tool", json=body, headers={"Authorization": "Bearer " + TOKEN})
-    assert "error" in response.json and OTHER not in response.get_data(as_text=True)
+    assert response.json is not None and "error" in response.json and OTHER not in response.get_data(as_text=True)
 
 
 def test_pending_action_does_not_control_device(configured, monkeypatch):
@@ -197,6 +200,74 @@ def test_browser_rejects_local_and_nonallowed_destinations(monkeypatch):
     for url in ("file:///etc/passwd", "http://example.com", "https://other.com", "https://example.com"):
         with pytest.raises(ValueError):
             public_url(url, {"example.com"})
+
+
+@pytest.mark.parametrize("address", [
+    "::ffff:127.0.0.1",
+    "::ffff:169.254.169.254",
+    "10.0.0.5",
+    "169.254.169.254",
+    "224.0.0.1",
+    "240.0.0.1",
+    "fe80::1",
+])
+def test_browser_public_url_rejects_non_public_and_ipv4_mapped_addresses(monkeypatch, address):
+    import socket
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(family, 1, 6, "", (address, 443))])
+    with pytest.raises(ValueError):
+        public_url("https://example.com/page", {"example.com"})
+
+
+def test_browser_init_fails_before_launch_on_non_public_domain(monkeypatch):
+    import socket
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(socket.AF_INET6, 1, 6, "", ("::ffff:127.0.0.1", 443))])
+    launched = False
+
+    def fake_sync_playwright():
+        nonlocal launched
+        launched = True
+        raise AssertionError("Playwright must not start when domain pinning fails")
+
+    fake_sync_api = SimpleNamespace(sync_playwright=fake_sync_playwright)
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    with pytest.raises(ValueError, match="public addresses"):
+        Browser({"domains": ["example.com"]})
+    assert not launched
+
+
+def test_browser_init_pins_domains_with_host_resolver_rules_and_keeps_route_guard(monkeypatch):
+    import socket
+
+    dns_map = {
+        "alpha.example": [(socket.AF_INET, 1, 6, "", ("93.184.216.34", 443))],
+        "ipv6.example": [(socket.AF_INET6, 1, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", 443))],
+    }
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **k: dns_map[host])
+
+    page = SimpleNamespace(set_default_timeout=Mock(), on=Mock())
+    context = SimpleNamespace(route=Mock(), route_web_socket=Mock(), new_page=Mock(return_value=page), on=Mock())
+    browser = SimpleNamespace(new_context=Mock(return_value=context), close=Mock())
+    chromium = SimpleNamespace(launch=Mock(return_value=browser))
+    pw = SimpleNamespace(chromium=chromium, stop=Mock())
+    fake_sync_api = SimpleNamespace(sync_playwright=lambda: SimpleNamespace(start=lambda: pw))
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    driver = Browser({"domains": ["Alpha.Example.", "ipv6.example"]})
+    assert driver.domains == {"alpha.example", "ipv6.example"}
+    assert driver.pinned_ips == {
+        "alpha.example": "93.184.216.34",
+        "ipv6.example": "2606:2800:220:1:248:1893:25c8:1946",
+    }
+    launch_kwargs = chromium.launch.call_args.kwargs
+    assert launch_kwargs["chromium_sandbox"] is True
+    assert launch_kwargs["args"] == [
+        "--host-resolver-rules=MAP alpha.example 93.184.216.34, MAP ipv6.example [2606:2800:220:1:248:1893:25c8:1946], MAP * ~NOTFOUND"
+    ]
+    context.route.assert_called_once_with("**/*", driver.route)
 
 
 def test_android_does_not_accept_shell_injection():
@@ -277,13 +348,146 @@ def test_terminal_profile_requires_digest():
         Session(OWNER, "python", "python:latest", spawn=Mock())
 
 
+def _flag_values(args, flag):
+    """Return values for a CLI flag whether passed as `--flag=val` or `--flag val`."""
+    values = []
+    prefix = flag + "="
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == flag and index + 1 < len(args):
+            values.append(args[index + 1])
+            index += 2
+            continue
+        if item.startswith(prefix):
+            values.append(item[len(prefix):])
+        index += 1
+    return values
+
+
 def test_terminal_container_isolated(monkeypatch):
+    monkeypatch.delenv("DUA_SANDBOX_RUNTIME", raising=False)
+    monkeypatch.setenv("HOST_SECRET_SHOULD_NOT_LEAK", "top-secret")
     monkeypatch.setattr(Session, "pump", lambda s: None)
+    rm_calls = []
+
+    def fake_run(argv, **kwargs):
+        rm_calls.append((list(argv), kwargs))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(automation_terminal.subprocess, "run", fake_run)
     spawn = Mock(return_value=Mock())
     session = Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=spawn)
     args = spawn.call_args.args[1]
-    assert args[args.index("--network") + 1] == "none"
-    assert args[args.index("--user") + 1] == "10001:10001"
-    assert "--read-only" in args and "--pull=never" in args
+    spawn_env = spawn.call_args.kwargs["env"]
+
+    assert _flag_values(args, "--host") == ["unix:///var/run/docker.sock"]
+    config_dirs = _flag_values(args, "--config")
+    assert len(config_dirs) == 1
+    config_dir = Path(config_dirs[0])
+    assert config_dir.is_dir()
+    assert config_dir.stat().st_mode & 0o077 == 0
+    assert json.loads((config_dir / "config.json").read_text(encoding="utf-8")) == {"auths": {}, "proxies": {}}
+
+    assert spawn_env == {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+    assert "HOST_SECRET_SHOULD_NOT_LEAK" not in spawn_env
+
+    assert _flag_values(args, "--pull") == ["never"]
+    assert _flag_values(args, "--network") == ["none"]
+    assert _flag_values(args, "--ipc") == ["none"]
+    assert _flag_values(args, "--user") == ["10001:10001"]
+    assert _flag_values(args, "--cap-drop") == ["ALL"]
+    assert _flag_values(args, "--security-opt") == ["no-new-privileges:true"]
+    assert _flag_values(args, "--cgroupns") == ["private"]
+    assert _flag_values(args, "--cpus") == ["1"]
+    assert _flag_values(args, "--memory") == ["512m"]
+    assert _flag_values(args, "--memory-swap") == _flag_values(args, "--memory")
+    assert _flag_values(args, "--pids-limit") == ["128"]
+    ulimits = set(_flag_values(args, "--ulimit"))
+    assert "nofile=1024:1024" in ulimits
+    assert f"fsize={128 * 1048576}:{128 * 1048576}" in ulimits
+    assert "core=0:0" in ulimits
+    assert _flag_values(args, "--log-driver") == ["none"]
+    assert "--no-healthcheck" in args
+    assert "--read-only" in args and "--init" in args
+    assert _flag_values(args, "--workdir") == ["/workspace"]
+    assert _flag_values(args, "--entrypoint") == ["/bin/sh"]
+    assert _flag_values(args, "--runtime") == []
     assert "-v" not in args and "--mount" not in args
+
+    tmpfs_mounts = {spec.split(":", 1)[0]: set(spec.split(":", 1)[1].split(",")) for spec in _flag_values(args, "--tmpfs")}
+    assert {"rw", "noexec", "nosuid", "nodev", "uid=10001", "gid=10001"} <= tmpfs_mounts["/tmp"]
+    assert {"rw", "nosuid", "nodev", "uid=10001", "gid=10001"} <= tmpfs_mounts["/workspace"]
     assert session.name.startswith("dua-auto-")
+
+    session.close()
+    assert not config_dir.exists()
+    assert len(rm_calls) == 1
+    rm_argv, rm_kwargs = rm_calls[0]
+    assert rm_argv == ["docker", "--host=unix:///var/run/docker.sock", "--config", str(config_dir), "rm", "-f", session.name]
+    assert rm_kwargs["env"] == {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+
+
+def test_terminal_runtime_runsc_and_invalid_rejected(monkeypatch):
+    monkeypatch.setattr(Session, "pump", lambda s: None)
+    monkeypatch.setattr(automation_terminal.subprocess, "run", Mock())
+    monkeypatch.setenv("DUA_SANDBOX_RUNTIME", "runsc")
+    spawn = Mock(return_value=Mock())
+    session = Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=spawn)
+    try:
+        args = spawn.call_args.args[1]
+        assert _flag_values(args, "--runtime") == ["runsc"]
+    finally:
+        session.close()
+
+    monkeypatch.setenv("DUA_SANDBOX_RUNTIME", "runc")
+    spawn_invalid = Mock()
+    with pytest.raises(ValueError, match="DUA_SANDBOX_RUNTIME"):
+        Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=spawn_invalid)
+    assert not spawn_invalid.called
+
+
+def test_terminal_cleans_temp_config_on_startup_failure(monkeypatch):
+    monkeypatch.delenv("DUA_SANDBOX_RUNTIME", raising=False)
+    monkeypatch.setattr(automation_terminal.subprocess, "run", Mock())
+
+    # 1) expect_exact fails -> Session.close removes temp config dir
+    proc = Mock()
+    proc.expect_exact.side_effect = RuntimeError("prompt timeout")
+    spawn = Mock(return_value=proc)
+    with pytest.raises(ValueError, match="Terminal could not start"):
+        Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=spawn)
+    config_dir = Path(_flag_values(spawn.call_args.args[1], "--config")[0])
+    assert not config_dir.exists()
+
+    # 2) spawn itself raises -> temp config dir is still cleaned up
+    seen_dirs = []
+
+    def failing_spawn(_cmd, args, **_kwargs):
+        seen_dirs.append(Path(_flag_values(args, "--config")[0]))
+        raise OSError("docker missing")
+
+    with pytest.raises(OSError, match="docker missing"):
+        Session(OWNER, "python", "python@sha256:" + "a" * 64, spawn=failing_spawn)
+    assert len(seen_dirs) == 1 and not seen_dirs[0].exists()
+
+
+def test_cleanup_orphans_uses_isolated_cli_and_cleans_config_dir(monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((list(argv), kwargs, Path(_flag_values(argv, "--config")[0]).is_dir()))
+        if "ps" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"a1b2c3d4e5f6\n")
+        return subprocess.CompletedProcess(argv, 0, stdout=b"")
+
+    monkeypatch.setattr(automation_terminal.subprocess, "run", fake_run)
+    cleanup_orphans()
+    assert len(calls) == 2
+    for argv, kwargs, existed_during_call in calls:
+        assert existed_during_call
+        assert _flag_values(argv, "--host") == ["unix:///var/run/docker.sock"]
+        assert kwargs["env"] == {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+        assert not Path(_flag_values(argv, "--config")[0]).exists()
+    assert calls[0][0][4:] == ["ps", "-aq", "--filter", "label=" + automation_terminal.LABEL]
+    assert calls[1][0][4:] == ["rm", "-f", "a1b2c3d4e5f6"]

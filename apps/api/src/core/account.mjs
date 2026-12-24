@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ownsPath } from './file-types.mjs';
 import { validateCloudSnapshot } from './cloud-snapshot.mjs';
 import { requestOriginAllowed, allowedWebOrigins, configuredPublicOrigin } from './cors.mjs';
-import { authRateLimiter } from './request-rate-limit.mjs';
+import { authRateLimiter, clientKeyFromRequest } from './request-rate-limit.mjs';
 import { getRequestAuth, setRequestAuth } from './request-logging.mjs';
 const cookieNames={access:'dua_access',refresh:'dua_refresh'};
 export const DEFAULT_TOKEN_CACHE_TTL_SECONDS=60;
@@ -221,8 +221,7 @@ export async function handleAccount(req,env={}){
   const limit=Number(text);
   if(!Number.isSafeInteger(limit)||limit>100000)return json({error:'Auth rate limit setup is invalid.'},503);
   // Keyed by client address only: an email in the key let random emails fill the limiter and lock everyone out.
-  const hop=String(req.headers.get('x-forwarded-for')||'').split(',').map(part=>part.trim()).filter(Boolean).at(-1)||'';
-  const client=/^[0-9A-Za-z.:]{1,64}$/.test(hop)?hop:'unknown';
+  const client=clientKeyFromRequest(req);
   const burst=(env.authRateLimiter||authRateLimiter).consume(JSON.stringify(['auth',client]),limit);
   if(!burst.allowed)return json({error:'Too many attempts. Wait before trying again.',retryAfter:burst.retryAfterSeconds},429,{'Retry-After':String(burst.retryAfterSeconds)});
   return null;
@@ -237,8 +236,8 @@ export async function handleAccount(req,env={}){
   // A listed web origin: refresh token stays in an HttpOnly cookie, body carries the access token only.
   if(web){extraCookies=[webRefreshCookie(session)];return {configured:true,user,session:{accessToken:session.access_token,expiresAt}};}
   extraCookies=sessionCookies(session);return {configured:true,user};}
- // DUA_ALLOWED_EMAIL: only the owner may sign in, refresh, use cloud snapshots or delete. Session, features and logout stay open.
- const owner=ownerEmail(env.allowedEmail);const ownerAllowed=user=>!owner||user.email.toLowerCase()===owner;
+ // DUA_ALLOWED_EMAIL / DUA_AI_OWNER_USER_ID: only the verified owner may sign in, refresh, use cloud snapshots or delete. Session, features and logout stay open.
+ const {email:owner,id:ownerId}=aiOwnerSettings(env);const ownerAllowed=user=>isAiOwner(user,env);
  // Owner only: friend sign-in (DUA_FRIEND_EMAILS) and invite codes were removed by owner decision on 2026-12-15.
  let body;
  const accountAllowed=async user=>ownerAllowed(user);
@@ -314,7 +313,12 @@ export async function handleAccount(req,env={}){
   }
   if(url.pathname==='/api/account/features'&&req.method==='GET')return json({passwordReset:true,emailAuth:!!owner,accountDeletion:!!privilegedKey(env.serviceRoleKey)});
   if(!['POST','PUT','DELETE'].includes(req.method))return json({error:'Method not allowed.'},405);
-  if(owner===null&&url.pathname!=='/api/account/logout')return json({error:'Allowed account email setup is invalid.'},503);
+  if(url.pathname!=='/api/account/logout'){
+   if(owner===null)return json({error:'Allowed account email setup is invalid.'},503);
+   const idProblem=aiOwnerProblem(env);
+   if(idProblem)return json({error:idProblem},503);
+   if(!owner&&!ownerId)return json({error:'Owner account setup is required.'},503);
+  }
   if(!(req.headers.get('content-type')||'').startsWith('application/json'))return json({error:'Use JSON.'},415);
   const raw=await req.text();if(Buffer.byteLength(raw)> (url.pathname==='/api/cloud'?4*1024*1024+1024:16384))return json({error:'Request too large.'},413);
   try{body=JSON.parse(raw||'{}');}catch{return json({error:'Invalid request.'},400);}if(!body||typeof body!=='object'||Array.isArray(body))return json({error:'Invalid request.'},400);
@@ -368,7 +372,7 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/token?grant_type=password','POST',{email,password:body.password});
    if(!result.response.ok)return json({error:'Email sign-in failed. Check your credentials and confirm your email. Existing Google accounts can set an email password from Account.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
    const signedIn=validSession(result.data);
-   const refused=signedIn.user.email_confirmed_at?await ownerOrDeny(publicUser(signedIn.user)):json({error:'Only the confirmed owner account can sign in.'},403);
+   const refused=signedIn.user.email_confirmed_at?await ownerOrDeny(verifiedUser(signedIn.user)):json({error:'Only the confirmed owner account can sign in.'},403);
    if(refused){
     try{await request('/auth/v1/logout?scope=local','POST',{},signedIn.access_token);}catch{}
     return refused;
@@ -382,7 +386,7 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/token?grant_type=id_token','POST',{provider:'google',id_token:body.idToken,...(body.nonce?{nonce:body.nonce}:{})});
    if(!result.response.ok){const reason=String(result.data?.error_description||result.data?.msg||result.data?.message||result.data?.error||'').replace(/[^\x20-\x7e]/g,' ').slice(0,200);console.warn('[dua-auth] Google ID token rejected ('+result.response.status+')'+(reason?': '+reason:'.'));return json({error:'Google sign-in failed. Check that this Google account is allowed and try again.'},result.response.status===429?429:401);}
    const signedIn=validSession(result.data);
-   const refused=await ownerOrDeny(publicUser(signedIn.user));if(refused){try{await request('/auth/v1/logout?scope=local','POST',{},signedIn.access_token);}catch{}return refused;}
+   const refused=await ownerOrDeny(verifiedUser(signedIn.user));if(refused){try{await request('/auth/v1/logout?scope=local','POST',{},signedIn.access_token);}catch{}return refused;}
    console.info('[dua-auth] Google native sign-in succeeded.');return json(deliver(signedIn));
   }
   if(url.pathname==='/api/account/refresh'&&req.method==='POST'){
@@ -390,7 +394,7 @@ export async function handleAccount(req,env={}){
    // HttpOnly cookie only: a refreshToken in the body is ignored, never trusted.
    const limited=limitAuth(body);if(limited)return limited;
    const refresh=native?body.refreshToken:stored[cookieNames.refresh];if(typeof refresh!=='string'||refresh.length>10000||! /^[A-Za-z0-9._=-]+$/.test(refresh))return json({error:'Sign in again.'},401);
-   const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:refresh});if(!result.response.ok)return json({error:'Session expired. Sign in again.'},401);if(!await accountAllowed(publicUser(validSession(result.data).user)))return ownerDenied();return json(deliver(result.data));
+   const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:refresh});if(!result.response.ok)return json({error:'Session expired. Sign in again.'},401);if(!await accountAllowed(verifiedUser(validSession(result.data).user)))return ownerDenied();return json(deliver(result.data));
   }
   if(url.pathname==='/api/account/logout'&&req.method==='POST'){
    evictCurrentTokens();
@@ -411,7 +415,7 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/user','PUT',{data:{dua_phone_number:phoneNumber}},token);
    if(!result.response.ok)return json({error:'Phone number could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
    const updated=publicUser(result.data);
-   if(updated.id!==user.id||!await accountAllowed(updated)||updated.phoneNumber!==phoneNumber)throw Error('Invalid phone update response');
+   if(updated.id!==user.id||!await accountAllowed(verifiedUser(result.data))||updated.phoneNumber!==phoneNumber)throw Error('Invalid phone update response');
    return json({phoneUpdated:true,ownerId:user.id,user:updated});
   }
   if(url.pathname==='/api/account/profile'){
@@ -460,7 +464,7 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/user','PUT',{data:meta},token);
    if(!result.response.ok)return json({error:'Profile could not be saved. Retry or sign in again.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:502);
    const updated=publicUser(result.data);
-   if(updated.id!==user.id||!await accountAllowed(updated)||(meta.full_name!==undefined&&updated.displayName!==meta.full_name))throw Error('Invalid profile update response');
+   if(updated.id!==user.id||!await accountAllowed(verifiedUser(result.data))||(meta.full_name!==undefined&&updated.displayName!==meta.full_name))throw Error('Invalid profile update response');
    return json({profileUpdated:true,user:updated});
   }
   if(url.pathname==='/api/account/password'&&req.method==='PUT'){
@@ -474,7 +478,7 @@ export async function handleAccount(req,env={}){
    const result=await request('/auth/v1/user','PUT',{password:body.password},token);
    if(!result.response.ok)return json({error:'Password could not be set. Check the password policy or sign in again with Google and retry.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
    const updated=publicUser(result.data);
-   if(updated.id!==user.id||!await accountAllowed(updated)||!result.data.email_confirmed_at)throw Error('Invalid password update response');
+   if(updated.id!==user.id||!await accountAllowed(verifiedUser(result.data))||!result.data.email_confirmed_at)throw Error('Invalid password update response');
    return json({passwordUpdated:true,ownerId:user.id,message:'Email password set for this account. Google sign-in remains available.'});
   }
   if(url.pathname==='/api/account/delete'&&req.method==='DELETE'){
@@ -536,15 +540,18 @@ export async function handleAccount(req,env={}){
    return deleteChat?json({ownerId:user.id,chatId:body.chatId,revision:result.data.revision,deletedChatIds:[...deleted].sort(),deleted:true}):json({revision:result.data.revision});
   }
   return json({error:'Not found.'},404);
- }catch(error){return json({error:error?.name==='AbortError'||error?.name==='TimeoutError'?'Account request timed out. Retry.':'Account service unavailable. Retry without changing local data.'},502);}
+ }catch(error){if(error?.status===413)return json({error:error.message||'Request too large.'},413);return json({error:error?.name==='AbortError'||error?.name==='TimeoutError'?'Account request timed out. Retry.':'Account service unavailable. Retry without changing local data.'},502);}
 }
 export async function handleCloudRead(req,env={}){
  const url=new URL(req.url);
  if(!requestOriginAllowed(req,url,env))return Response.json({error:'Request origin is not allowed.'},{status:403,headers:{'Cache-Control':'no-store'}});
  const config=configuration(env);
  if(!config)return Response.json({error:'Supabase account setup is not configured.'},{status:503,headers:{'Cache-Control':'no-store'}});
- const owner=ownerEmail(env.allowedEmail);
+ const {email:owner,id:ownerId}=aiOwnerSettings(env);
  if(owner===null)return Response.json({error:'Allowed account email setup is invalid.'},{status:503,headers:{'Cache-Control':'no-store'}});
+ const idProblem=aiOwnerProblem(env);
+ if(idProblem)return Response.json({error:idProblem},{status:503,headers:{'Cache-Control':'no-store'}});
+ if(!owner&&!ownerId)return Response.json({error:'Owner account setup is required.'},{status:503,headers:{'Cache-Control':'no-store'}});
  // bypassCache: skip request-scoped reuse and the token cache so the session is verified fresh against Supabase.
  const bypass=env.bypassCache===true;
  const reused=bypass?null:matchVerifiedAuth(env.auth||getRequestAuth(),req,config.url);
@@ -552,14 +559,14 @@ export async function handleCloudRead(req,env={}){
  if(reused){
   user=reused.user;
   token=reused.token;
-  if(owner&&String(user.email).toLowerCase()!==owner){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
+  if(!isAiOwner(user,env)){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
  }else{
   // Reuse authenticated account validation; then forward the same access token through RLS.
   const session=await handleAccount(new Request(new URL('/api/account/session',req.url),{headers:req.headers,signal:req.signal}),{...env,allowTokenCache:!bypass,bypassTokenCache:bypass||env.bypassTokenCache===true,includeVerificationFields:true});const details=await session.json();
   if(!session.ok)return Response.json(details,{status:session.status,headers:{'Cache-Control':'no-store'}});
   if(!details.configured)return Response.json({error:'Supabase account setup is not configured.'},{status:503,headers:{'Cache-Control':'no-store'}});
   if(!details.user)return Response.json({error:'Sign in from Profile to continue.'},{status:401,headers:{'Cache-Control':'no-store'}});
-  if(owner&&String(details.user.email).toLowerCase()!==owner){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
+  if(!isAiOwner(details.user,env)){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
   user=details.user;
   token=req.headers.get('authorization')?.replace(/^Bearer /,'')||cookies(req)[cookieNames.access];
   fresh=session.headers.getSetCookie?.()||[];

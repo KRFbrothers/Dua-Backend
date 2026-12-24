@@ -153,6 +153,10 @@ test('daily minute cap: reservations hold minutes, ending charges actual time on
   clock += 95_500;
   const ended = await handleVoice(voiceRequest('session-end', { sessionId: first.sessionId }), { env, fetcher });
   assert.deepEqual(await ended.json(), { chargedSeconds: 96, usedSeconds: 96, limitSeconds: 900 });
+  const endCall = fetcher.find(SUPA + '/rest/v1/rpc/dua_end_voice_session')[0];
+  assert.equal(endCall.headers.get('authorization'), 'Bearer ' + voiceEnv.SUPABASE_SERVICE_ROLE_KEY);
+  assert.equal(endCall.headers.get('apikey'), voiceEnv.SUPABASE_SERVICE_ROLE_KEY);
+  assert.deepEqual(endCall.json, { owner: UID, session_id: first.sessionId });
   const again = await (await handleVoice(voiceRequest('session-end', { sessionId: first.sessionId }), { env, fetcher })).json();
   assert.equal(again.usedSeconds, 96, 'ending twice charges once');
   const usage = await (await handleVoice(voiceRequest('usage', undefined, { method: 'GET' }), { env, fetcher })).json();
@@ -175,7 +179,12 @@ test('failed token mint frees the reservation; setup and switches are explained'
     const text = await response.text();
     assert.equal(text.includes('secret detail'), false);
     assert.equal(text.includes(GEMINI_KEY), false);
-    assert.equal(fetcher.find(SUPA + '/rest/v1/rpc/dua_end_voice_session').length, 1, 'reservation released');
+    const releaseCalls = fetcher.find(SUPA + '/rest/v1/rpc/dua_end_voice_session');
+    assert.equal(releaseCalls.length, 1, 'reservation released');
+    assert.equal(releaseCalls[0].headers.get('authorization'), 'Bearer ' + voiceEnv.SUPABASE_SERVICE_ROLE_KEY);
+    assert.equal(releaseCalls[0].headers.get('apikey'), voiceEnv.SUPABASE_SERVICE_ROLE_KEY);
+    assert.equal(releaseCalls[0].json.owner, UID);
+    assert.match(releaseCalls[0].json.session_id, SID);
     assert.equal(fetcher.state.usedSeconds, 0);
   }
   const badKey = liveWorld({ secret: () => Response.json({ error: { code: 400, message: 'API key not valid. Please pass a valid API key.' } }, { status: 400 }) });

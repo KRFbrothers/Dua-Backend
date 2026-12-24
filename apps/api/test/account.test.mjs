@@ -4,9 +4,10 @@ import { handleAccount } from '../src/core/account.mjs';
 import { mockFetch } from './helpers.mjs';
 import { handleService } from '../src/server/service-handler.mjs';
 
-const env = fetcher => ({ url: 'https://project.supabase.co', key: 'public-anon-key', fetcher });
+const env = fetcher => ({ url: 'https://project.supabase.co', key: 'public-anon-key', allowedEmail: 'fareed@example.com', fetcher });
 const id = '11111111-1111-4111-8111-111111111111';
-const session = metadata => Response.json({ access_token: 'access', refresh_token: 'refresh', expires_in: 3600, user: { id, email: 'fareed@example.com', user_metadata: metadata } });
+const CONFIRMED = '2026-01-01T00:00:00Z';
+const session = metadata => Response.json({ access_token: 'access', refresh_token: 'refresh', expires_in: 3600, user: { id, email: 'fareed@example.com', email_confirmed_at: CONFIRMED, user_metadata: metadata } });
 const googleSignIn = fetcher => handleAccount(new Request('https://dua.example/api/account/google-token', {
   method: 'POST', headers: { 'content-type': 'application/json', 'x-dua-native': '1' },
   body: JSON.stringify({ idToken: 'header.payload.signature', nonce: 'raw-nonce-0123456789abcdef' })
@@ -42,8 +43,8 @@ test('the removed profile-name route is no longer served', async () => {
 // Owner lock (DUA_ALLOWED_EMAIL) for account and cloud routes, through the real service router.
 const serviceEnv = { SUPABASE_URL: 'https://project.supabase.co', SUPABASE_ANON_KEY: 'public-anon-key', DUA_ALLOWED_EMAIL: ' Fareed@Example.com ' };
 const strangerId = '22222222-2222-4222-8222-222222222222';
-const userJson = (email, userId = id) => Response.json({ id: userId, email, user_metadata: {} });
-const sessionFor = email => Response.json({ access_token: 'access', refresh_token: 'refresh', expires_in: 3600, user: { id: email.startsWith('fareed') ? id : strangerId, email, user_metadata: {} } });
+const userJson = (email, userId = id) => Response.json({ id: userId, email, email_confirmed_at: CONFIRMED, user_metadata: {} });
+const sessionFor = email => Response.json({ access_token: 'access', refresh_token: 'refresh', expires_in: 3600, user: { id: email.startsWith('fareed') ? id : strangerId, email, email_confirmed_at: CONFIRMED, user_metadata: {} } });
 const call = (path, { method = 'GET', body, token = 'access', env = serviceEnv } = {}, fetcher) => handleService(new Request('https://dua.example' + path, {
   method, headers: { 'x-dua-native': '1', ...(token ? { authorization: 'Bearer ' + token } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
   ...(body === undefined ? {} : { body: JSON.stringify(body) })
@@ -110,13 +111,50 @@ test('the owner keeps refresh, cloud read/write; session, features and logout st
   assert.equal((await logout.json()).revoked, true);
 });
 
-test('without DUA_ALLOWED_EMAIL any signed-in account may use cloud; a malformed owner setting fails closed', async () => {
-  const open = await call('/api/cloud', { env: { ...serviceEnv, DUA_ALLOWED_EMAIL: '' } }, mockFetch(userJson('someone@else.com', strangerId), Response.json([])));
-  assert.equal(open.status, 200);
+test('unset or malformed owner config fails closed for account actions, cloud reads, and realtime; session and logout stay usable', async () => {
+  const unset = { ...serviceEnv, DUA_ALLOWED_EMAIL: '', DUA_AI_OWNER_USER_ID: '' };
+  const unsetSession = await call('/api/account/session', { env: unset }, mockFetch(userJson('someone@else.com', strangerId)));
+  assert.equal(unsetSession.status, 200);
+  const unsetSessionBody = await unsetSession.json();
+  assert.equal(unsetSessionBody.configured, true);
+  assert.equal(unsetSessionBody.ai_access, false);
+  assert.equal(unsetSessionBody.realtime, undefined);
+
+  const unsetProfile = mockFetch();
+  assert.equal((await call('/api/account/profile', { method: 'PUT', body: { expectedAccountId: id, displayName: 'New' }, env: unset }, unsetProfile)).status, 503);
+  assert.equal(unsetProfile.calls.length, 0);
+
+  const unsetCloud = mockFetch();
+  assert.equal((await call('/api/cloud', { env: unset }, unsetCloud)).status, 503);
+  assert.equal(unsetCloud.calls.length, 0);
+
+  assert.equal((await call('/api/account/logout', { method: 'POST', body: {}, env: unset }, mockFetch(new Response(null, { status: 204 })))).status, 200);
+
   const broken = { ...serviceEnv, DUA_ALLOWED_EMAIL: 'not-an-email' };
   assert.equal((await call('/api/account/google-token', { method: 'POST', body: googleBody, token: null, env: broken }, mockFetch())).status, 503);
   assert.equal((await call('/api/cloud', { env: broken }, mockFetch(userJson('fareed@example.com')))).status, 503);
   assert.equal((await call('/api/account/logout', { method: 'POST', body: {}, env: broken }, mockFetch(new Response(null, { status: 204 })))).status, 200);
+
+  const badId = { ...serviceEnv, DUA_AI_OWNER_USER_ID: 'not-a-uuid' };
+  assert.equal((await call('/api/account/profile', { method: 'PUT', body: { expectedAccountId: id, displayName: 'New' }, env: badId }, mockFetch())).status, 503);
+  assert.equal((await call('/api/cloud', { env: badId }, mockFetch())).status, 503);
+  assert.equal((await call('/api/account/logout', { method: 'POST', body: {}, env: badId }, mockFetch(new Response(null, { status: 204 })))).status, 200);
+
+  // Matching email with mismatched DUA_AI_OWNER_USER_ID is denied realtime config, profile writes, and cloud reads with 403.
+  const mismatchedId = { ...serviceEnv, DUA_AI_OWNER_USER_ID: strangerId };
+  const mismatchSession = await call('/api/account/session', { env: mismatchedId }, mockFetch(userJson('fareed@example.com', id)));
+  assert.equal(mismatchSession.status, 200);
+  const mismatchSessionBody = await mismatchSession.json();
+  assert.equal(mismatchSessionBody.ai_access, false);
+  assert.equal(mismatchSessionBody.realtime, undefined);
+
+  const mismatchProfile = mockFetch(userJson('fareed@example.com', id));
+  assert.equal((await call('/api/account/profile', { method: 'PUT', body: { expectedAccountId: id, displayName: 'New' }, env: mismatchedId }, mismatchProfile)).status, 403);
+  assert.equal(mismatchProfile.calls.length, 1);
+
+  const mismatchCloud = mockFetch(userJson('fareed@example.com', id));
+  assert.equal((await call('/api/cloud', { env: mismatchedId }, mismatchCloud)).status, 403);
+  assert.equal(mismatchCloud.calls.length, 1);
 });
 
 test('legacy sign-in/signup and recovery routes remain unserved', async () => {
@@ -239,11 +277,11 @@ test('Google sign-in returns the https profile photo and drops unsafe ones', asy
 
 test('PUT /api/account/profile persists extended fields and session returns realtime config to members only', async () => {
   const initialUser = {
-    id, email: 'fareed@example.com',
+    id, email: 'fareed@example.com', email_confirmed_at: CONFIRMED,
     user_metadata: { full_name: 'Fareed', dua_about: 'Hi', dua_username: 'fareed', dua_links: 'https://dua.ai', dua_location: 'Delhi', dua_gender: 'Male', dua_tags: ['ai', 'android'] }
   };
   const updatedUser = {
-    id, email: 'fareed@example.com',
+    id, email: 'fareed@example.com', email_confirmed_at: CONFIRMED,
     user_metadata: { full_name: 'Fareed A.', dua_about: 'Builder', dua_username: 'fareed_k', dua_links: 'https://krf.dev', dua_location: 'Mumbai', dua_gender: 'Prefer not to say', dua_tags: ['android', 'ai'] }
   };
   const putRes = await call('/api/account/profile', {

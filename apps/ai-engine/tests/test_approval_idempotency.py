@@ -105,8 +105,16 @@ def test_production_without_session_db_fails_closed(monkeypatch, value):
         assert error.value.status == 503 and error.value.message == "Approval store unavailable in production."
 
 
+def test_k_service_without_session_db_fails_closed(monkeypatch):
+    monkeypatch.delenv("ADK_PRODUCTION", raising=False)
+    monkeypatch.setenv("K_SERVICE", "dua-ai-engine")
+    monkeypatch.delenv("ADK_SESSION_DB_URL", raising=False)
+    assert isinstance(agent_store.approvals(), agent_safety.ClosedStore)
+
+
 def test_outside_production_the_in_memory_store_is_kept(monkeypatch):
     monkeypatch.delenv("ADK_PRODUCTION", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
     monkeypatch.delenv("ADK_SESSION_DB_URL", raising=False)
     assert agent_store.approvals() is agent_safety.STORE
 

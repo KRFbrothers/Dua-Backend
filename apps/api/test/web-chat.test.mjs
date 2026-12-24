@@ -317,3 +317,17 @@ test('web chat returns 502 on non-abort network errors without leaking details, 
  assert.equal(response.headers.get('x-dua-requests-remaining'),'4');
  assert.deepEqual(await response.json(),{error:'Chat engine is not reachable. Try again.'});
 });
+
+test('web chat sets redirect: error on engine proxy fetch and fails closed on redirects', async () => {
+ const seen=[];
+ const fetcher=mockFetch((url,init)=>{
+  seen.push({url:String(url),redirect:init.redirect});
+  assert.equal(init.redirect,'error');
+  throw new TypeError('unexpected redirect');
+ });
+ const response=await run(req(),fetcher);
+ assert.equal(response.status,502);
+ assert.equal(response.headers.get('cache-control'),'no-store');
+ assert.deepEqual(await response.json(),{error:'Chat engine is not reachable. Try again.'});
+ assert.deepEqual(seen,[{url:'https://engine.test/api/chat',redirect:'error'}]);
+});

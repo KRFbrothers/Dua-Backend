@@ -6,11 +6,12 @@ serial; no raw shell tool is offered. Browser uses a clean isolated context.
 """
 import base64
 import io
-import ipaddress
 import re
 import socket
 from typing import ClassVar
 from urllib.parse import urlsplit
+
+from dua_engine.agent.tool_fetch import FetchError, public_ips
 
 
 def jpeg(image):
@@ -47,17 +48,46 @@ def scroll(value):
     return int(value)
 
 
+DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def _normalize_domain(value):
+    domain = (value if isinstance(value, str) else "").strip().rstrip(".").lower()
+    if len(domain) > 253 or not DOMAIN_RE.fullmatch(domain):
+        raise ValueError("Allowlisted browser domain must be a valid hostname")
+    return domain
+
+
+def _pin_domains(domains):
+    pinned = {}
+    for domain in sorted(domains):
+        try:
+            ips = public_ips(domain, resolver=socket.getaddrinfo)
+        except (FetchError, OSError):
+            raise ValueError("Browser destinations must resolve to public addresses") from None
+        # Prefer IPv4 when available; otherwise use the first validated global IPv6 address.
+        pinned[domain] = next((ip for ip in ips if ":" not in ip), ips[0])
+    return pinned
+
+
+def _host_resolver_rules(pinned_ips):
+    rules = [
+        f"MAP {domain} [{ip}]" if ":" in ip else f"MAP {domain} {ip}"
+        for domain, ip in sorted(pinned_ips.items())
+    ]
+    rules.append("MAP * ~NOTFOUND")
+    return ", ".join(rules)
+
+
 def public_url(url, domains):
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or
             parsed.port not in (None, 443) or parsed.hostname.lower() not in domains):
         raise ValueError("Browser URL must use HTTPS and an explicitly allowed hostname")
     try:
-        addresses = socket.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM)
-        if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
-            raise ValueError("Browser destinations must resolve to public addresses")
-    except OSError:
-        raise ValueError("Browser hostname could not be resolved") from None
+        public_ips(parsed.hostname.lower(), resolver=socket.getaddrinfo)
+    except (FetchError, OSError):
+        raise ValueError("Browser destinations must resolve to public addresses") from None
     return url
 
 
@@ -156,13 +186,20 @@ class Android:
 
 class Browser:
     def __init__(self, config):
-        from playwright.sync_api import sync_playwright
-        self.domains = set(config.get("domains", []))
-        if not self.domains:
+        raw_domains = config.get("domains", [])
+        if not raw_domains:
             raise ValueError("Browser requires an explicit domain allowlist")
+        self.domains = {_normalize_domain(domain) for domain in raw_domains}
+        self.pinned_ips = _pin_domains(self.domains)
+        rules = _host_resolver_rules(self.pinned_ips)
+        from playwright.sync_api import sync_playwright
         self.pw = sync_playwright().start()
         try:
-            self.browser = self.pw.chromium.launch(headless=config.get("headless", True), chromium_sandbox=True)
+            self.browser = self.pw.chromium.launch(
+                headless=config.get("headless", True),
+                chromium_sandbox=True,
+                args=[f"--host-resolver-rules={rules}"],
+            )
             self.context = self.browser.new_context(viewport={"width": 1280, "height": 720},
                                                      accept_downloads=False, service_workers="block")
             self.context.route("**/*", self.route)

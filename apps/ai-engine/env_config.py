@@ -18,19 +18,19 @@ def env_int(name, default):
 _TRUTHY = ("1", "true", "yes", "on")
 
 
-def production():
-    """True when ADK_PRODUCTION is 1/true/yes/on (case and whitespace ignored)."""
-    return str(os.environ.get("ADK_PRODUCTION", "")).strip().lower() in _TRUTHY
-
-
 def _present(name):
     return bool(str(os.environ.get(name, "")).strip())
+
+
+def production():
+    """True when ADK_PRODUCTION is 1/true/yes/on (case/whitespace ignored) or Cloud Run K_SERVICE is non-empty."""
+    return str(os.environ.get("ADK_PRODUCTION", "")).strip().lower() in _TRUTHY or _present("K_SERVICE")
 
 
 def validate_production_config():
     """Fail fast at production boot. Raises RuntimeError naming missing variables, never their values.
 
-    Off unless ADK_PRODUCTION is truthy, so local runs and unit tests are unaffected.
+    Off unless ADK_PRODUCTION is truthy or K_SERVICE is set, so local runs and unit tests are unaffected.
     """
     if not production():
         return

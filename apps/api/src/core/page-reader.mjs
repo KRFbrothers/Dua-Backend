@@ -1,6 +1,4 @@
-import {lookup as dnsLookup} from 'node:dns/promises';
-import {request as httpsRequest} from 'node:https';
-import {isIP} from 'node:net';
+import { fetchPublicHttps, PublicHttpsError } from './public-https.mjs';
 
 export const PAGE_READER_LIMITS = Object.freeze({bytes:512*1024, timeoutMs:15000, redirects:3, title:200, text:12000});
 
@@ -18,50 +16,6 @@ const unavailable = () => new PageReaderError('PAGE_UNAVAILABLE',422,'This page 
 const unsupported = () => new PageReaderError('UNSUPPORTED_PAGE',415,'Only UTF-8 HTML and plain-text pages can be read.');
 const tooLarge = () => new PageReaderError('PAGE_TOO_LARGE',413,'This page is too large to read.');
 const networkError = () => new PageReaderError('PAGE_NETWORK_ERROR',502,'The public page could not be read.');
-const sensitiveQuery = /^(?:access[-_]?token|refresh[-_]?token|id[-_]?token|api[-_]?key|authorization|authentication|auth|token|jwt|bearer|session(?:[-_]?id)?|sid|credential|password|passwd|secret|client[-_]?secret|signature|sig|key|x-amz-(?:credential|security-token|signature)|x-goog-(?:credential|signature))$/i;
-
-function publicUrl(value, base) {
- if(typeof value !== 'string' || value.length > 4096 || /[\u0000-\u0020\u007f\\]/u.test(value)) throw unsafe();
- let url;
- try { url = new URL(value,base); } catch { throw unsafe(); }
- const host = url.hostname.toLowerCase().replace(/\.$/,'');
- if(url.protocol !== 'https:' || (url.port && url.port !== '443') || url.username || url.password || !host || isIP(host.replace(/^\[|\]$/g,''))) throw unsafe();
- // Require a fully qualified DNS hostname, never a local/service discovery name.
- if(host.length > 253 || !host.includes('.') || !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) || /(?:^|\.)(?:localhost|local|localdomain|internal|intranet|lan|home|corp|onion|invalid|test|example|arpa)$/.test(host)) throw unsafe();
- for(const key of url.searchParams.keys()) if(sensitiveQuery.test(key)) throw unsafe();
- url.hostname = host;
- url.hash = '';
- if(url.href.length > 4096) throw unsafe();
- return url;
-}
-
-function publicAddress(address) {
- const family = isIP(address);
- if(family === 4) {
-  const octets = address.split('.').map(Number);
-  const [a,b,c] = octets;
-  return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
-   (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
-   (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) ||
-   (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) || (a === 203 && b === 0 && c === 113));
- }
- if(family !== 6 || address.includes('.') || address.includes('%')) return false;
- const halves = address.toLowerCase().split('::');
- const left = halves[0] ? halves[0].split(':') : [];
- const right = halves[1] ? halves[1].split(':') : [];
- const words = (halves.length === 1 ? left : [...left,...Array(8-left.length-right.length).fill('0'),...right]).map(word => parseInt(word,16));
- const [first,second] = words;
- // A conservative allowlist of assigned global-unicast allocations also excludes
- // mapped/NAT64, local, multicast, transition, special-use and unassigned space.
- if(first === 0x2001) {
-  if(second === 0x0db8) return false;
-  return (second >= 0x0200 && second < 0x1000) || (second >= 0x1200 && second < 0x4e00) ||
-   (second >= 0x5000 && second < 0x6000) || (second >= 0x8000 && second < 0xc000);
- }
- if(first === 0x2003) return second < 0x4000;
- if(first === 0x2610 || first === 0x2620) return second < 0x0200;
- return [0x2400,0x2600,0x2800,0x2a00,0x2a10,0x2c00].includes(first & 0xfff0);
-}
 
 const entities = Object.freeze({amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:' ',ensp:' ',emsp:' ',thinsp:' ',ndash:'–',mdash:'—',hellip:'…',lsquo:'‘',rsquo:'’',ldquo:'“',rdquo:'”',copy:'©',reg:'®',trade:'™',bull:'•',middot:'·',euro:'€',pound:'£',yen:'¥',cent:'¢'});
 function decodeEntities(text) {
@@ -139,122 +93,45 @@ function readablePage(body, type, url) {
 }
 
 /** Read one public page. resolve/request are low-level test ports; no fetch fallback. */
-export async function readPublicPage(value, {signal,resolve=dnsLookup,request=httpsRequest,timeoutMs=PAGE_READER_LIMITS.timeoutMs} = {}) {
- let stopError;
- let activeRequest;
- let activeResponse;
- let rejectStopped;
- const stopped = new Promise((_,reject) => { rejectStopped = reject; });
- function stop(error) {
-  if(stopError) return;
-  stopError = error;
-  rejectStopped(error);
-  activeResponse?.destroy();
-  activeRequest?.destroy();
- }
- const onAbort = () => stop(new PageReaderError('PAGE_ABORTED',499,'Reading the page was cancelled.'));
+export async function readPublicPage(value, {signal,resolve,request,timeoutMs=PAGE_READER_LIMITS.timeoutMs} = {}) {
  const duration = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs,PAGE_READER_LIMITS.timeoutMs) : PAGE_READER_LIMITS.timeoutMs;
- const deadline = performance.now()+duration;
- const onTimeout = () => stop(new PageReaderError('PAGE_TIMEOUT',504,'Reading the page timed out.'));
- const timer = setTimeout(onTimeout,duration);
- const checkStopped = () => {
-  if(!stopError && performance.now() >= deadline) onTimeout();
-  if(stopError) throw stopError;
- };
- signal?.addEventListener('abort',onAbort,{once:true});
- if(signal?.aborted) onAbort();
-
- async function readHop(url) {
-  checkStopped();
-  let addresses;
-  try { addresses = await resolve(url.hostname,{all:true,verbatim:true}); } catch { checkStopped(); throw networkError(); }
-  checkStopped(); // A late DNS result must never open a connection after cancellation.
-  if(!Array.isArray(addresses) || !addresses.length || addresses.some(item => !item || !publicAddress(item.address) || item.family !== isIP(item.address))) throw unsafe();
-  const pinned = addresses.find(address => address.family === 4) ?? addresses[0];
-  return new Promise((accept,reject) => {
-   let settled = false;
-   function finish(error,value) {
-    if(settled) return;
-    settled = true;
-    if(error) {
-     reject(error instanceof PageReaderError ? error : networkError());
-     activeResponse?.destroy();
-     activeRequest?.destroy();
-    } else accept(value);
-   }
-   function onResponse(response) {
-    activeResponse = response;
-    response.on('error',error => finish(error));
-    if(stopError || settled) { response.destroy(); return; }
-    const status = response.statusCode;
-    if([301,302,303,307,308].includes(status)) {
-     const location = response.headers.location;
-     if(typeof location !== 'string' || !location) { finish(unavailable()); return; }
-     finish(null,{redirect:location});
-     response.destroy();
-     return;
-    }
-    if(status !== 200) { finish(unavailable()); return; }
+ let pageType;
+ try {
+  const result = await fetchPublicHttps(value,{
+   signal,
+   resolve,
+   request,
+   timeoutMs:duration,
+   maxRedirects:PAGE_READER_LIMITS.redirects,
+   maxBytes:PAGE_READER_LIMITS.bytes,
+   blockSensitiveQuery:true,
+   strictContentLength:true,
+   headers:{Accept:'text/html, text/plain;q=0.9','Accept-Encoding':'identity','User-Agent':'DuaPublicPageReader/1.0'},
+   validateResponse(response) {
+    if(response.statusCode !== 200) throw unavailable();
     const contentType = response.headers['content-type'];
-    if(typeof contentType !== 'string') { finish(unsupported()); return; }
+    if(typeof contentType !== 'string') throw unsupported();
     const type = contentType.split(';')[0].trim().toLowerCase();
     const charset = /;\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]*))/i.exec(contentType);
     const encoding = response.headers['content-encoding'];
-    if(!['text/html','text/plain'].includes(type) || (charset && !/^utf-?8$/i.test(charset[1] ?? charset[2] ?? charset[3])) || (encoding && String(encoding).trim().toLowerCase() !== 'identity')) { finish(unsupported()); return; }
-    const length = response.headers['content-length'];
-    if(length !== undefined && (!/^\d+$/.test(String(length)) || Number(length) > PAGE_READER_LIMITS.bytes)) { finish(tooLarge()); return; }
-    const chunks = [];
-    let bytes = 0;
-    response.on('data',chunk => {
-     if(settled || stopError) return;
-     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-     bytes += buffer.length;
-     if(bytes > PAGE_READER_LIMITS.bytes) { finish(tooLarge()); return; }
-     chunks.push(buffer);
-    });
-    response.on('aborted',() => finish(networkError()));
-    response.on('end',() => {
-     if(settled || stopError) return;
-     try {
-      const body = new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks,bytes));
-      finish(null,{page:readablePage(body,type,url)});
-     } catch(error) { finish(error instanceof PageReaderError ? error : unsupported()); }
-    });
-    response.on('close',() => { if(!settled && !stopError) finish(networkError()); });
-   }
-   try {
-    activeResponse = undefined;
-    activeRequest = request({
-     protocol:'https:',hostname:url.hostname,port:443,path:url.pathname+url.search,
-     method:'GET',servername:url.hostname,rejectUnauthorized:true,agent:false,family:pinned.family,autoSelectFamily:false,
-     headers:{Accept:'text/html, text/plain;q=0.9','Accept-Encoding':'identity','User-Agent':'DuaPublicPageReader/1.0'},
-     lookup(host,options,callback) {
-      if(typeof options === 'function') { callback = options; options = {}; }
-      if(stopError) { callback(stopError); return; }
-      if(host !== url.hostname) { callback(unsafe()); return; }
-      if(options?.all) callback(null,[{address:pinned.address,family:pinned.family}]);
-      else callback(null,pinned.address,pinned.family);
-     }
-    },onResponse);
-    activeRequest.on('error',error => finish(error));
-    checkStopped();
-    activeRequest.end();
-   } catch(error) { finish(error); }
+    if(!['text/html','text/plain'].includes(type) || (charset && !/^utf-?8$/i.test(charset[1] ?? charset[2] ?? charset[3])) || (encoding && String(encoding).trim().toLowerCase() !== 'identity')) throw unsupported();
+    pageType = type;
+   },
   });
- }
-
- async function run() {
-  checkStopped();
-  let url = publicUrl(value);
-  for(let redirects=0;;redirects++) {
-   const result = await readHop(url);
-   checkStopped();
-   if(result.page) return result.page;
-   if(redirects >= PAGE_READER_LIMITS.redirects) throw new PageReaderError('TOO_MANY_REDIRECTS',422,'This page redirects too many times.');
-   url = publicUrl(result.redirect,url);
+  try {
+   const body = new TextDecoder('utf-8',{fatal:true}).decode(result.body);
+   return readablePage(body,pageType,result.url);
+  } catch(error) { throw error instanceof PageReaderError ? error : unsupported(); }
+ } catch(error) {
+  if(error instanceof PageReaderError) throw error;
+  if(error instanceof PublicHttpsError) {
+   if(error.code === 'UNSAFE_URL') throw unsafe();
+   if(error.code === 'INVALID_REDIRECT') throw unavailable();
+   if(error.code === 'TOO_MANY_REDIRECTS') throw new PageReaderError('TOO_MANY_REDIRECTS',422,'This page redirects too many times.');
+   if(error.code === 'TOO_LARGE') throw tooLarge();
+   if(error.code === 'ABORTED') throw new PageReaderError('PAGE_ABORTED',499,'Reading the page was cancelled.');
+   if(error.code === 'TIMEOUT') throw new PageReaderError('PAGE_TIMEOUT',504,'Reading the page timed out.');
   }
+  throw networkError();
  }
- try { return await Promise.race([run(),stopped]); }
- catch(error) { throw error instanceof PageReaderError ? error : networkError(); }
- finally { clearTimeout(timer); signal?.removeEventListener('abort',onAbort); }
 }

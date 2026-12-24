@@ -6,35 +6,35 @@ The rollback scripts themselves live in `supabase/rollbacks/`, not beside the fo
 directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
-`supabase/rollbacks/` for every migration. The current inventory has 76 migrations, with rollback
-files for 51; each migration's rollback status is listed in its row below.
+`supabase/rollbacks/` for every migration. The current inventory has 77 migrations, with rollback
+files for 52; each migration's rollback status is listed in its row below.
 
 ## Summary
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 76 |
-| Rollback possible (YES) | 70 |
+| Total migrations | 77 |
+| Rollback possible (YES) | 71 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 51 |
+| Rollback file present | 52 |
 
-Read the counts as: 70 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 51 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+Read the counts as: 71 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 52 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
 ## How this was produced
 
 The 62 migrations already in this inventory were read end to end (1859 lines total). Row 63 is
-checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, row 68 by `apps/api/test/search-hot-indexes-migration.test.mjs`, row 69 by `apps/api/test/tasks-reap-running-index-migration.test.mjs`, row 70 by `apps/api/test/files-types-metadata-migration.test.mjs`, row 71 by `apps/api/test/messages-status-migration.test.mjs`, row 72 by `apps/api/test/computer-read-claim-rpc-migration.test.mjs`, row 73 by `apps/api/test/message-edit-versions.test.mjs`, row 74 by `apps/api/test/conversation-search-archive-migration.test.mjs`, row 75 by `apps/api/test/citations-query-rewrite.test.mjs`, and row 76 by `apps/api/test/agent-documents-project-rag-migration.test.mjs`; this task does not run or apply SQL.
+checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, row 68 by `apps/api/test/search-hot-indexes-migration.test.mjs`, row 69 by `apps/api/test/tasks-reap-running-index-migration.test.mjs`, row 70 by `apps/api/test/files-types-metadata-migration.test.mjs`, row 71 by `apps/api/test/messages-status-migration.test.mjs`, row 72 by `apps/api/test/computer-read-claim-rpc-migration.test.mjs`, row 73 by `apps/api/test/message-edit-versions.test.mjs`, row 74 by `apps/api/test/conversation-search-archive-migration.test.mjs`, row 75 by `apps/api/test/citations-query-rewrite.test.mjs`, row 76 by `apps/api/test/agent-documents-project-rag-migration.test.mjs`, and row 77 by `apps/api/test/verify-rls-cross-tenant.test.mjs`; this task does not run or apply SQL.
 No existing migration file was edited, renamed or deleted to produce this document.
 
 ## Naming convention
 
 Forward migrations stay in `supabase/migrations/` and are the only `.sql` files there.
 Rollback scripts live in `supabase/rollbacks/` with the same timestamp and a `.rollback.sql`
-suffix. The 51 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
+suffix. The 52 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
 no `supabase migration` down step in any workflow. Apply a rollback by hand against staging.
 Do not use `supabase db push` to run one.
 
@@ -127,6 +127,7 @@ into `supabase/rollbacks/`.
 | 74 | `202701080002_dua_conversation_search_archive.sql` | Full-text message search and conversation archiving: adds nullable `archived_at` and partial index `dua_conversations_owner_active_recent` plus `authenticated` update grant on `archived_at` to `dua_conversations`, adds stored generated `content_tsv` (`english`) and GIN index `dua_messages_content_tsv_gin_idx` to `dua_messages`, and creates `security invoker` owner-scoped RPC `public.dua_search_messages(text, boolean, integer, integer)` returning ranked `ts_headline` snippets | YES | `supabase/rollbacks/202701080002_dua_conversation_search_archive.rollback.sql`: drops `dua_search_messages`, the GIN index, `content_tsv`, the active-conversations partial index, and `archived_at`; safe to run twice | Lossy for archive timestamps only: every archived conversation becomes active again, while conversations and messages themselves are untouched. Roll back the API first, or search/archive endpoints answer `503` |
 | 75 | `202701080003_dua_messages_sources.sql` | Structured web citation metadata: adds nullable `dua_messages.sources` (`jsonb`, object check `dua_messages_sources_check` capped at 65536 bytes) and additive `grant insert (sources) on public.dua_messages to authenticated` | YES | `supabase/rollbacks/202701080003_dua_messages_sources.rollback.sql`: drops `dua_messages_sources_check` and `sources` column; safe to run twice | Lossy: structured citation metadata on saved messages is dropped. Messages themselves and their plain-text `Sources:` footers stay intact; Node and Python inserts fall back without `sources` on HTTP 400/403 |
 | 76 | `202701090001_dua_agent_documents_project_rag.sql` | Project-scoped Agent document RAG metadata: adds nullable `project_id` (`varchar(100)`) and `file_path` (`varchar(256)`) columns plus `ix_dua_agent_documents_owner_project_id` and `ix_dua_agent_documents_owner_project_file` indexes to `dua_adk.dua_agent_documents` when the table exists | YES | `supabase/rollbacks/202701090001_dua_agent_documents_project_rag.rollback.sql`: drops both indexes and both columns with `if exists` without deleting document or chunk rows; safe to run twice | Lossy for project and file-path tags only: indexed documents and chunks stay intact as unscoped owner documents. Roll back the engine first so queries do not select `project_id` or `file_path` |
+| 77 | `202701090002_harden_voice_workflow_rpcs_and_fks.sql` | Hardens voice/workflow RPCs and conversation foreign keys: moves `dua_end_voice_session(owner uuid, session_id uuid)` and `dua_workflow_deliver(uuid, uuid, text)` to `service_role`-only, extracts `dua_workflow_enqueue_internal` (revoked from `authenticated`), adds `p_owner is null` guards to all ten workflow RPCs, nulls cross-owner conversation links on `dua_memories`, `dua_agent_triggers`, and `dua_notifications`, replaces their single-column FKs with composite `(source_conversation_id|conversation_id, owner_id)` -> `dua_conversations(id, owner_id)` (`on delete set null (<col>)`), and tightens their `INSERT`/`UPDATE` RLS policies | YES | `supabase/rollbacks/202701090002_harden_voice_workflow_rpcs_and_fks.rollback.sql`: restores 1-arg `dua_end_voice_session(uuid)`, restores the ten `202611260001` workflow RPCs and drops `dua_workflow_enqueue_internal`, and restores single-column FKs and original `INSERT`/`UPDATE` policies; safe to run twice | Lossy only for any cross-owner conversation links nulled during cleanup (not restored). Reopens the privilege and cross-tenant FK gaps; roll back `apps/api` in the same window so RPC signatures and grants stay aligned |
 
 ## The six that cannot be rolled back
 
