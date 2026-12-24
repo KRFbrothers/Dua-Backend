@@ -35,14 +35,14 @@ def test_default_plan_blank_prompt_and_non_list_team_fall_back_to_defaults():
 
 def test_default_plan_custom_team_chains_dependencies_and_applies_fallbacks():
     team = [
-        {"id": "scout", "name": "Scout", "tools": ["search", 123, "fetch"], "can": "Find facts.", "cannot": "Send mail."},
+        {"id": "scout", "name": "Scout", "tools": ["search"], "can": "Find facts.", "cannot": "Send mail."},
         {"name": "Reviewer"},
         {},
     ]
     plan = default_plan("Build a briefing", team=team)
     assert plan["title"] == "Build a briefing"
     assert plan["agents"] == [
-        {"id": "scout", "name": "Scout", "tools": ["search", "fetch"], "can": "Find facts.", "cannot": "Send mail."},
+        {"id": "scout", "name": "Scout", "tools": ["search"], "can": "Find facts.", "cannot": "Send mail."},
         {
             "id": "agent_1",
             "name": "Reviewer",
@@ -63,6 +63,12 @@ def test_default_plan_custom_team_chains_dependencies_and_applies_fallbacks():
         {"id": "agent_1", "agent": "agent_1", "title": "Reviewer", "dependsOn": ["scout"]},
         {"id": "agent_2", "agent": "agent_2", "title": "agent_2", "dependsOn": ["agent_1"]},
     ]
+
+
+@pytest.mark.parametrize("bad_tools", [["email"], ["search", "fetch"], [123], "search"])
+def test_default_plan_rejects_disallowed_tools(bad_tools):
+    with pytest.raises(StepFailure, match="That tool is not allowed."):
+        default_plan("Build a briefing", team=[{"id": "scout", "tools": bad_tools}])
 
 
 def test_default_plan_skips_non_dict_members():
@@ -106,7 +112,7 @@ def test_checker_passed_parses_first_line_verdict(text, expected):
 
 
 def test_need_returns_clipped_text_for_valid_input():
-    assert _need({"research": "  source   one \n source two  "}, "research") == "source one source two"
+    assert _need({"research": "  source one\n\nsource two  "}, "research") == "source one\n\nsource two"
     oversized = "x" * (MAX_OUTPUT + 50)
     assert len(_need({"research": oversized}, "research")) == MAX_OUTPUT
 
@@ -164,10 +170,10 @@ def test_run_agent_step_research_failure_and_success_branches():
         "  Find   facts  ",
         {},
         lambda _s, _u: "",
-        lambda job: seen_jobs.append(job) or "  Fact   A  ",
+        lambda job: seen_jobs.append(job) or "  Fact A\n- Fact B  ",
     )
     assert seen_jobs == ["Find facts"]
-    assert result == "Fact A"
+    assert result == "Fact A\n- Fact B"
 
 
 def test_run_agent_step_checker_branches():
@@ -193,7 +199,7 @@ def test_run_agent_step_checker_branches():
         return "VERDICT: pass\nWell sourced."
 
     result = run_agent_step("checker", "Verify", {"research": "Source: example.com"}, complete, None)
-    assert result == "VERDICT: pass Well sourced."
+    assert result == "VERDICT: pass\nWell sourced."
     assert captured == [(CHECKER_SYSTEM, "Job:\nVerify\n\nResearch:\nSource: example.com")]
 
 
@@ -226,7 +232,33 @@ def test_run_agent_step_writer_branches():
         complete,
         None,
     )
-    assert result == "# Report Grounded summary."
+    assert result == "# Report\n\nGrounded summary."
     assert captured == [
         (WRITER_SYSTEM, "Job:\nWrite report\n\nResearch:\nSource: example.com\n\nChecker:\nVERDICT: pass")
     ]
+
+
+def test_run_agent_step_custom_agent_and_search_gating():
+    spec_no_search = {"id": "editor", "name": "Editor", "tools": [], "can": "Edit text.", "cannot": "Search web."}
+    captured = []
+
+    def complete(system, user):
+        captured.append((system, user))
+        return "# Final\n\n- Line 1\n- Line 2"
+
+    result = run_agent_step(
+        "editor",
+        "Polish notes",
+        {"scout": "Raw notes\n- Fact 1", "memory": "blocked secret"},
+        complete,
+        None,
+        agent_spec=spec_no_search,
+    )
+    assert result == "# Final\n\n- Line 1\n- Line 2"
+    assert "Never send email" in captured[0][0]
+    assert "Raw notes\n- Fact 1" in captured[0][1]
+    assert "blocked secret" not in captured[0][1]
+
+    spec_with_search = {"id": "scout", "name": "Scout", "tools": ["search"], "can": "Search web.", "cannot": "Send email."}
+    with pytest.raises(StepFailure, match="Search is not connected."):
+        run_agent_step("scout", "Find facts", {}, complete, None, agent_spec=spec_with_search)

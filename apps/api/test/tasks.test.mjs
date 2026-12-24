@@ -724,3 +724,89 @@ test('read-first expiry: overdue startTask expires the old running task and star
   assert.equal((await taskOf(started)).status, 'running');
   assert.equal(rows.find(r => r.task_id === first.id).end_reason, 'timeout');
 });
+
+test('custom team: runs all steps, forwards dependsOn outputs and agentSpec, and saves last completed step as Markdown artifact', async () => {
+  const team = [
+    { id: 'scout', name: 'Scout', tools: ['search'], can: 'Find facts.', cannot: 'Email or memory.' },
+    { id: 'editor', name: 'Editor', tools: [], can: 'Write a Markdown brief.', cannot: 'Search or email.' },
+  ];
+  const customSteps = [
+    { id: 'scout', agent: 'scout', title: 'Scout', dependsOn: [] },
+    { id: 'editor', agent: 'editor', title: 'Editor', dependsOn: ['scout'] },
+  ];
+  const seenSteps = [];
+  const { fetcher } = store((url, body) => {
+    if (url.endsWith('/plan')) {
+      assert.deepEqual(body.team, team);
+      return Response.json({ title: 'Custom brief', agents: team, steps: customSteps });
+    }
+    seenSteps.push(body);
+    if (body.agent === 'scout') {
+      assert.deepEqual(body.inputs, {});
+      assert.deepEqual(body.agentSpec, team[0]);
+      return Response.json({ status: 'completed', output: '## Findings\n\n- Source: example.com' });
+    }
+    if (body.agent === 'editor') {
+      assert.deepEqual(body.inputs, { scout: '## Findings\n\n- Source: example.com' });
+      assert.deepEqual(body.agentSpec, team[1]);
+      return Response.json({ status: 'completed', output: '# Brief\n\n- Item 1\n- Item 2' });
+    }
+    return Response.json({ status: 'failed', error: 'unexpected agent' });
+  });
+
+  const created = await send(fetcher, 'POST', '/api/tasks', { prompt: 'Research and summarize', team });
+  assert.equal(created.status, 200);
+  const task = await taskOf(created);
+  assert.equal(task.status, 'waiting');
+
+  assert.equal((await send(fetcher, 'POST', `/api/tasks/${task.id}/start`)).status, 200);
+  const afterScout = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`));
+  assert.equal(afterScout.status, 'running');
+  assert.equal(afterScout.steps[0].output, '## Findings\n\n- Source: example.com');
+
+  const done = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`));
+  assert.equal(done.status, 'completed');
+  assert.equal(done.artifact.mime, 'text/markdown');
+  assert.equal(done.artifact.text, '# Brief\n\n- Item 1\n- Item 2');
+  assert.equal(seenSteps.length, 2);
+});
+
+test('custom team: disallowed tool such as email is rejected before saving any row', async () => {
+  const badTeam = [
+    { id: 'mailer', name: 'Mailer', tools: ['email'], can: 'Send email.', cannot: 'Nothing.' },
+  ];
+  // Case 1: engine rejects with 400.
+  const engineReject = store(() => Response.json({ error: 'That tool is not allowed.' }, { status: 400 }));
+  const res400 = await send(engineReject.fetcher, 'POST', '/api/tasks', { prompt: 'Email report', team: badTeam });
+  assert.equal(res400.status, 400);
+  assert.match((await res400.json()).error, /not allowed/i);
+  assert.equal(engineReject.rows.length, 0);
+
+  // Case 2: even if engine returns 200 with a disallowed tool, validPlan rejects before saving.
+  const apiReject = store(() => Response.json({
+    title: 'Mail',
+    agents: badTeam,
+    steps: [{ id: 'mailer', agent: 'mailer', title: 'Mailer', dependsOn: [] }],
+  }));
+  const res502 = await send(apiReject.fetcher, 'POST', '/api/tasks', { prompt: 'Email report', team: badTeam });
+  assert.equal(res502.status, 502);
+  assert.match((await res502.json()).error, /not allowed/i);
+  assert.equal(apiReject.rows.length, 0);
+});
+
+test('default task preserves multiline Markdown in Writer step output and final artifact', async () => {
+  const markdown = '# Brief\n\n- Item 1\n- Item 2';
+  const { fetcher } = store(steps({
+    research: { status: 'completed', output: 'Source: example.com\n\n- Fact 1' },
+    checker: { status: 'completed', output: 'VERDICT: pass\nAll facts grounded.' },
+    writer: { status: 'completed', output: markdown },
+  }));
+  const task = await createTask(fetcher);
+  await send(fetcher, 'POST', `/api/tasks/${task.id}/start`);
+  let current = null;
+  for (let i = 0; i < 3; i += 1) current = await taskOf(await send(fetcher, 'POST', `/api/tasks/${task.id}/continue`));
+  assert.equal(current.status, 'completed');
+  assert.equal(current.steps[2].output, markdown);
+  assert.equal(current.artifact.mime, 'text/markdown');
+  assert.equal(current.artifact.text, markdown);
+});
