@@ -284,14 +284,17 @@ def _reference_feed_chunks(secrets, chunks):
 
 
 def test_redactor_feed_split_token_and_edge_case_parity():
-    pem_block = "-----BEGIN PRIVATE KEY-----\nFAKEBODYDATA\n-----END PRIVATE KEY-----"
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    pem_block = f"{pem_begin}\nFAKEBODYDATA\n{pem_end}"
+    pem_inline = f"{pem_begin}body{pem_end}"
     cases = [
         ([], [f"pre {FAKE_TOKENS['jwt']} mid ", pem_block[:18], pem_block[18:], " tail"]),
         ([], list(f"prefix {FAKE_TOKENS['aws_long_term']} {pem_block} end")),
         (["overlap-secret-alpha", "secret-alpha-beta", "repeat-secret-1234", "sec.ret+val[0]$1"],
          ["a overlap-sec", "ret-alpha-beta b repeat-secret-1234repeat-secret-1234 c sec.ret+", "val[0]$1 d"]),
         (["overlap-secret-alpha", "secret-alpha-beta"],
-         list("xx overlap-secret-alpha yy secret-alpha-beta zz -----BEGIN PRIVATE KEY-----body-----END PRIVATE KEY-----")),
+         list(f"xx overlap-secret-alpha yy secret-alpha-beta zz {pem_inline}")),
     ]
     for secrets, chunks in cases:
         redactor = agent_policy.Redactor(secrets=secrets)
