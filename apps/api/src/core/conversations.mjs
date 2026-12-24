@@ -48,12 +48,12 @@ const EXPORT_FORMATS = ['markdown', 'json'];
 export const EXPORT_PAGE_SIZE = 500;
 export const EXPORT_MAX_PAGES = 20;
 export const EXPORT_MAX_BYTES = 10 * 1024 * 1024;
-const SEARCH_ARCHIVE_MIGRATION = '202701060001_dua_conversation_search_archive';
+const SEARCH_ARCHIVE_MIGRATION = '202701070001_dua_conversation_search_archive';
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,archived_at,last_message_preview,last_message_at,created_at';
 export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at';
 const MAX_GROUP_MESSAGE = 4000;
-// Old apps may still send ?kind=chat or ?kind=dm; DMs no longer exist, so kind=dm lists nothing.
-const KINDS = ['chat', 'dm'];
+// Only 'chat' is valid when kind is provided (DMs were removed on 2026-12-15).
+const KINDS = ['chat'];
 const FEATURE = 'Conversations';
 
 // The second argument (the caller's id) is kept for callers; every row read here is the caller's own.
@@ -270,8 +270,6 @@ export async function handleConversations(request, { env = process.env, fetcher 
       const rawArchived = params.get('archived');
       const archived = rawArchived === null || rawArchived === '' ? 'false' : rawArchived;
       if (!ARCHIVED_FILTERS.includes(archived)) return noStore('Invalid archived.', 400);
-      // DMs were removed with the friends part (2026-12-15): kind=dm lists nothing, kind=chat lists everything.
-      if (kind === 'dm') return ok({ conversations: [], limit, offset, hasMore: false });
       const search = pattern ? `&title=ilike.${encodeURIComponent(pattern)}` : '';
       const archivedFilter = archived === 'false' ? '&archived_at=is.null'
         : archived === 'true' ? '&archived_at=not.is.null' : '';

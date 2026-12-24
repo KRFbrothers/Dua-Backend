@@ -13,7 +13,7 @@
 --
 -- Safe to run again: uses if not exists and create or replace.
 -- Apply by the owner, one file at a time, in the Supabase SQL Editor (AGENTS.md 4.12).
--- Rollback: supabase/rollbacks/202701060001_dua_conversation_search_archive.rollback.sql.
+-- Rollback: supabase/rollbacks/202701070001_dua_conversation_search_archive.rollback.sql.
 
 begin;
 

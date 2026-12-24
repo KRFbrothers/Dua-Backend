@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { MIGRATIONS } from './migration-tables.mjs';
 
-const MIG = MIGRATIONS + '202701060001_dua_conversation_search_archive.sql';
-const ROLLBACK = MIGRATIONS + '../rollbacks/202701060001_dua_conversation_search_archive.rollback.sql';
+const MIG = MIGRATIONS + '202701070001_dua_conversation_search_archive.sql';
+const ROLLBACK = MIGRATIONS + '../rollbacks/202701070001_dua_conversation_search_archive.rollback.sql';
 const strip = sql => sql.replace(/^\s*--.*$/gm, '');
 
-test('202701060001 adds archived_at, content_tsv GIN index, and owner-scoped dua_search_messages RPC', async () => {
+test('202701070001 adds archived_at, content_tsv GIN index, and owner-scoped dua_search_messages RPC', async () => {
   const sql = strip(await readFile(MIG, 'utf8'));
   assert.match(sql, /^\s*begin;[\s\S]*commit;\s*$/i);
   assert.match(sql, /set local lock_timeout = '10s';/i);
@@ -38,7 +38,7 @@ test('202701060001 adds archived_at, content_tsv GIN index, and owner-scoped dua
   assert.match(sql, /notify pgrst, 'reload schema';/i);
 });
 
-test('202701060001 rollback drops RPC, index, and added columns idempotently without deleting rows', async () => {
+test('202701070001 rollback drops RPC, index, and added columns idempotently without deleting rows', async () => {
   const rollback = strip(await readFile(ROLLBACK, 'utf8'));
   assert.match(rollback, /^\s*begin;[\s\S]*commit;\s*$/i);
   assert.match(rollback, /set local lock_timeout = '10s';/i);
