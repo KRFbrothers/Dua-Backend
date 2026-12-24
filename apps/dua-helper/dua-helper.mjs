@@ -103,6 +103,8 @@ export function checkWakeup(value) {
   return { url: url.toString(), anonKey, topic };
 }
 
+class DamagedConfigError extends Error {}
+
 export async function loadConfig(home = defaultHome(), { readFile: read = readFile, stat: statFile = stat } = {}) {
   const file = configPath(home);
   let info;
@@ -124,15 +126,23 @@ export async function loadConfig(home = defaultHome(), { readFile: read = readFi
   let config;
   try { config = JSON.parse(text); } catch {
     configCache.delete(file);
-    throw new Error(`The helper settings in ${file} are damaged. Run "forget", then pair again.`);
+    throw new DamagedConfigError(`The helper settings in ${file} are damaged. Run "forget", then pair again.`);
   }
   if (!config || typeof config !== 'object' || !TOKEN.test(config.token) || !checkServer(config.server)) {
     configCache.delete(file);
-    throw new Error(`The helper settings in ${file} are damaged. Run "forget", then pair again.`);
+    throw new DamagedConfigError(`The helper settings in ${file} are damaged. Run "forget", then pair again.`);
   }
   config.folders = Array.isArray(config.folders) ? config.folders : [];
   configCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, config: cloneConfig(config) });
   return cloneConfig(config);
+}
+
+async function loadConfigResult(home) {
+  try { return { ok: true, config: await loadConfig(home) }; } catch (error) {
+    if (error instanceof DamagedConfigError) return { ok: false, message: error.message };
+    if (error?.code) return { ok: false, message: `Cannot open the helper settings right now (${error.code}).` };
+    return { ok: false, message: error?.message || 'Cannot open the helper settings right now.' };
+  }
 }
 
 /** Writes the settings readable by this user only (mode 0600; Windows keeps its own folder permissions). */
@@ -162,7 +172,9 @@ const serverError = (data, fallback) => (data && typeof data.error === 'string' 
 
 /** Links this computer with a one-time code from the app. The token is saved, never printed. */
 export async function pair(codeText, { name, server = DEFAULT_SERVER, home = defaultHome(), fetcher = fetch, platform = process.platform } = {}) {
-  const existing = await loadConfig(home);
+  const loaded = await loadConfigResult(home);
+  if (!loaded.ok) return { ok: false, message: loaded.message };
+  const existing = loaded.config;
   if (existing) {
     return { ok: false, message: `This computer is already linked as "${existing.name}". Remove it in the app, run "forget", then pair again.` };
   }
@@ -173,7 +185,16 @@ export async function pair(codeText, { name, server = DEFAULT_SERVER, home = def
   const os = platformName(platform);
   if (!os) return { ok: false, message: 'Dua helper runs on Windows, macOS and Linux only.' };
   const label = cleanName(name ?? hostname());
-  const { status, data } = await post(fetcher, origin, '/api/computers/pair', { code, name: label, platform: os });
+  let response;
+  try {
+    response = await post(fetcher, origin, '/api/computers/pair', { code, name: label, platform: os });
+  } catch (error) {
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+      return { ok: false, message: `Linking timed out after ${REQUEST_TIMEOUT_MS / 1000} seconds. Check your internet connection and try again.` };
+    }
+    return { ok: false, message: 'Could not reach Dua right now. Check your internet connection and try again.' };
+  }
+  const { status, data } = response;
   if (status !== 201 || !data?.computer?.id || !TOKEN.test(data?.token)) {
     return { ok: false, message: serverError(data, `Dua could not link this computer (status ${status}). Try again.`) };
   }
@@ -183,9 +204,15 @@ export async function pair(codeText, { name, server = DEFAULT_SERVER, home = def
 
 /** Adds a folder. Only its name will reach Dua; the full path stays in the local settings. */
 export async function share(folderPath, { home = defaultHome() } = {}) {
-  const config = await loadConfig(home);
+  const wanted = String(folderPath ?? '');
+  if (!wanted.trim()) {
+    return { ok: false, message: 'Pass a folder path to share. Usage: share FOLDER' };
+  }
+  const loaded = await loadConfigResult(home);
+  if (!loaded.ok) return { ok: false, message: loaded.message };
+  const config = loaded.config;
   if (!config) return { ok: false, message: 'Link this computer first with "pair".' };
-  const full = resolve(String(folderPath ?? ''));
+  const full = resolve(wanted);
   let info;
   try { info = await stat(full); } catch { return { ok: false, message: `Folder not found: ${full}` }; }
   if (!info.isDirectory()) return { ok: false, message: `That is a file, not a folder: ${full}` };
@@ -206,9 +233,14 @@ export async function share(folderPath, { home = defaultHome() } = {}) {
 
 /** Removes a folder by its path or its name. */
 export async function unshare(nameOrPath, { home = defaultHome() } = {}) {
-  const config = await loadConfig(home);
-  if (!config) return { ok: false, message: 'Link this computer first with "pair".' };
   const wanted = String(nameOrPath ?? '');
+  if (!wanted.trim()) {
+    return { ok: false, message: 'Pass a folder name or path to unshare. Usage: unshare NAME_OR_FOLDER' };
+  }
+  const loaded = await loadConfigResult(home);
+  if (!loaded.ok) return { ok: false, message: loaded.message };
+  const config = loaded.config;
+  if (!config) return { ok: false, message: 'Link this computer first with "pair".' };
   const full = resolve(wanted);
   const kept = config.folders.filter(entry => entry.path !== full && entry.name !== wanted);
   if (kept.length === config.folders.length) return { ok: false, message: `No shared folder matches "${wanted}".` };
@@ -221,7 +253,9 @@ export async function unshare(nameOrPath, { home = defaultHome() } = {}) {
 export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) {
   let config;
   try { config = await loadConfig(home); } catch (error) {
-    if (!error.code) throw error;
+    if (error instanceof DamagedConfigError || !error.code) {
+      return { ok: false, stop: true, message: error?.message || 'The helper settings are damaged. Run "forget", then pair again.' };
+    }
     return { ok: false, stop: false, message: `Cannot open the helper settings right now (${error.code}). Trying again in ${HEARTBEAT_SECONDS} seconds.` };
   }
   if (!config) return { ok: false, stop: true, message: 'Link this computer first with "pair".' };
@@ -536,7 +570,9 @@ export async function run({ home = defaultHome(), fetcher = fetch, log = console
 }
 
 export async function status({ home = defaultHome() } = {}) {
-  const config = await loadConfig(home);
+  const loaded = await loadConfigResult(home);
+  if (!loaded.ok) return { ok: false, message: loaded.message };
+  const config = loaded.config;
   if (!config) return { ok: true, message: 'Not linked. Make a code in the Dua app (Computers, Add), then run "pair CODE".' };
   const lines = [`Linked as "${config.name}" to ${config.server}.`, `Shared folders (${config.folders.length}):`];
   for (const entry of config.folders) lines.push(`  ${entry.name}   (${entry.path})`);
@@ -723,8 +759,10 @@ export async function answerRead(config, read, platform = process.platform) {
 async function fetchAndAnswerReads({ home, fetcher, log, platform, state }) {
   let config;
   try { config = await loadConfig(home); } catch (error) {
-    // Another program can lock the file for a moment (common on Windows). Damaged settings have no code and stop here.
-    if (!error.code) throw error;
+    // Another program can lock the file for a moment (common on Windows). Damaged settings have no code and stop cleanly.
+    if (error instanceof DamagedConfigError || !error.code) {
+      return { stop: { ok: false, stop: true, message: error?.message || 'The helper settings are damaged. Run "forget", then pair again.' } };
+    }
     if (!state.locked) log(`Cannot open the helper settings right now (${error.code}). Trying again.`);
     state.locked = true;
     return { locked: true, count: 0 };
@@ -852,11 +890,33 @@ const HELP = `Dua helper (tells Dua this computer is on; while "run" is open Dua
   run                                      keep Dua ready via Realtime wakeup (falls back to polling; Ctrl+C stops)
   forget                                   delete the link on this computer`;
 
+function formatParseArgsError(error) {
+  const firstSentence = String(error?.message || '').split('.')[0].trim();
+  if (error?.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
+    return `${firstSentence || 'Unknown option'}. Valid options are --name, --server, and --help.`;
+  }
+  if (error?.code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE') {
+    return `${firstSentence || 'Invalid option value'}.`;
+  }
+  return `Invalid command options: ${firstSentence || 'check the usage below'}.`;
+}
+
 export async function main(argv = process.argv.slice(2), { log = console.log, home = defaultHome(), fetcher = fetch, WebSocket: WebSocketImpl = globalThis.WebSocket, signal } = {}) {
-  const { positionals, values } = parseArgs({
-    args: argv, allowPositionals: true, strict: true,
-    options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
-  });
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv, allowPositionals: true, strict: true,
+      options: { name: { type: 'string' }, server: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+    });
+  } catch (error) {
+    if (error?.code?.startsWith('ERR_PARSE_ARGS_')) {
+      log(`${formatParseArgsError(error)}\n\n${HELP}`);
+      return 1;
+    }
+    throw error;
+  }
+  const { positionals, values } = parsed;
+  if (values.help) { log(HELP); return 0; }
   const [command, argument] = positionals;
   let result;
   if (command === 'pair') result = await pair(argument, { name: values.name, server: values.server ?? DEFAULT_SERVER, home, fetcher });
@@ -877,18 +937,18 @@ export async function main(argv = process.argv.slice(2), { log = console.log, ho
         run({ home, fetcher, log, signal: controller.signal, coordinator }).finally(() => controller.abort()),
         serveReads({ home, fetcher, log, signal: controller.signal, coordinator }).finally(() => controller.abort()),
       ]);
-      if (!reads.ok && reads.message) log(reads.message);
+      if (!reads.ok && reads.message && reads.message !== beat.message) log(reads.message);
       return beat.ok && reads.ok ? 0 : 1;
     } finally {
       coordinator.close();
       process.off('SIGINT', onSigint);
       signal?.removeEventListener('abort', onExternalAbort);
     }
-  } else { log(HELP); return command && !values.help ? 1 : 0; }
+  } else { log(HELP); return command ? 1 : 0; }
   log(result.message);
   return result.ok ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().then(code => { process.exitCode = code; }, error => { console.error(error.message); process.exitCode = 1; });
+  main().then(code => { process.exitCode = code; }, error => { console.error(error?.message || 'Unexpected error.'); process.exitCode = 1; });
 }

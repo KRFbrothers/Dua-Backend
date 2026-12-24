@@ -313,7 +313,7 @@ MAX_MESSAGE_CHARS = 200000  # dua_messages.content check (char_length <= 200000)
 
 
 TRACE_ID = re.compile(r"[0-9a-f]{32}")  # dua_messages_trace_id_check (migration 202612220001)
-MAX_STORED_SOURCES_BYTES = 65536  # dua_messages_sources_check (migration 202701060001)
+MAX_STORED_SOURCES_BYTES = 65536  # dua_messages_sources_check (migration 202701070001)
 
 
 def _normalize_stored_sources(payload):

@@ -137,33 +137,29 @@ def test_outside_agent_mode_the_opt_in_is_ignored(model):
     assert all(e["type"] != "reply_suggestions" for e in events(r))
 
 
-def test_overlapped_reply_suggestions_starts_before_done_for_streamed_events():
-    import threading
-    import time
-
-    started = threading.Event()
-    done_seen_before_start = []
+def test_reply_suggestions_waits_for_done_and_sees_closing_options():
+    seen = {}
+    all_chunks_emitted = False
 
     def generate(prompt, schema):
-        started.set()
-        return '{"replies": ["Tell me more", "Show example"]}'
+        seen["all_chunks_emitted"] = all_chunks_emitted
+        seen["prompt"] = prompt
+        return '{"replies": ["Option A", "Option B"]}'
 
     def streaming_produce(enqueue):
-        # Emit streamed ADK-style text events exceeding PREFETCH_MIN_CHARS before done.
-        enqueue("event", {"type": "text", "delta": "A" * (reply_suggest.PREFETCH_MIN_CHARS + 10)})
-        # Worker should already start in parallel before the tail finishes.
-        assert started.wait(timeout=1.0), "reply suggestions should start before done once enough text arrives"
-        enqueue("event", {"type": "text", "delta": " tail."})
-        done_seen_before_start.append(True)
+        nonlocal all_chunks_emitted
+        # Emit a long TL;DR first, then closing options later in the stream.
+        enqueue("event", {"type": "text", "delta": "TL;DR: " + ("summary " * 40)})
+        assert "prompt" not in seen, "reply suggestions must not start before done"
+        enqueue("event", {"type": "text", "delta": "\n\nOptions:\n1. Option A\n2. Option B\nWhich one?"})
+        all_chunks_emitted = True
         enqueue("done")
 
-    t0 = time.monotonic()
-    out = run(reply_suggest.with_reply_suggestions(streaming_produce, "Explain", generate, lambda c: c.text))
-    elapsed = time.monotonic() - t0
-    assert done_seen_before_start == [True]
+    out = run(reply_suggest.with_reply_suggestions(streaming_produce, "Help me choose", generate, lambda c: c.text))
+    assert seen["all_chunks_emitted"] is True
+    assert "Option A" in seen["prompt"] and "Option B" in seen["prompt"] and "Which one?" in seen["prompt"]
     assert [k for k, _ in out] == ["event", "event", "event", "done"]
-    assert out[-2][1] == {"type": "reply_suggestions", "replies": ["Tell me more", "Show example"]}
-    assert elapsed < 1.0
+    assert out[-2][1] == {"type": "reply_suggestions", "replies": ["Option A", "Option B"]}
 
 
 def test_with_reply_suggestions_timeout_fails_open_within_wait_cap():
