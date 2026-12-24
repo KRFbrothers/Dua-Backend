@@ -37,7 +37,9 @@ listed for reference, not to run on the owner's machine.
 In `apps/api`: `npm ci --ignore-scripts --no-audit --no-fund`, `npm test`, `npm run test:ci`,
 `npm start`. From the root: `python -m pytest -q apps/ai-engine/tests`. `npm run verify:rls` needs live
 Supabase and never runs in CI. Node floor `24` (`.nvmrc`, `engines` in `apps/api/package.json`); deps
-are `unpdf` and `cfb` only. CI is `.github/workflows/checks.yml`, workflow `Project checks`, three jobs: `google-cloud`,
+are `unpdf` and `cfb` only. Python runtime is pinned to `3.12` in CI (`actions/setup-python` with `pip`
+caching in `google-cloud` and `guardrails` of `.github/workflows/checks.yml`), matching
+`apps/ai-engine/Dockerfile` and `apps/ai-engine/pyproject.toml`. CI is `.github/workflows/checks.yml`, workflow `Project checks`, three jobs: `google-cloud`,
 `backend` and `guardrails` (Gitleaks secret scan, Ruff check on `apps/ai-engine`, ratchet Pyright on changed
 engine `.py` files on PRs, `node --check` across `apps/api/src`, `apps/api/test`, `apps/api/scripts`,
 `apps/dua-helper`, and `scripts`, pinned `eslint@9.39.5` on changed `.mjs` files across those directories on PRs

@@ -27,6 +27,7 @@ import { isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { isAiOwner } from './account.mjs';
 import { memberStore, newInviteCode, normalizeInviteCode, storeCall } from './members.mjs';
+import { RequestRateLimiter } from './request-rate-limit.mjs';
 
 export const PAIR_MINUTES = 10;
 export const MAX_COMPUTERS = 10;
@@ -57,8 +58,33 @@ const PLATFORMS = new Set(['windows', 'macos', 'linux']);
 // Control characters and path separators: a name is a label, never a path.
 const BAD_TEXT = /[\u0000-\u001f\u007f/\\]/;
 
-const reply = (value, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
+const reply = (value, status = 200, headers = {}) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 const failed = () => reply({ error: 'Computers storage is temporarily unavailable. Retry.' }, 502);
+
+export const pairRateLimiter = new RequestRateLimiter();
+export const DEFAULT_PAIR_MINUTE_LIMIT = 10;
+
+function clientAddress(request) {
+  const hop = String(request.headers.get('x-forwarded-for') || '')
+    .split(',')
+    .map(part => part.trim())
+    .filter(Boolean)
+    .at(-1) || '';
+  return /^[0-9A-Za-z.:]{1,64}$/.test(hop) ? hop : 'unknown';
+}
+
+function resolvePairMinuteLimit(env) {
+  const raw = env?.DUA_PAIR_MINUTE_LIMIT !== undefined && env?.DUA_PAIR_MINUTE_LIMIT !== null && String(env.DUA_PAIR_MINUTE_LIMIT).trim() !== ''
+    ? env.DUA_PAIR_MINUTE_LIMIT
+    : env?.DUA_AUTH_MINUTE_LIMIT !== undefined && env?.DUA_AUTH_MINUTE_LIMIT !== null && String(env.DUA_AUTH_MINUTE_LIMIT).trim() !== ''
+      ? env.DUA_AUTH_MINUTE_LIMIT
+      : String(DEFAULT_PAIR_MINUTE_LIMIT);
+  const text = String(raw).trim();
+  if (!/^[1-9][0-9]*$/.test(text)) return null;
+  const limit = Number(text);
+  if (!Number.isSafeInteger(limit) || limit > 100000) return null;
+  return limit;
+}
 
 export const pairCodeHash = code => createHash('sha256').update('dua-computer-pair:' + code).digest('hex');
 export const tokenHash = token => createHash('sha256').update('dua-computer-token:' + token).digest('hex');
@@ -300,19 +326,20 @@ async function probeOfflineComputers(rows, { env, fetcher, call, ownerId, signal
   return presented;
 }
 
-export async function handleComputers(request, { env = process.env, fetcher = fetch } = {}) {
+export async function handleComputers(request, { env = process.env, fetcher = fetch, pairRateLimiter: limiterOverride } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean); // ['api', 'computers', action|id?]
   if (parts[0] !== 'api' || parts[1] !== 'computers' || parts.length > 4) return reply({ error: 'Not found.' }, 404);
   const action = parts[2];
   if (parts.length === 4 && action !== 'reads' && parts[3] !== 'files') return reply({ error: 'Not found.' }, 404);
   const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
   const call = (path, options = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...options });
+  const limiter = limiterOverride || env?.pairRateLimiter || pairRateLimiter;
 
   // Helper routes: no user session, so they are checked before resolveOwner.
   if (action === 'pair' || action === 'heartbeat' || action === 'disconnect') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
     if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
-    if (action === 'pair') return pair(request, call);
+    if (action === 'pair') return pair(request, call, { env, limiter });
     if (action === 'heartbeat') return heartbeat(request, call, env);
     return disconnect(request, call);
   }
@@ -379,7 +406,18 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
   return reply({ removed: true, id });
 }
 
-async function pair(request, call) {
+async function pair(request, call, { env, limiter }) {
+  const limit = resolvePairMinuteLimit(env);
+  if (limit === null) return reply({ error: 'Pair rate limit setup is invalid.' }, 503);
+  const client = clientAddress(request);
+  const burst = limiter.consume(JSON.stringify(['computers-pair', client]), limit);
+  if (!burst.allowed) {
+    return reply(
+      { error: 'Too many pairing attempts. Wait before trying again.', retryAfter: burst.retryAfterSeconds },
+      429,
+      { 'Retry-After': String(burst.retryAfterSeconds) },
+    );
+  }
   const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
   if (!isPlainObject(data)) return reply({ error: 'Invalid request.' }, 400);

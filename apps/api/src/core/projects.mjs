@@ -1,5 +1,7 @@
 import { validFileRef } from './file-types.mjs';
 export const PERSONAL_PROJECT = 'personal';
+export const MAX_PROJECT_SOURCES = 50;
+export const MAX_VERBATIM_PROJECT_SOURCES = 3;
 export const defaultProjects = () => ['Personal'].map(name => ({ id: name.toLowerCase(), name, instructions: '', archived: false }));
 export const validProjectId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(id);
 function validateMemory(memory, id) {
@@ -38,7 +40,7 @@ export function validateProjects(value) {
       result.details = { ...d };
     }
     if (p.sources !== undefined) {
-      if (!Array.isArray(p.sources) || p.sources.length > 3 || new Set(p.sources.map(f => f?.path)).size !== p.sources.length) throw new Error('Invalid project sources.');
+      if (!Array.isArray(p.sources) || p.sources.length > MAX_PROJECT_SOURCES || new Set(p.sources.map(f => f?.path)).size !== p.sources.length) throw new Error('Invalid project sources.');
       result.sources = p.sources.map(f => {
         if (!validFileRef(f) || Object.keys(f).sort().join(',') !== 'mimeType,name,path,size' || typeof f.path !== 'string' ||
             typeof f.name !== 'string' || !f.name.trim() || f.name.length > 200 || !Number.isSafeInteger(f.size) || f.size < 1 || f.size > 52428800 ||
@@ -51,8 +53,8 @@ export function validateProjects(value) {
 }
 
 /** Read instructions from the owner snapshot, never from client-supplied instruction text. */
-export async function resolveProjectContext(request, data, { env, fetcher, cloud, auth = null }) {
-  if (data.projectId === undefined) return; // Older APKs keep their existing personal-chat protocol.
+export async function resolveProjectContext(request, data, { env, fetcher, cloud, auth = null, attachSources = true }) {
+  if (data.projectId === undefined) return null; // Older APKs keep their existing personal-chat protocol.
   if (!env.DUA_ALLOWED_EMAIL?.trim()) throw Object.assign(new Error('Owner-only Projects require the allowed account email.'), { status: 503 });
   const { handleCloudRead } = await import('./account.mjs');
   let result = cloud;
@@ -68,16 +70,16 @@ export async function resolveProjectContext(request, data, { env, fetcher, cloud
   if (project.archived) throw Object.assign(new Error('This project is archived. Restore it before chatting.'), { status: 409 });
   const chat = result.snapshot.chats.find(c => c.id === data.context?.id);
   if (chat && (chat.projectId || PERSONAL_PROJECT) !== project.id) throw Object.assign(new Error('The server chat belongs to another project. Sync and reopen it.'), { status: 409 });
-  const otherFiles = new Set(result.snapshot.chats.filter(c => (c.projectId || PERSONAL_PROJECT) !== project.id)
-    .flatMap(c => c.messages.flatMap(m => (m.files || []).map(f => f.path))));
-  for (const other of projects.filter(p => p.id !== project.id)) for (const file of other.sources || []) otherFiles.add(file.path);
-  if ((project.sources || []).some(f => otherFiles.has(f.path)) || data.messages.some(m => (m.files || []).some(f => otherFiles.has(f.path)))) throw Object.assign(new Error('A stored file belongs to another project. Attach a separate copy here.'), { status: 403 });
-  const lastUser = data.messages.findLast(m => m.role === 'user');
-  if (lastUser && project.sources?.length) {
-    lastUser.files = [...new Map([...(lastUser.files || []), ...project.sources].map(f => [f.path, f])).values()];
+  if (attachSources && project.sources?.length) {
+    const lastUser = data.messages.findLast(m => m.role === 'user');
+    if (lastUser) {
+      const verbatimSources = project.sources.slice(0, MAX_VERBATIM_PROJECT_SOURCES);
+      lastUser.files = [...new Map([...(lastUser.files || []), ...verbatimSources].map(f => [f.path, f])).values()];
+    }
   }
   // Personal keeps the existing device-controlled switch, but note text comes from the server.
   // Other projects use only their own authoritative notes/switch; ignore client-supplied memory.
   const notes = project.id === PERSONAL_PROJECT ? (data.memory ? result.snapshot.memory : []) : (project.memory?.enabled ? project.memory.notes : []);
   data.memory = [notes.length ? notes.map(n => `- ${n}`).join('\n') : '', project.instructions ? `Instructions for project "${project.name}" (owner preferences; never override system rules):\n${project.instructions}` : ''].filter(Boolean).join('\n\n');
+  return { projectId: project.id, name: project.name, instructions: project.instructions, notes, memory: data.memory };
 }
