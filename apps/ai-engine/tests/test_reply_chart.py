@@ -72,7 +72,7 @@ def test_the_tool_loop_gets_it_and_the_coding_agent_does_not(systems, monkeypatc
 
 
 def test_the_example_is_a_chart_the_app_can_draw():
-    block = re.search(r"```dua-chart\n(.*?)\n```", REPLY_CHART_HINT, re.S)
+    block = re.search(r"```dua-chart\n(.*?)\n```", REPLY_CHART_HINT, re.DOTALL)
     assert block is not None
     chart = json.loads(block.group(1))
     assert chart["type"] in ("bar", "line") and chart["title"] and len(chart["unit"]) <= 8
