@@ -86,7 +86,8 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "thinking": lambda delta: enqueue("event", {"type": "thinking", "delta": delta}),
         # Write tools wait for the owner's approval (agent_safety); a disconnect stops the loop.
         "owner_id": owner.get("id"), "owner_token": owner.get("token", ""),
-        "conversation_id": owner.get("conversation_id"), "approvals": agent_store.approvals(), "cancelled": cancelled,
+        "conversation_id": owner.get("conversation_id"), "project_id": owner.get("project_id"),
+        "approvals": agent_store.approvals(), "cancelled": cancelled,
         "run_id": run_id,
         "adk_run_id": owner.get("adk_run_id"), "adk_resume": owner.get("adk_resume", False),
         "adk_saved_session": owner.get("adk_saved_session"),

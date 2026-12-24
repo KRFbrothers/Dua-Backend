@@ -33,6 +33,7 @@ import { handleHealth } from '../core/health.mjs';
 import { switchResponse, killSwitches, PAUSED } from '../core/kill-switches.mjs';
 import { applyCors, corsPreflight, requestOriginAllowed } from '../core/cors.mjs';
 import { DEFAULT_ENGINE_URL, EngineAuthError, engineEndpoint, resolveEngineHeaders } from '../core/engine-client.mjs';
+import { resolveProjectContext, validProjectId } from '../core/projects.mjs';
 
 /** DUA_CHAT_DEADLINE_SECONDS: whole-request chat deadline (default 280 s, allowed 10\u2013790 s). */
 export const chatDeadlineMs = env => envInteger(env, 'DUA_CHAT_DEADLINE_SECONDS', 280, 10, 790) * 1000;
@@ -212,6 +213,8 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  if(!data||typeof data!=='object'||Array.isArray(data)||!Array.isArray(data.messages))return noStore('Invalid request.',400);
  if(data.messages.length>WEB_CHAT_MAX_MESSAGES)return noStore('Conversation too long. Start a new chat.',413);
  if(!data.messages.every(validTurn))return noStore('Invalid request.',400);
+ if(Object.hasOwn(data,'projectInstructions')||Object.hasOwn(data,'projectMemory'))return noStore('Invalid project context.',400);
+ if(data.projectId!==undefined&&!validProjectId(data.projectId))return noStore('Invalid projectId.',400);
  // Agent kill switch: refuse before the quota so no daily request is used (maintenance is refused in routeService).
  if(data.mode==='agent'&&killSwitches(env).agent)return Response.json({error:PAUSED.agent,paused:'agent'},{status:503,headers:{'Cache-Control':'no-store'}});
  // Same login/owner/daily-quota policy as /api/chat (shared Supabase counter), only after input is valid.
@@ -226,6 +229,15 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  if(skills===null)return noStore('Invalid skills.',400);
  const payload={model:typeof data.model==='string'?data.model:'Dua',messages:data.messages.map(normalizeTurn),attachments:[],memory:typeof data.memory==='string'?data.memory:'',stream:true,mode};
  if(skills)payload.skills=skills;
+ if(data.projectId!==undefined){
+  const projectData={projectId:data.projectId,context:data.context,memory:payload.memory,messages:payload.messages};
+  const auth=access.user&&bearer?{user:access.user,token:bearer,role:access.role,url:String(env.SUPABASE_URL||'').trim().replace(/\/$/,''),refreshed:Boolean(access.refreshed)}:null;
+  const cloudReq=new Request(request.url,{headers:{authorization:'Bearer '+bearer,'x-dua-native':'1'},signal:request.signal});
+  try{await resolveProjectContext(cloudReq,projectData,{env,fetcher,auth,attachSources:false});}
+  catch(error){return withAccess(noStore(error.message||'Project could not be loaded. Sync and retry.',error.status||503),access);}
+  payload.projectId=data.projectId;
+  payload.memory=projectData.memory;
+ }
  // DUA_ENGINE_IAM_AUTH on: a missing Cloud Run identity token fails closed (503), never a request without it.
  let headers;
  try{headers=await resolveEngineHeaders(env,bearer,{accept:'text/event-stream, application/json',native:true,fetcher,incoming:request.headers});}
@@ -282,10 +294,17 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  let data;try{data=JSON.parse(body);}catch{return noStore('Invalid request.',400);}
  if(!data||typeof data!=='object'||Array.isArray(data)||!Array.isArray(data.messages)||!data.messages.length)return noStore('Invalid request.',400);
  if(data.messages.length>WEB_CHAT_MAX_MESSAGES)return noStore('Conversation too long. Start a new chat.',413);
+ if(Object.hasOwn(data,'projectInstructions')||Object.hasOwn(data,'projectMemory'))return noStore('Invalid project context.',400);
+ if(data.projectId!==undefined&&!validProjectId(data.projectId))return noStore('Invalid projectId.',400);
  // Agent kill switch: refuse before the quota so no daily request is used.
  if(data.mode==='agent'&&killSwitches(env).agent)return Response.json({error:PAUSED.agent,paused:'agent'},{status:503,headers:{'Cache-Control':'no-store'}});
  const access=await guardChatAccess(request,{env,fetcher});
  if(!access.allowed)return access.response;
+ if(data.projectId!==undefined){
+  const auth=access.user&&match[1]?{user:access.user,token:match[1],role:access.role,url:String(env.SUPABASE_URL||'').trim().replace(/\/$/,''),refreshed:Boolean(access.refreshed)}:null;
+  try{await resolveProjectContext(request,data,{env,fetcher,auth,attachSources:false});}
+  catch(error){return withAccess(noStore(error.message||'Project could not be loaded. Sync and retry.',error.status||503),access);}
+ }
  // Agents Dua AI may suggest: read here from the caller's own rows plus team agents, never from the client.
  delete data.agents;
  const agentsPromise=data.mode==='agent'&&access.user?.id

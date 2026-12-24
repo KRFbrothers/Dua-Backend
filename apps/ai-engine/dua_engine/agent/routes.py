@@ -118,17 +118,38 @@ def register_agent_routes(app):
         try:
             store = agent_documents.Documents(g.owner_id, agent_documents.VertexEmbeddings(engine.get_adc_client()))
             if request.method == "GET":
-                return engine.no_store(jsonify({"documents": store.list()}))
+                project_id = request.args.get("project_id")
+                if project_id is None:
+                    project_id = request.args.get("projectId")
+                file_path = request.args.get("file_path")
+                if file_path is None:
+                    file_path = request.args.get("filePath")
+                docs = store.list() if project_id is None and file_path is None else store.list(project_id=project_id, file_path=file_path)
+                return engine.no_store(jsonify({"documents": docs}))
             data = request.get_json(silent=True)
             if not isinstance(data, dict):
                 raise TypeError("Invalid document request")
+            project_id = data.get("project_id")
+            if project_id is None:
+                project_id = data.get("projectId")
+            file_path = data.get("file_path")
+            if file_path is None:
+                file_path = data.get("filePath")
             if request.method == "DELETE":
-                return engine.no_store(jsonify(store.delete(data.get("id"))))
+                return engine.no_store(jsonify(store.delete(data.get("id"), project_id=project_id, file_path=file_path)))
             if "query" in data:
-                return engine.no_store(jsonify({"matches": store.search(data["query"])}))
-            return engine.no_store(jsonify(store.add(data.get("name"), data.get("text"), data.get("id"))))
+                include_unscoped = data.get("include_unscoped")
+                if include_unscoped is None:
+                    include_unscoped = data.get("includeUnscoped", False)
+                if not isinstance(include_unscoped, bool):
+                    raise ValueError("Invalid include_unscoped flag")
+                return engine.no_store(jsonify({"matches": store.search(
+                    data["query"], project_id=project_id, include_unscoped=include_unscoped)}))
+            return engine.no_store(jsonify(store.add(
+                data.get("name"), data.get("text"), data.get("id"),
+                project_id=project_id, file_path=file_path)))
         except (ValueError, TypeError):
-            return engine.no_store(jsonify({"error": "Invalid document ID, text, name or query."}), 400)
+            return engine.no_store(jsonify({"error": "Invalid document ID, text, name, project_id, file_path or query."}), 400)
         except Exception:  # noqa: BLE001
             return engine.no_store(jsonify({"error": "Document storage or embeddings are unavailable."}), 503)
 

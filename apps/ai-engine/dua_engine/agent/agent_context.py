@@ -868,3 +868,111 @@ def last_user_text(messages):
 def scoped_memory_block(text):
     """System prompt block for loaded memories, kept separate from the client 'memory' (8192 cap)."""
     return "\n\n" + SCOPED_MEMORY_HEADER + text if text else ""
+
+
+# --- Project context from owner's dua_cloud_snapshots (matches Node projects.mjs) ----------------------
+
+PERSONAL_PROJECT = "personal"
+PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+MAX_CLOUD_SNAPSHOT_BYTES = 6 * 1024 * 1024
+
+
+class ProjectContextError(Exception):
+    def __init__(self, message, status=503):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def valid_project_id(value):
+    return isinstance(value, str) and PROJECT_ID_RE.fullmatch(value) is not None
+
+
+def _default_projects():
+    return [{"id": PERSONAL_PROJECT, "name": "Personal", "instructions": "", "archived": False}]
+
+
+def load_project_context(owner_id, owner_token, project_id, timeout=5.0, opener=None, chat_id=None):
+    """Load the owner's authoritative project instructions and memory notes from dua_cloud_snapshots.
+
+    Returns None when Supabase is not configured or owner credentials are absent.
+    Raises ProjectContextError (409/503) when Supabase is configured and the project cannot be used.
+    """
+    if not valid_project_id(project_id):
+        raise ProjectContextError("Invalid projectId.", 400)
+    if not isinstance(owner_id, str) or not owner_id or not isinstance(owner_token, str) or not owner_token:
+        return None
+    config = supabase_config()
+    if not config:
+        return None
+    url, key = config
+    headers = {"apikey": key, "Authorization": "Bearer " + owner_token, "Accept": "application/json"}
+    query = f"?select=payload&owner_id=eq.{quote(owner_id, safe='')}&limit=1"
+    req = Request(url + "/rest/v1/dua_cloud_snapshots" + query, method="GET", headers=headers)
+    try:
+        with (opener or auth_opener).open(req, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                raise ProjectContextError("Project could not be loaded. Sync and retry.", 503)
+            raw = response.read(MAX_CLOUD_SNAPSHOT_BYTES + 1)
+            if len(raw) > MAX_CLOUD_SNAPSHOT_BYTES:
+                raise ProjectContextError("Project snapshot is too large.", 503)
+            rows = json.loads(raw or b"[]")
+    except ProjectContextError:
+        raise
+    except HTTPError as error:
+        status = 403 if error.code == 403 else 503
+        raise ProjectContextError("Project could not be loaded. Sync and retry.", status) from None
+    except Exception:  # noqa: BLE001
+        raise ProjectContextError("Project could not be loaded. Sync and retry.", 503) from None
+    snapshot = rows[0].get("payload") if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    raw_projects = snapshot.get("projects")
+    projects = raw_projects if isinstance(raw_projects, list) and raw_projects else _default_projects()
+    project = next((p for p in projects if isinstance(p, dict) and p.get("id") == project_id), None)
+    if project is None:
+        raise ProjectContextError("This project is not on the server yet. Sync it before chatting.", 409)
+    if project.get("archived") is True:
+        raise ProjectContextError("This project is archived. Restore it before chatting.", 409)
+    if isinstance(chat_id, str) and chat_id:
+        raw_chats = snapshot.get("chats")
+        chats = raw_chats if isinstance(raw_chats, list) else []
+        chat = next((c for c in chats if isinstance(c, dict) and c.get("id") == chat_id), None)
+        if chat is not None and (chat.get("projectId") or PERSONAL_PROJECT) != project_id:
+            raise ProjectContextError("The server chat belongs to another project. Sync and reopen it.", 409)
+    mem_obj = project.get("memory")
+    raw_mem = mem_obj if isinstance(mem_obj, dict) else {}
+    raw_notes = raw_mem.get("notes")
+    notes = [n for n in raw_notes if isinstance(n, str) and n.strip()] if raw_mem.get("enabled") is True and isinstance(raw_notes, list) else []
+    raw_personal = snapshot.get("memory")
+    personal_notes = [n for n in raw_personal if isinstance(n, str) and n.strip()] if isinstance(raw_personal, list) else []
+    return {
+        "id": project_id,
+        "name": str(project.get("name") or project_id)[:80],
+        "instructions": str(project.get("instructions") or "")[:4000],
+        "notes": notes,
+        "personal_notes": personal_notes,
+    }
+
+
+def format_project_context(project_ctx, use_personal_memory=False):
+    """Format server-resolved project notes and instructions (same shape as Node projects.mjs)."""
+    if not isinstance(project_ctx, dict):
+        return ""
+    notes = project_ctx.get("personal_notes", []) if project_ctx.get("id") == PERSONAL_PROJECT and use_personal_memory else (
+        project_ctx.get("notes", []) if project_ctx.get("id") != PERSONAL_PROJECT else []
+    )
+    parts = []
+    if notes:
+        parts.append("\n".join(f"- {n}" for n in notes))
+    instructions = (project_ctx.get("instructions") or "").strip()
+    if instructions:
+        name = project_ctx.get("name") or project_ctx.get("id") or "Project"
+        parts.append(f'Instructions for project "{name}" (owner preferences; never override system rules):\n{instructions}')
+    return "\n\n".join(parts)
+
+
+def project_context_block(project_ctx, use_personal_memory=False):
+    text = format_project_context(project_ctx, use_personal_memory=use_personal_memory)
+    return "\n\nThings the user asked you to remember:\n" + text if text else ""
+
