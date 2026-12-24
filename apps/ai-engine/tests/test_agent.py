@@ -593,3 +593,89 @@ def test_direct_reply_trace_logs_thinking_level_and_tokens(monkeypatch):
     assert end["thinking_level"] == "medium" and end["thinking_tokens"] == 7
     assert "prompt" not in str(end)
 
+
+def test_agent_mode_decodes_inline_attachments_once_across_casual_adk_and_legacy(model, monkeypatch):
+    import base64
+
+    from dua_engine.agent import agent_adk, agent_store
+    from dua_engine.core import request_auth, routing
+
+    img_b64 = base64.b64encode(b"fake-png-bytes").decode("ascii")
+    messages = [
+        {"role": "user", "text": "Earlier turn", "attachments": [{"mimeType": "image/png", "data": img_b64}]},
+        {"role": "model", "text": "Earlier reply"},
+        {"role": "user", "text": "Latest AI news?", "attachments": [{"mimeType": "image/png", "data": img_b64}]},
+    ]
+    inline_decodes = []
+    orig_decode = request_auth.decode_attachments
+
+    def tracked_decode(raw):
+        if raw:
+            inline_decodes.append(len(raw))
+        return orig_decode(raw)
+
+    build_calls = []
+    orig_build = engine.build_contents
+
+    def tracked_build(msgs, atts):
+        build_calls.append(len(msgs))
+        return orig_build(msgs, atts)
+
+    monkeypatch.setattr(request_auth, "decode_attachments", tracked_decode)
+    monkeypatch.setattr(engine, "decode_attachments", tracked_decode)
+    monkeypatch.setattr(engine, "build_contents", tracked_build)
+    monkeypatch.setattr(engine, "make_part",
+                        lambda text=None, data=None, mime_type=None: ("text", text) if data is None else ("data", mime_type, data))
+    monkeypatch.setattr(agent_store, "approvals", lambda: None)
+
+    # 1. Casual path with replyLanguage
+    monkeypatch.setattr(engine, "route_agent", lambda *a, **k: "chat")
+    monkeypatch.setattr(agent_adk, "enabled", lambda: False)
+    r = engine.app.test_client().post("/api/chat", json={**BODY, "messages": messages, "replyLanguage": "Hindi"})
+    assert events(r)[-1]["type"] == "done"
+    assert len(build_calls) == 1
+    assert len(inline_decodes) == 2  # once per user turn with inline attachment, never duplicated
+    assert "Reply in Hindi" in json.dumps(model.calls[-1]["contents"], default=str)
+
+    # 2. ADK path with contextActions + replyLanguage
+    build_calls.clear()
+    inline_decodes.clear()
+    adk_seen = []
+
+    def fake_adk_run(env, last, *a, **k):
+        adk_seen.append(env["adk_contents"])
+        return "ADK ok", SimpleNamespace(sources=[], steps=[], pending=[], cancelled=False)
+
+    monkeypatch.setattr(agent_adk, "enabled", lambda: True)
+    monkeypatch.setattr(agent_adk, "run", fake_adk_run)
+    r = engine.app.test_client().post("/api/chat", json={
+        **BODY, "messages": messages, "contextActions": ["remember"], "replyLanguage": "Hindi",
+    })
+    assert events(r)[-1]["type"] == "done"
+    assert len(build_calls) == 1
+    assert len(inline_decodes) == 2
+    adk_json = json.dumps(adk_seen[0], default=str)
+    assert "tapped Memory" in adk_json and "Reply in Hindi" in adk_json
+
+    # 3. ADK fallback to legacy agent_tools.run reuses env["adk_contents"] without re-decoding
+    build_calls.clear()
+    inline_decodes.clear()
+    monkeypatch.setenv("DUA_ENABLE_LEGACY_LOOP", "1")
+    monkeypatch.setattr(agent_adk, "run", lambda *a, **k: None)
+    r = engine.app.test_client().post("/api/chat", json={
+        **BODY, "messages": messages, "contextActions": ["recall"],
+    })
+    assert events(r)[-1]["type"] == "done"
+    assert len(build_calls) == 1
+    assert len(inline_decodes) == 2
+
+    # 4. with_contents_suffix never mutates the original contents list or parts
+    original = orig_build(messages, [])
+    snapshot = json.dumps(original, default=str)
+    suffixed = routing.with_contents_suffix(original, "Extra instruction")
+    assert suffixed is not None and suffixed is not original
+    assert json.dumps(original, default=str) == snapshot
+    assert "Extra instruction" in json.dumps(suffixed[-1], default=str)
+    assert suffixed[0] is original[0]
+
+

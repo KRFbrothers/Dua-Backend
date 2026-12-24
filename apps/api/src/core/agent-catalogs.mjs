@@ -6,6 +6,7 @@ import {
   isObject,
   noStore,
   ok,
+  pageNumber,
   presentAgent,
   presentSkill,
   readBody,
@@ -42,11 +43,6 @@ const presentCatalogItem = (row, installed) => ({
   version: row.version,
   installed,
 });
-
-function pageNumber(raw, fallback) {
-  if (raw === null || raw === '') return fallback;
-  return /^\d{1,7}$/.test(raw) ? Number(raw) : NaN;
-}
 
 export async function handleSkillCatalog(request, { url, parts, db, rowsOf, ownerFilter, owner, starterMap }) {
   const installedIds = async slugs => {

@@ -31,6 +31,7 @@ def register_chat_routes(app):
         if not isinstance(data, dict):
             return jsonify({"error": "Invalid request."}), 400
         resume_id = data.get("resumeRun")
+        saved = None
         if resume_id is not None:
             import asyncio
 
@@ -287,8 +288,10 @@ def register_chat_routes(app):
                  # Skill ids the app sent; only the shadow skill router reads them (skill_router.py).
                  "requested_skills": list(data.get("skills") or []) if agent and isinstance(data.get("skills"), list) else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
+                 "adk_saved_session": saved,
                  "trace_context": trace_context,
-                 "adk_request": _trim_adk_request(data)}
+                 "adk_request": _trim_adk_request(data),
+                 "built_contents": contents}
 
         # Save this turn in the owner's conversation (dua_messages) when the app sent a conversation_id:
         # the user turn starts asynchronously alongside the stream, and the reply waits for its outcome

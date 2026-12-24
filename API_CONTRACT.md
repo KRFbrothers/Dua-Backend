@@ -131,7 +131,7 @@ Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mo
 
 `model` is `Dua`, `Gemini`, `ChatGPT`, `Claude`, `Grok`, or `Kimi`. `mode` is `auto`, `reasoning`, or `build`. `messages` is `[{ "role": "user"|"model", "text": "", "attachmentText": "", "files": [] }]`. The last message is `user`.
 
-`stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`. Agent mode on the engine's `POST /api/chat` (reached through `POST /api/agent/chat`) can also send `space_artifact_saved` and `space_memory_saved`, each `{ "type", "id", "title_or_topic", "kind" }`, after a Space save (see "Space Week 3" below), and `channel_rule_saved` `{ "type", "id", "rule", "channelId" }` after a channel rule save (see "Chat channels"); all three are in `apps/api/src/core/sse.mjs` `TYPES`.
+`stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`. When earlier stored-file attachments in conversation history exceed `DUA_HISTORY_FILES` (default 4) and are not re-sent to the model, `POST /api/chat` appends a short omission summary naming the skipped files to `notice` (sent as an SSE `notice` event when `stream: true` and as `notice` in the JSON reply when `stream: false`). Agent mode on the engine's `POST /api/chat` (reached through `POST /api/agent/chat`) can also send `space_artifact_saved` and `space_memory_saved`, each `{ "type", "id", "title_or_topic", "kind" }`, after a Space save (see "Space Week 3" below), and `channel_rule_saved` `{ "type", "id", "rule", "channelId" }` after a channel rule save (see "Chat channels"); all three are in `apps/api/src/core/sse.mjs` `TYPES`.
 
 `replyLanguage` (engine `POST /api/chat`, also through `POST /api/agent/chat`, Agent mode only) is one of the engine's `REPLY_LANGUAGES` (`English`, `Hindi`, `Hinglish`, `Urdu`, `Bengali`, `Arabic`, `Spanish`, `French`, `German`, `Portuguese`, `Russian`, `Turkish`, `Indonesian`, `Chinese`, `Japanese`, `Korean`). The engine adds "Reply in <language>" to the last user turn. Anything else, or outside Agent mode, is `400` `replyLanguage must be one of the supported languages in Agent mode.` It is never free text.
 
@@ -159,6 +159,8 @@ Owner storage. `POST` bodies are JSON.
 | `POST /api/files/delete-all` | `{}` | `{ "deleted": 1 }` |
 | `GET /api/files/usage` | none | `{ "files": 0, "bytes": 0, "maxBytes": 0, "bucket": "dua-files" }` |
 | `GET /api/files/list` | none | `{ "files": [{ "path": "", "name": "", "mimeType": "", "size": 0 }], "truncated": false }` |
+
+Stored uploads (`POST /api/files/sign`, `GET /api/config` `files.types`) accept images (`JPEG`, `PNG`, `WebP`), `PDF`, Office documents (`DOCX`, `PPTX` — extracted to bounded plain text server-side on `POST /api/chat`, returning `422` for invalid, encrypted, oversized, or DTD-containing archives), spreadsheets (`XLSX`, `XLS`, `ODS`, `CSV`), UTF-8 text and source-code types (`TXT`, `TSV`, `MD`, `JSON`, `XML`, `YAML`, `TOML`, `HTML`, `CSS`, `JS`, `PY`, `JAVA`, `KT`, `C`, `H`, `CPP`, `GO`, `RS`, `SWIFT`, `SQL`, `SH`, `LOG`, matching `TEXT_TYPES` in `attachments.mjs`), and audio (`M4A`, `AAC`, `MP3`, `WAV`, `OGG`, `OPUS`, `WEBM`, `FLAC`). Storage object paths remain `<owner_uuid>/<random_uuid>.<ext>` (1-to-5 character extensions). `POST /api/files/sign` persists the trimmed original filename in owner-scoped `dua_file_metadata`; `GET /api/files/list` returns the saved `name` and `mimeType`, falling back to the UUID basename for legacy objects without metadata. `POST /api/files/delete` and `POST /api/files/delete-all` clean up matching metadata rows.
 
 ### Imagine and voice
 
@@ -407,7 +409,7 @@ Extends `/api/artifacts` and `/api/memories` above; it adds no new table. Owner 
 | `GET /api/artifacts?limit=20&cursor=` | optional `q`, `type` (a `kind` value: `website`, `slides`, `document`, `image`, `code`, `data`, `other`), `source` (`chat`\|`agent` or `manual`\|`user`), `bookmarked=true\|false`, plus the old `saved`, `kind`, `conversation_id` | `{ "artifacts": [ artifact ], "has_more": true, "next_cursor": "eyJjYSI6..." }`. A bad filter is `400` |
 | `GET /api/artifacts/:id` | none | `{ "artifact": artifact }`; `404` when it is not the caller's or is soft-deleted |
 | `PATCH /api/artifacts/:id` | `{ "title"?: "", "tags"?: [], "saved"?: true, "is_bookmarked"?: true, "opened_at"?: "ISO-8601"\|null }` | `{ "artifact": artifact }`. `created_at`, `createdAt`, `created_at_ms` or `createdAtMs` in the body is `400` `created_at cannot be changed.`; nothing to change is `400`; `404` when not found. A title or tags change moves `updatedAtMs`; a bookmark or open does not. `PUT` is unchanged |
-| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters. `unread` also works without paging |
+| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, `fields=summary`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters, and runs concurrently with the list query. `unread` and `fields=summary` also work without paging; `fields=summary` omits `body` from the PostgREST query and each returned memory (any other `fields` value is `400`) |
 | `GET /api/memories/:id` | none | `{ "memory": memory }`; `404` when not the caller's or soft-deleted. `GET /api/memories/topics` is still the topic list |
 | `POST /api/memories/:id/read` | none | `{ "memory": memory }` with `readAt` set to now and `is_new` `false`; `404` when not found |
 | `POST /api/memories/read-all` | none | `{ "updated": 2, "unread_count": 0 }`: marks only the caller's own live unread memories. Matched before `/:id`; `PUT`/`DELETE` on this path still address a memory whose id is `read-all` |
@@ -464,7 +466,7 @@ Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated (at most 200 custom agent rows) |
+| `GET /api/agents` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`), `fields=summary` (omits `systemPrompt`; any other `fields` value is `400`) | `{ "agents": [ agent ] }`, pinned first, then most recently updated |
 | `POST /api/agents` | `{ "id"?: "slug", "name": "Name", "description"?: "", "mode"?: "auto"\|"agent"\|"reasoning"\|"build", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `201` `{ "agent": agent }`. The official agent ID (`dua-ai`) cannot be created via POST |
 | `GET /api/agents/:id` | none | `{ "agent": agent }`, `404` when not found |
 | `PUT /api/agents/:id` | `{ "name"?: "", "description"?: "", "mode"?: "", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `{ "agent": agent }`. For official agents, custom overrides are persisted for the Dua AI owner only (`403` otherwise); mode and id are immutable |
@@ -505,7 +507,7 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills (at most 200 custom/override rows) |
+| `GET /api/skills` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`), `fields=summary` (omits `body`; any other `fields` value is `400`) | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills |
 | `POST /api/skills` | `{ "id"?: "slug", "agentId"?: "dua-ai", "title": "Title", "summary"?: "", "body"?: "", "enabled"?: true }` | `201` `{ "skill": skill }`. Starter skill IDs cannot be created via POST (`409`, use PUT) |
 | `GET /api/skills/:id` | none | `{ "skill": skill }`, `404` when not found |
 | `PUT /api/skills/:id` | `{ "title"?: "", "summary"?: "", "body"?: "", "enabled"?: true, "agentId"?: "" }` | `{ "skill": skill }`. For starter skills, overrides (e.g. enable/disable) are persisted |
@@ -615,7 +617,7 @@ On the official Dua AI agent (`dua-ai`), every route answers anyone but the Dua 
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/instructions` | none | `{ "instructions": [ instruction ] }`, newest first, at most 200 |
+| `GET /api/agents/:id/instructions` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`) | `{ "instructions": [ instruction ] }`, newest first |
 | `POST /api/agents/:id/instructions` | `{ "instruction": "Always respond in concise Kotlin", "isActive"?: true }` | `201` `{ "instruction": instruction }` |
 | `GET /api/agents/:id/instructions/:instructionId` | none | `{ "instruction": instruction }`, `404` when not found |
 | `PUT /api/agents/:id/instructions/:instructionId` | `{ "instruction"?: "...", "isActive"?: false }` | `{ "instruction": instruction }`, `404` when not found |
@@ -639,7 +641,7 @@ Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the age
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/triggers` | none | `{ "triggers": [ trigger ] }`, newest first, at most 200 |
+| `GET /api/agents/:id/triggers` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`) | `{ "triggers": [ trigger ] }`, newest first |
 | `POST /api/agents/:id/triggers` | `{ "triggerType": "schedule", "cronExpr"?: "0 9 * * 1-5", "prompt": "Morning summary", "conversationId"?: null, "enabled"?: true }` | `201` `{ "trigger": trigger }` |
 | `GET /api/agents/:id/triggers/:triggerId` | none | `{ "trigger": trigger }`, `404` when not found |
 | `PUT /api/agents/:id/triggers/:triggerId` | `{ "triggerType"?: "", "cronExpr"?: "", "prompt"?: "", "conversationId"?: null, "enabled"?: false }` | `{ "trigger": trigger }`, `404` when not found |
@@ -997,7 +999,7 @@ The engine router is server-side only and does not change any request or respons
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/agent/capabilities` | none | `{ "adkEnabled": false, "storage": {}, "embeddingConfigured": false, "providerRoutes": {}, "customTools": [], "tools": [], "toolCatalog": [{ "id": "", "available": true, "reason": null }], "answerStreaming": true, "codingExecution": {}, "codingCheckpoints": {}, "deviceAutomation": {}, "liveProvidersVerified": false, "build": "unknown" }` |
-| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` |
+| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` (on `failed`: also `"retryable": true|false`, `"outcomeUncertain": true|false`, and optional `"retryApproval"` approval card with a fresh single-use `id`, capped at 3 retries per chain) |
 | `GET /api/agent/notes/status` | none | `{ "enabled": false, "ready": false, "reason": "" }` |
 | `POST /api/agent/notes/reindex` | `{ "offset": 0, "limit": 20 }` | `{ "indexed": 0, "nextOffset": 0, "more": false }` |
 | `GET /api/agent/documents` | none | `{ "documents": [{ "id": "", "name": "", "kind": "document" }] }` |

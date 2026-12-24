@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeSpreadsheet } from './spreadsheet-fixtures.mjs';
 import { handleFiles, validateUploadRequest, filesConfiguration } from '../src/core/files.mjs';
-import { storedType, ownsPath, validFileRef } from '../src/core/file-types.mjs';
+import { storedType, ownsPath, validFileRef, STORED_TYPES } from '../src/core/file-types.mjs';
+import { TEXT_TYPES } from '../src/core/attachments.mjs';
 import { storageConfig } from '../src/core/storage.mjs';
 import { spreadsheetToText, sheetLimits } from '../src/core/sheets.mjs';
 import { handleService } from '../src/server/service-handler.mjs';
@@ -207,18 +208,137 @@ test('spreadsheets become compact CSV with row/column caps and truncation notes'
 
 test('library list is read-only, owner-scoped and returns metadata without links or credentials', async () => {
   const name = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.png';
-  const fetcher = router([[SUPA + '/storage/v1/object/list/dua-files', (url, init, recorded) => {
-    assert.equal(recorded.json.prefix, UID + '/');
-    assert.equal(recorded.headers.get('authorization'), 'Bearer user-token');
-    return Response.json([{ id: '1', name, metadata: { size: 123, secret: 'never-return' } },
-      { id: '2', name: '../private.png', metadata: { size: 99 } }, { id: null, name: 'folder' }]);
-  }]]);
+  const fetcher = router([
+    [SUPA + '/storage/v1/object/list/dua-files', (url, init, recorded) => {
+      assert.equal(recorded.json.prefix, UID + '/');
+      assert.equal(recorded.headers.get('authorization'), 'Bearer user-token');
+      return Response.json([{ id: '1', name, metadata: { size: 123, secret: 'never-return' } },
+        { id: '2', name: '../private.png', metadata: { size: 99 } }, { id: null, name: 'folder' }]);
+    }],
+    [SUPA + '/rest/v1/dua_file_metadata?', () => Response.json([])],
+  ]);
   const response = await handleService(filesRequest('list', null, { method: 'GET' }), { env: filesEnv, fetcher });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.deepEqual(await response.json(), { files: [{ path: `${UID}/${name}`, name, mimeType: 'image/png', size: 123 }], truncated: false });
-  assert.equal(fetcher.calls.length, 2, 'only owner verification and a bounded private folder listing');
+  assert.equal(fetcher.calls.length, 3, 'only owner verification, private folder listing, and file metadata lookup');
   assert.ok(!fetcher.calls.some(call => call.method === 'DELETE' || call.url.includes('/sign/')));
+});
+
+test('stored upload allowlist covers .docx, .pptx, all inline TEXT_TYPES, and 1-char extensions', () => {
+  for (const mime of TEXT_TYPES) {
+    assert.ok(STORED_TYPES[mime], `missing TEXT_TYPES entry in STORED_TYPES: ${mime}`);
+  }
+  assert.deepEqual(
+    validateUploadRequest({ name: 'Proposal.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: 1024 }, MB),
+    { mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', kind: 'document', ext: 'docx' }
+  );
+  assert.deepEqual(
+    validateUploadRequest({ name: 'Deck.pptx', mimeType: 'application/octet-stream', size: 2048 }, MB),
+    { mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', kind: 'document', ext: 'pptx' }
+  );
+  assert.deepEqual(
+    validateUploadRequest({ name: 'main.c', mimeType: 'application/octet-stream', size: 256 }, MB),
+    { mimeType: 'text/x-c', kind: 'text', ext: 'c' }
+  );
+  assert.deepEqual(
+    validateUploadRequest({ name: 'util.h', mimeType: 'text/x-c', size: 128 }, MB),
+    { mimeType: 'text/x-c', kind: 'text', ext: 'c' }
+  );
+  assert.deepEqual(
+    validateUploadRequest({ name: 'script.py', mimeType: 'text/x-python', size: 512 }, MB),
+    { mimeType: 'text/x-python', kind: 'text', ext: 'py' }
+  );
+  assert.equal(ownsPath(path(undefined, 'c'), UID), true);
+  assert.equal(ownsPath(path(undefined, 'h'), UID), true);
+  assert.equal(validFileRef({ path: path(undefined, 'c'), name: 'main.c', mimeType: 'text/x-c', size: 12 }), true);
+  assert.equal(validFileRef({ path: path(undefined, 'docx'), name: 'notes.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: 50 }), true);
+  assert.equal(validFileRef({ path: path(undefined, 'pptx'), name: 'slides.pptx', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', size: 50 }), true);
+});
+
+test('POST /api/files/sign saves original filename metadata and tolerates non-fatal metadata write failures', async () => {
+  const saved = [];
+  const fetcher = router([
+    [SUPA + '/storage/v1/object/upload/sign/dua-files/', url => Response.json({ url: new URL(url).pathname.replace('/storage/v1', '') + '?token=up-token' })],
+    [(url, init) => url === SUPA + '/rest/v1/dua_file_metadata' && init.method === 'POST', (url, init, call) => {
+      assert.equal(call.headers.get('authorization'), 'Bearer user-token');
+      assert.equal(call.headers.get('apikey'), 'sb_publishable_test');
+      saved.push(call.json);
+      return new Response(null, { status: 201 });
+    }],
+  ]);
+  const res = await handleFiles(filesRequest('sign', { name: '  Q4 Roadmap.docx  ', mimeType: 'application/octet-stream', size: 4096 }), { env: filesEnv, fetcher });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.match(body.path, new RegExp(`^${UID}/[0-9a-f-]{36}\\.docx$`));
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0], {
+    owner_id: UID,
+    path: body.path,
+    original_name: 'Q4 Roadmap.docx',
+    mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    size_bytes: 4096,
+  });
+
+  // Non-fatal metadata write failure must not break sign or leak storage path in an error.
+  const failing = router([
+    [SUPA + '/storage/v1/object/upload/sign/dua-files/', url => Response.json({ url: new URL(url).pathname.replace('/storage/v1', '') + '?token=up-token' })],
+    [SUPA + '/rest/v1/dua_file_metadata', () => new Response('relation missing', { status: 404 })],
+  ]);
+  const fallbackRes = await handleFiles(filesRequest('sign', { name: 'app.py', mimeType: 'text/x-python', size: 99 }), { env: filesEnv, fetcher: failing });
+  assert.equal(fallbackRes.status, 200);
+  const fallbackBody = await fallbackRes.json();
+  assert.equal(fallbackBody.kind, 'text');
+  assert.equal(fallbackBody.mimeType, 'text/x-python');
+});
+
+test('GET /api/files/list returns saved original filenames and falls back to UUID basenames for legacy files', async () => {
+  const docxFile = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.docx';
+  const legacyFile = 'bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee.pdf';
+  const fetcher = router([
+    [SUPA + '/storage/v1/object/list/dua-files', () => Response.json([
+      { id: '1', name: docxFile, metadata: { size: 3200 } },
+      { id: '2', name: legacyFile, metadata: { size: 900 } },
+    ])],
+    [SUPA + '/rest/v1/dua_file_metadata?', (url, init, call) => {
+      assert.equal(call.headers.get('authorization'), 'Bearer user-token');
+      return Response.json([
+        { path: `${UID}/${docxFile}`, original_name: 'Project Spec.docx', mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+      ]);
+    }],
+  ]);
+  const res = await handleService(filesRequest('list', null, { method: 'GET' }), { env: filesEnv, fetcher });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    files: [
+      { path: `${UID}/${docxFile}`, name: 'Project Spec.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: 3200 },
+      { path: `${UID}/${legacyFile}`, name: legacyFile, mimeType: 'application/pdf', size: 900 },
+    ],
+    truncated: false,
+  });
+});
+
+test('POST /api/files/delete and delete-all remove dua_file_metadata rows for deleted files', async () => {
+  const filePath = path('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'py');
+  const metadataDeletes = [];
+  const fetcher = router([
+    [SUPA + '/rest/v1/dua_cloud_snapshots?', () => Response.json([])],
+    [(url, init) => url === SUPA + '/storage/v1/object/dua-files' && init.method === 'DELETE', (url, init) => Response.json(JSON.parse(init.body).prefixes.map(name => ({ name })))],
+    [SUPA + '/storage/v1/object/list/dua-files', () => Response.json([])],
+    [(url, init) => url.startsWith(SUPA + '/rest/v1/dua_file_metadata?') && init.method === 'DELETE', url => {
+      metadataDeletes.push(url);
+      return new Response(null, { status: 204 });
+    }],
+  ]);
+  const del = await handleFiles(filesRequest('delete', { paths: [filePath] }), { env: filesEnv, fetcher });
+  assert.equal(del.status, 200);
+  assert.equal(metadataDeletes.length, 1);
+  assert.ok(decodeURIComponent(metadataDeletes[0]).includes(filePath));
+
+  const delAll = await handleFiles(filesRequest('delete-all', {}), { env: filesEnv, fetcher });
+  assert.equal(delAll.status, 200);
+  assert.equal(metadataDeletes.length, 2);
+  assert.equal(metadataDeletes[1], `${SUPA}/rest/v1/dua_file_metadata?owner_id=eq.${UID}`);
 });
 
 test('library list refuses anonymous, foreign-account, write-method and cross-origin requests', async () => {
