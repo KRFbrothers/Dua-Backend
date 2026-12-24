@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
 import {
   maybeNightlyReorganize, normalizedTitle, parseReorganizeReply, planDuplicateMerge, planTopicRegroup,
-  profileBody, reorganizeMemories, resetNightlyReorganize, NEXT_ACTIONS_MEMORY_ID, PROFILE_MEMORY_ID,
+  postgrestInFilter, profileBody, reorganizeMemories, resetNightlyReorganize, NEXT_ACTIONS_MEMORY_ID, PROFILE_MEMORY_ID,
 } from '../src/core/memory-reorganize.mjs';
 import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
 
@@ -22,27 +22,73 @@ const row = (id, extra = {}) => ({
 
 const reply = (payload) => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] });
 
-/** dua_memories filtered by owner (standing in for RLS), with PATCH by id or topic and the upsert POST. */
-function store(seed, model = () => reply({ summary: 'Builds Dua.', profile: [{ heading: 'Projects', points: ['Builds the Dua app'] }], nextActions: ['Ship step 5'], topics: {} })) {
+function parsePostgrestFilter(raw) {
+  if (raw === null) return null;
+  if (raw.startsWith('eq.')) return new Set([raw.slice(3)]);
+  if (raw.startsWith('in.(') && raw.endsWith(')')) {
+    const inner = raw.slice(4, -1);
+    const values = [];
+    let i = 0;
+    while (i < inner.length) {
+      if (inner[i] === '"') {
+        i += 1;
+        let value = '';
+        while (i < inner.length) {
+          if (inner[i] === '\\' && i + 1 < inner.length) {
+            value += inner[i + 1];
+            i += 2;
+          } else if (inner[i] === '"') {
+            i += 1;
+            break;
+          } else {
+            value += inner[i];
+            i += 1;
+          }
+        }
+        values.push(value);
+        if (inner[i] === ',') i += 1;
+      } else {
+        const comma = inner.indexOf(',', i);
+        if (comma === -1) { values.push(inner.slice(i)); break; }
+        values.push(inner.slice(i, comma));
+        i = comma + 1;
+      }
+    }
+    return new Set(values);
+  }
+  throw new Error(`Unsupported filter: ${raw}`);
+}
+
+/** dua_memories filtered by owner (standing in for RLS), with eq/in PATCH/DELETE and single or array upsert POST. */
+function store(seed, model = () => reply({ summary: 'Builds Dua.', profile: [{ heading: 'Projects', points: ['Builds the Dua app'] }], nextActions: ['Ship step 5'], topics: {} }), { onTableRequest } = {}) {
   const rows = seed.map(r => ({ ...r }));
   const prompts = [];
   const fetcher = router([
     [GEMINI, (url, init) => { prompts.push(JSON.parse(init.body).contents[0].parts[0].text); return model(); }],
-    [url => url.startsWith(TABLE), (url, init) => {
+    [url => url.startsWith(TABLE), async (url, init) => {
       const method = init.method || 'GET';
       const query = new URL(url).searchParams;
-      const ownerId = query.get('owner_id')?.replace(/^eq\./, '');
-      const id = query.get('memory_id')?.replace(/^eq\./, '');
-      const topic = query.get('topic')?.replace(/^eq\./, '');
       const body = init.body ? JSON.parse(init.body) : null;
-      const match = r => (!ownerId || r.owner_id === ownerId) && (id === undefined || r.memory_id === id) && (topic === undefined || r.topic === topic);
+      if (onTableRequest) {
+        const override = await onTableRequest({ url, method, query, body, rows });
+        if (override) return override;
+      }
+      const ownerFilter = parsePostgrestFilter(query.get('owner_id'));
+      const idFilter = parsePostgrestFilter(query.get('memory_id'));
+      const topicFilter = parsePostgrestFilter(query.get('topic'));
+      const match = r => (!ownerFilter || ownerFilter.has(r.owner_id))
+        && (!idFilter || idFilter.has(r.memory_id))
+        && (!topicFilter || topicFilter.has(r.topic));
       if (method === 'GET') return Response.json(rows.filter(match));
       if (method === 'PATCH') { rows.filter(match).forEach(r => Object.assign(r, body)); return new Response(null, { status: 204 }); }
       if (method === 'DELETE') { for (let i = rows.length - 1; i >= 0; i--) if (match(rows[i])) rows.splice(i, 1); return new Response(null, { status: 204 }); }
       if (method === 'POST') {
         assert.equal(query.get('on_conflict'), 'owner_id,memory_id');
-        const at = rows.findIndex(r => r.owner_id === body.owner_id && r.memory_id === body.memory_id);
-        if (at >= 0) rows[at] = { ...rows[at], ...body }; else rows.push(body);
+        const items = Array.isArray(body) ? body : [body];
+        for (const item of items) {
+          const at = rows.findIndex(r => r.owner_id === item.owner_id && r.memory_id === item.memory_id);
+          if (at >= 0) rows[at] = { ...rows[at], ...item }; else rows.push(item);
+        }
         return new Response(null, { status: 201 });
       }
       return Response.json({ error: 'unexpected' }, { status: 500 });
@@ -255,4 +301,161 @@ test('POST /api/memories/enhance-prompt returns original prompt when no safe glo
   assert.equal(json.enhancedPrompt, 'plan tomorrow');
   assert.equal(json.usedMemoryCount, 0);
   assert.equal(prompts.length, 0);
+});
+
+test('postgrestInFilter quotes and escapes commas, quotes, backslashes and parentheses', () => {
+  const values = ['plain', 'a,b', 'say "hi"', 'c\\d', 'work (2026)'];
+  const filter = postgrestInFilter(values);
+  assert.ok(filter.startsWith('in.(') && filter.endsWith(')'));
+  assert.ok(!filter.includes('work (2026)'));
+  const decoded = new URL(`https://example.test/?v=${filter}`).searchParams.get('v');
+  assert.deepEqual([...parsePostgrestFilter(decoded)], values);
+});
+
+test('reorganizeMemories batches deletes, topic renames, chunked topic assignments and summary upserts', async () => {
+  const seed = [
+    // 2 duplicate merge groups with 4 total deletes
+    row('dup_keep_1', { title: 'Uses Kotlin', body: 'keeper body', updated_at_ms: 100 }),
+    row('dup_del_1a', { title: 'uses kotlin', tags: ['kotlin'], updated_at_ms: 99 }),
+    row('dup_del_1b', { title: 'uses kotlin!', tags: ['android'], updated_at_ms: 98 }),
+    row('dup_keep_2', { title: 'Drinks Coffee', body: 'long', updated_at_ms: 100 }),
+    row('dup_del_2a', { title: 'drinks coffee', summary: 'Morning espresso', updated_at_ms: 97 }),
+    row('dup_del_2b', { title: 'Drinks coffee!', updated_at_ms: 96 }),
+    // Topic spelling variants (including special chars) collapsing into one canonical spelling
+    row('ren_1', { title: 'App note 1', topic: 'Dua, App (v1)', updated_at_ms: 90 }),
+    row('ren_2', { title: 'App note 2', topic: 'Dua, App (v1)', updated_at_ms: 89 }),
+    row('ren_3', { title: 'App note 3', topic: 'dua, app (v1)', updated_at_ms: 88 }),
+    row('ren_4', { title: 'App note 4', topic: 'DUA,  APP  (v1)', updated_at_ms: 87 }),
+  ];
+  // 55 untopicked memories (> 50 chunk size) plus 3 for a second topic
+  const modelTopics = {};
+  for (let i = 0; i < 55; i += 1) {
+    const id = i === 0 ? 'mem_id,with"quote\\and(paren)' : `mem_untop_${i}`;
+    seed.push(row(id, { title: `Untopicked ${i}`, updated_at_ms: 500 - i }));
+    modelTopics[id] = 'Projects';
+  }
+  for (let i = 0; i < 3; i += 1) {
+    const id = `mem_health_${i}`;
+    seed.push(row(id, { title: `Health ${i}`, updated_at_ms: 400 - i }));
+    modelTopics[id] = 'Health';
+  }
+
+  const { rows, fetcher } = store(seed, () => reply({
+    summary: 'Organized.',
+    profile: [{ heading: 'Projects', points: ['Builds Dua'] }],
+    nextActions: ['Ship batching'],
+    topics: modelTopics,
+  }));
+
+  const result = await reorganizeMemories({ owner, env, fetcher, now: 2000 });
+  assert.equal(result.merged, 2);
+  assert.equal(result.deleted, 4);
+  assert.equal(result.topicsRenamed, 2);
+  assert.equal(result.topicsAssigned, 58);
+
+  // Verify data integrity
+  for (const delId of ['dup_del_1a', 'dup_del_1b', 'dup_del_2a', 'dup_del_2b']) {
+    assert.equal(rows.find(r => r.memory_id === delId), undefined);
+  }
+  assert.deepEqual(rows.find(r => r.memory_id === 'dup_keep_1').tags, ['kotlin', 'android']);
+  assert.equal(rows.find(r => r.memory_id === 'dup_keep_2').summary, 'Morning espresso');
+  assert.equal(rows.find(r => r.memory_id === 'ren_3').topic, 'Dua, App (v1)');
+  assert.equal(rows.find(r => r.memory_id === 'ren_4').topic, 'Dua, App (v1)');
+  assert.equal(rows.find(r => r.memory_id === 'mem_id,with"quote\\and(paren)').topic, 'Projects');
+  assert.equal(rows.find(r => r.memory_id === 'mem_untop_54').topic, 'Projects');
+  assert.equal(rows.find(r => r.memory_id === 'mem_health_2').topic, 'Health');
+  assert.ok(rows.find(r => r.memory_id === PROFILE_MEMORY_ID));
+  assert.ok(rows.find(r => r.memory_id === NEXT_ACTIONS_MEMORY_ID));
+
+  // Verify reduced HTTP write counts:
+  // 2 keeper PATCHes + 1 batched DELETE + 1 batched rename PATCH + 3 topic assignment PATCHes (50 + 5 + 3) + 1 batched POST = 8 writes (vs 68 serial writes)
+  const tableCalls = fetcher.find(TABLE);
+  const writes = tableCalls.filter(c => c.method !== 'GET');
+  assert.equal(writes.filter(c => c.method === 'DELETE').length, 1);
+  assert.equal(writes.filter(c => c.method === 'POST').length, 1);
+  assert.equal(writes.filter(c => c.method === 'PATCH').length, 6);
+  assert.equal(writes.length, 8);
+  const postBody = writes.find(c => c.method === 'POST').json;
+  assert.ok(Array.isArray(postBody));
+  assert.equal(postBody.length, 2);
+});
+
+test('merge safety: a failed keeper PATCH prevents any duplicate DELETE', async () => {
+  const { rows, fetcher } = store(
+    [
+      row('keep_a', { title: 'Uses Kotlin', body: 'keeper', updated_at_ms: 10 }),
+      row('del_a', { title: 'uses kotlin', tags: ['kotlin'], updated_at_ms: 5 }),
+      row('keep_b', { title: 'Likes Tea', body: 'keeper', updated_at_ms: 10 }),
+      row('del_b', { title: 'likes tea', tags: ['tea'], updated_at_ms: 5 }),
+    ],
+    undefined,
+    {
+      onTableRequest: ({ method, query }) => {
+        if (method === 'PATCH' && query.get('memory_id') === 'eq.keep_a') {
+          return new Response(null, { status: 500 });
+        }
+        return null;
+      },
+    },
+  );
+  await assert.rejects(reorganizeMemories({ owner, env, fetcher }), e => e.status === 502);
+  const deletes = fetcher.find(TABLE).filter(c => c.method === 'DELETE');
+  assert.equal(deletes.length, 0);
+  assert.ok(rows.find(r => r.memory_id === 'del_a'));
+  assert.ok(rows.find(r => r.memory_id === 'del_b'));
+});
+
+test('batched write failures map 401 and 502 status codes and skip summary page upserts', async () => {
+  for (const [remoteStatus, expectedStatus] of [[401, 401], [503, 502]]) {
+    const { rows, fetcher } = store(
+      [
+        row('mem_1', { title: 'First memory', updated_at_ms: 10 }),
+        row('mem_2', { title: 'Second memory', updated_at_ms: 9 }),
+      ],
+      () => reply({
+        summary: 'Summary.',
+        profile: [{ heading: 'Work', points: ['Builds things'] }],
+        nextActions: ['Do next'],
+        topics: { mem_1: 'Work', mem_2: 'Life' },
+      }),
+      {
+        onTableRequest: ({ method }) => (method === 'PATCH' ? new Response(null, { status: remoteStatus }) : null),
+      },
+    );
+    await assert.rejects(reorganizeMemories({ owner, env, fetcher, now: 5000 }), e => e.status === expectedStatus);
+    const posts = fetcher.find(TABLE).filter(c => c.method === 'POST');
+    assert.equal(posts.length, 0);
+    assert.equal(rows.find(r => r.memory_id === PROFILE_MEMORY_ID), undefined);
+    assert.equal(rows.find(r => r.memory_id === NEXT_ACTIONS_MEMORY_ID), undefined);
+  }
+});
+
+test('batched writes enforce bounded concurrency and fail fast on queued tasks', async () => {
+  const seed = [];
+  for (let i = 0; i < 14; i += 1) {
+    seed.push(row(`keep_${i}`, { title: `Topic ${i}`, body: 'keeper', updated_at_ms: 20 }));
+    seed.push(row(`del_${i}`, { title: `topic ${i}`, tags: [`tag_${i}`], updated_at_ms: 10 }));
+  }
+
+  let active = 0;
+  let maxActive = 0;
+  let started = 0;
+  const { fetcher } = store(seed, undefined, {
+    onTableRequest: async ({ method }) => {
+      if (method !== 'PATCH') return null;
+      started += 1;
+      const callNum = started;
+      active += 1;
+      if (active > maxActive) maxActive = active;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      active -= 1;
+      if (callNum === 2) return new Response(null, { status: 401 });
+      return null;
+    },
+  });
+
+  await assert.rejects(reorganizeMemories({ owner, env: { ...env, GEMINI_API_KEY: '' }, fetcher }), e => e.status === 401);
+  assert.ok(maxActive >= 2 && maxActive <= 8, `expected bounded concurrency 2..8, got ${maxActive}`);
+  assert.ok(started < 14, `expected fail-fast to stop scheduling remaining tasks, started ${started}`);
+  assert.equal(fetcher.find(TABLE).filter(c => c.method === 'DELETE').length, 0);
 });

@@ -211,3 +211,40 @@ test('the Dua helper pairs, reports folder names and stops after removal, agains
   const after = await helperHeartbeat({ home, fetcher: toService });
   assert.equal(after.stop, true, 'a removed computer stops its helper');
 });
+
+test('POST /api/computers/disconnect marks the computer offline immediately and enforces helper token auth', async () => {
+  const fake = supabase();
+  const { token, computer } = await pairOne(fake);
+
+  const beat = await send(fake, '/api/computers/heartbeat', { method: 'POST', token, body: { folders: ['Projects'] } });
+  assert.equal(beat.status, 200);
+  const onlineList = await (await send(fake, '/api/computers', { token: 'owner-token' })).json();
+  assert.equal(onlineList.computers[0].online, true);
+
+  assert.equal((await send(fake, '/api/computers/disconnect', { method: 'GET', token })).status, 405);
+  assert.equal((await send(fake, '/api/computers/disconnect', { method: 'POST', token: 'duapc_' + 'x'.repeat(43) })).status, 401);
+  assert.equal((await send(fake, '/api/computers/disconnect', { method: 'POST', token: 'owner-token' })).status, 401);
+  assert.equal((await send(fake, '/api/computers/disconnect', { method: 'POST' })).status, 401);
+
+  const disc = await send(fake, '/api/computers/disconnect', { method: 'POST', token, body: {} });
+  assert.equal(disc.status, 200);
+  const discBody = await disc.json();
+  assert.equal(discBody.disconnected, true);
+  assert.equal(discBody.computer.id, computer.id);
+  assert.equal(discBody.computer.online, false);
+  assert.equal(discBody.computer.lastSeenAt, null);
+  assert.ok(!('token_hash' in discBody.computer) && !('tokenHash' in discBody.computer));
+
+  const offlineList = await (await send(fake, '/api/computers', { token: 'owner-token' })).json();
+  assert.equal(offlineList.computers[0].online, false);
+  assert.equal(offlineList.computers[0].lastSeenAt, null);
+
+  // A subsequent heartbeat marks the computer back online.
+  assert.equal((await send(fake, '/api/computers/heartbeat', { method: 'POST', token, body: { folders: ['Projects'] } })).status, 200);
+  const backOnline = await (await send(fake, '/api/computers', { token: 'owner-token' })).json();
+  assert.equal(backOnline.computers[0].online, true);
+
+  // Removing the computer revokes the token for disconnect as well.
+  assert.equal((await send(fake, `/api/computers/${computer.id}`, { method: 'DELETE', token: 'owner-token' })).status, 200);
+  assert.equal((await send(fake, '/api/computers/disconnect', { method: 'POST', token })).status, 401);
+});
