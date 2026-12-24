@@ -54,6 +54,22 @@ def test_native_postgres_sessions_approvals_vectors_and_private_schema(monkeypat
             try:await store.prepare_tables()
             finally:await store.close()
         asyncio.run(initialize())
+        async def next_reply():
+            # A later service skips the schema check and can still write and read a session.
+            from sqlalchemy import event
+            store=agent_store.service()
+            statements=[]
+            event.listen(store.db_engine.sync_engine,'before_cursor_execute',
+                         lambda conn,cursor,statement,*rest:statements.append(statement))
+            try:
+                await store.prepare_tables()
+                assert statements==[]
+                made=await store.create_session(app_name='dua-agent',user_id='owner-a',state={'dua_schema':1})
+                found=await store.get_session(app_name='dua-agent',user_id='owner-a',session_id=made.id)
+                assert found.state['dua_schema']==1
+                assert statements and not any('pg_class' in statement for statement in statements)
+            finally:await store.close()
+        asyncio.run(next_reply())
         assert agent_store.status()['ready'] and agent_store.status()['durableAcrossInstances']
         class Embed:
             space='offline:pgvector:2'

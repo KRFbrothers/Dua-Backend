@@ -4,6 +4,7 @@ ADK_SESSION_DB_URL is server-only. SQLite is for local persisted tests; producti
 uses a dedicated PostgreSQL database/role, never Cloud Run's temporary disk.
 Atomic claims are consumed before side effects; uncertain writes are not retried.
 """
+import asyncio
 import atexit
 import hashlib
 import os
@@ -29,6 +30,11 @@ ASYNC_POOL_RECYCLE = 300
 _ENGINE_LOCK = threading.Lock()
 _ENGINES = {}
 
+WARM_UP_WAIT_SECONDS = 30
+# (pid, database URL) -> the ADK schema version, once this process has checked the session tables.
+_PREPARED: dict[tuple[int, str], Any] = {}
+_WARM_UP: threading.Thread | None = None
+
 
 def _use_null_pool(url):
     mode = os.environ.get('ADK_DB_POOL_MODE', '').strip().lower()
@@ -43,9 +49,11 @@ def _use_null_pool(url):
 
 def _clear_engines_after_fork():
     """Drop inherited engine references in a forked child without closing parent sockets."""
-    global _ENGINE_LOCK
+    global _ENGINE_LOCK, _WARM_UP
     _ENGINE_LOCK = threading.Lock()
     _ENGINES.clear()
+    _PREPARED.clear()
+    _WARM_UP = None
 
 
 if hasattr(os, 'register_at_fork'):
@@ -100,6 +108,63 @@ def _attach_search_path(sync_engine):
     return sync_engine
 
 
+def _prepare_once(sessions, key):
+    """Let the SDK check its tables once per process, not once per reply.
+
+    A reply needs its own service (the async pool belongs to that reply's event loop), and a new
+    service repeats the whole schema check. That is dozens of round trips to a database that may be
+    on another continent. The result is kept only when the SDK itself says the tables are ready, so
+    an SDK that renames these fields falls back to checking every time.
+    """
+    check = sessions.prepare_tables
+
+    async def prepare_tables():
+        if getattr(sessions, '_tables_created', False):
+            return
+        worker = _WARM_UP
+        if worker is not None and worker is not threading.current_thread():
+            deadline = time.monotonic() + WARM_UP_WAIT_SECONDS
+            while key not in _PREPARED and worker.is_alive() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+        if key in _PREPARED:
+            sessions._db_schema_version = _PREPARED[key]
+            sessions._tables_created = True
+            return
+        await check()
+        if getattr(sessions, '_tables_created', False) and getattr(sessions, '_db_schema_version', None):
+            _PREPARED[key] = sessions._db_schema_version
+
+    sessions.prepare_tables = prepare_tables
+    return sessions
+
+
+def warm_up():
+    """Check the session tables in the background at server start, so the first reply does not wait for it."""
+    global _WARM_UP
+    from sqlalchemy.engine import make_url
+    if not database_url() or make_url(database_url()).get_backend_name() != 'postgresql':
+        return None
+
+    async def prepare():
+        sessions = service()
+        try:
+            await sessions.prepare_tables()
+        finally:
+            await sessions.close()
+
+    def work():
+        started = time.monotonic()
+        try:
+            asyncio.run(prepare())
+            print(f'[dua-agent] session tables ready {time.monotonic() - started:.1f}s', flush=True)
+        except Exception as error:  # noqa: BLE001 - only a head start: the first reply checks again
+            print(f'[dua-agent] session tables warm-up failed: {type(error).__name__}', flush=True)
+
+    _WARM_UP = threading.Thread(target=work, name='dua-session-warm-up', daemon=True)
+    _WARM_UP.start()
+    return _WARM_UP
+
+
 def service():
     from google.adk.sessions import DatabaseSessionService
     from sqlalchemy.engine import make_url
@@ -126,6 +191,8 @@ def service():
                                    'ssl': False if local else ssl.create_default_context(), 'timeout': 10}
     sessions = DatabaseSessionService(db_url=url.render_as_string(hide_password=False), **options)
     _attach_search_path(sessions.db_engine.sync_engine)
+    if url.get_backend_name() == 'postgresql':
+        _prepare_once(sessions, (os.getpid(), database_url()))
     return sessions
 
 
