@@ -11,7 +11,7 @@
 --    on `dua_messages` so `dua_conversations.last_message_preview` and `last_message_at` stay
 --    accurate after edits, truncation, message deletion, regeneration, or version selection.
 --
--- Rollback: supabase/rollbacks/202701070001_dua_message_versions_edit.rollback.sql
+-- Rollback: supabase/rollbacks/202701080001_dua_message_versions_edit.rollback.sql
 begin;
 set local lock_timeout = '10s';
 

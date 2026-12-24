@@ -262,7 +262,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
         `?select=${MESSAGE_VERSION_COLUMNS}&id=eq.${encodeURIComponent(verId)}&message_id=eq.${encodeURIComponent(msgId)}&${ownerFilter}&limit=1`,
         { method: 'GET' });
       if (verRes.status === 404) {
-        return noStore('Message versions are not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
+        return noStore('Message versions are not set up. Apply the 202701080001_dua_message_versions_edit migration.', 503);
       }
       if (!verRes.ok) return upstreamFailure(verRes.status);
       const verRows = await rowsOf(verRes);
@@ -282,7 +282,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
           }),
         });
       if (patchRes.status === 400 || patchRes.status === 404) {
-        return noStore('Message versions are not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
+        return noStore('Message versions are not set up. Apply the 202701080001_dua_message_versions_edit migration.', 503);
       }
       if (!patchRes.ok) return upstreamFailure(patchRes.status);
       const updatedRows = await rowsOf(patchRes);
@@ -304,7 +304,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
         `?select=${MESSAGE_VERSION_COLUMNS}&message_id=eq.${encodeURIComponent(msgId)}&${ownerFilter}&order=version_number.asc&limit=${MAX_MESSAGE_VERSIONS}`,
         { method: 'GET' });
       if (verRes.status === 404) {
-        return noStore('Message versions are not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
+        return noStore('Message versions are not set up. Apply the 202701080001_dua_message_versions_edit migration.', 503);
       }
       if (!verRes.ok) return upstreamFailure(verRes.status);
       const verRows = await rowsOf(verRes);
@@ -353,7 +353,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
         `?select=${MESSAGE_COLUMNS},edited_at&id=eq.${encodeURIComponent(msgId)}&conversation_id=eq.${encodeURIComponent(convId)}&${ownerFilter}&limit=1`,
         { method: 'GET' });
       if (targetRes.status === 400 || targetRes.status === 404) {
-        return noStore('Message editing is not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
+        return noStore('Message editing is not set up. Apply the 202701080001_dua_message_versions_edit migration.', 503);
       }
       if (!targetRes.ok) return upstreamFailure(targetRes.status);
       const targetRows = await rowsOf(targetRes);
@@ -370,7 +370,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
           body: JSON.stringify({ content, edited_at: editedAt }),
         });
       if (updateRes.status === 400 || updateRes.status === 404) {
-        return noStore('Message editing is not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
+        return noStore('Message editing is not set up. Apply the 202701080001_dua_message_versions_edit migration.', 503);
       }
       if (!updateRes.ok) return upstreamFailure(updateRes.status);
       const updatedRows = await rowsOf(updateRes);

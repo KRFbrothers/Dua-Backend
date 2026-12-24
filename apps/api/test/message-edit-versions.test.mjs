@@ -355,10 +355,10 @@ test('POST /api/chat with regenerate_message_id archives versions, updates row i
   assert.equal((await handleService(call('PUT', `/api/conversations/${C1}/messages/${M1}/versions/${versions[0].id}/select`), { env, fetcher: fetcher1 })).status, 400);
 });
 
-test('202701070001 migration and rollback SQL satisfy schema, RLS, trigger, and idempotency requirements', async () => {
+test('202701080001 migration and rollback SQL satisfy schema, RLS, trigger, and idempotency requirements', async () => {
   const strip = sql => sql.replace(/^\s*--.*$/gm, '');
-  const mig = strip(await readFile(MIGRATIONS + '202701070001_dua_message_versions_edit.sql', 'utf8'));
-  const rollback = strip(await readFile(MIGRATIONS + '../rollbacks/202701070001_dua_message_versions_edit.rollback.sql', 'utf8'));
+  const mig = strip(await readFile(MIGRATIONS + '202701080001_dua_message_versions_edit.sql', 'utf8'));
+  const rollback = strip(await readFile(MIGRATIONS + '../rollbacks/202701080001_dua_message_versions_edit.rollback.sql', 'utf8'));
 
   assert.match(mig, /add column if not exists edited_at timestamptz;/);
   assert.match(mig, /grant update \(content, edited_at, model, token_count, usage\) on public\.dua_messages to authenticated;/);

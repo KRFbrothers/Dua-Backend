@@ -38,7 +38,9 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_chat_channels', 'dua_chat_channel_rules',
   // 202701030001: short-lived file read requests for linked computers (Computers Phase 2). service_role only.
   'dua_computer_reads',
-  // 202701070001: versioned assistant replies linked to the owner's own dua_messages (owner-only RLS).
+  // 202701070001: original filename metadata for owner stored files (owner-only RLS).
+  'dua_file_metadata',
+  // 202701080001: versioned assistant replies linked to the owner's own dua_messages (owner-only RLS).
   'dua_message_versions',
 ]);
 const fail = reason => ({ ok: false, reason });
