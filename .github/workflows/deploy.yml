@@ -143,6 +143,9 @@ jobs:
           ADK_SNAPSHOT: ${{ runner.temp }}/dua-adk-rollout.json
           ENGINE_MAX_INSTANCES: ${{ vars.ENGINE_MAX_INSTANCES || '3' }}
           ENGINE_CONCURRENCY: ${{ vars.ENGINE_CONCURRENCY || '8' }}
+          ENGINE_SERVICE_ACCOUNT: ${{ vars.ENGINE_SERVICE_ACCOUNT }}
+          ENGINE_INGRESS: ${{ vars.ENGINE_INGRESS }}
+          ENGINE_REQUIRE_IAM: ${{ vars.ENGINE_REQUIRE_IAM }}
         run: |
           set -euo pipefail
           case "$ACTION_INPUT" in

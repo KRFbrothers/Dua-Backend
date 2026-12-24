@@ -54,6 +54,7 @@ def test_mcp_switch_stops_the_call_before_any_client_is_opened(monkeypatch):
 
 # ---------------------------------------------------------------- /readyz session_db
 def _client():
+    health_module._reset_readiness_cache()
     app = Flask(__name__)
     app.register_blueprint(health_module.health)
     return app.test_client()
@@ -134,7 +135,7 @@ def test_health_module_imports_no_db_driver_at_top_level():
     from dua_engine import http_config
     source = Path(health_module.__file__).read_text()
     top = [line for line in source.splitlines() if line.startswith(("import ", "from "))]
-    assert all(any(ok in line for ok in ("__future__", " os", " time", "urllib", "flask", "dua_engine.http_config")) for line in top), top
+    assert all(any(ok in line for ok in ("__future__", " os", " threading", " time", "urllib", "flask", "dua_engine.http_config")) for line in top), top
     cfg_top = [line for line in Path(http_config.__file__).read_text().splitlines() if line.startswith(("import ", "from "))]
     assert all(any(ok in line for ok in ("__future__", " os", "urllib")) for line in cfg_top), cfg_top
 

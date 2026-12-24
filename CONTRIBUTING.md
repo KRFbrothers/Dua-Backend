@@ -131,7 +131,7 @@ the deploy that reads it. Two equal ways run the same scripts:
   `service` (`engine` or `api`) and `action`. Pressing Run workflow is the owner's yes for that one run; an
   agent may dispatch it only after the owner says yes in chat to that exact run. Sign-in is keyless (Workload
   Identity Federation, no key file in GitHub). One-time setup: `bash scripts/setup-github-deploy.sh` in Cloud
-  Shell, then add the four repository variables it prints. The workflow runs `deploy-cloudrun.sh` with
+  Shell, then add the repository variables it prints. The workflow runs `deploy-cloudrun.sh` with
   `DUA_DEPLOY_SKIP_SETUP=1`, so the deployer needs no IAM-admin role; a newly added `dua-api` secret still needs
   one plain Cloud Shell run to grant runtime access. Engine `deploy` stages at 0% and writes the candidate and
   the pre-deploy traffic (the `rollback_traffic` value) to the run summary.
