@@ -83,6 +83,24 @@ CONTEXT_ACTION_HINTS = {
                "this message and use what it returns; say so if nothing relevant is saved.]"),
 }
 
+# Charts inside a reply, only for a client that draws them (`replyCharts: true`). It goes into the system text, not
+# into the user's turn, so routing and the thinking level still read only what the user wrote.
+REPLY_CHART_HINT = (
+    "\n\nThis app can draw a chart inside your reply. When the user asks for a chart, or when comparing 2 to 12 "
+    "numbers is the point of the answer, add one fenced block with the language `dua-chart` that holds only JSON:\n"
+    "```dua-chart\n"
+    '{"type":"bar","title":"Spending this week","unit":"\u20b9","points":[["Mon",400],["Tue",700]]}\n'
+    "```\n"
+    "- `type` is `bar` to compare things, or `line` for change over time. No other type exists.\n"
+    "- `points` has 2 to 12 [name, number] pairs. Each number is plain and zero or more, without unit or comma. "
+    "For negative numbers or more points, write a normal table instead.\n"
+    "- Keep names short, put the unit in `unit` (or leave it empty), and write the title in the language of your "
+    "reply.\n"
+    "- Every number must come from the user, a tool result or a source you read. Never invent or estimate a number to "
+    "fill a chart. If numbers are missing, say which ones and draw no chart.\n"
+    "- Also state the main point in words, and put no citation mark inside the block. Most replies need no chart."
+)
+
 # Dua AI chat info drawer "Reply language" (#7). A fixed list, never free text, so it cannot carry an instruction.
 REPLY_LANGUAGES = ("English", "Hindi", "Hinglish", "Urdu", "Bengali", "Arabic", "Spanish", "French", "German",
                    "Portuguese", "Russian", "Turkish", "Indonesian", "Chinese", "Japanese", "Korean")
