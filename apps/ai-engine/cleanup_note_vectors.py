@@ -45,7 +45,10 @@ def cleanup_note_vectors(dry_run=True, engine_factory=None):
                 "chunks": int(chunk_res.rowcount or 0),
             }
     finally:
-        db.dispose()
+        if engine_factory is not None:
+            db.dispose()
+        else:
+            agent_store.dispose_engines()
 
 
 def main(argv=None):
