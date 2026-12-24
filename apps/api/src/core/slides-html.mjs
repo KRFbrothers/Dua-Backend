@@ -75,9 +75,33 @@ function parseTag(raw) {
   return { name: name.toLowerCase(), attrs, closing };
 }
 
+function cleanViewportContent(value) {
+  const kept = [];
+  for (const rawToken of String(value || '').split(/[,;]/)) {
+    const token = rawToken.trim();
+    if (!token) continue;
+    const eq = token.indexOf('=');
+    const key = (eq < 0 ? token : token.slice(0, eq)).trim().toLowerCase();
+    const rawVal = eq < 0 ? '' : token.slice(eq + 1).trim();
+    const lowerVal = rawVal.toLowerCase();
+    if (key === 'user-scalable') {
+      if (lowerVal === '' || lowerVal === 'no' || lowerVal === 'false') continue;
+      const num = Number(rawVal);
+      if (Number.isFinite(num) && num < 1) continue;
+    } else if (key === 'maximum-scale') {
+      const num = rawVal === '' ? NaN : Number(rawVal);
+      if (!Number.isFinite(num) || num < 2) continue;
+    }
+    kept.push(token);
+  }
+  return kept.join(', ');
+}
+
 function rebuildTag(tag, website = false) {
   const kept = [];
   const seen = new Set();
+  const isViewportMeta = tag.name === 'meta'
+    && tag.attrs.some(([n, v]) => n.toLowerCase() === 'name' && v.trim().toLowerCase() === 'viewport');
   let safeAnchorHref = false;
   for (const [attrName, value] of tag.attrs) {
     const lower = attrName.toLowerCase();
@@ -97,8 +121,14 @@ function rebuildTag(tag, website = false) {
       if (seen.has(lower)) continue;
       seen.add(lower);
     }
-    if (lower === 'style') kept.push([lower, cleanCss(value, website)]);
-    else kept.push([lower, value]);
+    if (isViewportMeta && lower === 'content') {
+      const cleaned = cleanViewportContent(value);
+      if (cleaned) kept.push([lower, cleaned]);
+    } else if (lower === 'style') {
+      kept.push([lower, cleanCss(value, website)]);
+    } else {
+      kept.push([lower, value]);
+    }
   }
   if (tag.name === 'img' && !kept.some(([n]) => n === 'src')) {
     const alt = kept.find(([n]) => n === 'alt')?.[1]?.trim() || '';
