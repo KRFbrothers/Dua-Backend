@@ -41,7 +41,8 @@ def fresh_cache():
 
 def rows():
     out = []
-    return out, Trace(sink=out.append)
+    # Fixed ids: random hex ids can contain '4111' by chance and fail the no-message check below.
+    return out, Trace(request_id='r' * 32, trace_id='a' * 32, sink=out.append)
 
 
 # ------------------------------------------------------------------ ranking

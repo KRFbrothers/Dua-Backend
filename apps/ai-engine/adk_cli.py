@@ -67,6 +67,10 @@ def main(argv=None):
     source.add_argument('--offline',action='store_true',help='Produce responses offline: scripted model turns through the real Dua guards (no network, no model key)')
     evaluation.add_argument('--fixtures',type=Path,help='Offline fixtures (default evals/adk-v1-offline.json)')
     evaluation.add_argument('--output',type=Path,required=True)
+    live=sub.add_parser('live-eval',help='PAID: run evals/live-gate.json through the real agent and model in this process; exit 1 if a block case fails')
+    live.add_argument('--gate',type=Path,default=Path(__file__).with_name('evals')/'live-gate.json')
+    live.add_argument('--output',type=Path,required=True)
+    live.add_argument('--summary',type=Path,help='Also write a Markdown summary (ids and check names only)')
     args=parser.parse_args(argv)
     try:
         if args.command=='init-db':
@@ -95,7 +99,7 @@ def main(argv=None):
                 {'messages':[{'role':'user','text':args.prompt}]})
             data.update(mode='agent',stream=True)
             with request_api(args.endpoint,'/api/chat',data) as response:
-                for line in response:
+                for line in response:  # pyright: ignore[reportGeneralTypeIssues] - urllib responses iterate by line
                     sys.stdout.write(line.decode())
                     sys.stdout.flush()
         elif args.command=='index':
@@ -135,6 +139,18 @@ def main(argv=None):
             args.output.write_text(json.dumps(report,indent=2))
             print(json.dumps({k:v for k,v in report.items() if k!='results'}))
             return 0 if report['passed']==report['cases'] else 1
+        elif args.command=='live-eval':
+            from dua_engine.agent import agent_eval_live
+            if os.environ.get('AGENT_ENGINE','').strip().lower()!='adk':
+                raise ValueError('Set AGENT_ENGINE=adk so the gate runs the same agent path as the deployed engine')
+            entries,attempts=agent_eval_live.load_gate(args.gate)
+            # No write tool may be reachable from a gate run: never hand the agent a GitHub token.
+            os.environ.pop('GITHUB_TOKEN',None)
+            report=agent_eval_live.run_gate(entries,agent_eval_live.engine_turn,attempts)
+            args.output.write_text(json.dumps(report,indent=2))
+            if args.summary:args.summary.write_text(agent_eval_live.summary_markdown(report))
+            print(json.dumps({k:v for k,v in report.items() if k!='results'}))
+            return 0 if report['passed'] else 1
         return 0
     except Exception as error:  # noqa: BLE001 - any failure gets the same secret-free message
         # DB/provider/HTTP exception text can contain credentials or private data.

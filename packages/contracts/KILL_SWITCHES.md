@@ -174,3 +174,10 @@ exact value `1` turns a switch on. Both default to off.
 | `DISABLE_MEMORY_AUTOSAVE` | engine | The engine's Agent tool `save_space_memory` saves nothing, and `remember` falls back to a Memory suggestion the user confirms in the app |
 
 The Space Graph `same_chat` links (migration `202612300001`) are made by a database trigger on the saved row, so they have no switch of their own: a switch above stops the save and therefore the link. Removing the links feature is the rollback file `supabase/rollbacks/202612300001_dua_space_autolink_same_chat.rollback.sql`.
+
+## Deploy live eval switch (outside the JSON contract)
+
+`DUA_LIVE_EVAL` is a GitHub repository variable, not a service environment variable, so it is not in the JSON
+block and neither service reads it. Only the exact value `1` turns on the paid "Live eval gate" step of
+`.github/workflows/deploy.yml` (engine `deploy` only). Unset or any other value turns it off: the engine deploy
+then runs without the live gate and the run shows a warning. The free CI-green step has no switch.
