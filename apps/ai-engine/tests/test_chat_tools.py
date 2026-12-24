@@ -163,7 +163,7 @@ def test_notice_retains_x_search_note(monkeypatch):
     monkeypatch.setattr(engine, 'CHAT_WEB_SEARCH', '1')
     monkeypatch.setattr(engine, 'CHAT_CODE_EXECUTION', '1')
     assert engine.unsupported_notice({'web': True, 'code': True}) is None
-    assert 'X search is not available' in engine.unsupported_notice({'xSearch': True})
+    assert 'X search is not available' in (engine.unsupported_notice({'xSearch': True}) or '')
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -182,4 +182,5 @@ def test_grounding_preserves_long_output_config_and_cutoff_hint(client, monkeypa
         assert data[-2]['hint'] == engine.CONTINUE_HINT
         assert data[-1] == {'type': 'done', 'truncated': True}
     else:
+        assert isinstance(data, dict)
         assert data['sources'] and data['hint'] == engine.CONTINUE_HINT and data['truncated'] is True

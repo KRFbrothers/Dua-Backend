@@ -158,6 +158,7 @@ def test_active_search_blocks_workspace_replacement_and_releases_guard(monkeypat
 
     monkeypatch.setattr(coding_search, "search", checking)
     assert session.run_tool("search_workspace", {"query": "needle"}) == {"error": "Stopped"}
+    assert session.workspace is not None
     assert session.workspace.active_searches == 0
 
 

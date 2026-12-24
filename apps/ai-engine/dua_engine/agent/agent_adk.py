@@ -28,6 +28,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from env_config import env_int
@@ -570,7 +571,7 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
     return asyncio.run(invoke())
 
 
-def make_tools(names, call, documents=False, allowed_tools=None):
+def make_tools(names, call, documents=False, allowed_tools=None) -> list[Callable[..., Coroutine[Any, Any, dict]]]:
     """Async ADK function tools with explicit signatures; every call goes through call(name, args)."""
     async def search_documents(query: str) -> dict:
         """Search the owner's indexed documents. Cite the returned [D:document:chunk] IDs exactly."""

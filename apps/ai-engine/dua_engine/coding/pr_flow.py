@@ -81,7 +81,7 @@ class PrFlow:
         self.github, self.emit, self.progress, self.request_text = github, emit, progress, request_text
         self.clock, self.sleep = clock, sleep
         self.test = enabled() if test is None else test
-        self.pr = None  # {"number", "url", "branch", "sha", "title"}
+        self.pr: dict[str, str] | None = None  # {"number", "url", "branch", "sha", "title"}
         self.prechecks = 0
         self.fixed = False
         self.ci = None
@@ -118,7 +118,7 @@ class PrFlow:
             status = dict(status, state="still_running" if status.get("state") in ("pending", "none") else status["state"])
         self.ci_left -= self.clock() - started
         self.progress("ci", f"CI: {status['state'].replace('_', ' ')}", "done")
-        coding_agent_log(f"ci {self.pr['url']}: {status['state']}")
+        coding_agent_log(f"ci {self.pr['url'] if self.pr else 'no pull request'}: {status['state']}")
         self.ci = status
         return status
 

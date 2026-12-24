@@ -8,6 +8,8 @@ import secrets
 import subprocess
 import threading
 import time
+from collections.abc import Callable
+from typing import Any
 
 OUTPUT_LIMIT = 64_000
 IDLE_SECONDS = 900
@@ -26,11 +28,9 @@ class Session:
     def __init__(self, owner, profile, image, spawn=None, clock=time.monotonic):
         if not re.fullmatch(r"[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}", image):
             raise ValueError("Terminal image must be pinned by SHA-256 digest")
-        startup_errors: tuple[type[BaseException], ...] = (OSError, TimeoutError, RuntimeError)
         if spawn is None:
             import pexpect
             spawn = pexpect.spawn
-            startup_errors = (*startup_errors, pexpect.ExceptionPexpect)
         self.id = secrets.token_hex(16)
         self.owner, self.profile, self.clock = owner, profile, clock
         self.name = "dua-auto-" + self.id
@@ -48,7 +48,7 @@ class Session:
         self.process = spawn("docker", args, encoding=None, timeout=1, dimensions=(24, 100))
         try:
             self.process.expect_exact(b"dua$ ", timeout=8)
-        except startup_errors:
+        except Exception:  # noqa: BLE001 - any startup failure (incl. ExceptionPexpect) must remove the container
             self.close()
             raise ValueError("Terminal could not start; check installed image, shell and Docker limits") from None
         threading.Thread(target=self.pump, daemon=True, name="dua-pty-output").start()
@@ -122,7 +122,7 @@ class Session:
 
 
 class Terminals:
-    def __init__(self, profiles, factory=Session):
+    def __init__(self, profiles, factory: Callable[..., Any] = Session):
         self.profiles, self.factory = profiles, factory
         self.sessions, self.lock = {}, threading.RLock()
 

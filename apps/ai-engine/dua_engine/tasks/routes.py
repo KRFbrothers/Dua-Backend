@@ -42,7 +42,8 @@ def register_task_routes(app):
             return engine.no_store(jsonify({"error": "Invalid request."}), 400)
         agent = data.get("agent")
         prompt = data.get("prompt")
-        inputs = data.get("inputs") if isinstance(data.get("inputs"), dict) else {}
+        raw_inputs = data.get("inputs")
+        inputs = raw_inputs if isinstance(raw_inputs, dict) else {}
         if not isinstance(agent, str) or not isinstance(prompt, str):
             return engine.no_store(jsonify({"error": "Invalid request."}), 400)
         if len(prompt) > 4000:
