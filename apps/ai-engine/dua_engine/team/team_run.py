@@ -11,6 +11,9 @@ Flow (one request):
    TEAM_RUN_WORKFLOW=1 (default off) runs those helpers as one ADK Workflow, START -> (helpers in parallel)
    -> JoinNode, in run_helpers_workflow instead of the thread pool: same tasks, events, cap and merger, and a
    helper whose model call errors ends as "failed" without stopping the others (agent_adk.helper_error_callback).
+   TEAM_RUN_RESUME=1 (default off, needs TEAM_RUN_WORKFLOW=1) runs that Workflow on a saved, resumable ADK
+   session: the stream sends "team_session" with the runId, and the same request plus "resumeRunId" goes on
+   from the saved plan (no new lead call), reruns only unfinished helpers, and a merged answer is sent again.
 Cost guards: the route checks AGENT_DAILY_TOKEN_LIMIT before any model call (app.tokens_used_today); every
 call's tokens go to app.add_tokens once the run ends; TEAM_RUN_MAX_TOKENS (default 20000) caps one run: once
 the run total reaches it no new model call starts, and the answer is built from the results that exist
@@ -25,6 +28,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -79,6 +83,12 @@ def enabled():
 def workflow_enabled():
     """TEAM_RUN_WORKFLOW=1 runs the team helpers as one ADK Workflow (parallel fan-out + JoinNode). Default off."""
     return os.environ.get("TEAM_RUN_WORKFLOW", "").strip() == "1"
+
+
+def resume_enabled():
+    """TEAM_RUN_RESUME=1 (with TEAM_RUN_WORKFLOW=1) saves a team run's helpers in the ADK session DB so a run that
+    stopped part way can go on with resumeRunId. Default off."""
+    return workflow_enabled() and os.environ.get("TEAM_RUN_RESUME", "").strip() == "1"
 
 
 def max_run_tokens():
@@ -143,7 +153,14 @@ def parse_body(data):
     stream = data.get("stream", False)
     if not isinstance(stream, bool):
         return None, ("Invalid request.", 400)
-    return {"message": message, "agents": agents, "history": history[-MAX_HISTORY_TURNS:], "stream": stream}, None
+    resume_run_id = data.get("resumeRunId")
+    if resume_run_id is not None:
+        try:
+            resume_run_id = str(uuid.UUID(str(resume_run_id)))
+        except ValueError:
+            return None, ("Invalid resumeRunId.", 400)
+    return {"message": message, "agents": agents, "history": history[-MAX_HISTORY_TURNS:], "stream": stream,
+            "resume_run_id": resume_run_id}, None
 
 
 def _json_object(text):
@@ -257,7 +274,8 @@ SKIPPED_TEXT = "Skipped: the team run token limit was reached before this agent 
 WORKFLOW_MESSAGE = "Work on your assigned task."
 
 
-def run_helpers_workflow(adk, plan, by_id, default_model, used, cap, trace, send, cancelled=None, log=print):
+def run_helpers_workflow(adk, plan, by_id, default_model, used, cap, trace, send, cancelled=None, log=print,
+                         session=None):
     """TEAM_RUN_WORKFLOW=1 path: the team helpers as ONE ADK Workflow, START -> (helpers in parallel) -> JoinNode.
 
     Same contract as the thread pool path: each helper is one model call with only its own systemPrompt and its
@@ -267,6 +285,11 @@ def run_helpers_workflow(adk, plan, by_id, default_model, used, cap, trace, send
     without it one error raises out of the whole Workflow and loses the other helpers' results. Token cap and a
     stop are checked before each helper's model call: no call starts, the helper is "skipped". The merger stays a
     separate call in run_team, so the cap, local merge and merger-failure fallback are unchanged.
+
+    session ({"id", "owner", "resume"}, TEAM_RUN_RESUME=1 only) runs the Workflow on the owner's saved ADK session
+    (resumable, like the main chat). Each helper's answer is kept in session state under "<name>_result", so a
+    resumed run (session["resume"]) skips helpers that already finished and reruns only the rest. A stop then
+    raises instead of saving "skipped" answers, so stopped helpers still run on resume.
     """
     import app as engine
     from dua_engine.agent import agent_adk, agent_models, agent_tools
@@ -290,6 +313,8 @@ def run_helpers_workflow(adk, plan, by_id, default_model, used, cap, trace, send
         names[agent_id] = name
 
         def before(callback_context=None, llm_request=None, agent_id=agent_id, task=item["task"], **_):
+            if session is not None and cancelled is not None and cancelled():
+                raise agent_tools.Cancelled()  # saved run: leave this helper unfinished for resume
             if (cancelled is not None and cancelled()) or used() >= cap:
                 statuses[agent_id] = "skipped"
                 return synthetic(SKIPPED_TEXT)
@@ -317,9 +342,15 @@ def run_helpers_workflow(adk, plan, by_id, default_model, used, cap, trace, send
 
     root = adk.Workflow(name="dua_team", edges=[("START", tuple(helpers), adk.JoinNode(name="team_join"))],
                         retry_config=adk.RetryConfig(max_attempts=agent_adk.NODE_RETRY_ATTEMPTS))
-    events = []
+    events, saved = [], {}
+    session_options = None
+    if session is not None:
+        session_options = {"id": session["id"], "owner": session["owner"], "resume": bool(session.get("resume")),
+                           "state": {"dua_schema": 1, "dua_lane": "team", "dua_team_plan": plan},
+                           "on_state": saved.update}
     try:
-        events = agent_adk.run_agent(adk, root, WORKFLOW_MESSAGE, len(helpers), cancelled=cancelled, observer=trace)
+        events = agent_adk.run_agent(adk, root, WORKFLOW_MESSAGE, len(helpers), cancelled=cancelled, observer=trace,
+                                     session_options=session_options)
     except agent_tools.Cancelled:
         statuses.update({item["agent_id"]: "skipped" for item in plan if item["agent_id"] not in statuses})
     except Exception:  # noqa: BLE001 - same as every helper failing: the caller decides 502 vs partial merge
@@ -328,10 +359,63 @@ def run_helpers_workflow(adk, plan, by_id, default_model, used, cap, trace, send
     for item in plan:
         agent_id = item["agent_id"]
         text = agent_adk.final_text(events, names[agent_id]) if agent_id not in statuses else ""
-        status = statuses.get(agent_id) or ("done" if text else "failed")
+        status = statuses.get(agent_id)
+        if status is None and not text:
+            # A helper that finished in an earlier, stopped attempt: its answer is only in the saved state.
+            text = str(saved.get(f"{names[agent_id]}_result") or "").strip()
+            if text == SKIPPED_TEXT:
+                status = "skipped"
+            elif text == agent_adk.HELPER_ERROR_TEXT:
+                status = "failed"
+        status = status or ("done" if text else "failed")
         results[agent_id] = {"status": status, "text": text if status == "done" else ""}
         report(agent_id, status)
     return results
+
+
+def _team_session(payload, owner_id, by_id):
+    """(session or None, saved answer or None) for TEAM_RUN_RESUME=1.
+
+    A new run gets a fresh run id. resumeRunId loads the owner's saved team run: only a team-lane session of this
+    owner (agent_store.get_task scopes by owner) whose saved plan uses exactly the agents in this request. Anything
+    else, or resumeRunId while resume is off, is TeamRunError (the generic 502).
+    """
+    import asyncio
+
+    from dua_engine.agent import agent_store
+
+    resume_id = payload.get("resume_run_id")
+    if not (resume_enabled() and owner_id and agent_store.database_url()):
+        if resume_id:
+            raise TeamRunError()
+        return None, None
+    if not resume_id:
+        return {"id": str(uuid.uuid4()), "owner": owner_id, "resume": False}, None
+    saved = asyncio.run(agent_store.get_task(owner_id, resume_id))
+    state = getattr(saved, "state", None) or {}
+    saved_plan = state.get("dua_team_plan")
+    if saved is None or state.get("dua_schema") != 1 or state.get("dua_lane") != "team" \
+            or not isinstance(saved_plan, list) or not 1 <= len(saved_plan) <= MAX_AGENTS:
+        raise TeamRunError()
+    subtasks = []
+    for item in saved_plan:
+        if not isinstance(item, dict) or item.get("agent_id") not in by_id or not isinstance(item.get("task"), str):
+            raise TeamRunError()
+        subtasks.append({"agent_id": item["agent_id"], "task": item["task"]})
+    answer = state.get("dua_team_answer")
+    return {"id": resume_id, "owner": owner_id, "resume": True, "plan": subtasks}, \
+        (answer if isinstance(answer, str) and answer else None)
+
+
+def _save_team_answer(owner_id, run_id, answer, log):
+    """Keep the merged answer on the saved run so a late resume sends it again without a model call."""
+    import asyncio
+
+    from dua_engine.agent import agent_store
+    try:
+        asyncio.run(agent_store.save_state(owner_id, run_id, {"dua_team_answer": answer}))
+    except Exception:  # noqa: BLE001 - the answer was already sent; a missing copy only costs a rerun later
+        log("[team-run] answer save failed")
 
 
 def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print):
@@ -380,15 +464,21 @@ def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print
     route = "single"
     plan = []
     try:
-        lead_text = ""
-        try:
-            lead_text, _ = call("team_lead", "helper", flash_default, lead_instruction(agents),
-                                lead_message(message, payload["history"]), agent_adk.PLAN_TOKENS, json_out=True)
-        except agent_tools.Cancelled:
-            raise
-        except Exception:  # noqa: BLE001 - a lead failure is the same as a bad plan: first agent answers
-            log("[team-run] lead failed; single route with the first agent")
-        decision = parse_team_plan(lead_text, agents)
+        session, saved_answer = _team_session(payload, owner_id, by_id)
+        if session is not None and session["resume"]:
+            # Resumed run: the lead already planned it, so no new lead call.
+            decision = {"route": "team", "subtasks": session.pop("plan")}
+            saved_answer = saved_answer or ""
+        else:
+            lead_text = ""
+            try:
+                lead_text, _ = call("team_lead", "helper", flash_default, lead_instruction(agents),
+                                    lead_message(message, payload["history"]), agent_adk.PLAN_TOKENS, json_out=True)
+            except agent_tools.Cancelled:
+                raise
+            except Exception:  # noqa: BLE001 - a lead failure is the same as a bad plan: first agent answers
+                log("[team-run] lead failed; single route with the first agent")
+            decision = parse_team_plan(lead_text, agents)
         route = decision["route"]
 
         if route == "single":
@@ -415,6 +505,13 @@ def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print
             plan = [{"agent_id": sub["agent_id"], "agent_name": by_id[sub["agent_id"]]["name"], "task": sub["task"]}
                     for sub in decision["subtasks"]]
             send({"type": "plan", "route": route, "plan": plan})
+            if session is not None:
+                send({"type": "team_session", "runId": session["id"], "resumable": True})
+            if saved_answer:
+                # The stopped attempt already merged: send that answer, no model call.
+                total = used()
+                deliver(saved_answer)
+                return {"route": route, "plan": plan, "answer": saved_answer, "usage": {"total_tokens": total}}
             results = {}
 
             def work(index, item):
@@ -431,7 +528,7 @@ def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print
 
             if workflow_enabled():
                 results = run_helpers_workflow(adk, plan, by_id, flash_default, used, cap, trace, send,
-                                               cancelled=cancelled, log=log)
+                                               cancelled=cancelled, log=log, session=session)
             else:
                 with ThreadPoolExecutor(max_workers=len(plan), thread_name_prefix="team-run") as pool:
                     futures = [pool.submit(work, index, item) for index, item in enumerate(plan)]
@@ -462,6 +559,8 @@ def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print
                     answer, live = local_merge(plan, results, note="The final merge step failed, so here are "
                                                                    "the agents' results as they are."), False
                 deliver(answer, live)
+            if session is not None and answer:
+                _save_team_answer(owner_id, session["id"], answer, log)
         total = used()
         log(f"[team-run] route={route} agents={len(plan)} tokens={total} "
             f"{time.monotonic() - started:.1f}s")
