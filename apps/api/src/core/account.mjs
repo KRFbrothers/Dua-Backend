@@ -472,7 +472,9 @@ export async function handleCloudRead(req,env={}){
  if(!config)return Response.json({error:'Supabase account setup is not configured.'},{status:503,headers:{'Cache-Control':'no-store'}});
  const owner=ownerEmail(env.allowedEmail);
  if(owner===null)return Response.json({error:'Allowed account email setup is invalid.'},{status:503,headers:{'Cache-Control':'no-store'}});
- const reused=matchVerifiedAuth(env.auth||getRequestAuth(),req,config.url);
+ // bypassCache: skip request-scoped reuse and the token cache so the session is verified fresh against Supabase.
+ const bypass=env.bypassCache===true;
+ const reused=bypass?null:matchVerifiedAuth(env.auth||getRequestAuth(),req,config.url);
  let user,token,fresh=[];
  if(reused){
   user=reused.user;
@@ -480,7 +482,7 @@ export async function handleCloudRead(req,env={}){
   if(owner&&String(user.email).toLowerCase()!==owner){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
  }else{
   // Reuse authenticated account validation; then forward the same access token through RLS.
-  const session=await handleAccount(new Request(new URL('/api/account/session',req.url),{headers:req.headers,signal:req.signal}),{...env,allowTokenCache:true});const details=await session.json();
+  const session=await handleAccount(new Request(new URL('/api/account/session',req.url),{headers:req.headers,signal:req.signal}),{...env,allowTokenCache:!bypass,bypassTokenCache:bypass||env.bypassTokenCache===true});const details=await session.json();
   if(!session.ok)return Response.json(details,{status:session.status,headers:{'Cache-Control':'no-store'}});
   if(!details.configured)return Response.json({error:'Supabase account setup is not configured.'},{status:503,headers:{'Cache-Control':'no-store'}});
   if(!details.user)return Response.json({error:'Sign in from Profile to continue.'},{status:401,headers:{'Cache-Control':'no-store'}});
@@ -490,7 +492,7 @@ export async function handleCloudRead(req,env={}){
   fresh=session.headers.getSetCookie?.()||[];
   let refreshed=false;
   for(const value of fresh)if(value.startsWith(cookieNames.access+'=')){token=value.split(';')[0].slice(cookieNames.access.length+1);refreshed=true;}
-  setRequestAuth({user,token,role:'owner',url:config.url,refreshed});
+  if(!bypass)setRequestAuth({user,token,role:'owner',url:config.url,refreshed});
  }
  const headers=new Headers({'Cache-Control':'no-store','Content-Type':'application/json'});fresh.forEach(value=>headers.append('Set-Cookie',value));
  try{const response=await (env.fetcher||fetch)(config.url+'/rest/v1/dua_cloud_snapshots?select=revision,payload,updated_at&owner_id=eq.'+encodeURIComponent(user.id),{headers:{apikey:config.key,Authorization:'Bearer '+token},signal:AbortSignal.any([req.signal,AbortSignal.timeout(15000)]),redirect:'error'});if(!response.ok)return new Response(JSON.stringify({error:'Cloud database setup is not finished.'}),{status:503,headers});const rows=await response.json();if(!Array.isArray(rows)||rows.length>1)throw Error('Invalid snapshot');const row=rows[0];if(row&&(!Number.isSafeInteger(row.revision)||row.revision<1||row.revision>2147483647))throw Error('Invalid revision');const snapshot=row?validateCloudSnapshot(row.payload):{format:'dua-cloud-snapshot',version:1,chats:[],memory:[]};return new Response(JSON.stringify({ownerId:user.id,revision:row?.revision||0,snapshot}),{headers});}catch{return new Response(JSON.stringify({error:'Cloud could not be loaded. Local data was kept.'}),{status:502,headers});}

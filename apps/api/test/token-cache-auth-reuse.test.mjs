@@ -347,7 +347,7 @@ test('POST /api/chat with conversation_id makes 1 /auth/v1/user call on cold cac
   assert.equal(authCalls(fetcher).length, 1, 'warm cache POST /api/chat with conversation_id makes 0 additional auth calls');
 });
 
-test('POST /api/chat with persistence makes 1 /auth/v1/user call on cold cache and 0 on warm cache', async () => {
+test('POST /api/chat with persistence reuses auth for guard and preflight but re-verifies the session fresh at commit', async () => {
   let revision = 1;
   let snapshot = { format: 'dua-cloud-snapshot', version: 1, chats: [], memory: [] };
   const fetcher = router([
@@ -382,7 +382,7 @@ test('POST /api/chat with persistence makes 1 /auth/v1/user call on cold cache a
   assert.equal(r1.status, 200);
   const text1 = await r1.text();
   assert.match(text1, /"type":"saved"/);
-  assert.equal(authCalls(fetcher).length, 1, 'cold cache POST /api/chat with persistence makes 1 auth call total across guard, preflight, and commit');
+  assert.equal(authCalls(fetcher).length, 2, 'cold cache POST /api/chat with persistence makes 2 auth calls: guard/preflight reuse plus a fresh commit check');
 
   const turn2 = {
     model: 'Dua',
@@ -404,7 +404,7 @@ test('POST /api/chat with persistence makes 1 /auth/v1/user call on cold cache a
   const r2 = await handleService(jsonRequest('/api/chat', turn2), { env: baseEnv, fetcher });
   assert.equal(r2.status, 200);
   assert.match(await r2.text(), /"type":"saved"/);
-  assert.equal(authCalls(fetcher).length, 1, 'warm cache POST /api/chat with persistence makes 0 additional auth calls');
+  assert.equal(authCalls(fetcher).length, 3, 'warm cache POST /api/chat with persistence still re-verifies the session fresh at commit (1 additional auth call)');
 });
 
 test('POST /api/chat with stored files makes 1 /auth/v1/user call on cold cache and 0 on warm cache', async () => {
@@ -446,7 +446,7 @@ test('POST /api/chat with mode=build makes 1 /auth/v1/user call on cold cache an
   assert.equal(authCalls(fetcher).length, 1, 'warm cache POST /api/chat mode=build makes 0 additional auth calls');
 });
 
-test('reorganize, enhance-prompt, artifact revise, agent/skill generate, and file delete each make at most 1 /auth/v1/user call on cold cache', async () => {
+test('reorganize, enhance-prompt, artifact revise, and agent/skill generate make at most 1 /auth/v1/user call on cold cache; file delete re-verifies fresh', async () => {
   // 1. POST /api/memories/reorganize
   {
     const fetcher = router([
@@ -512,6 +512,6 @@ test('reorganize, enhance-prompt, artifact revise, agent/skill generate, and fil
     ]);
     const res = await handleService(jsonRequest('/api/files/delete', { paths: [filePath] }), { env: baseEnv, fetcher });
     assert.equal(res.status, 200);
-    assert.equal(authCalls(fetcher).length, 1, 'POST /api/files/delete makes 1 auth call');
+    assert.equal(authCalls(fetcher).length, 2, 'POST /api/files/delete makes 2 auth calls: owner check plus a fresh reference-validation check');
   }
 });

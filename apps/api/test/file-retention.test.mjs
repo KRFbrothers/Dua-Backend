@@ -103,11 +103,17 @@ test('foreign paths and non-owner accounts cannot use guarded cleanup', async ()
   assert.equal(other.find(storageUrl).length, 0);
 });
 
-test('delete reuses verified owner identity for reference validation and blocks deletion when cloud check fails', async () => {
-  const backend = router([[cloudUrl, () => Response.json({ error: 'unauthorized' }, { status: 401 })], deleteRoute]);
-  const response = await handleFiles(filesRequest('delete', { paths: [orphan] }), { env: filesEnv, fetcher: backend });
-  assert.equal(response.status, 503);
-  assert.match((await response.json()).error, /Server file references could not be checked/);
-  assert.equal(backend.find(SUPA + '/auth/v1/user').length, 1);
+test('an account identity change during reference validation prevents Storage deletion', async () => {
+  const backend = router([[cloudUrl, () => Response.json([])], deleteRoute]);
+  let authenticated = 0;
+  const fetcher = (url, init) => {
+    if (String(url) === SUPA + '/auth/v1/user' && ++authenticated === 2) {
+      return Response.json({ id: OTHER, email: 'owner@example.com' });
+    }
+    return backend(url, init);
+  };
+  const response = await handleFiles(filesRequest('delete', { paths: [orphan] }), { env: filesEnv, fetcher });
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /Cloud account changed/);
   assert.equal(backend.find(storageUrl).length, 0);
 });
