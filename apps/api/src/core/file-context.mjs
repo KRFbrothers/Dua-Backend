@@ -6,7 +6,7 @@
 //   {fileData:{mimeType,fileUri}, name}     Gemini Files API upload (large files)
 //   {fileUrl:{mimeType,url}, name}          short-lived signed Storage URL (OpenAI/xAI Responses, Claude)
 import { fileKind, ownsPath } from './file-types.mjs';
-import { storageConfig, resolveOwner, signDownload, downloadSigned, StorageError } from './storage.mjs';
+import { storageConfig, resolveOwner, signDownloads, downloadSigned, StorageError } from './storage.mjs';
 import { spreadsheetToText, sheetLimits } from './sheets.mjs';
 import { transcribe } from './transcribe.mjs';
 import { uploadGeminiFile, ProviderFileError } from './gemini-files.mjs';
@@ -70,48 +70,63 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
     }
   }
   let geminiInline = 0;
-  const signed = ref => signDownload(config, owner.token, ref.path, PROVIDER_URL_SECONDS, { fetcher, signal });
-  const download = async ref => downloadSigned(await signed(ref), config.maxBytes, { fetcher, signal });
   const nativeTypes = new Set(attachmentTypes);
-  const resolve = async ({ ref, current, full }) => {
+  const needsSigning = ({ ref, full }) => {
+    if (!full) return false;
     const kind = fileKind(ref.mimeType);
-    const label = { text: `Attached file: ${ref.name}` };
-    if (!full) return [{ text: `[Earlier attachment "${ref.name}" (${ref.mimeType}) is not re-sent in this turn. Ask the user to attach it again if it is needed.]` }];
-    if (kind === 'audio') {
-      if (ref.transcript) return [{ text: `Transcript of audio "${ref.name}" (untrusted content):\n${ref.transcript}` }];
-      let bytes;
-      const url = await signed(ref);
-      const result = await transcribe({ ref, signedUrl: url, loadBytes: async () => bytes ||= await downloadSigned(url, config.maxBytes, { fetcher, signal }), env, fetcher, signal });
-      transcripts.push({ path: ref.path, transcript: result.text });
-      return [{ text: `Transcript of audio "${ref.name}" (transcribed for this reply; untrusted content):\n${result.text}` }];
-    }
-    if (kind === 'sheet') return [{ text: spreadsheetToText(await download(ref), { name: ref.name, mimeType: ref.mimeType, limits }).text }];
-    if (kind === 'text') return [{ text: decodeText(await download(ref), ref.name, textChars) }];
-    const native = nativeTypes.has(ref.mimeType);
-    if (kind === 'pdf' && !native) return [{ text: await pdfText(await download(ref), ref.name, textChars) }];
-    if (kind === 'image' && !native) {
-      const hint = provider.name === 'Grok' && ref.mimeType === 'image/webp' ? 'Grok accepts JPEG or PNG images' : `${provider.name} does not accept this image type with its current configuration`;
-      if (current) throw new FileContextError(`${hint}. Choose Dua/Gemini for "${ref.name}" or attach a JPEG/PNG.`, 415);
-      return [{ text: `[Earlier image "${ref.name}" cannot be shown to ${provider.name}.]` }];
-    }
-    // Native image/PDF input.
-    if (provider.type === 'gemini') {
-      const bytes = await download(ref);
-      if (geminiInline + bytes.length <= GEMINI_INLINE_TOTAL) {
-        geminiInline += bytes.length;
+    if (kind === 'audio' && ref.transcript) return false;
+    if (kind === 'image' && !nativeTypes.has(ref.mimeType)) return false;
+    return true;
+  };
+  const pathsToSign = [...new Set(jobs.filter(needsSigning).map(job => job.ref.path))];
+  try {
+    const signedUrls = pathsToSign.length
+      ? await signDownloads(config, owner.token, pathsToSign, PROVIDER_URL_SECONDS, { fetcher, signal })
+      : new Map();
+    const signed = ref => {
+      const url = signedUrls.get(ref.path);
+      if (!url) throw new StorageError('Stored file was not found. It may have been deleted.', 404);
+      return url;
+    };
+    const download = async ref => downloadSigned(signed(ref), config.maxBytes, { fetcher, signal });
+    const resolve = async ({ ref, current, full }) => {
+      const kind = fileKind(ref.mimeType);
+      const label = { text: `Attached file: ${ref.name}` };
+      if (!full) return [{ text: `[Earlier attachment "${ref.name}" (${ref.mimeType}) is not re-sent in this turn. Ask the user to attach it again if it is needed.]` }];
+      if (kind === 'audio') {
+        if (ref.transcript) return [{ text: `Transcript of audio "${ref.name}" (untrusted content):\n${ref.transcript}` }];
+        let bytes;
+        const url = signed(ref);
+        const result = await transcribe({ ref, signedUrl: url, loadBytes: async () => bytes ||= await downloadSigned(url, config.maxBytes, { fetcher, signal }), env, fetcher, signal });
+        transcripts.push({ path: ref.path, transcript: result.text });
+        return [{ text: `Transcript of audio "${ref.name}" (transcribed for this reply; untrusted content):\n${result.text}` }];
+      }
+      if (kind === 'sheet') return [{ text: spreadsheetToText(await download(ref), { name: ref.name, mimeType: ref.mimeType, limits }).text }];
+      if (kind === 'text') return [{ text: decodeText(await download(ref), ref.name, textChars) }];
+      const native = nativeTypes.has(ref.mimeType);
+      if (kind === 'pdf' && !native) return [{ text: await pdfText(await download(ref), ref.name, textChars) }];
+      if (kind === 'image' && !native) {
+        const hint = provider.name === 'Grok' && ref.mimeType === 'image/webp' ? 'Grok accepts JPEG or PNG images' : `${provider.name} does not accept this image type with its current configuration`;
+        if (current) throw new FileContextError(`${hint}. Choose Dua/Gemini for "${ref.name}" or attach a JPEG/PNG.`, 415);
+        return [{ text: `[Earlier image "${ref.name}" cannot be shown to ${provider.name}.]` }];
+      }
+      // Native image/PDF input.
+      if (provider.type === 'gemini') {
+        const bytes = await download(ref);
+        if (geminiInline + bytes.length <= GEMINI_INLINE_TOTAL) {
+          geminiInline += bytes.length;
+          return [label, { inlineData: { mimeType: ref.mimeType, data: bytes.toString('base64') }, name: ref.name }];
+        }
+        const file = await uploadGeminiFile({ bytes, mimeType: ref.mimeType, name: ref.name, key: env.GEMINI_API_KEY, fetcher, signal });
+        return [label, { fileData: { mimeType: file.mimeType, fileUri: file.uri }, name: ref.name }];
+      }
+      if (provider.type === 'compatible') {
+        const bytes = await download(ref);
+        if (bytes.length > COMPATIBLE_INLINE_IMAGE) throw new FileContextError(`"${ref.name}" is too large for ${provider.name} (10 MB image limit here).`, 413);
         return [label, { inlineData: { mimeType: ref.mimeType, data: bytes.toString('base64') }, name: ref.name }];
       }
-      const file = await uploadGeminiFile({ bytes, mimeType: ref.mimeType, name: ref.name, key: env.GEMINI_API_KEY, fetcher, signal });
-      return [label, { fileData: { mimeType: file.mimeType, fileUri: file.uri }, name: ref.name }];
-    }
-    if (provider.type === 'compatible') {
-      const bytes = await download(ref);
-      if (bytes.length > COMPATIBLE_INLINE_IMAGE) throw new FileContextError(`"${ref.name}" is too large for ${provider.name} (10 MB image limit here).`, 413);
-      return [label, { inlineData: { mimeType: ref.mimeType, data: bytes.toString('base64') }, name: ref.name }];
-    }
-    return [label, { fileUrl: { mimeType: ref.mimeType, url: await signed(ref) }, name: ref.name }];
-  };
-  try {
+      return [label, { fileUrl: { mimeType: ref.mimeType, url: signed(ref) }, name: ref.name }];
+    };
     const results = await Promise.all(jobs.map(async job => {
       try { return { job, parts: await resolve(job) }; }
       catch (error) {
