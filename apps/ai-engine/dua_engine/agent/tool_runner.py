@@ -367,7 +367,7 @@ class AgentRun:
             self.prflow = pr_flow.PrFlow(env["github"], env["thinking"], env["progress"], env["request_text"])
         return self.prflow
 
-    def run_tool_timed(self, name, args):
+    def run_tool_timed(self, name, args, validated=False):
         """run_tool with a hard deadline; a slow tool returns an error to the model instead of hanging."""
         if not self._tool_allowed(name):
             return {"error": f"Tool '{name}' is disabled for this agent. It did not run."}
@@ -380,8 +380,8 @@ class AgentRun:
 
         def invoke():
             if command_progress is not None:
-                return self.run_tool(name, args, command_progress=command_progress.update)
-            return self.run_tool(name, args)
+                return self.run_tool(name, args, command_progress=command_progress.update, validated=validated)
+            return self.run_tool(name, args, validated=validated)
 
         trace = self.env.get("trace")
         if trace:
@@ -585,7 +585,7 @@ class AgentRun:
         **dict.fromkeys(CODING_TOOLS, _handle_coding_tool),
     }
 
-    def run_tool(self, name, args, command_progress=None):
+    def run_tool(self, name, args, command_progress=None, validated=False):
         from dua_engine.automation import agent_automation
         if name in agent_automation.WRITE_TOOLS:
             return {"error": "Device writes require a stored owner approval; no action ran."}
@@ -603,7 +603,7 @@ class AgentRun:
                     return {"error": "Custom writes require user approval."}
                 from dua_engine.agent.agent_observability import active_trace
                 with active_trace(env.get("trace")):  # MCP tools forward its traceparent (SEP-414 _meta)
-                    return spec.run(args)
+                    return spec.run(args, validated=True) if validated else spec.run(args)
             handler = self._TOOL_HANDLERS.get(name)
             if handler is None:
                 return {"error": "Unknown tool."}

@@ -34,6 +34,7 @@ import {
 const MEMORY_VERSIONS_MAX = 30;
 const MEMORY_VERSION_COLUMNS = 'id,memory_id,title,summary,body,tags,topic,edited_at_ms,recorded_at';
 const MEMORY_LIST_COLUMNS = 'memory_id,title,summary,timestamp,category,url,scope,source_conversation_id,source_type,source_label,body,tags,topic,created_at_ms,updated_at_ms,importance,read_at,created_at,updated_at,forgotten,forgotten_at';
+const MEMORY_SUMMARY_COLUMNS = 'memory_id,title,summary,timestamp,category,url,scope,source_conversation_id,source_type,source_label,tags,topic,created_at_ms,updated_at_ms,importance,read_at,created_at,updated_at,forgotten,forgotten_at';
 
 const presentMemoryVersion = row => ({
   id: Number(row.id) || 0,
@@ -48,7 +49,7 @@ const presentMemoryVersion = row => ({
 });
 
 /** The app's shape of one dua_memories row, shared with the reorganize job. */
-export const presentMemory = row => {
+export const presentMemory = (row, { summary = false } = {}) => {
   const rawTitle = typeof row.title === 'string' ? row.title.trim() : '';
   const rawSummary = typeof row.summary === 'string' ? row.summary.trim() : '';
   const memoryText = typeof row.text === 'string' && row.text.trim()
@@ -73,7 +74,7 @@ export const presentMemory = row => {
     source_type: sourceType,
     source_label: sourceLabel,
     // Memory pages (202612080001). A row read before that migration has none of these columns.
-    body: typeof row.body === 'string' ? row.body : '',
+    ...(summary ? {} : { body: typeof row.body === 'string' ? row.body : '' }),
     tags: Array.isArray(row.tags) ? row.tags.filter(tag => typeof tag === 'string') : [],
     topic: typeof row.topic === 'string' ? row.topic : '',
     createdAtMs: Number(row.created_at_ms) || 0,
@@ -243,7 +244,73 @@ async function handleMemorySubAction(request, { id, action, base, headers, db, o
   return ok({ memory: presentMemory(updated[0]) });
 }
 
-export async function handleMemoriesRoute(request, { parts, id, action, topicsRoute, readAllRoute, base, headers, db, owner, ownerFilter, fetcher }) {
+const BULK_MEMORY_KEYS = new Set(['scope', 'topic', 'conversation_id', 'conversationId', 'confirm']);
+
+async function parseBulkMemoryFilter(request) {
+  let data = {};
+  const contentLength = request.headers.get('content-length');
+  if (request.body !== null && contentLength !== '0') {
+    try { data = await readJsonLimited(request, MAX_BODY); }
+    catch (error) { return { response: noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400) }; }
+    if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).some(key => !BULK_MEMORY_KEYS.has(key))) {
+      return { response: noStore('Invalid request.', 400) };
+    }
+  }
+  const params = new URL(request.url).searchParams;
+  const scope = data.scope !== undefined ? data.scope : (params.has('scope') ? params.get('scope') : undefined);
+  const topic = data.topic !== undefined ? data.topic : (params.has('topic') ? params.get('topic') : undefined);
+  const bodyConvSnake = data.conversation_id;
+  const bodyConvCamel = data.conversationId;
+  if (bodyConvSnake !== undefined && bodyConvCamel !== undefined && bodyConvSnake !== bodyConvCamel) {
+    return { response: noStore('Invalid conversation_id.', 400) };
+  }
+  const queryConvSnake = params.has('conversation_id') ? params.get('conversation_id') : undefined;
+  const queryConvCamel = params.has('conversationId') ? params.get('conversationId') : undefined;
+  if (queryConvSnake !== undefined && queryConvCamel !== undefined && queryConvSnake !== queryConvCamel) {
+    return { response: noStore('Invalid conversation_id.', 400) };
+  }
+  const convId = bodyConvSnake !== undefined ? bodyConvSnake
+    : bodyConvCamel !== undefined ? bodyConvCamel
+    : queryConvSnake !== undefined ? queryConvSnake
+    : queryConvCamel;
+
+  let confirm = data.confirm;
+  if (confirm === undefined && params.has('confirm')) {
+    const rawConfirm = params.get('confirm');
+    if (rawConfirm === 'true') confirm = true;
+    else if (rawConfirm === 'false') confirm = false;
+    else return { response: noStore('Invalid confirm.', 400) };
+  }
+  if (confirm !== undefined && typeof confirm !== 'boolean') {
+    return { response: noStore('Invalid confirm.', 400) };
+  }
+
+  let extraFilter = '';
+  let hasFilter = false;
+  if (scope !== undefined) {
+    if (typeof scope !== 'string' || !SCOPE_REGEX.test(scope)) return { response: noStore('Invalid scope.', 400) };
+    extraFilter += `&scope=eq.${encodeURIComponent(scope)}`;
+    hasFilter = true;
+  }
+  if (topic !== undefined) {
+    if (typeof topic !== 'string' || topic.length > MEMORY_TOPIC_MAX || topic !== memoryTopic(topic)) {
+      return { response: noStore('Invalid topic.', 400) };
+    }
+    extraFilter += `&topic=eq.${encodeURIComponent(topic)}`;
+    hasFilter = true;
+  }
+  if (convId !== undefined) {
+    if (typeof convId !== 'string' || !UUID_REGEX.test(convId)) return { response: noStore('Invalid conversation_id.', 400) };
+    extraFilter += `&or=${encodeURIComponent(`(source_conversation_id.eq.${convId},scope.eq.group:${convId})`)}`;
+    hasFilter = true;
+  }
+  if (!hasFilter && confirm !== true) {
+    return { response: noStore('confirm: true is required when no filter is provided.', 400) };
+  }
+  return { extraFilter };
+}
+
+export async function handleMemoriesRoute(request, { parts, id, action, topicsRoute, readAllRoute, forgetAllRoute, base, headers, db, owner, ownerFilter, fetcher }) {
   if (topicsRoute) return memoryTopics(db, owner.user.id);
 
   if (readAllRoute) {
@@ -256,6 +323,34 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
     const updated = await response.json().catch(() => null);
     if (!Array.isArray(updated)) return noStore('Memory returned an invalid list.', 502);
     return ok({ updated: updated.length, unread_count: 0 });
+  }
+
+  if (forgetAllRoute) {
+    const parsed = await parseBulkMemoryFilter(request);
+    if (parsed.response) return parsed.response;
+    const response = await db(`?select=memory_id&${ownerFilter}${LIVE}${ACTIVE_MEMORY}${parsed.extraFilter}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+      body: JSON.stringify({ forgotten: true, forgotten_at: new Date().toISOString() }),
+    });
+    if (!response.ok) return upstreamFailure(response.status);
+    const updated = await response.json().catch(() => null);
+    if (!Array.isArray(updated)) return noStore('Memory returned an invalid list.', 502);
+    return ok({ updated: updated.length });
+  }
+
+  if (request.method === 'DELETE' && parts.length === 2) {
+    const parsed = await parseBulkMemoryFilter(request);
+    if (parsed.response) return parsed.response;
+    const response = await db(`?select=memory_id&${ownerFilter}${LIVE}${parsed.extraFilter}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+      body: JSON.stringify({ deleted_at: new Date().toISOString() }),
+    });
+    if (!response.ok) return upstreamFailure(response.status);
+    const removed = await response.json().catch(() => null);
+    if (!Array.isArray(removed)) return noStore('Memory returned an invalid list.', 502);
+    return ok({ deleted: removed.length });
   }
 
   if (parts.length === 4) {
@@ -272,6 +367,11 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
 
   if (request.method === 'GET') {
     const params = new URL(request.url).searchParams;
+    const fieldsParam = params.get('fields');
+    if (fieldsParam !== null && fieldsParam !== '' && fieldsParam !== 'summary') {
+      return noStore('Invalid fields.', 400);
+    }
+    const summaryOnly = fieldsParam === 'summary';
     const paged = params.has('cursor') || params.has('limit');
     let limit = 0;
     let cursor = null;
@@ -323,7 +423,8 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
     else if (groups.length > 1) filter += `&and=${encodeURIComponent(`(${groups.map(group => `or(${group})`).join(',')})`)}`;
     filter += paged ? `&order=created_at.desc,memory_id.desc&limit=${limit + 1}` : `&order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
 
-    const listPromise = db(`?select=${MEMORY_LIST_COLUMNS}&${filter}`, { method: 'GET' });
+    const selectColumns = summaryOnly ? MEMORY_SUMMARY_COLUMNS : MEMORY_LIST_COLUMNS;
+    const listPromise = db(`?select=${selectColumns}&${filter}`, { method: 'GET' });
     const unreadPromise = paged
       ? unreadCount(db, ownerFilter).then(
           value => ({ ok: true, value }),
@@ -336,7 +437,7 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
     if (!Array.isArray(rows)) return noStore('Memory returned an invalid list.', 502);
     const visibleRows = rows.filter(row => row?.forgotten !== true);
     const pageRows = paged ? visibleRows.slice(0, limit) : visibleRows;
-    const items = pageRows.map(presentMemory);
+    const items = pageRows.map(row => presentMemory(row, { summary: summaryOnly }));
     if (!paged) return ok({ memories: items });
     const hasMore = visibleRows.length > limit;
     let nextCursor = null;

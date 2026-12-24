@@ -28,7 +28,25 @@ def register_chat_routes(app):
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({"error": "Invalid request."}), 400
+        temporary = data.get("temporary", False)
+        if not isinstance(temporary, bool):
+            return engine.no_store(jsonify({"error": "Invalid temporary option."}), 400)
+        use_memory = data.get("useMemory", True)
+        if not isinstance(use_memory, bool):
+            return engine.no_store(jsonify({"error": "Invalid useMemory option."}), 400)
         resume_id = data.get("resumeRun")
+        raw_conv_id = data.get("conversation_id")
+        if raw_conv_id is None:
+            raw_conv_id = data.get("conversationId")
+        if temporary:
+            if resume_id is not None:
+                return engine.no_store(jsonify({"error": "Temporary chat cannot be combined with resumeRun."}), 400)
+            if raw_conv_id is not None and raw_conv_id != "":
+                return engine.no_store(jsonify({"error": "Temporary chat cannot be combined with conversation_id."}), 400)
+            if data.get("persistence") is not None:
+                return engine.no_store(jsonify({"error": "Temporary chat cannot be combined with persistence."}), 400)
+        memory_enabled = use_memory and not temporary
+        saved = None
         if resume_id is not None:
             import asyncio
 
@@ -81,10 +99,11 @@ def register_chat_routes(app):
             contents = engine.build_contents(data.get("messages"), attachments)
             if owner_id and owner_token:
                 from dua_engine.agent import agent_context
-                query_text = agent_context.last_user_text(data.get("messages"))
-                memories_future = _PRE_STREAM_POOL.submit(
-                    agent_context.load_scoped_memories, owner_id, owner_token, conversation_id, query=query_text
-                )
+                if memory_enabled:
+                    query_text = agent_context.last_user_text(data.get("messages"))
+                    memories_future = _PRE_STREAM_POOL.submit(
+                        agent_context.load_scoped_memories, owner_id, owner_token, conversation_id, query=query_text
+                    )
                 if conversation_id:
                     channel_future = _PRE_STREAM_POOL.submit(
                         agent_context.load_channel_context, owner_id, owner_token, conversation_id
@@ -106,6 +125,8 @@ def register_chat_routes(app):
                 any(action not in engine.CONTEXT_ACTIONS for action in context_actions) or
                 len(set(context_actions)) != len(context_actions)):
             return _abort(engine.no_store(jsonify({"error": "contextActions must list remember and/or recall in Agent mode."}), 400))
+        if "remember" in context_actions and not memory_enabled:
+            return _abort(engine.no_store(jsonify({"error": "remember context action is not allowed when temporary is true or useMemory is false."}), 400))
         # Dua AI chat info drawer "Reply language" (#7); Agent mode only, one of engine.REPLY_LANGUAGES.
         reply_language = data.get("replyLanguage")
         if "replyLanguage" in data and (not agent or reply_language not in engine.REPLY_LANGUAGES):
@@ -280,8 +301,10 @@ def register_chat_routes(app):
                  # Skill ids the app sent; only the shadow skill router reads them (skill_router.py).
                  "requested_skills": list(data.get("skills") or []) if agent and isinstance(data.get("skills"), list) else [],
                  "adk_run_id": resume_id, "adk_resume": resume_id is not None,
+                 "adk_saved_session": saved,
                  "trace_context": trace_context,
-                 "adk_request": _trim_adk_request(data)}
+                 "adk_request": _trim_adk_request(data),
+                 "built_contents": contents}
 
         # Save this turn in the owner's conversation (dua_messages) when the app sent a conversation_id:
         # the user turn starts asynchronously alongside the stream, and the reply waits for its outcome
@@ -291,20 +314,21 @@ def register_chat_routes(app):
         user_save_future = None
         auto_agent = []  # events() puts the id of the agent that answers here (agent_selected), else the reply is Dua AI's
         space_artifact_saved = []  # events() marks it when save_space_artifact already saved this reply's artifact
-        if conversation_id and resume_id is None and owner_id and owner_token:
+        if not temporary and conversation_id and resume_id is None and owner_id and owner_token:
             from dua_engine.agent import agent_context
             save_owner = (owner_id, owner_token)
             save_user_text = agent_context.last_user_text(data.get("messages"))
-            user_save_future = _SAVE_POOL.submit(
+            future = _SAVE_POOL.submit(
                 agent_context.save_conversation_message,
                 save_owner[0], save_owner[1], conversation_id, "user", save_user_text,
             )
+            user_save_future = future
             reply_agent = "dua-ai" if agent else None
             reply_trace = trace_context.get("trace_id") if agent else None
 
             def save_reply(text):
                 try:
-                    user_saved = bool(user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT))
+                    user_saved = bool(future.result(timeout=USER_SAVE_SYNC_TIMEOUT))
                 except Exception:  # noqa: BLE001 - fail open if user-turn save timed out or failed
                     user_saved = False
                 if not user_saved:

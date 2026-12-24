@@ -14,6 +14,18 @@ from dataclasses import dataclass
 from typing import Any
 
 
+@functools.lru_cache(maxsize=256)
+def _tool_schema(function):
+    from pydantic import ConfigDict, create_model
+    fields = {}
+    signature = inspect.signature(function)
+    for name, parameter in signature.parameters.items():
+        if parameter.kind not in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY) or parameter.annotation is inspect.Parameter.empty or name.startswith('_'):
+            raise ValueError('Custom tools require explicitly typed JSON parameters')
+        fields[name] = (parameter.annotation, ... if parameter.default is inspect.Parameter.empty else parameter.default)
+    return create_model('DuaToolArguments', __config__=ConfigDict(extra='forbid', strict=True), **fields)
+
+
 @dataclass(frozen=True)
 class Tool:
     function: Callable[..., Any]
@@ -39,20 +51,13 @@ class Tool:
         return hashlib.sha256((self.revision+'\n'+source).encode()).hexdigest()
 
     def validate(self, args):
-        from pydantic import ConfigDict, create_model
-        fields = {}
-        signature = inspect.signature(self.function)
-        for name, parameter in signature.parameters.items():
-            if parameter.kind not in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY) or parameter.annotation is inspect.Parameter.empty or name.startswith('_'):
-                raise ValueError('Custom tools require explicitly typed JSON parameters')
-            fields[name] = (parameter.annotation, ... if parameter.default is inspect.Parameter.empty else parameter.default)
-        schema = create_model('DuaToolArguments', __config__=ConfigDict(extra='forbid', strict=True), **fields)
-        return schema.model_validate(args).model_dump()
+        return _tool_schema(self.function).model_validate(args).model_dump()
 
-    def run(self, args):
+    def run(self, args, validated=False):
         if inspect.iscoroutinefunction(self.function):
             raise ValueError('Custom tool functions must be synchronous; Dua supplies bounded worker threads')
-        result = self.function(**self.validate(args))
+        clean = args if validated else self.validate(args)
+        result = self.function(**clean)
         encoded = json.dumps(result, allow_nan=False)
         if len(encoded) > 16000:
             raise ValueError('Custom tool response exceeds 16000 characters')
@@ -74,6 +79,10 @@ class Registry:
 
     def wrappers(self, kind, call):
         result = []
+        sig = inspect.signature(call)
+        accepts_validated = 'validated' in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
         for spec in self.tools.values():
             if spec.kind != kind:
                 continue
@@ -81,6 +90,8 @@ class Registry:
                 @functools.wraps(tool.function)
                 async def wrapped(**args):
                     clean = tool.validate(args)
+                    if accepts_validated:
+                        return await call(tool.name, clean, validated=True)
                     return await call(tool.name, clean)
                 wrapped.__signature__ = inspect.signature(tool.function)  # type: ignore[attr-defined]
                 return wrapped
@@ -88,17 +99,17 @@ class Registry:
         return result
 
 
-def configured():
-    from dua_engine.agent import agent_tools
+@functools.lru_cache(maxsize=32)
+def _configured_registry(raw_modules: str) -> Registry:
+    from dua_engine.agent import agent_tools, computer_files
     from dua_engine.automation import agent_automation
     from dua_engine.coding import coding_agent
     reserved = {d['name'] for d in agent_tools.BASE_TOOLS + agent_tools.ISSUE_TOOLS + coding_agent.TOOLS}
     reserved |= {'search_documents', 'check_pr_ci'}
     reserved.update(agent_automation.NAMES)
-    from dua_engine.agent import computer_files
     reserved.update(computer_files.NAMES)
     specs = []
-    for path in filter(None, os.environ.get('ADK_TOOL_MODULES', '').split(',')):
+    for path in filter(None, raw_modules.split(',')):
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]*', path):
             raise ValueError('ADK_TOOL_MODULES accepts installed module names only')
         module = importlib.import_module(path)
@@ -107,3 +118,10 @@ def configured():
     if reserved.intersection(registry.tools):
         raise ValueError('Custom tools cannot replace built-in tools')
     return registry
+
+
+def configured() -> Registry:
+    return _configured_registry(os.environ.get('ADK_TOOL_MODULES', ''))
+
+
+configured.cache_clear = _configured_registry.cache_clear  # type: ignore[attr-defined]

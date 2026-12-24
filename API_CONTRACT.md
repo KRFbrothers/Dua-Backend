@@ -119,7 +119,7 @@ Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/setup` | none, or owner session / `X-Dua-App-Token` | Anonymous: `{ "configured": { "providers": 0, "search": false, "sync": false, "memory": true, "connectors": false, "computer": true, "imagine": false, "voice": false }, "account": { "configured": false, "deletionConfigured": false, "requireLogin": false, "ownerRestricted": false, "dailyRequestLimit": 0 } }`. Owner: the full `{ "providers": [], "account": {}, "search": {}, "advanced": {}, "files": {}, "imagine": {}, "voice": {}, "groups": [] }` inventory. |
-| `GET /api/config` | none | `{ "geminiConfigured": false, "model": "", "providers": [], "web": {}, "streaming": true, "personalization": { "personality": true }, "files": {}, "context": {}, "imagine": {}, "voice": {}, "switches": {}, "history": {}, "realtime": { "enabled": true, "tables": [] }, "code": {}, "build": {}, "projects": {} }` |
+| `GET /api/config` | none | `{ "geminiConfigured": false, "model": "", "providers": [], "web": {}, "streaming": true, "personalization": { "personality": true }, "files": {}, "context": {}, "imagine": {}, "voice": {}, "switches": {}, "history": {}, "realtime": { "enabled": true, "tables": [] }, "passwordReset": true, "temporaryChat": true, "memoryToggle": true, "code": {}, "build": {}, "projects": {} }` |
 
 `switches` is `{ "agent": false, "imagine": false, "voice": false, "channelRules": false, "maintenance": { "enabled": false } }`.
 
@@ -127,11 +127,15 @@ Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats
 
 `POST /api/chat` is everyday chat and Build chat through the configured provider. It does not accept `skills` or `mode: "agent"`. Use `POST /api/agent/chat` (the agent gateway) for Dua AI agent mode when the client sends skill ids.
 
-Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mode`, `context`, `xSearch`, `code`, `repository`, `projectId`, `persistence`, `personality`, `conversation_id` (or `conversationId`), `agent_id` (or `agentId`).
+Request keys: `model`, `messages`, `attachments`, `memory`, `web`, `stream`, `mode`, `context`, `xSearch`, `code`, `repository`, `projectId`, `persistence`, `personality`, `conversation_id` (or `conversationId`), `agent_id` (or `agentId`), `temporary`, `useMemory`.
+
+`temporary` (optional boolean, default `false`) runs a private ephemeral turn with no saved memory reads, no message writes to `dua_messages`, no background memory extraction, and no artifact auto-save. Non-boolean values return `400` `{ "error": "Invalid temporary option." }`. Combining `temporary: true` with `conversation_id` / `conversationId`, `persistence`, or `resumeRun` returns `400` `{ "error": "..." }` (`Cache-Control: no-store`).
+
+`useMemory` (optional boolean, default `true`) controls whether saved memories are loaded into context and whether background memory auto-extraction runs after the reply. With `useMemory: false` and a `conversation_id`, messages are still saved to `dua_messages` while memory loading and extraction are skipped. Non-boolean values return `400` `{ "error": "Invalid useMemory option." }`.
 
 `model` is `Dua`, `Gemini`, `ChatGPT`, `Claude`, `Grok`, or `Kimi`. `mode` is `auto`, `reasoning`, or `build`. `messages` is `[{ "role": "user"|"model", "text": "", "attachmentText": "", "files": [] }]`. The last message is `user`.
 
-`stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`. Agent mode on the engine's `POST /api/chat` (reached through `POST /api/agent/chat`) can also send `space_artifact_saved` and `space_memory_saved`, each `{ "type", "id", "title_or_topic", "kind" }`, after a Space save (see "Space Week 3" below), and `channel_rule_saved` `{ "type", "id", "rule", "channelId" }` after a channel rule save (see "Chat channels"); all three are in `apps/api/src/core/sse.mjs` `TYPES`.
+`stream: false` returns `{ "text": "", "thinking": "", "notice": "" }`. `stream: true` is SSE. Each event is `event: <type>` plus `data: {"type":"<type>",...}`. Types: `thinking`, `text`, `sources`, `context`, `notice`, `files`, `code`, `build`, `proposal`, `progress`, `saved`, `done`, `error`. Heartbeat lines start with `:`. When earlier stored-file attachments in conversation history exceed `DUA_HISTORY_FILES` (default 4) and are not re-sent to the model, `POST /api/chat` appends a short omission summary naming the skipped files to `notice` (sent as an SSE `notice` event when `stream: true` and as `notice` in the JSON reply when `stream: false`). Agent mode on the engine's `POST /api/chat` (reached through `POST /api/agent/chat`) can also send `space_artifact_saved` and `space_memory_saved`, each `{ "type", "id", "title_or_topic", "kind" }`, after a Space save (see "Space Week 3" below), and `channel_rule_saved` `{ "type", "id", "rule", "channelId" }` after a channel rule save (see "Chat channels"); all three are in `apps/api/src/core/sse.mjs` `TYPES`.
 
 `replyLanguage` (engine `POST /api/chat`, also through `POST /api/agent/chat`, Agent mode only) is one of the engine's `REPLY_LANGUAGES` (`English`, `Hindi`, `Hinglish`, `Urdu`, `Bengali`, `Arabic`, `Spanish`, `French`, `German`, `Portuguese`, `Russian`, `Turkish`, `Indonesian`, `Chinese`, `Japanese`, `Korean`). The engine adds "Reply in <language>" to the last user turn. Anything else, or outside Agent mode, is `400` `replyLanguage must be one of the supported languages in Agent mode.` It is never free text.
 
@@ -159,6 +163,8 @@ Owner storage. `POST` bodies are JSON.
 | `POST /api/files/delete-all` | `{}` | `{ "deleted": 1 }` |
 | `GET /api/files/usage` | none | `{ "files": 0, "bytes": 0, "maxBytes": 0, "bucket": "dua-files" }` |
 | `GET /api/files/list` | none | `{ "files": [{ "path": "", "name": "", "mimeType": "", "size": 0 }], "truncated": false }` |
+
+Stored uploads (`POST /api/files/sign`, `GET /api/config` `files.types`) accept images (`JPEG`, `PNG`, `WebP`), `PDF`, Office documents (`DOCX`, `PPTX` — extracted to bounded plain text server-side on `POST /api/chat`, returning `422` for invalid, encrypted, oversized, or DTD-containing archives), spreadsheets (`XLSX`, `XLS`, `ODS`, `CSV`), UTF-8 text and source-code types (`TXT`, `TSV`, `MD`, `JSON`, `XML`, `YAML`, `TOML`, `HTML`, `CSS`, `JS`, `PY`, `JAVA`, `KT`, `C`, `H`, `CPP`, `GO`, `RS`, `SWIFT`, `SQL`, `SH`, `LOG`, matching `TEXT_TYPES` in `attachments.mjs`), and audio (`M4A`, `AAC`, `MP3`, `WAV`, `OGG`, `OPUS`, `WEBM`, `FLAC`). Storage object paths remain `<owner_uuid>/<random_uuid>.<ext>` (1-to-5 character extensions). `POST /api/files/sign` persists the trimmed original filename in owner-scoped `dua_file_metadata`; `GET /api/files/list` returns the saved `name` and `mimeType`, falling back to the UUID basename for legacy objects without metadata. `POST /api/files/delete` and `POST /api/files/delete-all` clean up matching metadata rows.
 
 ### Imagine and voice
 
@@ -204,7 +210,7 @@ Owner-only relational chat history (`dua_conversations`, `dua_messages`). The AP
 }
 ```
 
-For older messages, pass the first message's `createdAt` as `before` (the string exactly as returned, with its microseconds), and optionally its `id` as `beforeId` so messages that share the same `createdAt` are not skipped; `before` alone works as before. `lastMessagePreview` always shows the newest message (by `createdAt`): an older message saved later does not replace it. Message `id` and `createdAt` are always set by the database. `POST /api/chat` accepts an optional `conversation_id`: it saves the user turn before generation starts, and saves the assistant turn with `agent_id`, `model` and usage on completion (PR D). The user turn is written only after every request check passes, so a refused request (`4xx`/`503`) leaves no message behind. An explicit `agent_id` must be the official agent (`dua-ai`), one of the owner's agents or a team agent, otherwise `400` `Unknown agent_id.`; without it the conversation's agent is used. The retired ids `dua-work` and `dua-agent` are unknown ids too. `model` holds the provider model id that answered (for example `gemini-…`), not the picker label. If the reply was generated but saving it fails, the reply is still delivered: a stream sends a `notice` event and then `done`, and a JSON reply is `200` with its text plus `notice` (group replies also carry `notice` on the affected `replies[]` entry).
+For older messages, pass the first message's `createdAt` as `before` (the string exactly as returned, with its microseconds), and optionally its `id` as `beforeId` so messages that share the same `createdAt` are not skipped; `before` alone works as before. `lastMessagePreview` always shows the newest message (by `createdAt`): an older message saved later does not replace it. Message `id` and `createdAt` are always set by the database. `POST /api/chat` accepts an optional `conversation_id`: it saves the user turn before generation starts, and saves the assistant turn with `agent_id`, `model` and usage on completion (PR D). The user turn is written only after every request check passes, so a refused request (`4xx`/`503`) leaves no message behind. An explicit `agent_id` must be the official agent (`dua-ai`), one of the owner's agents or a team agent, otherwise `400` `Unknown agent_id.`; without it the conversation's agent is used. The retired ids `dua-work` and `dua-agent` are unknown ids too. `model` holds the provider model id that answered (for example `gemini-…`), not the picker label. If the reply was generated but saving it fails, the reply is still delivered: a stream sends a `notice` event and then `done`, and a JSON reply is `200` with its text plus `notice` (group replies also carry `notice` on the affected `replies[]` entry). In non-streaming multi-agent group chat, failed, empty, or rejected agent replies are reported in `errors` (`[{ agentId, agentName, status, message, upstreamStatus?, retryAfterSeconds? }]`) with a short failure summary appended to `notice`; streaming error events also forward `upstreamStatus` and `retryAfterSeconds` when available.
 
 **Multi-Agent Group Chat & @mention (Phase 4A):**
 - A conversation can have multiple participating agents via `dua_conversation_agents`.
@@ -254,7 +260,7 @@ Owner-only persistent artifacts and versioned revision history (`dua_artifacts`,
 | `PUT /api/artifacts/:id` | at least one of `{ "title"?: "", "saved"?: true, "kind"?: "" }` | `200` `{ "artifact": artifact }`; `400` for an empty or invalid body, `404` when the caller has no such artifact. A rename or kind change moves it to the top; `saved` does not |
 | `DELETE /api/artifacts/:id` | none | `204`, `404` when not found |
 | `GET /api/artifacts/:id/versions` | none | `{ "versions": [ version ] }`, newest `versionNum` first, at most 50 |
-| `POST /api/artifacts/:id/revise` | `{ "instruction": "Make the header bold and add intro" }` | `201` `{ "artifact": artifact, "version": version }`. One model call writes the next version. A website artifact with no version yet is one HTML page (below) |
+| `POST /api/artifacts/:id/revise` | `{ "instruction": "Make the header bold and add intro" }` | `201` `{ "artifact": artifact, "version": version }`. One model call writes the next version. A website artifact with no version yet is one HTML page (below). Gemini revisions return `429` with `Retry-After` on quota limits, `504` on timeout/abort, `502` with `upstreamStatus` on other Gemini errors, and `422` with a specific reason when revised website or slides HTML fails validation |
 | `POST /api/artifacts/:id/edit` | `{ "content": "...", "promptNote"?: "Manual edit" }` | `201` `{ "artifact": artifact, "version": version }`. Saves direct manual content edits without invoking Gemini and updates `sizeBytes`/`preview` |
 | `POST /api/artifacts/:id/restore` | `{ "versionId": "uuid" }` | `201` `{ "artifact": artifact, "version": version }`. Inserts a new latest version copying `versionId` non-destructively (`404` when missing) |
 | `GET /api/artifacts/:id/file` | none | `{ "url": "https://...", "mimeType": "", "expiresIn": 600 }`, a signed link to the artifact's stored file; `404` when it has none or the caller has no such artifact |
@@ -369,6 +375,8 @@ Owner-only persistent memory (`dua_memories`). The API uses the owner's token an
 | `POST /api/memories` | `{ "id"?: "mem_...", "title": "", "summary"?: "", "timestamp"?: "", "category"?: "", "url"?: null, "scope"?: "global", "body"?: "", "tags"?: [], "topic"?: "" }` | `201` `{ "memory": memory }` |
 | `PUT /api/memories/:id` | `{ "scope"?: "global"\|"group:<uuid>", "sourceConversationId"?: null\|"uuid", "title"?: "", "summary"?: "", "category"?: "", "url"?: null, "body"?: "", "tags"?: [], "topic"?: "" }` | `{ "memory": memory }`. Toggles scope and updates fields; `tags` replaces the whole list (`null` is `400`). `404` when not found |
 | `POST /api/memories/:id/forget` | none | `{ "memory": memory }`: sets `forgotten = true` and `forgotten_at = now()`. Forgotten memories are excluded from lists and all model prompts, and future auto-extraction skips re-saving any matching normalized fact with zero extra model calls. `404` when not found |
+| `POST /api/memories/forget-all` | optional JSON body or query params: `{ "scope"?: "global"\|"group:<uuid>", "topic"?: "", "conversation_id"?: "uuid", "confirm"?: true }` | `{ "updated": 3 }` (`Cache-Control: no-store`): sets `forgotten = true` and `forgotten_at = now()` on matching live, non-forgotten owner memories only. Matched before `/:id`; `GET`/`PUT`/`DELETE` on `/api/memories/forget-all` still address a memory whose id is `forget-all`. Unfiltered calls require `confirm: true`, otherwise `400` `{ "error": "confirm: true is required when no filter is provided." }`. Invalid filter or `confirm` is `400`; non-owner is `403` |
+| `DELETE /api/memories` | optional JSON body or query params: `{ "scope"?: "global"\|"group:<uuid>", "topic"?: "", "conversation_id"?: "uuid", "confirm"?: true }` | `{ "deleted": 3 }` (`Cache-Control: no-store`): sets `deleted_at = now()` on matching live owner memories only. Unfiltered calls require `confirm: true`, otherwise `400` `{ "error": "confirm: true is required when no filter is provided." }`. Invalid filter or `confirm` is `400`; non-owner is `403` |
 | `DELETE /api/memories/:id` | none | `204`, `404` when not found |
 | `GET /api/memories/:id/versions` | none | `{ "versions": [ version ] }`: earlier versions of that page, newest first, at most 30. `[]` when the page was never edited. Other methods are `405` |
 | `POST /api/memories/:id/restore` | `{ "versionId": 12 }` (a positive integer) | `{ "memory": memory }`: the version's `title`, `summary`, `body`, `tags` and `topic` are written back and `updatedAtMs` moves to now; `scope` and the rest stay. The page it replaced becomes the newest version, so a restore can be undone the same way. `400` `Invalid versionId.`; `404` when the version is not this owner's version of this memory, or the memory is gone. Other methods are `405` |
@@ -407,7 +415,7 @@ Extends `/api/artifacts` and `/api/memories` above; it adds no new table. Owner 
 | `GET /api/artifacts?limit=20&cursor=` | optional `q`, `type` (a `kind` value: `website`, `slides`, `document`, `image`, `code`, `data`, `other`), `source` (`chat`\|`agent` or `manual`\|`user`), `bookmarked=true\|false`, plus the old `saved`, `kind`, `conversation_id` | `{ "artifacts": [ artifact ], "has_more": true, "next_cursor": "eyJjYSI6..." }`. A bad filter is `400` |
 | `GET /api/artifacts/:id` | none | `{ "artifact": artifact }`; `404` when it is not the caller's or is soft-deleted |
 | `PATCH /api/artifacts/:id` | `{ "title"?: "", "tags"?: [], "saved"?: true, "is_bookmarked"?: true, "opened_at"?: "ISO-8601"\|null }` | `{ "artifact": artifact }`. `created_at`, `createdAt`, `created_at_ms` or `createdAtMs` in the body is `400` `created_at cannot be changed.`; nothing to change is `400`; `404` when not found. A title or tags change moves `updatedAtMs`; a bookmark or open does not. `PUT` is unchanged |
-| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters. `unread` also works without paging |
+| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, `fields=summary`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters, and runs concurrently with the list query. `unread` and `fields=summary` also work without paging; `fields=summary` omits `body` from the PostgREST query and each returned memory (any other `fields` value is `400`) |
 | `GET /api/memories/:id` | none | `{ "memory": memory }`; `404` when not the caller's or soft-deleted. `GET /api/memories/topics` is still the topic list |
 | `POST /api/memories/:id/read` | none | `{ "memory": memory }` with `readAt` set to now and `is_new` `false`; `404` when not found |
 | `POST /api/memories/read-all` | none | `{ "updated": 2, "unread_count": 0 }`: marks only the caller's own live unread memories. Matched before `/:id`; `PUT`/`DELETE` on this path still address a memory whose id is `read-all` |
@@ -464,7 +472,7 @@ Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated (at most 200 custom agent rows) |
+| `GET /api/agents` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`), `fields=summary` (omits `systemPrompt`; any other `fields` value is `400`) | `{ "agents": [ agent ] }`, pinned first, then most recently updated |
 | `POST /api/agents` | `{ "id"?: "slug", "name": "Name", "description"?: "", "mode"?: "auto"\|"agent"\|"reasoning"\|"build", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `201` `{ "agent": agent }`. The official agent ID (`dua-ai`) cannot be created via POST |
 | `GET /api/agents/:id` | none | `{ "agent": agent }`, `404` when not found |
 | `PUT /api/agents/:id` | `{ "name"?: "", "description"?: "", "mode"?: "", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `{ "agent": agent }`. For official agents, custom overrides are persisted for the Dua AI owner only (`403` otherwise); mode and id are immutable |
@@ -505,7 +513,7 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills (at most 200 custom/override rows) |
+| `GET /api/skills` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`), `fields=summary` (omits `body`; any other `fields` value is `400`) | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills |
 | `POST /api/skills` | `{ "id"?: "slug", "agentId"?: "dua-ai", "title": "Title", "summary"?: "", "body"?: "", "enabled"?: true }` | `201` `{ "skill": skill }`. Starter skill IDs cannot be created via POST (`409`, use PUT) |
 | `GET /api/skills/:id` | none | `{ "skill": skill }`, `404` when not found |
 | `PUT /api/skills/:id` | `{ "title"?: "", "summary"?: "", "body"?: "", "enabled"?: true, "agentId"?: "" }` | `{ "skill": skill }`. For starter skills, overrides (e.g. enable/disable) are persisted |
@@ -615,7 +623,7 @@ On the official Dua AI agent (`dua-ai`), every route answers anyone but the Dua 
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/instructions` | none | `{ "instructions": [ instruction ] }`, newest first, at most 200 |
+| `GET /api/agents/:id/instructions` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`) | `{ "instructions": [ instruction ] }`, newest first |
 | `POST /api/agents/:id/instructions` | `{ "instruction": "Always respond in concise Kotlin", "isActive"?: true }` | `201` `{ "instruction": instruction }` |
 | `GET /api/agents/:id/instructions/:instructionId` | none | `{ "instruction": instruction }`, `404` when not found |
 | `PUT /api/agents/:id/instructions/:instructionId` | `{ "instruction"?: "...", "isActive"?: false }` | `{ "instruction": instruction }`, `404` when not found |
@@ -639,7 +647,7 @@ Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the age
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/triggers` | none | `{ "triggers": [ trigger ] }`, newest first, at most 200 |
+| `GET /api/agents/:id/triggers` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`) | `{ "triggers": [ trigger ] }`, newest first |
 | `POST /api/agents/:id/triggers` | `{ "triggerType": "schedule", "cronExpr"?: "0 9 * * 1-5", "prompt": "Morning summary", "conversationId"?: null, "enabled"?: true }` | `201` `{ "trigger": trigger }` |
 | `GET /api/agents/:id/triggers/:triggerId` | none | `{ "trigger": trigger }`, `404` when not found |
 | `PUT /api/agents/:id/triggers/:triggerId` | `{ "triggerType"?: "", "cronExpr"?: "", "prompt"?: "", "conversationId"?: null, "enabled"?: false }` | `{ "trigger": trigger }`, `404` when not found |
@@ -772,11 +780,12 @@ The helper must check again on the computer that every path resolves inside the 
 
 Migration `202612280001_dua_morning_briefs.sql`, handler `handleBrief` and worker generator `maybeMorningBrief` in `apps/api/src/core/morning-brief.mjs`, plus single-call engine endpoint `POST /api/brief` in `apps/ai-engine/dua_engine/chat/routes.py` (`apps/ai-engine/dua_engine/chat/brief.py`). Owner-only (`resolveOwner`, same auth as `/api/tasks*`; any other account gets `403`, unauthenticated gets `401`). Stored in `dua_morning_briefs` (at most one row per owner via `owner_id` primary key, owner-only RLS, `Cache-Control: no-store`).
 
-At the owner's Dua AI brief schedule time (enabled `dua-ai` schedule trigger containing `brief`, or `0 11 * * *` 11:00 AM IST default), the worker gathers today's IST schedules, open/stuck `dua_tasks`, and failed `agent-trigger:*` runs from the last 24 hours without extra model calls. Empty data writes a fixed empty message with zero model calls (`status: "empty"`). Non-empty data makes at most one short call per IST day to engine `POST /api/brief` (enforcing `AGENT_DAILY_TOKEN_LIMIT`), writing `status: "ok"`, or `status: "failed"` (`"brief failed"`) without retrying until the next IST day.
+At the owner's Dua AI brief schedule time (enabled `dua-ai` schedule trigger containing `brief`, or `0 11 * * *` 11:00 AM IST default), the worker gathers today's IST schedules, open/stuck `dua_tasks`, and failed `agent-trigger:*` runs from the last 24 hours without extra model calls. Empty data writes a fixed empty message with zero model calls (`status: "empty"`). Non-empty data makes at most one short call per IST day to engine `POST /api/brief` (enforcing `AGENT_DAILY_TOKEN_LIMIT`), writing `status: "ok"`, or `status: "failed"` with a safe allowlisted failure reason without automatically retrying until the next IST day.
 
 | Method and path | Auth | Request | Response |
 |---|---|---|---|
-| `GET /api/brief/latest` | owner session | none | `200` `{ "text": "3-5 plain lines", "status": "ok"\|"failed"\|"empty", "createdAt": "ISO-8601" }`, or `404` `{ "error": "No morning brief yet." }` when no brief exists yet |
+| `GET /api/brief/latest` | owner session | none | `200` `{ "text": "3-5 plain lines", "status": "ok"\|"failed"\|"empty", "createdAt": "ISO-8601", "canRetry"?: true }` (`canRetry: true` is included when `status` is `"failed"`), or `404` `{ "error": "No morning brief yet." }` when no brief exists yet |
+| `POST /api/brief/retry` | owner session | none | `200` `{ "text": "...", "status": "ok"\|"failed"\|"empty", "createdAt": "ISO-8601", "canRetry"?: true }`. Rate-limited (`guardChatAccess` + per-owner cooldown, `429` with `Retry-After`); paused during `DUA_MAINTENANCE`. Clears the daily in-memory guard, regenerates today's IST brief, and updates `dua_morning_briefs` |
 
 ### Dua AI tasks
 
@@ -943,9 +952,13 @@ Local process: `python app.py` from `apps/ai-engine`, behind `wsgi.py` in produc
   "code": false,
   "openrouter": null,
   "resumeRun": null,
-  "conversation_id": null
+  "conversation_id": null,
+  "temporary": false,
+  "useMemory": true
 }
 ```
+
+`temporary` (optional boolean, default `false`) and `useMemory` (optional boolean, default `true`) control per-turn privacy (`Cache-Control: no-store` on errors). Non-boolean values return `400` (`Invalid temporary option.` / `Invalid useMemory option.`). Combining `temporary: true` with `conversation_id` / `conversationId`, `persistence`, or `resumeRun` returns `400`. When `temporary: true`, the engine skips `load_scoped_memories`, `save_conversation_message`, and `save_chat_artifact`. When `useMemory: false`, the engine skips `load_scoped_memories` while still saving turns for a valid `conversation_id`. In Agent mode, `contextActions` containing `"remember"` is rejected with `400` `{ "error": "remember context action is not allowed when temporary is true or useMemory is false." }` when `temporary: true` or `useMemory: false`.
 
 `contextActions` is optional and valid only with `"mode": "agent"`: a list of `"remember"` and/or `"recall"` (no repeats), sent when the user tapped the composer's Memory or Recall chip for this turn. The turn always takes the tool loop (even with `agentMode: "instant"`), and its last user message gets an instruction to call `remember` (the one to three key facts) or `recall` (a short query, before answering). `remember` never writes: it streams `{ "type": "memory", "fact": "..." }` (at most 200 characters) and the app saves only after the user confirms, through `POST /api/memories`. A resumed run ignores it. Anything else returns `400` `{ "error": "contextActions must list remember and/or recall in Agent mode." }`. The agent gateway forwards it unchanged (`with_context_actions` in `apps/ai-engine/app.py`).
 
