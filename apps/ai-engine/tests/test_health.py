@@ -6,6 +6,7 @@ the module's opener, not `requests`.
 """
 import os
 import sys
+import threading
 import types
 import unittest
 import urllib.error
@@ -41,6 +42,7 @@ class _FakeResponse:
 
 class HealthTest(unittest.TestCase):
     def setUp(self):
+        health_module._reset_readiness_cache()
         self.client = make_app().test_client()
 
     def test_liveness_is_200_and_does_no_io(self):
@@ -149,6 +151,105 @@ class HealthTest(unittest.TestCase):
     def test_health_opener_is_isolated_from_owner_auth_opener(self):
         import owner_auth
         self.assertIsNot(health_module._OPENER, owner_auth.auth_opener)
+
+    def test_readyz_caches_back_to_back_calls_within_ttl_window(self):
+        now = [100.0]
+        with mock.patch.object(health_module.time, "monotonic", side_effect=lambda: now[0]), \
+             mock.patch.object(health_module, "_check_supabase", return_value={"ok": True}) as supabase, \
+             mock.patch.object(health_module, "_check_vertex", return_value={"ok": True}) as vertex, \
+             mock.patch.object(health_module, "_check_session_db", return_value={"ok": True}) as session_db:
+            first = self.client.get("/readyz")
+            now[0] += health_module._READY_CACHE_TTL_SECONDS - 1.0
+            second = self.client.get("/readyz")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(first.headers["Cache-Control"], "no-store")
+        self.assertEqual(second.headers["Cache-Control"], "no-store")
+        self.assertEqual(supabase.call_count, 1)
+        self.assertEqual(vertex.call_count, 1)
+        self.assertEqual(session_db.call_count, 1)
+
+    def test_readyz_single_flight_deduplicates_concurrent_requests(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_session_db():
+            started.set()
+            release.wait(timeout=5.0)
+            return {"ok": True}
+
+        app = make_app()
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                resp = app.test_client().get("/readyz")
+                results.append((resp.status_code, resp.get_json()["status"], resp.headers["Cache-Control"]))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch.object(health_module, "_check_supabase", return_value={"ok": True}) as supabase, \
+             mock.patch.object(health_module, "_check_vertex", return_value={"ok": True}) as vertex, \
+             mock.patch.object(health_module, "_check_session_db", side_effect=slow_session_db) as session_db:
+            leader = threading.Thread(target=worker)
+            leader.start()
+            self.assertTrue(started.wait(timeout=2.0))
+            waiters = [threading.Thread(target=worker) for _ in range(5)]
+            for thread in waiters:
+                thread.start()
+            # Give waiters a moment to queue on the single-flight condition before releasing.
+            threading.Event().wait(0.05)
+            release.set()
+            leader.join(timeout=5.0)
+            for thread in waiters:
+                thread.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 6)
+        self.assertTrue(all(item == (200, "ready", "no-store") for item in results))
+        self.assertEqual(supabase.call_count, 1)
+        self.assertEqual(vertex.call_count, 1)
+        self.assertEqual(session_db.call_count, 1)
+
+    def test_readyz_cache_expires_and_transitions_between_200_and_503(self):
+        now = [200.0]
+        db_states = iter([
+            {"ok": True},
+            {"ok": False, "reason": "unreachable"},
+            {"ok": True},
+        ])
+        with mock.patch.object(health_module.time, "monotonic", side_effect=lambda: now[0]), \
+             mock.patch.object(health_module, "_check_supabase", return_value={"ok": True}) as supabase, \
+             mock.patch.object(health_module, "_check_vertex", return_value={"ok": True}) as vertex, \
+             mock.patch.object(health_module, "_check_session_db", side_effect=lambda: next(db_states)) as session_db:
+            # 1. Healthy result is cached for _READY_CACHE_TTL_SECONDS.
+            r1 = self.client.get("/readyz")
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r1.get_json()["status"], "ready")
+
+            # 2. After healthy TTL expires, refresh sees failure and returns 503.
+            now[0] += health_module._READY_CACHE_TTL_SECONDS + 0.1
+            r2 = self.client.get("/readyz")
+            self.assertEqual(r2.status_code, 503)
+            self.assertEqual(r2.get_json()["failed"], ["session_db"])
+
+            # 3. Within shorter unhealthy TTL, 503 is served from cache without re-probing.
+            now[0] += health_module._UNHEALTHY_CACHE_TTL_SECONDS - 0.5
+            r3 = self.client.get("/readyz")
+            self.assertEqual(r3.status_code, 503)
+            self.assertEqual(session_db.call_count, 2)
+
+            # 4. After shorter unhealthy TTL expires (still less than healthy TTL), recovery is detected.
+            now[0] += 1.0
+            r4 = self.client.get("/readyz")
+            self.assertEqual(r4.status_code, 200)
+            self.assertEqual(r4.get_json()["status"], "ready")
+
+        self.assertLess(health_module._UNHEALTHY_CACHE_TTL_SECONDS, health_module._READY_CACHE_TTL_SECONDS)
+        self.assertEqual(supabase.call_count, 3)
+        self.assertEqual(vertex.call_count, 3)
+        self.assertEqual(session_db.call_count, 3)
 
 
 if __name__ == "__main__":

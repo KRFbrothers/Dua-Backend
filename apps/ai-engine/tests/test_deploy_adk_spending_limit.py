@@ -341,3 +341,115 @@ def test_rollback_runs_even_with_invalid_step_1b_settings(tmp_path, name, value)
     result, calls = run(tmp_path, 'rollback', **{name: value})
     assert result.returncode == 0, result.stderr
     assert flag_value(calls[0], '--to-revisions') == 'dua-ai-engine-old=100'
+
+
+# --- Dedicated engine service account setup & GitHub Deploy workflow forwarding -------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SETUP_SCRIPT = REPO_ROOT / 'scripts' / 'setup-github-deploy.sh'
+DEPLOY_WORKFLOW = REPO_ROOT / '.github' / 'workflows' / 'deploy.yml'
+
+
+def _run_setup_script(tmp_path, *, service_json=None, existing_sas=()):
+    log = tmp_path / 'gcloud-setup.jsonl'
+    created = tmp_path / 'created-sas.txt'
+    created.write_text('\n'.join(existing_sas) + ('\n' if existing_sas else ''))
+    gcloud = tmp_path / 'gcloud'
+    gcloud.write_text(
+        '#!' + sys.executable + '\n'
+        'import json, pathlib, sys\n'
+        'args = sys.argv[1:]\n'
+        f'log = pathlib.Path({str(log)!r})\n'
+        f'created = pathlib.Path({str(created)!r})\n'
+        'with log.open("a") as f: f.write(json.dumps(args) + "\\n")\n'
+        'sas = set(line.strip() for line in created.read_text().splitlines() if line.strip())\n'
+        'if args[:2] == ["projects", "describe"]:\n'
+        '    print("123456789")\n'
+        'elif args[:3] == ["iam", "service-accounts", "describe"]:\n'
+        '    sys.exit(0 if args[3] in sas else 1)\n'
+        'elif args[:3] == ["iam", "service-accounts", "create"]:\n'
+        '    proj = args[args.index("--project") + 1]\n'
+        '    sas.add(f"{args[3]}@{proj}.iam.gserviceaccount.com")\n'
+        '    created.write_text("\\n".join(sorted(sas)) + "\\n")\n'
+        'elif args[:3] == ["run", "services", "describe"]:\n'
+        f'    svc = {service_json!r}\n'
+        '    if svc is None:\n'
+        '        sys.exit(1)\n'
+        '    if "--format=json" in args:\n'
+        '        print(json.dumps(svc))\n'
+        '    else:\n'
+        '        print("us-central1-docker.pkg.dev/global-healer-m6shk/dua-ai-engine/engine:abc123")\n'
+        'elif args[:3] == ["storage", "buckets", "list"]:\n'
+        '    print("global-healer-m6shk_cloudbuild")\n'
+    )
+    gcloud.chmod(0o755)
+    env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ['PATH'], PROJECT_ID='global-healer-m6shk')
+    result = subprocess.run(['bash', str(SETUP_SCRIPT)], check=False, capture_output=True, text=True, env=env)
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    return result, calls
+
+
+def test_setup_github_deploy_creates_and_binds_dedicated_engine_service_account(tmp_path):
+    service = {
+        'spec': {'template': {'spec': {
+            'serviceAccountName': '123456789-compute@developer.gserviceaccount.com',
+            'containers': [{'env': [
+                {'name': 'ADK_SESSION_DB_URL', 'valueFrom': {'secretKeyRef': {'name': 'adk-session-db-url'}}},
+                {'name': 'DUA_APP_TOKEN', 'valueFrom': {'secretKeyRef': {'name': 'dua-app-token'}}},
+            ]}],
+        }}},
+    }
+    result, calls = _run_setup_script(
+        tmp_path,
+        service_json=service,
+        existing_sas=(
+            'dua-api@global-healer-m6shk.iam.gserviceaccount.com',
+            'dua-api-build@global-healer-m6shk.iam.gserviceaccount.com',
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    engine_sa = 'dua-engine@global-healer-m6shk.iam.gserviceaccount.com'
+    assert any(c[:4] == ['iam', 'service-accounts', 'create', 'dua-engine'] for c in calls)
+    assert any(
+        c[:3] == ['projects', 'add-iam-policy-binding', 'global-healer-m6shk']
+        and flag_value(c, '--member') == f'serviceAccount:{engine_sa}'
+        and flag_value(c, '--role') == 'roles/aiplatform.user'
+        for c in calls
+    )
+    secret_grants = {
+        c[2] for c in calls
+        if c[:2] == ['secrets', 'add-iam-policy-binding']
+        and flag_value(c, '--member') == f'serviceAccount:{engine_sa}'
+        and flag_value(c, '--role') == 'roles/secretmanager.secretAccessor'
+    }
+    assert secret_grants == {'adk-session-db-url', 'dua-app-token'}
+    act_as_targets = [
+        c[3] for c in calls
+        if c[:3] == ['iam', 'service-accounts', 'add-iam-policy-binding']
+        and flag_value(c, '--role') == 'roles/iam.serviceAccountUser'
+    ]
+    assert engine_sa in act_as_targets
+    assert '123456789-compute@developer.gserviceaccount.com' not in act_as_targets
+    assert f'ENGINE_SERVICE_ACCOUNT  {engine_sa}' in result.stdout
+
+
+def test_setup_github_deploy_reuses_existing_custom_dedicated_engine_sa(tmp_path):
+    custom_sa = 'custom-engine@global-healer-m6shk.iam.gserviceaccount.com'
+    service = {'spec': {'template': {'spec': {'serviceAccountName': custom_sa, 'containers': []}}}}
+    result, calls = _run_setup_script(tmp_path, service_json=service, existing_sas=(custom_sa,))
+    assert result.returncode == 0, result.stderr
+    assert not any(c[:3] == ['iam', 'service-accounts', 'create'] and c[3] == 'dua-engine' for c in calls)
+    assert any(
+        c[:4] == ['iam', 'service-accounts', 'add-iam-policy-binding', custom_sa]
+        and flag_value(c, '--role') == 'roles/iam.serviceAccountUser'
+        for c in calls
+    )
+    assert f'ENGINE_SERVICE_ACCOUNT  {custom_sa}' in result.stdout
+
+
+def test_deploy_workflow_forwards_engine_security_vars():
+    workflow = DEPLOY_WORKFLOW.read_text(encoding='utf-8')
+    engine_section = workflow.split('- name: Engine', 1)[1].split('- name: API', 1)[0]
+    assert 'ENGINE_SERVICE_ACCOUNT: ${{ vars.ENGINE_SERVICE_ACCOUNT }}' in engine_section
+    assert 'ENGINE_INGRESS: ${{ vars.ENGINE_INGRESS }}' in engine_section
+    assert 'ENGINE_REQUIRE_IAM: ${{ vars.ENGINE_REQUIRE_IAM }}' in engine_section

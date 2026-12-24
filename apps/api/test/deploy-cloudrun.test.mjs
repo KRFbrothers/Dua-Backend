@@ -33,7 +33,25 @@ if (args[0] === 'secrets' && args[1] === 'list') {
 if (args[0] === 'secrets' && args[1] === 'versions') console.log(process.env.MOCK_SECRET_VERSION);
 if (['iam', 'artifacts'].includes(args[0]) && args.includes('describe') && process.env.MOCK_RESOURCES_EXIST !== '1') process.exit(1);
 if (args[0] === 'builds' && process.env.MOCK_BUILD_FAILURE === '1') process.exit(17);
-if (args[0] === 'run' && args[1] === 'services') console.log('https://dua-api.example.run.app');
+if (args[0] === 'run' && args[1] === 'services' && args[2] === 'describe') {
+  if (process.env.MOCK_DESCRIBE_JSON !== undefined) {
+    console.log(process.env.MOCK_DESCRIBE_JSON);
+  } else {
+    const candidate = process.env.MOCK_CANDIDATE_REVISION ?? 'dua-api-00042-cand';
+    const candidateUrl = process.env.MOCK_CANDIDATE_URL ?? 'https://api-candidate---dua-api.example.run.app';
+    const serviceUrl = process.env.MOCK_SERVICE_URL ?? 'https://dua-api.example.run.app';
+    console.log(JSON.stringify({
+      status: {
+        url: serviceUrl,
+        latestCreatedRevisionName: candidate,
+        traffic: [
+          { revisionName: 'dua-api-00041-prev', percent: 100 },
+          { revisionName: candidate, tag: 'api-candidate', url: candidateUrl }
+        ]
+      }
+    }));
+  }
+}
 `, { mode: 0o755 });
     // curl stub for the post-deploy smoke check: answers MOCK_READYZ (default 200).
     writeFileSync(join(dir, 'curl'), `#!/usr/bin/env node
@@ -196,22 +214,57 @@ testPosix('DUA_REMOVE_SECRETS removes exactly the named bindings and protects ki
   }
 });
 
-testPosix('Cloud Run deployment fails when the new revision does not answer /readyz with 200, and can skip the check', () => {
+testPosix('Cloud Run deployment stages api-candidate at 0% traffic, checks /readyz on the candidate URL, and promotes only after readiness passes', () => {
   const passed = deployment();
   assert.equal(passed.status, 0, passed.stderr);
+  const deploy = deployCall(passed);
+  assert.ok(deploy.includes('--no-traffic'), 'deploy must stage at 0% traffic');
+  assert.equal(deploy[deploy.indexOf('--tag') + 1], 'api-candidate', 'deploy must tag candidate revision');
   const probes = passed.calls.filter(args => args[0] === 'curl');
   assert.equal(probes.length, 1);
-  assert.ok(probes[0].includes('https://dua-api.example.run.app/readyz'));
+  assert.equal(probes[0].at(-1), 'https://api-candidate---dua-api.example.run.app/readyz', 'smoke check must target the api-candidate URL');
+  assert.ok(!probes[0].some(arg => arg === 'https://dua-api.example.run.app/readyz'), 'smoke check must not target the live service URL');
   assert.match(passed.stdout, /Smoke check passed/);
+  const promotions = passed.calls.filter(args => args[0] === 'run' && args[1] === 'services' && args[2] === 'update-traffic');
+  assert.deepEqual(promotions, [[
+    'run', 'services', 'update-traffic', 'dua-api',
+    '--project', 'dua-test-project', '--region', 'us-central1',
+    '--to-revisions=dua-api-00042-cand=100', '--quiet'
+  ]]);
+  assert.ok(passed.calls.indexOf(probes[0]) < passed.calls.indexOf(promotions[0]), 'traffic promotion must happen after /readyz passes');
 
   const failed = deployment({ settings: { MOCK_READYZ: '503' } });
   assert.equal(failed.status, 1);
-  assert.equal(failed.calls.filter(args => args[0] === 'curl').length, 6);
-  assert.match(failed.stderr, /Smoke check failed: https:\/\/dua-api\.example\.run\.app\/readyz answered '503'/);
+  const failedProbes = failed.calls.filter(args => args[0] === 'curl');
+  assert.equal(failedProbes.length, 6);
+  for (const probe of failedProbes) assert.equal(probe.at(-1), 'https://api-candidate---dua-api.example.run.app/readyz');
+  assert.equal(failed.calls.filter(args => args[0] === 'run' && args[1] === 'services' && args[2] === 'update-traffic').length, 0,
+    'live traffic must not shift when /readyz fails');
+  assert.match(failed.stderr, /Smoke check failed: https:\/\/api-candidate---dua-api\.example\.run\.app\/readyz answered '503'/);
+  assert.match(failed.stderr, /dua-api-00042-cand/);
 
   const skipped = deployment({ settings: { MOCK_READYZ: '503', DUA_SKIP_SMOKE_CHECK: '1' } });
   assert.equal(skipped.status, 0, skipped.stderr);
   assert.equal(skipped.calls.filter(args => args[0] === 'curl').length, 0);
+  assert.match(skipped.stdout, /readiness verification skipped/);
+  const skippedPromotions = skipped.calls.filter(args => args[0] === 'run' && args[1] === 'services' && args[2] === 'update-traffic');
+  assert.equal(skippedPromotions.length, 1);
+  assert.ok(skippedPromotions[0].includes('--to-revisions=dua-api-00042-cand=100'));
+});
+
+testPosix('Cloud Run deployment fails closed without shifting traffic if candidate revision or api-candidate URL cannot be resolved', () => {
+  const cases = [
+    { name: 'missing latestCreatedRevisionName', json: JSON.stringify({ status: { url: 'https://dua-api.example.run.app', traffic: [{ tag: 'api-candidate', url: 'https://api-candidate---dua-api.example.run.app' }] } }) },
+    { name: 'missing api-candidate tag URL', json: JSON.stringify({ status: { url: 'https://dua-api.example.run.app', latestCreatedRevisionName: 'dua-api-00042-cand', traffic: [{ revisionName: 'dua-api-00041-prev', percent: 100 }] } }) },
+    { name: 'mismatched api-candidate revision', json: JSON.stringify({ status: { url: 'https://dua-api.example.run.app', latestCreatedRevisionName: 'dua-api-00042-cand', traffic: [{ revisionName: 'dua-api-00041-prev', tag: 'api-candidate', url: 'https://api-candidate---dua-api.example.run.app' }] } }) },
+    { name: 'malformed describe JSON', json: 'not-json' }
+  ];
+  for (const { name, json } of cases) {
+    const result = deployment({ settings: { MOCK_DESCRIBE_JSON: json } });
+    assert.equal(result.status, 1, name);
+    assert.equal(result.calls.filter(args => args[0] === 'curl').length, 0, name);
+    assert.equal(result.calls.filter(args => args[0] === 'run' && args[1] === 'services' && args[2] === 'update-traffic').length, 0, name);
+  }
 });
 
 testPosix('audit H-1: the deploy caps service-level max instances (default 3, API_MAX_INSTANCES overrides)', () => {

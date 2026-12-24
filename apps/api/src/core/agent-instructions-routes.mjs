@@ -1,8 +1,6 @@
 // Focused HTTP sub-handler for /api/agents/:id/instructions* routes.
-// Enforces isAiOwner at entry for official Dua AI instructions before any database read.
-import { isAiOwner } from './account.mjs';
+// Owner-only authorization is enforced centrally by resolveOwner via initOwnerSupabase.
 import {
-  DUA_AI_INSTRUCTIONS_OWNER_ONLY_ERROR,
   INSTRUCTION_COLUMNS,
   OFFICIAL_AGENTS,
   SLUG_REGEX,
@@ -22,10 +20,6 @@ export async function handleAgentInstructionsRoutes(request, { url = new URL(req
   if (!SLUG_REGEX.test(agentId)) return noStore('Not found.', 404);
   const isOfficial = OFFICIAL_AGENTS.some(o => o.id === agentId);
 
-  // Entry-point owner guard: Dua AI is 100% owner-only (AGENTS.md rule 4.8). Checked before any DB read.
-  if (isOfficial && !isAiOwner(owner.user, env)) {
-    return noStore(DUA_AI_INSTRUCTIONS_OWNER_ONLY_ERROR, 403);
-  }
   const isList = parts.length === 4 && request.method === 'GET';
   let listLimit = null;
   if (isList) {

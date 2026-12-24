@@ -10,7 +10,7 @@ const settings = { SUPABASE_URL: 'https://project.supabase.co', SUPABASE_ANON_KE
 const snapshot = () => ({ format: 'dua-cloud-snapshot', version: 1, chats: [], memory: ['Server Personal note'],
   projects: testProjects().map(p => p.id === 'personal' ? p : { ...p, memory: { enabled: true, notes: [`Server ${p.name} note`] } }) });
 const request = () => new Request('https://dua.example/api/chat', { headers: { authorization: 'Bearer fake-access' } });
-const reader = s => mockFetch(Response.json({ id: owner, email: 'owner@example.com' }), Response.json([{ revision: 1, payload: s }]));
+const reader = s => mockFetch(Response.json({ id: owner, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' }), Response.json([{ revision: 1, payload: s }]));
 const data = projectId => ({ projectId, context: { id: 'new-chat' }, memory: 'Forged or stale client note', messages: [{ role: 'user', text: 'Hello' }] });
 
 test('project memory survives validation alongside tasks and default legacy projects', () => {

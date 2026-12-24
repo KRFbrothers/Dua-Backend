@@ -245,7 +245,7 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  catch(error){return withAccess(noStore(error instanceof EngineAuthError?error.message:'Chat engine authentication is unavailable. Try again.',503),access);}
  let upstream;
  const signal=AbortSignal.any([request.signal,AbortSignal.timeout(engineDeadlineMs(mode,env))]);
- try{upstream=await fetcher(target,{method:'POST',headers,body:JSON.stringify(payload),signal});}
+ try{upstream=await fetcher(target,{method:'POST',headers,body:JSON.stringify(payload),redirect:'error',signal});}
  catch(error){return withAccess(engineFetchError(error,signal),access);}
  const type=upstream.headers.get('content-type')||'';
  if(type.includes('text/event-stream')&&upstream.body)

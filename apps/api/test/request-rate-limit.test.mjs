@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
+import { RequestRateLimiter, clientKeyFromRequest } from '../src/core/request-rate-limit.mjs';
 import { guardChatAccess } from '../src/core/access-policy.mjs';
 
 test('burst bucket isolates accounts, refills gradually and expires idle entries', () => {
@@ -20,11 +20,30 @@ test('burst bucket isolates accounts, refills gradually and expires idle entries
   assert.equal(limiter.accounts.has('two'), false);
 });
 
-test('full limiter rejects new accounts without evicting exhausted buckets', () => {
-  const limiter = new RequestRateLimiter({ clock: () => 0, maxAccounts: 1 });
-  assert.equal(limiter.consume('one', 1).allowed, true);
-  assert.equal(limiter.consume('two', 1).allowed, false);
-  assert.equal(limiter.consume('one', 1).allowed, false);
+test('full limiter evicts the least-recently-used account instead of locking out new callers', () => {
+  const limiter = new RequestRateLimiter({ clock: () => 0, maxAccounts: 2 });
+  assert.equal(limiter.consume('one', 2).allowed, true);
+  assert.equal(limiter.consume('two', 2).allowed, true);
+  // Touch 'one' so 'two' becomes the least-recently-used entry.
+  assert.equal(limiter.consume('one', 2).allowed, true);
+  assert.equal(limiter.consume('three', 2).allowed, true);
+  assert.equal(limiter.accounts.size, 2);
+  assert.equal(limiter.accounts.has('two'), false);
+  assert.equal(limiter.accounts.has('one'), true);
+  assert.equal(limiter.accounts.has('three'), true);
+  // 'one' retained its exhausted bucket rather than being reset.
+  assert.equal(limiter.consume('one', 2).allowed, false);
+});
+
+test('clientKeyFromRequest reads the trailing valid x-forwarded-for entry and falls back to unknown', () => {
+  const req = xff => new Request('https://dua.test/api/test', {
+    headers: xff === undefined ? {} : { 'x-forwarded-for': xff },
+  });
+  assert.equal(clientKeyFromRequest(req('198.51.100.1, 203.0.113.7')), '203.0.113.7');
+  assert.equal(clientKeyFromRequest(req(' 2001:db8::1 , , ')), '2001:db8::1');
+  assert.equal(clientKeyFromRequest(req('bad value with spaces')), 'unknown');
+  assert.equal(clientKeyFromRequest(req('')), 'unknown');
+  assert.equal(clientKeyFromRequest(req(undefined)), 'unknown');
 });
 
 test('access guard rejects bursts before charging daily quota and preserves refreshed cookies', async () => {

@@ -1,6 +1,5 @@
 // Focused HTTP sub-handler for /api/agents/:id/triggers* and workflow trigger runs.
-// Enforces isAiOwner at entry before any database read or agent lookup.
-import { isAiOwner } from './account.mjs';
+// Owner-only authorization is enforced centrally by resolveOwner via initOwnerSupabase.
 import { agentTriggerDefinition, enqueueExecution, requireEnabled, WorkflowError } from './workflow-execution.mjs';
 import { MIN_SCHEDULE_GAP_MINUTES, minCronGapMinutes, parseCron } from './cron-ist.mjs';
 import {
@@ -8,7 +7,6 @@ import {
   SLUG_REGEX,
   TRIGGER_COLUMNS,
   TRIGGER_TYPES,
-  TRIGGERS_OWNER_ONLY_ERROR,
   UUID_REGEX,
   isObject,
   noStore,
@@ -64,9 +62,6 @@ async function handleTriggerWorkflowRun(request, { agentId, triggerId, db, rowsO
 }
 
 export async function handleAgentTriggersRoutes(request, { url = new URL(request.url), parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher }) {
-  // Entry-point owner guard: triggers queue workflow runs, which are 100% owner-only (AGENTS.md rule 4.8).
-  if (!isAiOwner(owner.user, env)) return noStore(TRIGGERS_OWNER_ONLY_ERROR, 403);
-
   const agentId = sub.toLowerCase();
   if (!SLUG_REGEX.test(agentId)) return noStore('Not found.', 404);
   const isOfficial = OFFICIAL_AGENTS.some(o => o.id === agentId);

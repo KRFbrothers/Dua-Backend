@@ -218,6 +218,7 @@ export async function getGoogleOAuth2AccessToken({ env = process.env, fetcher = 
 
       const tokenRes = await fetcher('https://oauth2.googleapis.com/token', {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
           grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
@@ -239,6 +240,7 @@ export async function getGoogleOAuth2AccessToken({ env = process.env, fetcher = 
   // Cloud Run instance metadata server
   try {
     const metaRes = await fetcher('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token', {
+      redirect: 'error',
       headers: { 'Metadata-Flavor': 'Google' },
       signal: AbortSignal.timeout(2000),
     });
@@ -259,6 +261,7 @@ export async function sendFcmV1Message({ projectId, accessToken, messagePayload,
   const url = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`;
   return fetcher(url, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${accessToken}`,
@@ -284,6 +287,7 @@ export async function dispatchPushNotification({ ownerId, ownerToken, notificati
   try {
     const tokensRes = await fetcher(`${base}/rest/v1/dua_device_tokens?select=token,platform&owner_id=eq.${encodeURIComponent(ownerId)}`, {
       method: 'GET',
+      redirect: 'error',
       headers: { apikey: key, Authorization: `Bearer ${ownerToken}`, Accept: 'application/json' },
       signal: AbortSignal.timeout(5000),
     }).catch(() => null);

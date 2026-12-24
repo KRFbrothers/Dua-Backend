@@ -108,7 +108,7 @@ test('an account identity change during reference validation prevents Storage de
   let authenticated = 0;
   const fetcher = (url, init) => {
     if (String(url) === SUPA + '/auth/v1/user' && ++authenticated === 2) {
-      return Response.json({ id: OTHER, email: 'owner@example.com' });
+      return Response.json({ id: OTHER, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
     }
     return backend(url, init);
   };

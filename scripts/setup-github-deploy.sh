@@ -65,12 +65,59 @@ for role in roles/run.admin roles/cloudbuild.builds.editor roles/viewer roles/se
     --condition=None --quiet --format=none
 done
 
-# actAs only on the accounts the scripts deploy or build as.
-engine_runtime="$(gcloud run services describe dua-ai-engine --project "$project" --region "$region" \
-  --format='value(spec.template.spec.serviceAccountName)' 2>/dev/null || true)"
-act_as=("${number}-compute@developer.gserviceaccount.com" "dua-api@${project}.iam.gserviceaccount.com"
+# Dedicated least-privilege runtime service account for dua-ai-engine (never rely on the Compute Engine default SA).
+default_compute_sa="${number}-compute@developer.gserviceaccount.com"
+engine_sa_default_name="dua-engine"
+engine_service_json="$(gcloud run services describe dua-ai-engine --project "$project" --region "$region" \
+  --format=json 2>/dev/null || true)"
+engine_runtime=""
+engine_secrets=""
+if [[ -n "$engine_service_json" ]]; then
+  engine_runtime="$(printf '%s' "$engine_service_json" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(((d.get("spec") or {}).get("template") or {}).get("spec", {}).get("serviceAccountName") or "")
+')"
+  engine_secrets="$(printf '%s' "$engine_service_json" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+names = set()
+for c in (((d.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []:
+    for e in c.get("env") or []:
+        ref = (e.get("valueFrom") or {}).get("secretKeyRef") or {}
+        if ref.get("name"):
+            names.add(ref["name"])
+for name in sorted(names):
+    print(name)
+')"
+fi
+
+if [[ -n "$engine_runtime" && "$engine_runtime" != "$default_compute_sa" ]]; then
+  engine_sa="$engine_runtime"
+else
+  engine_sa="${engine_sa_default_name}@${project}.iam.gserviceaccount.com"
+fi
+
+if [[ "$engine_sa" == *"@${project}.iam.gserviceaccount.com" ]]; then
+  engine_sa_name="${engine_sa%%@*}"
+  if ! gcloud iam service-accounts describe "$engine_sa" --project "$project" >/dev/null 2>&1; then
+    gcloud iam service-accounts create "$engine_sa_name" --project "$project" \
+      --display-name "Dua AI engine runtime (dua-ai-engine)" --quiet
+  fi
+fi
+
+# Least-privilege runtime roles for dua-ai-engine: Vertex AI inference and per-secret access only.
+gcloud projects add-iam-policy-binding "$project" --member "serviceAccount:${engine_sa}" \
+  --role roles/aiplatform.user --condition=None --quiet --format=none
+while IFS= read -r secret_name; do
+  [[ -n "$secret_name" ]] || continue
+  gcloud secrets add-iam-policy-binding "$secret_name" --project "$project" \
+    --member "serviceAccount:${engine_sa}" --role roles/secretmanager.secretAccessor --quiet --format=none
+done <<< "$engine_secrets"
+
+# actAs only on the dedicated runtime/build accounts the scripts deploy or build as.
+act_as=("$engine_sa" "dua-api@${project}.iam.gserviceaccount.com"
         "dua-api-build@${project}.iam.gserviceaccount.com")
-[[ -n "$engine_runtime" ]] && act_as+=("$engine_runtime")
 for account in $(printf '%s\n' "${act_as[@]}" | sort -u); do
   if gcloud iam service-accounts describe "$account" --project "$project" >/dev/null 2>&1; then
     gcloud iam service-accounts add-iam-policy-binding "$account" --project "$project" \
@@ -95,9 +142,10 @@ engine_image="${engine_image%:*}"
 cat <<EOF
 
 Done. In GitHub: ${repo} > Settings > Secrets and variables > Actions > Variables, add (none is a secret):
-  GCP_PROJECT_ID    ${project}
-  GCP_WIF_PROVIDER  projects/${number}/locations/global/workloadIdentityPools/${pool}/providers/${provider}
-  GCP_DEPLOY_SA     ${deployer}
-  ENGINE_IMAGE      ${engine_image:-<us-central1-docker.pkg.dev/PROJECT/REPOSITORY/IMAGE, no tag>}
+  GCP_PROJECT_ID          ${project}
+  GCP_WIF_PROVIDER        projects/${number}/locations/global/workloadIdentityPools/${pool}/providers/${provider}
+  GCP_DEPLOY_SA           ${deployer}
+  ENGINE_IMAGE            ${engine_image:-<us-central1-docker.pkg.dev/PROJECT/REPOSITORY/IMAGE, no tag>}
+  ENGINE_SERVICE_ACCOUNT  ${engine_sa}
 Then Actions > Deploy > Run workflow with service=engine, action=plan to check the sign-in (read-only).
 EOF

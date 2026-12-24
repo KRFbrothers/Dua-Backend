@@ -35,11 +35,18 @@ export function executionConfig(env) {
   return { base, key };
 }
 
-export async function executionDb(path, { env, fetcher = fetch, method = 'POST', body, signal, single = false, token } = {}) {
+export async function executionDb(path, { env, fetcher = fetch, method = 'POST', body, signal, single = false, token, service = false } = {}) {
   const { base, key } = executionConfig(env);
-  if (!ownerToken(token)) throw new WorkflowError('Workflow execution storage is not configured.');
+  const serviceKey = service ? String(env.SUPABASE_SERVICE_ROLE_KEY || '').trim() : '';
+  if (service) {
+    if (!serviceKey) throw new WorkflowError('Workflow execution storage is not configured.');
+  } else if (!ownerToken(token)) {
+    throw new WorkflowError('Workflow execution storage is not configured.');
+  }
+  const apiKey = service ? serviceKey : key;
+  const bearer = service ? serviceKey : token;
   const response = await fetcher(`${base}/rest/v1/${path}`, {
-    method, redirect: 'error', headers: { apikey: key, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: single ? 'application/vnd.pgrst.object+json' : 'application/json' },
+    method, redirect: 'error', headers: { apikey: apiKey, Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json', Accept: single ? 'application/vnd.pgrst.object+json' : 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
   });

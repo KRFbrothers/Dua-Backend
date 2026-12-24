@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { handleService } from '../src/server/service-handler.mjs';
-import { cleanFolders, handleComputers, pairCodeHash, pairRateLimiter, tokenHash, presentComputer, ONLINE_SECONDS, MAX_COMPUTERS } from '../src/core/computers.mjs';
+import { cleanFolders, handleComputers, pairCodeHash, pairRateLimiter, tokenHash, presentComputer, ONLINE_SECONDS, MAX_COMPUTERS, PAIR_MINUTE_LIMIT, HELPER_MINUTE_LIMIT } from '../src/core/computers.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { normalizeInviteCode } from '../src/core/members.mjs';
 import { filesEnv } from './files-helpers.mjs';
@@ -73,7 +73,8 @@ function supabase() {
     }
     throw Error('Unexpected method ' + method);
   };
-  return { fetcher, rows, calls, pairRateLimiter: new RequestRateLimiter() };
+  const limiter = new RequestRateLimiter();
+  return { fetcher, rows, calls, limiter, pairRateLimiter: limiter };
 }
 
 const request = (path, { method = 'GET', token, body, headers = {} } = {}) => new Request('https://dua.test' + path, {
@@ -81,7 +82,10 @@ const request = (path, { method = 'GET', token, body, headers = {} } = {}) => ne
   headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...(body ? { 'content-type': 'application/json' } : {}), ...headers },
   ...(body ? { body: JSON.stringify(body) } : {}),
 });
-const send = (fake, path, options) => handleService(request(path, options), { env: { ...env, pairRateLimiter: fake.pairRateLimiter, ...(options?.env || {}) }, fetcher: fake.fetcher });
+const send = (fake, path, options = {}) => handleService(request(path, options), {
+  env: { ...env, computersRateLimiter: options.limiter || fake.limiter, ...(options.env || {}) },
+  fetcher: fake.fetcher,
+});
 
 async function pairOne(fake, name = 'Fareed PC') {
   const made = await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
@@ -158,12 +162,13 @@ test('removing a computer stops its token, and a wrong or missing token is refus
 test('expired, malformed and bad pair requests are refused', async () => {
   const fake = supabase();
   const { code } = await (await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' })).json();
+  let caseIndex = 0;
   for (const body of [{ code: 'nope', name: 'PC', platform: 'windows' }, { code, name: '', platform: 'windows' }, { code, name: 'C:\\Users', platform: 'windows' },
     { code, name: 'PC', platform: 'android' }, { code, name: 'x'.repeat(81), platform: 'linux' }]) {
-    assert.equal((await send(fake, '/api/computers/pair', { method: 'POST', body })).status, 400, JSON.stringify(body).slice(0, 60));
+    assert.equal((await send(fake, '/api/computers/pair', { method: 'POST', body, headers: { 'x-forwarded-for': `203.0.113.${++caseIndex}` } })).status, 400, JSON.stringify(body).slice(0, 60));
   }
   fake.rows[0].pair_expires_at = new Date(Date.now() - 1000).toISOString();
-  assert.equal((await send(fake, '/api/computers/pair', { method: 'POST', body: { code, name: 'PC', platform: 'macos' } })).status, 403);
+  assert.equal((await send(fake, '/api/computers/pair', { method: 'POST', body: { code, name: 'PC', platform: 'macos' }, headers: { 'x-forwarded-for': '203.0.113.99' } })).status, 403);
   assert.equal((await send(fake, '/api/computers/pair', { method: 'GET' })).status, 405);
 });
 
@@ -202,7 +207,7 @@ test('the Dua helper pairs, reports folder names and stops after removal, agains
   const root = await mkdtemp(join(tmpdir(), 'dua-helper-e2e-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, 'settings');
-  const toService = (url, init) => handleService(new Request(url, init), { env: { ...env, pairRateLimiter: fake.pairRateLimiter }, fetcher: fake.fetcher });
+  const toService = (url, init) => handleService(new Request(url, init), { env: { ...env, computersRateLimiter: fake.limiter }, fetcher: fake.fetcher });
   const made = await send(fake, '/api/computers/pair-code', { method: 'POST', token: 'owner-token' });
   const { code } = await made.json();
   const linked = await helperPair(code.toLowerCase(), { name: 'Fareed/PC', server: 'https://dua.test', home, fetcher: toService, platform: 'win32' });
@@ -257,6 +262,57 @@ test('POST /api/computers/disconnect marks the computer offline immediately and 
   // Removing the computer revokes the token for disconnect as well.
   assert.equal((await send(fake, `/api/computers/${computer.id}`, { method: 'DELETE', token: 'owner-token' })).status, 200);
   assert.equal((await send(fake, '/api/computers/disconnect', { method: 'POST', token })).status, 401);
+});
+
+test('POST /api/computers/pair enforces strict per-IP rate limits before Supabase calls', async () => {
+  const fake = supabase();
+  const limiter = new RequestRateLimiter({ clock: () => 0 });
+  const pairBody = { code: 'DUA-AAAA-BBBB', name: 'PC', platform: 'linux' };
+  for (let i = 0; i < PAIR_MINUTE_LIMIT; i++) {
+    const res = await send(fake, '/api/computers/pair', {
+      method: 'POST', body: pairBody, headers: { 'x-forwarded-for': '198.51.100.1, 203.0.113.10' }, limiter,
+    });
+    assert.equal(res.status, 403);
+  }
+  fake.calls.length = 0;
+  const blocked = await send(fake, '/api/computers/pair', {
+    method: 'POST', body: pairBody, headers: { 'x-forwarded-for': '203.0.113.10' }, limiter,
+  });
+  assert.equal(blocked.status, 429);
+  assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
+  assert.equal(fake.calls.length, 0, 'rate-limited pair request must not call Supabase');
+
+  // A different client IP is not blocked by the exhausted IP.
+  const otherIp = await send(fake, '/api/computers/pair', {
+    method: 'POST', body: pairBody, headers: { 'x-forwarded-for': '203.0.113.11' }, limiter,
+  });
+  assert.equal(otherIp.status, 403);
+});
+
+test('POST /api/computers/heartbeat and reads/* enforce per-IP helper rate limits before Supabase calls', async () => {
+  const fake = supabase();
+  const { token } = await pairOne(fake);
+  const limiter = new RequestRateLimiter({ clock: () => 0 });
+  for (let i = 0; i < HELPER_MINUTE_LIMIT; i++) {
+    const res = await send(fake, '/api/computers/heartbeat', {
+      method: 'POST', token, body: { folders: ['Projects'] }, headers: { 'x-forwarded-for': '203.0.113.20' }, limiter,
+    });
+    assert.equal(res.status, 200);
+  }
+  fake.calls.length = 0;
+  const blockedBeat = await send(fake, '/api/computers/heartbeat', {
+    method: 'POST', token, body: { folders: ['Projects'] }, headers: { 'x-forwarded-for': '203.0.113.20' }, limiter,
+  });
+  assert.equal(blockedBeat.status, 429);
+  assert.ok(Number(blockedBeat.headers.get('retry-after')) >= 1);
+  assert.equal(fake.calls.length, 0);
+
+  const blockedReads = await send(fake, '/api/computers/reads/next', {
+    method: 'POST', token, body: {}, headers: { 'x-forwarded-for': '203.0.113.20' }, limiter,
+  });
+  assert.equal(blockedReads.status, 429);
+  assert.ok(Number(blockedReads.headers.get('retry-after')) >= 1);
+  assert.equal(fake.calls.length, 0);
 });
 
 test('POST /api/computers/pair rate-limits repeated attempts per IP before querying Supabase and isolates other IPs', async () => {

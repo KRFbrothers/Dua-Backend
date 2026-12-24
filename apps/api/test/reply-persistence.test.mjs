@@ -16,7 +16,7 @@ function fixture(payload = snapshot(), revision = 3) {
   const state = { payload: structuredClone(payload), revision, calls: [], writes: [], rpc: null };
   state.fetcher = async (url, init = {}) => {
     state.calls.push({ url, init });
-    if (url.endsWith('/auth/v1/user')) return Response.json({ id: owner, email: env.DUA_ALLOWED_EMAIL });
+    if (url.endsWith('/auth/v1/user')) return Response.json({ id: owner, email: env.DUA_ALLOWED_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (url.includes('/rest/v1/dua_cloud_snapshots?')) return Response.json(state.revision ? [{ revision: state.revision, payload: structuredClone(state.payload) }] : []);
     assert.match(url, /\/rpc\/dua_write_cloud_snapshot$/);
     assert.equal(init.headers.Authorization, 'Bearer fake-access'); assert.equal(init.headers.apikey, 'public-key');
