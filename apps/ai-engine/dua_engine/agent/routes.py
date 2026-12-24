@@ -4,9 +4,164 @@ Moved from app.py without behaviour changes. Handlers import ``app`` at request 
 app-level helper or setting as ``engine.NAME``, so monkeypatching ``app`` in tests still applies.
 """
 
+import asyncio
 import os
+import uuid
 
-from flask import g, jsonify, request
+from flask import Response, g, jsonify, request, stream_with_context
+
+
+def _valid_run_id(value):
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        uuid.UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _prepare_approval_resume(engine, owner_id, owner_token, run_id, action, decision, ok, action_text, feedback, logger):
+    """Acquire the run lease, append the redacted/fenced outcome to the ADK session, and build resume args."""
+    from dua_engine.agent import agent_adk, agent_safety, agent_store
+
+    try:
+        lease = agent_store.acquire(owner_id, run_id, seconds=agent_adk.TOTAL_SECONDS + 600)
+    except agent_store.TaskBusy:
+        logger.info("agent action resume skipped: task busy")
+        return None
+    except Exception as error:  # noqa: BLE001
+        logger.warning("agent action lease failed (%s)", type(error).__name__)
+        return None
+
+    try:
+        saved = asyncio.run(agent_store.get_task(owner_id, run_id))
+        if saved is None or saved.state.get("dua_schema") != 1 or not saved.state.get("dua_request"):
+            agent_store.release(owner_id, run_id, lease)
+            return None
+        if saved.state.get("dua_answer") and not saved.state.get("dua_awaiting_approval"):
+            agent_store.release(owner_id, run_id, lease)
+            return None
+        outcome_message = agent_safety.format_approval_outcome(action, decision, ok, action_text, feedback=feedback)
+        stored_req = dict(saved.state["dua_request"])
+        prior_messages = list(stored_req.get("messages") or [])
+        updated_messages = (prior_messages + [{"role": "user", "text": outcome_message}])[-24:]
+        stored_req["messages"] = updated_messages
+        updated_session = asyncio.run(agent_store.append_approval_outcome(
+            owner_id, run_id, outcome_message,
+            state_delta={"dua_awaiting_approval": False, "dua_answer": None, "dua_request": stored_req},
+        ))
+        if updated_session is None:
+            agent_store.release(owner_id, run_id, lease)
+            return None
+        system = engine.system_text(stored_req, engine.custom_skills_for(stored_req, owner_token))
+        conversation_id = stored_req.get("conversation_id") or stored_req.get("conversationId")
+        allowed_tools = stored_req.get("allowedTools")
+        owner_ctx = {
+            "id": owner_id,
+            "token": owner_token,
+            "conversation_id": conversation_id,
+            "memory": stored_req.get("memory") if isinstance(stored_req.get("memory"), str) else "",
+            "allowed_tools": list(allowed_tools) if isinstance(allowed_tools, list) else None,
+            "agent_mode": "agentic",
+            "context_actions": [],
+            "reply_language": None,
+            "thinking_level": None,
+            "suggest_agents": [],
+            "auto_agent": False,
+            "previous_agent": None,
+            "resume_agent": stored_req.get("autoAgentId"),
+            "reply_suggestions": False,
+            "canvas_links": False,
+            "channel": None,
+            "channel_rule_events": False,
+            "requested_skills": [],
+            "adk_run_id": run_id,
+            "adk_resume": True,
+            "adk_approval_message": outcome_message,
+            "adk_lease_held": True,
+            "trace_context": engine.incoming_trace_context(),
+            "adk_request": stored_req,
+        }
+        return lease, updated_messages, system, owner_ctx
+    except Exception as error:  # noqa: BLE001
+        logger.warning("agent action resume setup failed (%s)", type(error).__name__)
+        try:
+            agent_store.release(owner_id, run_id, lease)
+        except Exception:  # noqa: BLE001, S110 - best-effort lease cleanup
+            pass
+        return None
+
+
+def _stream_action_resume(engine, action_event, owner_id, run_id, resume_state, logger):
+    """Stream the approval outcome event followed by the resumed ADK agent SSE stream."""
+    from dua_engine.agent import agent_store
+
+    def events():
+        yield engine.sse(action_event)
+        if resume_state is None:
+            yield engine.sse({"type": "done"})
+            return
+        lease, updated_messages, system, owner_ctx = resume_state
+        chunks = engine.queue.Queue(maxsize=16)
+        stopped = engine.threading.Event()
+
+        def enqueue(kind, chunk=None):
+            while not stopped.is_set():
+                try:
+                    chunks.put((kind, chunk), timeout=0.5)
+                    return True
+                except engine.queue.Full:
+                    continue
+            return False
+
+        def worker_fn():
+            try:
+                engine.agent_producer(updated_messages, [], system, owner_ctx, cancelled=stopped.is_set)(enqueue)
+            except Exception as error:  # noqa: BLE001
+                logger.warning("agent action stream resume failed (%s)", type(error).__name__)
+                enqueue("error")
+            finally:
+                try:
+                    agent_store.release(owner_id, run_id, lease)
+                except Exception:  # noqa: BLE001, S110 - best-effort lease cleanup
+                    pass
+
+        worker = engine.threading.Thread(target=worker_fn, name="dua-action-resume", daemon=True)
+        worker.start()
+        stream_done = False
+        try:
+            while True:
+                try:
+                    kind, chunk = chunks.get(timeout=engine.HEARTBEAT_SECONDS)
+                except engine.queue.Empty:
+                    yield ": heartbeat\n\n"
+                    yield engine.sse(engine.progress_event("wait", "Still working\u2026"))
+                    continue
+                if kind == "error":
+                    yield engine.sse({"type": "error", "message": engine.GENERIC_ERROR, "status": 502})
+                    return
+                if kind == "fail":
+                    message, status = chunk
+                    yield engine.sse({"type": "error", "message": message, "status": status})
+                    return
+                if kind == "done":
+                    break
+                if kind == "event":
+                    yield engine.sse(chunk)
+                    continue
+                text = engine.chunk_text(chunk)
+                if text:
+                    yield engine.sse({"type": "text", "delta": text})
+            stream_done = True
+            yield engine.sse({"type": "done"})
+        finally:
+            stopped.set()
+            if stream_done:
+                worker.join(timeout=15)
+
+    return Response(stream_with_context(events()), headers=engine.SSE_HEADERS,
+                    content_type="text/event-stream; charset=utf-8")
 
 
 def register_agent_routes(app):
@@ -131,12 +286,30 @@ def register_agent_routes(app):
         except Exception:  # noqa: BLE001
             return engine.no_store(jsonify({"error": "Document storage or embeddings are unavailable."}), 503)
 
+    @app.route("/api/agent/actions", methods=["GET"])
+    def agent_actions():
+        """List unexpired pending Agent write actions for the authenticated owner without claiming them."""
+        import app as engine
+        from dua_engine.agent import agent_safety, agent_store
+
+        denied = engine.owner_access_error()
+        if denied is not None:
+            return denied
+        try:
+            items = agent_store.approvals().list(getattr(g, "owner_id", None))
+        except agent_safety.ApprovalError as error:
+            return engine.no_store(jsonify({"error": error.message}), error.status)
+        except Exception:  # noqa: BLE001
+            return engine.no_store(jsonify({"error": "Approval storage is unavailable."}), 503)
+        return engine.no_store(jsonify({"actions": [agent_safety.summary(item) for item in items]}))
+
     @app.route("/api/agent/action", methods=["POST"])
     def agent_action():
         """Owner approves or rejects ONE pending Agent write action by id. Only the stored args are used."""
         import app as engine
         import kill_switches
-        from dua_engine.agent import agent_safety
+        from dua_engine.agent import agent_adk, agent_safety, agent_store
+
         denied = engine.owner_access_error()
         if denied is not None:
             return denied
@@ -146,23 +319,86 @@ def register_agent_routes(app):
         data = request.get_json(silent=True)
         action_id = data.get("id") if isinstance(data, dict) else None
         decision = data.get("decision") if isinstance(data, dict) else None
-        if not isinstance(action_id, str) or not engine.APPROVAL_ID.fullmatch(action_id) or decision not in ("approve", "reject"):
+        feedback = data.get("feedback") if isinstance(data, dict) else None
+        resume_flag = data.get("resume") if isinstance(data, dict) else None
+        if (not isinstance(action_id, str) or not engine.APPROVAL_ID.fullmatch(action_id)
+                or decision not in ("approve", "reject")
+                or (feedback is not None and (not isinstance(feedback, str) or len(feedback) > agent_safety.MAX_FEEDBACK_CHARS))
+                or (resume_flag is not None and not isinstance(resume_flag, bool))):
             return engine.no_store(jsonify({"error": "Invalid request."}), 400)
+        clean_feedback = feedback.strip() if decision == "reject" and isinstance(feedback, str) else ""
+        owner_id = getattr(g, "owner_id", None)
+        owner_token = getattr(g, "owner_token", "")
         try:
-            from dua_engine.agent import agent_store
-            action = agent_store.approvals().take(action_id, getattr(g, "owner_id", None))
+            action = agent_store.approvals().take(action_id, owner_id)
         except agent_safety.ApprovalError as error:
             return engine.no_store(jsonify({"error": error.message}), error.status)
         except Exception:  # noqa: BLE001
-            return engine.no_store(jsonify({"error":"Approval storage is unavailable. No action was executed."}),503)
+            return engine.no_store(jsonify({"error": "Approval storage is unavailable. No action was executed."}), 503)
         if decision == "reject":
-            app.logger.info("agent action rejected: %s", action["tool"])
-            return engine.no_store(jsonify({"status": "rejected", "tool": action["tool"],
-                                     "text": f"You declined: {action['title']}. Nothing was changed."}))
-        try:
-            ok, text = agent_safety.execute(action, engine.approval_env(getattr(g, "owner_id", None), getattr(g, "owner_token", "")))
-        except Exception as error:  # noqa: BLE001
-            app.logger.error("agent action failed (%s)",type(error).__name__)
-            ok, text = False, f"{action['title']} failed. Nothing more will be retried; ask the agent again if needed."
-        app.logger.info("agent action approved: %s (%s)", action["tool"], "done" if ok else "failed")
-        return engine.no_store(jsonify({"status": "done" if ok else "failed", "tool": action["tool"], "text": text}))
+            ok = False
+            action_status = "rejected"
+            action_text = f"You declined: {action['title']}. Nothing was changed."
+            app.logger.info("agent action rejected: %s (feedback=%s)", action["tool"], bool(clean_feedback))
+        else:
+            try:
+                ok, action_text = agent_safety.execute(action, engine.approval_env(owner_id, owner_token))
+            except Exception as error:  # noqa: BLE001
+                app.logger.error("agent action failed (%s)", type(error).__name__)
+                ok, action_text = False, f"{action['title']} failed. Nothing more will be retried; ask the agent again if needed."
+            action_status = "done" if ok else "failed"
+            app.logger.info("agent action approved: %s (%s)", action["tool"], action_status)
+
+        run_id = action.get("run_id") if _valid_run_id(action.get("run_id")) else None
+        should_resume = bool(
+            run_id and (resume_flag is not False) and owner_id
+            and agent_store.database_url() and agent_adk.enabled()
+        )
+        wants_sse = "text/event-stream" in (request.headers.get("Accept") or "").lower()
+        resume_state = (
+            _prepare_approval_resume(
+                engine, owner_id, owner_token, run_id, action, decision, ok, action_text, clean_feedback, app.logger
+            )
+            if should_resume else None
+        )
+        if wants_sse:
+            action_event = {"type": "action", "status": action_status, "tool": action["tool"], "text": action_text}
+            if run_id:
+                action_event["runId"] = run_id
+            return _stream_action_resume(engine, action_event, owner_id, run_id, resume_state, app.logger)
+
+        payload = {"status": action_status, "tool": action["tool"], "text": action_text}
+        if run_id:
+            payload["runId"] = run_id
+        if resume_state is not None:
+            lease, updated_messages, system, owner_ctx = resume_state
+            text_parts = []
+            pending_actions = []
+
+            def collect(kind, chunk=None):
+                if kind == "event" and isinstance(chunk, dict):
+                    if chunk.get("type") == "text" and isinstance(chunk.get("delta"), str):
+                        text_parts.append(chunk["delta"])
+                    elif chunk.get("type") == "approval":
+                        pending_actions.append(chunk)
+                elif kind == "chunk":
+                    text = engine.chunk_text(chunk)
+                    if text:
+                        text_parts.append(text)
+                return True
+
+            try:
+                engine.agent_producer(updated_messages, [], system, owner_ctx)(collect)
+            except Exception as error:  # noqa: BLE001
+                app.logger.warning("agent action resume failed (%s)", type(error).__name__)
+            finally:
+                try:
+                    agent_store.release(owner_id, run_id, lease)
+                except Exception:  # noqa: BLE001, S110 - best-effort lease cleanup
+                    pass
+            resumed_text = "".join(text_parts)
+            if resumed_text:
+                payload["resumedText"] = resumed_text
+            if pending_actions:
+                payload["pendingActions"] = pending_actions
+        return engine.no_store(jsonify(payload))

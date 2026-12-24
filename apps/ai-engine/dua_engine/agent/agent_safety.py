@@ -35,10 +35,11 @@ import time
 
 from dua_engine.automation import agent_automation
 
-APPROVAL_SECONDS = int(os.environ.get("AGENT_APPROVAL_SECONDS", "300"))  # 5 minutes
+APPROVAL_SECONDS = int(os.environ.get("AGENT_APPROVAL_SECONDS", "3600"))  # 60 minutes
 MAX_PENDING_PER_REQUEST = 3
 MAX_STORED = 50
 MAX_USED_KEYS = 500
+MAX_FEEDBACK_CHARS = 1000
 
 # Tools with side effects outside the reply. generate_image (owner's own storage, 1 per request, daily cap) and
 # remember (only a suggestion; the app's Memory review list asks the user first) are not in this list on purpose.
@@ -476,7 +477,24 @@ def describe(name, args):
         return "Create a GitHub issue", lines
     if name == "comment_on_issue":
         return f"Comment on issue #{_clip(args.get('number'), 12)}", [f"Comment: {_clip(args.get('body'), 400)}"]
-    return f"Run {name}", []
+    redactor = _redactor()
+    clean = {key: value for key, value in (args or {}).items() if not str(key).startswith("__")}
+    if not clean:
+        return f"Run {name}", ["Arguments: (none)"]
+    lines = []
+    items = sorted(clean.items(), key=lambda pair: str(pair[0]))
+    for key, value in items[:12]:
+        key_text = _clip(key, 60)
+        if _SECRET_PARAM.search(str(key)):
+            rendered = "[redacted secret]"
+        elif isinstance(value, str):
+            rendered = _clip(redactor.clean(value), 300)
+        else:
+            rendered = _clip(redactor.clean(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)), 300)
+        lines.append(f"{key_text}: {rendered}")
+    if len(items) > 12:
+        lines[-1] = f"...and {len(items) - 11} more parameter(s)"
+    return f"Run {name}", lines
 
 
 def prepare(name, args):
@@ -548,7 +566,7 @@ class PendingStore:
         while len(self._items) >= MAX_STORED:
             del self._items[min(self._items, key=lambda k: self._items[k]["created"])]
 
-    def create(self, owner, name, args, request_text="", request_key=None, allowed_tools=None):
+    def create(self, owner, name, args, request_text="", request_key=None, allowed_tools=None, run_id=None):
         now = self.clock()
         key = idempotency_key(owner, name, args, request_key)
         with self._lock:
@@ -562,13 +580,25 @@ class PendingStore:
         action = {"id": secrets.token_urlsafe(18), "owner": owner, "tool": name, "args": args, "title": title,
                   "details": details, "request_text": str(request_text or "")[:2000], "created": now,
                   "expires": now + self.ttl(), "request_key": request_key, "allowed_tools": allowed_tools,
-                  "idempotency_key": key}
+                  "idempotency_key": key, "run_id": run_id}
         with self._lock:
             for old in self._items.values():  # a concurrent create of the same call won while describe() ran
                 if old.get("idempotency_key") == key and old["owner"] == owner and old["expires"] > now:
                     return old
             self._items[action["id"]] = action
         return action
+
+    def list(self, owner):
+        """Returns unexpired pending actions for [owner] without claiming or deleting them."""
+        if owner is None:
+            return []
+        now = self.clock()
+        with self._lock:
+            self._evict(now)
+            found = [dict(v) for v in self._items.values()
+                     if v["expires"] > now and secrets.compare_digest(str(v["owner"]), str(owner))]
+        found.sort(key=lambda item: item["created"])
+        return found
 
     def take(self, action_id, owner):
         """Removes and returns the action (single use). Unknown, used, other owner -> 404; expired -> 410."""
@@ -601,6 +631,9 @@ class ClosedStore:
     def take(self, *_args, **_kwargs):
         raise ApprovalError("Approval store unavailable in production.", 503)
 
+    def list(self, *_args, **_kwargs):
+        raise ApprovalError("Approval store unavailable in production.", 503)
+
     def __len__(self):
         return 0
 
@@ -608,11 +641,55 @@ class ClosedStore:
 def event(action):
     """SSE approval summary plus bounded, redacted proposal diff; never an owner id."""
     result = {"type": "approval", "id": action["id"], "tool": action["tool"], "title": action["title"],
-            "details": action["details"][:12], "expiresIn": max(int(action["expires"] - action["created"]), 0)}
+              "details": action["details"][:12], "expiresIn": max(int(action["expires"] - action["created"]), 0)}
+    if action.get("run_id"):
+        result["runId"] = action["run_id"]
     if action["tool"] in ("propose_changes", "propose_pr_fix") and isinstance(action.get("args", {}).get("preview_diff"), str):
         result.update(diff=action["args"]["preview_diff"][:24_000],
                       diffTruncated=bool(action["args"].get("preview_diff_truncated")))
     return result
+
+
+def summary(action, now=None):
+    """Client-safe pending approval summary for the inbox endpoint; never an owner id or raw args."""
+    current = time.time() if now is None else now
+    result = {
+        "id": action["id"],
+        "tool": action["tool"],
+        "title": action["title"],
+        "details": list(action.get("details") or [])[:12],
+        "created": action["created"],
+        "expires": action["expires"],
+        "expiresIn": max(int(action["expires"] - current), 0),
+    }
+    if action.get("run_id"):
+        result["runId"] = action["run_id"]
+    if action["tool"] in ("propose_changes", "propose_pr_fix") and isinstance(action.get("args", {}).get("preview_diff"), str):
+        result.update(diff=action["args"]["preview_diff"][:24_000],
+                      diffTruncated=bool(action["args"].get("preview_diff_truncated")))
+    return result
+
+
+def format_approval_outcome(action, decision, ok, text, feedback="", redactor=None):
+    """Redact and fence an approval execution result or rejection feedback for ADK session resumption."""
+    redactor = _redactor(redactor)
+    tool = str(action.get("tool") or "tool")
+    title = _clip(redactor.clean(str(action.get("title") or tool)), 200)
+    if decision == "reject":
+        clean_feedback = redactor.clean(str(feedback or "").strip()[:MAX_FEEDBACK_CHARS])
+        payload = {"tool": tool, "title": title, "decision": "rejected", "status": "rejected",
+                   "feedback": clean_feedback}
+        fenced = fence(tool, payload, untrusted=True)
+        return (f"Approval decision recorded: the owner rejected `{tool}` ({title}) and it was not executed.\n"
+                f"{fenced['untrusted_data']}\n{fenced['note']}\n"
+                "Do not repeat the rejected tool call unchanged. Adapt your plan based on the owner's decision "
+                "and any feedback, then respond to the owner.")
+    payload = {"tool": tool, "title": title, "decision": "approved", "status": "done" if ok else "failed",
+               "output": redactor.clean(str(text or "")[:8000])}
+    fenced = fence(tool, payload, untrusted=True)
+    return (f"Approval decision recorded: the owner approved `{tool}` ({title}) and it ran once.\n"
+            f"{fenced['untrusted_data']}\n{fenced['note']}\n"
+            "Continue the task using this tool result and provide the next step or final answer.")
 
 
 def pending_text(actions):

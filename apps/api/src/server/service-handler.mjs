@@ -1,4 +1,4 @@
-import { handleWebAgentAction } from '../core/web-agent-action.mjs';
+import { handleWebAgentAction, handleWebAgentActions } from '../core/web-agent-action.mjs';
 import { handleChat } from '../core/providers.mjs';
 import { handleSearch } from '../core/search.mjs';
 import { handleAccount, handleCloudRead, readCookies } from '../core/account.mjs';
@@ -89,6 +89,7 @@ async function routeService(request,{env=process.env,fetcher=fetch}={}) {
  if(path==='/api/agent/chat')return handleNativeAgentChat(request,{env,fetcher});
  if(path==='/api/agent/connectors')return handleAgentConnectors(request,{env,fetcher});
  if(path==='/api/web/agent/action')return handleWebAgentAction(request,{env,fetcher});
+ if(path==='/api/web/agent/actions')return handleWebAgentActions(request,{env,fetcher});
  if(path==='/api/workflow-runs')return handleWorkflowRuns(request,{env,fetcher});
  if(path==='/api/tasks'||path.startsWith('/api/tasks/'))return handleTasks(request,{env,fetcher});
  if(path==='/api/workflow-executions'||path.startsWith('/api/workflow-executions/'))return handleWorkflowExecution(request,{env,fetcher});

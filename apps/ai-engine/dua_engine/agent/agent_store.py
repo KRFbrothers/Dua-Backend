@@ -213,7 +213,7 @@ def initialize():
 
 
 class SqlPendingStore:
-    def create(self, owner, name, args, request_text='', request_key=None):
+    def create(self, owner, name, args, request_text='', request_key=None, allowed_tools=None, run_id=None):
         from sqlalchemy import delete, func, insert, select
         from sqlalchemy.exc import IntegrityError
 
@@ -222,9 +222,11 @@ class SqlPendingStore:
             raise agent_safety.ApprovalError('Owner authentication required.', 401)
         now = time.time()
         title, details = agent_safety.describe(name, args)
+        resolved_run_id = run_id if run_id is not None else (request_key.split(':', 1)[0] if request_key else None)
         action = {'id': secrets.token_urlsafe(18), 'owner': owner, 'tool': name, 'args': args,
                   'title': title, 'details': details, 'request_text': str(request_text)[:2000],
-                  'created': now, 'expires': now + agent_safety.APPROVAL_SECONDS}
+                  'created': now, 'expires': now + agent_safety.APPROVAL_SECONDS,
+                  'allowed_tools': allowed_tools, 'run_id': run_id}
         # Same owner + tool + args (or the caller's key) -> same row, so a repeated create returns the
         # pending action and a create after approval/rejection hits the unique key (409): never a second write.
         key = agent_safety.idempotency_key(owner, name, args, request_key)
@@ -247,7 +249,7 @@ class SqlPendingStore:
                     raise agent_safety.ApprovalError('Too many pending actions. Resolve existing approvals first.', 429)
                 con.execute(insert(table).values(id=action['id'], owner=owner, request_key=key, state='pending',
                                                 created=now, expires=action['expires'], payload=action,
-                    run_id=request_key.split(':',1)[0] if request_key else None))
+                                                run_id=resolved_run_id))
             return action
         except IntegrityError:
             # A concurrent resume won the same idempotency key; read it once,
@@ -257,6 +259,28 @@ class SqlPendingStore:
             if row and row['state'] == 'pending' and row['expires'] > now:
                 return row['payload']
             raise agent_safety.ApprovalError('This action was already claimed.', 409) from None
+
+    def list(self, owner):
+        """Returns unexpired pending approvals for [owner] without claiming or deleting rows."""
+        from sqlalchemy import select
+        if not owner:
+            return []
+        now = time.time()
+        _, table = tables()
+        db = engine()
+        with db.connect() as con:
+            rows = con.execute(
+                select(table.c.payload, table.c.run_id)
+                .where(table.c.owner == owner, table.c.state == 'pending', table.c.expires > now)
+                .order_by(table.c.created.asc())
+            ).all()
+        items = []
+        for payload, row_run_id in rows:
+            item = dict(payload)
+            if not item.get('run_id') and row_run_id:
+                item['run_id'] = row_run_id
+            items.append(item)
+        return items
 
     def take(self, action_id, owner):
         from sqlalchemy import update
@@ -268,12 +292,16 @@ class SqlPendingStore:
         db = engine()
         with db.begin() as con:
             row = con.execute(update(table).where(table.c.id == action_id, table.c.owner == owner,
-                table.c.state == 'pending').values(state='claimed').returning(table.c.expires, table.c.payload)).first()
+                table.c.state == 'pending').values(state='claimed').returning(
+                    table.c.expires, table.c.payload, table.c.run_id)).first()
         if row is None:
             raise agent_safety.ApprovalError('Approval not found or already used.', 404)
         if row.expires <= time.time():
             raise agent_safety.ApprovalError('Approval expired. Ask the agent again.', 410)
-        return row.payload
+        payload = dict(row.payload)
+        if not payload.get('run_id') and row.run_id:
+            payload['run_id'] = row.run_id
+        return payload
 
 
 def approvals():
@@ -293,6 +321,32 @@ async def get_task(owner, task_id):
     uuid.UUID(task_id)
     store = service()
     try:
+        return await store.get_session(app_name='dua-agent', user_id=owner, session_id=task_id)
+    finally:
+        await store.close()
+
+
+async def append_approval_outcome(owner, task_id, message, state_delta=None):
+    """Append a redacted, fenced approval outcome event and state update to an owned ADK session."""
+    import uuid
+
+    from google.adk.events import Event, EventActions
+    from google.genai import types
+
+    uuid.UUID(task_id)
+    store = service()
+    try:
+        session = await store.get_session(app_name='dua-agent', user_id=owner, session_id=task_id)
+        if session is None:
+            return None
+        delta = dict(state_delta or {})
+        event = Event(
+            invocation_id=str(uuid.uuid4()),
+            author='user',
+            content=types.Content(role='user', parts=[types.Part(text=str(message))]),
+            actions=EventActions(state_delta=delta),
+        )
+        await store.append_event(session, event)
         return await store.get_session(app_name='dua-agent', user_id=owner, session_id=task_id)
     finally:
         await store.close()

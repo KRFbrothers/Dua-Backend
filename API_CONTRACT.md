@@ -36,7 +36,7 @@ CORS preflight is `OPTIONS` with `Access-Control-Request-Method`. A listed origi
 
 Sign-in for a listed browser origin returns the access token in JSON, but **never the refresh token**. The refresh token is set as an `HttpOnly; Secure; SameSite=None; Path=/api` cookie named `dua_refresh`, so page scripts cannot read it. `POST /api/account/refresh` for a listed origin reads that cookie and ignores any `refreshToken` in the body. Only a client that sends **no `Origin` at all** (the Android app) receives `session.refreshToken` in JSON; sending `X-Dua-Native: 1` from a browser does not switch it into native mode.
 
-Cookie-only routes stay same-origin: `POST /api/web/chat` and `POST /api/web/agent/action`. A separate UI should not use those two. The Android app sends Dua AI agent chat to `POST /api/agent/chat` (the agent gateway, below); calling the engine directly still works for the owner only.
+Cookie-only routes stay same-origin: `POST /api/web/chat`, `POST /api/web/agent/action` and `GET /api/web/agent/actions`. A separate UI should not use those. The Android app sends Dua AI agent chat to `POST /api/agent/chat` (the agent gateway, below); calling the engine directly still works for the owner only.
 
 Errors are JSON `{ "error": "..." }` with `Cache-Control: no-store`, unless a row below shows another body. `401` means sign in again. `403` means the origin or the owner email was refused. `503` with `{ "maintenance": true }` or `{ "paused": "agent"|"imagine"|"voice" }` means a kill switch.
 
@@ -894,7 +894,9 @@ Leave these for a UI that is hosted on the API origin. A separate UI uses the en
 
 `POST /api/web/chat` body matches engine chat (`model`, `mode`, `messages`, `skills`). Response is the engine SSE stream.
 
-`POST /api/web/agent/action` body `{ "id": "", "decision": "approve"|"reject" }`. Response is the engine action JSON.
+`POST /api/web/agent/action` body `{ "id": "", "decision": "approve"|"reject", "feedback"?: "", "resume"?: true }`. `feedback` is optional on rejection (max 1000 chars); `resume` defaults to `true` when the approval is linked to a durable ADK `runId`. Returns the engine action JSON (`status`, `text`, plus optional `runId`, `resumedText`, `pendingActions`) or streams SSE when `Accept: text/event-stream` is sent.
+
+`GET /api/web/agent/actions` returns `{ "actions": [...] }` with unexpired owner-scoped pending approvals without claiming or deleting them.
 
 ## Python engine
 
@@ -997,7 +999,8 @@ The engine router is server-side only and does not change any request or respons
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/agent/capabilities` | none | `{ "adkEnabled": false, "storage": {}, "embeddingConfigured": false, "providerRoutes": {}, "customTools": [], "tools": [], "toolCatalog": [{ "id": "", "available": true, "reason": null }], "answerStreaming": true, "codingExecution": {}, "codingCheckpoints": {}, "deviceAutomation": {}, "liveProvidersVerified": false, "build": "unknown" }` |
-| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` |
+| `GET /api/agent/actions` | none | `{ "actions": [{ "id": "", "tool": "", "title": "", "details": [], "created": 0, "expires": 0, "expiresIn": 3600, "runId"?: "" }] }` (owner-scoped unexpired pending approvals; non-consuming; default TTL `AGENT_APPROVAL_SECONDS=3600`, HTTP `410` after expiry) |
+| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject", "feedback"?: "", "resume"?: true }` (`feedback` max 1000 chars on reject; `resume` defaults to `true` when `runId` exists) | JSON `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "", "runId"?: "", "resumedText"?: "", "pendingActions"?: [] }` or SSE stream (`action`, resumed agent events, `done`) when `Accept: text/event-stream` is sent |
 | `GET /api/agent/notes/status` | none | `{ "enabled": false, "ready": false, "reason": "" }` |
 | `POST /api/agent/notes/reindex` | `{ "offset": 0, "limit": 20 }` | `{ "indexed": 0, "nextOffset": 0, "more": false }` |
 | `GET /api/agent/documents` | none | `{ "documents": [{ "id": "", "name": "", "kind": "document" }] }` |
