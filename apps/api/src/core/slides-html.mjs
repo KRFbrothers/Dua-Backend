@@ -103,9 +103,33 @@ function isUnsafeSvgAnimation(tag) {
   return false;
 }
 
+function cleanViewportContent(value) {
+  const kept = [];
+  for (const rawToken of String(value || '').split(/[,;]/)) {
+    const token = rawToken.trim();
+    if (!token) continue;
+    const eq = token.indexOf('=');
+    const key = (eq < 0 ? token : token.slice(0, eq)).trim().toLowerCase();
+    const rawVal = eq < 0 ? '' : token.slice(eq + 1).trim();
+    const lowerVal = rawVal.toLowerCase();
+    if (key === 'user-scalable') {
+      if (lowerVal === '' || lowerVal === 'no' || lowerVal === 'false') continue;
+      const num = Number(rawVal);
+      if (Number.isFinite(num) && num < 1) continue;
+    } else if (key === 'maximum-scale') {
+      const num = rawVal === '' ? NaN : Number(rawVal);
+      if (!Number.isFinite(num) || num < 2) continue;
+    }
+    kept.push(token);
+  }
+  return kept.join(', ');
+}
+
 function rebuildTag(tag, { website = false, svg = false } = {}) {
   const kept = [];
   const seen = new Set();
+  const isViewportMeta = tag.name === 'meta'
+    && tag.attrs.some(([n, v]) => n.toLowerCase() === 'name' && v.trim().toLowerCase() === 'viewport');
   let safeAnchorHref = false;
   const safeUrl = svg ? SAFE_SVG_URL : SAFE_URL;
   for (const [attrName, value] of tag.attrs) {
@@ -134,9 +158,16 @@ function rebuildTag(tag, { website = false, svg = false } = {}) {
       seen.add(lower);
     }
     const outName = svg ? attrName : lower;
-    if (lower === 'style') kept.push([outName, cleanCss(value, { website, svg })]);
-    else if (svg && /url\s*\(/i.test(value)) kept.push([outName, cleanCss(value, { svg: true })]);
-    else kept.push([outName, value]);
+    if (isViewportMeta && lower === 'content') {
+      const cleaned = cleanViewportContent(value);
+      if (cleaned) kept.push([lower, cleaned]);
+    } else if (lower === 'style') {
+      kept.push([outName, cleanCss(value, { website, svg })]);
+    } else if (svg && /url\s*\(/i.test(value)) {
+      kept.push([outName, cleanCss(value, { svg: true })]);
+    } else {
+      kept.push([outName, value]);
+    }
   }
   if (website && tag.name === 'a' && safeAnchorHref) kept.push(['rel', 'noopener noreferrer'], ['target', '_blank']);
   const text = kept.map(([n, v]) => ` ${n}="${v.replace(/"/g, '&quot;')}"`).join('');

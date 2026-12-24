@@ -12,10 +12,9 @@ import threading
 
 MAX_REPLIES = 3
 REPLY_MAX = 40
-WAIT_SECONDS = 0.8
+WAIT_SECONDS = 1.5
 WAIT_MIN_SECONDS = 0.05
 WAIT_MAX_SECONDS = 5.0
-PREFETCH_MIN_CHARS = 160
 SUGGEST_TOKENS = 128
 ANSWER_MAX = 3000
 USER_MAX = 1000
@@ -84,15 +83,13 @@ def suggest(user_text, answer, generate):
     return {"type": "reply_suggestions", "replies": replies}
 
 
-def with_reply_suggestions(produce, user_text, generate, text_of, log=None, wait_seconds=None,
-                           prefetch_min_chars=PREFETCH_MIN_CHARS):
+def with_reply_suggestions(produce, user_text, generate, text_of, log=None, wait_seconds=None):
     """Wraps a producer: collects streamed answer text (chunks and text SSE events), starts quick-reply
-    generation in parallel once sufficient text arrives (or on done for short answers), and waits at most
-    the bounded post-answer cap before emitting `reply_suggestions` right before the first `done`."""
+    generation when the first `done` arrives with the full answer, and waits at most the bounded
+    post-answer cap before emitting `reply_suggestions` right before `done`."""
 
     def wrapped(enqueue):
         parts = []
-        char_count = 0
         sent = []
         result = {}
         worker_ref = []
@@ -113,7 +110,6 @@ def with_reply_suggestions(produce, user_text, generate, text_of, log=None, wait
             worker.start()
 
         def guarded(kind, chunk=None):
-            nonlocal char_count
             delta = ""
             if kind == "chunk" and chunk is not None:
                 try:
@@ -125,13 +121,9 @@ def with_reply_suggestions(produce, user_text, generate, text_of, log=None, wait
                 delta = raw_delta if isinstance(raw_delta, str) else ""
             if delta:
                 parts.append(delta)
-                char_count += len(delta)
-                if not worker_ref and char_count >= prefetch_min_chars:
-                    start_worker("".join(parts))
             if kind == "done" and not sent:
                 sent.append(True)
-                if not worker_ref:
-                    start_worker("".join(parts))
+                start_worker("".join(parts))
                 if worker_ref:
                     cap = wait_seconds_default() if wait_seconds is None else wait_seconds
                     worker_ref[0].join(cap)

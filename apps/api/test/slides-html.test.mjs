@@ -95,3 +95,50 @@ test('SVG sanitizer strips active tags, handlers, external use, unsafe animate/s
   assert.equal(prepareSvgContent('<script>alert(1)</script>'), '');
   assert.equal(sanitizeSvg('<svg><foreignObject><iframe srcdoc="x"></iframe></foreignObject></svg>'), '<svg></svg>');
 });
+
+test('viewport meta strips zoom-locking directives in slides and website HTML', () => {
+  const cases = [
+    [
+      '<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, maximum-scale=1">',
+      '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    ],
+    [
+      '<meta name="viewport" content="width=device-width; initial-scale=1; user-scalable=0; maximum-scale=1.5">',
+      '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    ],
+    [
+      '<meta NAME="Viewport" CONTENT="WIDTH=device-width, USER-SCALABLE=NO, Maximum-Scale=1, user-scalable=false, user-scalable=0.5, maximum-scale=abc, viewport-fit=cover">',
+      '<meta name="Viewport" content="WIDTH=device-width, viewport-fit=cover">',
+    ],
+    [
+      '<meta content="user-scalable=no, width=device-width, maximum-scale=1.99" name="viewport">',
+      '<meta content="width=device-width" name="viewport">',
+    ],
+    [
+      '<meta name="viewport" content="user-scalable=no, maximum-scale=1">',
+      '<meta name="viewport">',
+    ],
+    [
+      '<meta name="viewport" content="user-scalable=no" content="width=device-width, maximum-scale=1">',
+      '<meta name="viewport" content="width=device-width">',
+    ],
+  ];
+
+  for (const sanitize of [sanitizeSlidesHtml, sanitizeWebsiteHtml]) {
+    for (const [inputHead, expectedHead] of cases) {
+      const out = sanitize(wrap('<section>ok</section>', inputHead));
+      assert.equal(out, wrap('<section>ok</section>', expectedHead));
+      assert.equal(sanitize(out), out);
+    }
+  }
+});
+
+test('safe viewport directives and non-viewport meta tags pass through intact', () => {
+  const head = '<meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2, user-scalable=yes, viewport-fit=cover">'
+    + '<meta name="description" content="maximum-scale=1, user-scalable=no">';
+  const html = wrap('<section>ok</section>', head);
+
+  assert.equal(sanitizeSlidesHtml(html), html);
+  assert.equal(sanitizeWebsiteHtml(html), html);
+});
