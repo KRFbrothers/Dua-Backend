@@ -317,7 +317,7 @@ def memories(monkeypatch):
 @pytest.mark.parametrize("value", ["not-a-uuid", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee", 123, ["x"], CONV_ID + "\n"])
 def test_invalid_conversation_id_is_400_before_any_call(client, fake, memories, field, value):
     r = client.post("/api/chat", headers=OWNER_HEADERS, json={"model": "Dua", "messages": HISTORY, field: value})
-    assert r.status_code == 400 and r.get_json() == {"error": "Invalid conversation_id."}
+    assert r.status_code == 400 and r.get_json() == {"error": "Invalid conversation ID."}
     assert not fake.calls and memories.requests == []
 
 

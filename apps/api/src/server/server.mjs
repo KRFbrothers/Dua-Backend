@@ -4,6 +4,7 @@ import path from 'node:path';
 import { MAX_REQUEST_BYTES } from '../core/attachments.mjs';
 import { handleService, SECURITY_HEADERS } from './service-handler.mjs';
 import { ownerLockProblem } from '../core/access-policy.mjs';
+import { API_ERRORS } from '../core/error-catalog.mjs';
 
 /** Origin of the incoming request. Cloud Run reports the scheme in X-Forwarded-Proto. */
 export function requestOrigin(headers) {
@@ -78,10 +79,11 @@ export function makeServer({ key = process.env.GEMINI_API_KEY, model = process.e
         } finally { controller.signal.removeEventListener('abort', stop); }
         return res.end();
       }
-      return json(res, 404, { error: 'Not found.' });
+      return json(res, 404, { error: API_ERRORS.notFound });
     } catch (error) {
       if (res.destroyed) return;
-      json(res, error.name === 'TimeoutError' ? 504 : 500, { error: 'Connection fail hua. Dobara try karein.' });
+      const timedOut = error?.name === 'TimeoutError';
+      json(res, timedOut ? 504 : 500, { error: timedOut ? API_ERRORS.requestTimeout : API_ERRORS.connectionFailed });
     } finally {
       res.off?.('close', onDisconnect);
     }

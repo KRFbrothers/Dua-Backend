@@ -25,6 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
+from dua_engine.core.error_catalog import ENGINE_ERRORS, log_config_error
 from env_config import env_int
 
 MAX_MESSAGE_CHARS = 4000
@@ -41,8 +42,7 @@ HISTORY_ROLES = ("user", "assistant")
 
 OFF_MESSAGE = "Team run is off."
 UNAVAILABLE_MESSAGE = "Team run is not available on this engine right now."
-CAP_NOTE = ("This team run reached its token limit (TEAM_RUN_MAX_TOKENS), so no new model call was started. "
-            "Below are the results that were ready; the missing parts are not done.")
+CAP_NOTE = ENGINE_ERRORS.TEAM_TOKEN_CAP_NOTE
 
 LEAD_PROMPT = (
     "You are the lead of the owner's agent team in Dua AI. Read the user's LAST message and decide who works "
@@ -307,6 +307,7 @@ def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print
             plan = [{"agent_id": agent["id"], "agent_name": agent["name"], "task": message}]
             send({"type": "plan", "route": route, "plan": plan})
             if used() >= cap:
+                log_config_error("TEAM_RUN_TOKEN_CAP_REACHED", env_vars=("TEAM_RUN_MAX_TOKENS",))
                 answer = deliver(CAP_NOTE)
                 send({"type": "agent_done", "agent_id": agent["id"], "status": "skipped"})
             else:
@@ -352,6 +353,7 @@ def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print
             if not done and not skipped:
                 raise TeamRunError()
             if used() >= cap:
+                log_config_error("TEAM_RUN_TOKEN_CAP_REACHED", env_vars=("TEAM_RUN_MAX_TOKENS",))
                 answer = deliver(local_merge(plan, results))
             else:
                 instruction = agent_adk.MERGE_PROMPT.format(request=message, results=_results_block(plan, results))
