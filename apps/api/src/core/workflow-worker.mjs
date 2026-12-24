@@ -124,7 +124,16 @@ export async function readAgentOutput(body, signal) {
         const payload = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
         if (!payload) continue;
         const event = JSON.parse(payload);
-        if (event.type === 'error') throw new WorkflowError('Agent execution failed. Check engine/provider configuration and retry.');
+        if (event.type === 'error') {
+          const message = typeof event.message === 'string' && event.message.trim()
+            ? event.message.trim().slice(0, 300)
+            : 'Agent execution failed. Check engine/provider configuration and retry.';
+          const status = Number.isInteger(event.status) && event.status >= 400 && event.status <= 599 ? event.status : 503;
+          const code = typeof event.code === 'string' && /^[a-z0-9_:-]{1,64}$/i.test(event.code) ? event.code : undefined;
+          const retryable = typeof event.retryable === 'boolean' ? event.retryable : undefined;
+          const retryAfterSeconds = Number.isInteger(event.retryAfterSeconds) && event.retryAfterSeconds > 0 && event.retryAfterSeconds <= 604800 ? event.retryAfterSeconds : undefined;
+          throw new WorkflowError(message, status, { code, retryable, retryAfterSeconds });
+        }
         if (event.type === 'approval' || event.type === 'pending_action' || event.type === 'actions' || event.actions?.length) throw new WorkflowError('Agent requested an approval. Workflow approval continuation is unsupported; no approval was granted.', 422);
         if (event.type === 'text') output += typeof event.delta === 'string' ? event.delta : '';
         if (output.length > 24000) throw new WorkflowError('Agent output exceeded 24000 characters; narrow the step prompt.');
@@ -302,7 +311,12 @@ export async function runWorkerOnce({
   } catch (e) {
     pulseStop.abort(); call.abort(); await pulse;
     const error = e instanceof WorkflowError ? e.message : 'Execution interrupted or provider unavailable. Outcome may be unknown; review before retry.';
-    if (active >= 0 && steps[active].status !== 'succeeded') steps[active] = { ...steps[active], status: 'failed', error };
+    const errorMeta = e instanceof WorkflowError ? {
+      ...(e.code ? { code: e.code } : {}),
+      ...(typeof e.retryable === 'boolean' ? { retryable: e.retryable } : {}),
+      ...(e.retryAfterSeconds ? { retryAfterSeconds: e.retryAfterSeconds } : {}),
+    } : {};
+    if (active >= 0 && steps[active].status !== 'succeeded') steps[active] = { ...steps[active], status: 'failed', error, ...errorMeta };
     // No replay on uncertain failures. Saved successful predecessor outputs survive.
     steps = steps.map(s => s.status === 'queued' ? { ...s, status: 'cancelled', error: 'Predecessor did not complete.' } : s);
     let recorded = false;

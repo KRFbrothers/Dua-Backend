@@ -43,7 +43,7 @@ const MESSAGES = { default: 200, max: 500 };
 const PINS_LIMIT = 100;
 const AVAILABLE_AGENTS_LIMIT = 200;
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at';
-export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at';
+export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,status,created_at';
 export const MAX_MESSAGE_VERSIONS = 20;
 const MESSAGE_VERSION_COLUMNS = 'id,message_id,version_number,content,model,token_count,usage,created_at';
 const MAX_GROUP_MESSAGE = 4000;
@@ -75,6 +75,7 @@ const presentMessage = row => ({
   model: row.model ?? null,
   tokenCount: row.token_count ?? null,
   usage: row.usage ?? null,
+  status: row.status === 'partial' ? 'partial' : 'completed',
   createdAt: row.created_at,
   // Constant for old apps: every message is the owner's or an agent's (shared groups were removed).
   senderId: null,
@@ -757,16 +758,21 @@ export async function prepareConversationChat(request, data, { env = process.env
     ? AbortSignal.any([request.signal, secondaryController.signal])
     : secondaryController.signal;
 
+  const temporary = data.temporary === true;
+  const useMemory = data.useMemory !== false && !temporary;
+
   // Start all independent PostgREST reads concurrently after owner verification succeeds.
   // Only the caller's own conversation: anything else is 404 (shared groups were removed on 2026-12-15).
   const convPromise = db('dua_conversations', `?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
     method: 'GET',
   });
   // Phase 3: privacy-safe memories ('global' + 'group:<conversationId>' only; never leaks other threads).
-  const memoriesPromise = loadPrivacySafeMemories({
-    base, headers, ownerId: convOwnerId, conversationId, fetcher,
-    signal: secondarySignal, limit: 10, query: userContent,
-  });
+  const memoriesPromise = useMemory
+    ? loadPrivacySafeMemories({
+        base, headers, ownerId: convOwnerId, conversationId, fetcher,
+        signal: secondarySignal, limit: 10, query: userContent,
+      })
+    : Promise.resolve([]);
   // Phase 4A + Phase 5: assigned group agents for this conversation.
   const assignedAgentsPromise = (async () => {
     try {
@@ -968,13 +974,21 @@ export async function prepareConversationChat(request, data, { env = process.env
     // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
     labelReplies: !regenerateTarget && mentionedAgents.length > 0,
     saveUserMessage,
-    async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null }, signal) {
-      await saveUserMessage(signal);
+    async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null, status = 'completed' }, signal) {
+      const messageStatus = status === 'partial' ? 'partial' : 'completed';
+      // Partial commits happen after a client abort or stream failure, so use a fresh bounded timeout
+      // signal instead of composing with an already-aborted request signal.
+      const buildCommitSignal = () => (
+        messageStatus === 'partial'
+          ? AbortSignal.timeout(15000)
+          : AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)])
+      );
+      await saveUserMessage(buildCommitSignal());
       const rowAgentId = messageAgentId || agentId;
       const tokenCount = usageTokenCount(usage);
       const modelStr = model ? String(model).slice(0, 120) : null;
       const usageObj = usage && typeof usage === 'object' ? usage : null;
-      const writeSignal = AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]);
+      const writeSignal = buildCommitSignal();
 
       let saved = null;
       if (regenerateTarget) {
@@ -1085,18 +1099,26 @@ export async function prepareConversationChat(request, data, { env = process.env
           model: modelStr,
           token_count: tokenCount,
           usage: usageObj,
+          status: messageStatus,
         };
-        const saveRes = await fetcher(`${base}/rest/v1/dua_messages`, {
+        const postAssistantRow = row => fetcher(`${base}/rest/v1/dua_messages`, {
           method: 'POST',
           headers: {
             ...headers,
             'Content-Type': 'application/json',
             Prefer: 'return=representation',
           },
-          body: JSON.stringify(assistantRow),
+          body: JSON.stringify(row),
           redirect: 'error',
           signal: writeSignal,
         });
+        let saveRes = await postAssistantRow(assistantRow);
+        // Pre-migration fallback: if dua_messages.status is missing (400) or lacks its insert grant (403),
+        // retry once without status so replies are never dropped before 202701070003 is applied.
+        if (saveRes.status === 400 || saveRes.status === 403) {
+          const { status: _omittedStatus, ...fallbackRow } = assistantRow;
+          saveRes = await postAssistantRow(fallbackRow);
+        }
         if (!saveRes.ok) {
           const failure = upstreamFailure(saveRes.status);
           const body = await failure.json().catch(() => ({}));
@@ -1104,28 +1126,34 @@ export async function prepareConversationChat(request, data, { env = process.env
         }
         saved = await saveRes.json().catch(() => null);
       }
-      // Phase 3: trigger background auto-extraction of durable facts from this turn. New memories
-      // default to scope 'global' (no shared groups any more, 2026-12-15).
-      triggerMemoryAutoExtraction({
-        userText: userContent,
-        assistantText: text,
-        conversationId,
-        sourceType: 'chat',
-        sourceLabel: typeof conv.title === 'string' ? conv.title : '',
-        owner,
-        env,
-        fetcher,
-      });
-      // Artifacts v2: a page, image or long document in this reply goes into the owner's library.
-      triggerArtifactAutoSave({
-        assistantText: text,
-        userText: userContent,
-        conversationId,
-        agentId: rowAgentId,
-        owner,
-        env,
-        fetcher,
-      });
+      if (messageStatus !== 'partial') {
+        // Phase 3: trigger background auto-extraction of durable facts from this turn. New memories
+        // default to scope 'global' (no shared groups any more, 2026-12-15).
+        if (useMemory) {
+        triggerMemoryAutoExtraction({
+          userText: userContent,
+          assistantText: text,
+          conversationId,
+          sourceType: 'chat',
+          sourceLabel: typeof conv.title === 'string' ? conv.title : '',
+          owner,
+          env,
+          fetcher,
+        });
+        }
+        // Artifacts v2: a page, image or long document in this reply goes into the owner's library.
+        if (!temporary) {
+        triggerArtifactAutoSave({
+          assistantText: text,
+          userText: userContent,
+          conversationId,
+          agentId: rowAgentId,
+          owner,
+          env,
+          fetcher,
+        });
+        }
+      }
       return Array.isArray(saved) ? saved[0] : null;
     },
   };
