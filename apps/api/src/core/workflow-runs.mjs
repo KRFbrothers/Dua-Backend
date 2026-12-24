@@ -1,7 +1,15 @@
 import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase } from './supabase-handler.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
+const upstreamFailure = createUpstreamFailure({
+  unauthorized: 'Session expired or workflow history access was refused. Sign in again.',
+  forbidden: 'Session expired or workflow history access was refused. Sign in again.',
+  notFound: 'Workflow history storage is not installed. Apply the Dua workflow history migration.',
+  notFoundIncludesBadRequest: true,
+  rateLimited: null,
+  fallback: 'Workflow history is temporarily unavailable. Retry.',
+});
 const statuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled', 'interrupted']);
 const text = (value, max, { optional = false } = {}) => {
   if (optional && (value === null || value === undefined || value === '')) return null;
@@ -10,20 +18,19 @@ const text = (value, max, { optional = false } = {}) => {
 
 export async function handleWorkflowRuns(request, { env = process.env, fetcher = fetch } = {}) {
   if (!['GET', 'PUT'].includes(request.method)) return noStore('Method not allowed.', 405);
-  let owner;
-  try { owner = await resolveOwner(request, { env, fetcher, feature: 'workflow history' }); }
-  catch (error) { return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503); }
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore('Workflow history storage is not configured.', 503);
-  const endpoint = `${base}/rest/v1/dua_workflow_runs`;
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
+  const ctx = await initOwnerSupabase(request, {
+    env,
+    fetcher,
+    feature: 'workflow history',
+    configError: 'Workflow history storage is not configured.',
+  });
+  if (ctx.response) return ctx.response;
+  const { owner, db } = ctx;
 
   try {
     if (request.method === 'GET') {
-      const response = await fetcher(`${endpoint}?select=run_id,workflow_id,workflow_title,chat_title,agent_id,agent_name,status,started_at_ms,finished_at_ms,error,engine_run_id&order=started_at_ms.desc&limit=100`, {
-        method: 'GET', redirect: 'error', headers, signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)])
+      const response = await db('dua_workflow_runs', '?select=run_id,workflow_id,workflow_title,chat_title,agent_id,agent_name,status,started_at_ms,finished_at_ms,error,engine_run_id&order=started_at_ms.desc&limit=100', {
+        method: 'GET',
       });
       if (!response.ok) return upstreamFailure(response.status);
       const rows = await response.json();
@@ -38,11 +45,10 @@ export async function handleWorkflowRuns(request, { env = process.env, fetcher =
     if (values.length < 1 || values.length > 100) return noStore('Include between 1 and 100 workflow runs.', 400);
     const rows = values.map(toRow);
     if (rows.some(row => !row)) return noStore('Invalid workflow run.', 400);
-    const response = await fetcher(`${endpoint}?on_conflict=owner_id,run_id`, {
-      method: 'POST', redirect: 'error',
-      headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=representation' },
+    const response = await db('dua_workflow_runs', '?on_conflict=owner_id,run_id', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=representation' },
       body: JSON.stringify(rows.map(row => ({ ...row, owner_id: owner.user.id }))),
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)])
     });
     if (!response.ok) return upstreamFailure(response.status);
     const saved = await response.json();
@@ -67,10 +73,4 @@ function toRow(value) {
 
 function fromRow(row) {
   return { runId: row.run_id, workflowId: row.workflow_id, workflowTitle: row.workflow_title, chatTitle: row.chat_title, agentId: row.agent_id, agentName: row.agent_name, status: row.status, startedAtMs: Number(row.started_at_ms), finishedAtMs: Number(row.finished_at_ms), error: row.error, engineRunId: row.engine_run_id };
-}
-
-function upstreamFailure(status) {
-  if (status === 401 || status === 403) return noStore('Session expired or workflow history access was refused. Sign in again.', status);
-  if (status === 404 || status === 400) return noStore('Workflow history storage is not installed. Apply the Dua workflow history migration.', 503);
-  return noStore('Workflow history is temporarily unavailable. Retry.', 502);
 }
