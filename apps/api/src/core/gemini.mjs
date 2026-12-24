@@ -1,5 +1,6 @@
 // Gemini-specific error mapping. Requests are built in adapters.mjs and sent from providers.mjs.
 import { readJsonLimited } from './limited-json.mjs';
+import { classifyUpstreamStatus } from './sse.mjs';
 function retrySeconds(response, details) {
   const delays = [];
   const header = response.headers.get('retry-after');
@@ -52,8 +53,11 @@ export async function geminiUpstreamError(response, signal) {
   console.error(`[dua-gemini] Upstream request failed (HTTP ${status}).`);
   const hint = hints[status] || `Gemini request fail hui (HTTP ${status}). Dobara try karein.`;
   const delay = status === 429 ? retrySeconds(response, details) : undefined;
+  const { code, retryable } = classifyUpstreamStatus(status);
   return json({
     error: delay ? 'Gemini quota limit aa gayi. ' + waitText(delay) : hint,
+    code,
+    retryable,
     upstreamStatus: status,
     ...(delay ? { retryAfterSeconds: delay } : {})
   }, status === 429 ? 429 : 502, delay ? { 'Retry-After': String(delay) } : {});

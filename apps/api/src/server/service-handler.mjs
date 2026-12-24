@@ -159,6 +159,29 @@ const validTurn=m=>!!m&&typeof m==='object'&&!Array.isArray(m)&&typeof m.role===
 // The engine reads only `text`; turn `content` (string or parts array) into text and drop `content`.
 const normalizeTurn=({content,...m})=>typeof m.text==='string'?m:{...m,text:typeof content==='string'?content:content.filter(p=>p&&typeof p.text==='string').map(p=>p.text).join('')};
 const noStore=(error,status)=>Response.json({error},{status,headers:{'Cache-Control':'no-store'}});
+const ERROR_CODE=/^[a-z0-9_:-]{1,64}$/i;
+function proxyErrorResponse(json,status,{fallbackCode}={}){
+ const payload={error:typeof json?.error==='string'&&json.error.trim()?json.error.slice(0,300):'Reply failed. Try again.'};
+ const headers={'Cache-Control':'no-store'};
+ if(json&&typeof json==='object'&&!Array.isArray(json)){
+  if(typeof json.code==='string'&&ERROR_CODE.test(json.code))payload.code=json.code;
+  if(typeof json.retryable==='boolean')payload.retryable=json.retryable;
+  if(Number.isInteger(json.retryAfterSeconds)&&json.retryAfterSeconds>0&&json.retryAfterSeconds<=604800){
+   payload.retryAfterSeconds=json.retryAfterSeconds;
+   headers['Retry-After']=String(json.retryAfterSeconds);
+  }
+  if(Array.isArray(json.tools)){
+   const tools=json.tools.filter(t=>typeof t==='string'&&t.length>0&&t.length<=64).slice(0,128);
+   payload.tools=tools;
+  }
+  if(typeof json.maintenance==='boolean')payload.maintenance=json.maintenance;
+  if(typeof json.paused==='string'&&json.paused.length>0&&json.paused.length<=64)payload.paused=json.paused;
+ }else if(fallbackCode){
+  payload.code=fallbackCode;
+  payload.retryable=true;
+ }
+ return Response.json(payload,{status,headers});
+}
 const engineDeadlineMs=(mode,env)=>mode==='agent'?agentDeadlineMs(env):chatDeadlineMs(env);
 const fetchAborted=(error,signal)=>Boolean(error?.name==='TimeoutError'||error?.name==='AbortError'||signal?.aborted);
 const engineFetchError=(error,signal)=>fetchAborted(error,signal)
@@ -214,10 +237,10 @@ export async function handleWebChat(request,{env=process.env,fetcher=fetch}={}){
  const type=upstream.headers.get('content-type')||'';
  if(type.includes('text/event-stream')&&upstream.body)
   return withAccess(new Response(upstream.body,{status:upstream.status,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'}}),access);
- // Non-stream answers (errors): pass a short JSON error only, never upstream details beyond `error`.
- let message='Reply failed. Try again.';
- try{const json=await upstream.json();if(typeof json?.error==='string')message=json.error.slice(0,300);}catch{}
- return withAccess(noStore(message,upstream.ok?502:upstream.status),access);
+ // Non-stream answers (errors): forward only allowlisted structured fields with bounded error text.
+ let json=null;
+ try{json=await upstream.json();}catch{}
+ return withAccess(proxyErrorResponse(json,upstream.ok?502:upstream.status,{fallbackCode:'upstream_error'}),access);
 }
 // Native agent gateway (one gate for every AI request). The Android app sends its Dua AI request here
 // instead of straight to the engine. dua-api checks the Supabase session, the owner account, the per-minute
@@ -286,10 +309,10 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  const type=upstream.headers.get('content-type')||'';
  if(type.includes('text/event-stream')&&upstream.body)
   return withAccess(new Response(upstream.body,{status:upstream.status,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'}}),access);
- // JSON answers (non-stream replies and errors) pass through as JSON; anything else becomes a short error.
+ // JSON answers (non-stream replies and errors) pass through as JSON; non-OK errors forward allowlisted fields only.
  let json;
- try{json=await upstream.json();}catch{return withAccess(noStore('Reply failed. Try again.',upstream.ok?502:upstream.status),access);}
- if(!upstream.ok)return withAccess(noStore(typeof json?.error==='string'?json.error.slice(0,300):'Reply failed. Try again.',upstream.status),access);
+ try{json=await upstream.json();}catch{return withAccess(proxyErrorResponse(null,upstream.ok?502:upstream.status,{fallbackCode:'upstream_error'}),access);}
+ if(!upstream.ok)return withAccess(proxyErrorResponse(json,upstream.status,{fallbackCode:'upstream_error'}),access);
  return withAccess(Response.json(json,{status:upstream.status,headers:{'Cache-Control':'no-store'}}),access);
 }
 // Keep renewed HttpOnly session cookies and the remaining-requests header from the access guard.

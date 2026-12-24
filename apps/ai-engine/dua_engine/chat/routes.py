@@ -234,11 +234,22 @@ def register_chat_routes(app):
                     response = chat_model.generate_content(contents, **chat_config)  # pyright: ignore[reportOptionalMemberAccess]
                 text = engine.chat_chunk_text(response, include_code)
                 sources = engine.grounding_sources(response)
-            except Exception:
+            except Exception as error:
                 app.logger.exception("api chat failed")
-                return jsonify({"error": engine.GENERIC_ERROR}), 502
+                info = engine.classify_upstream_error(error)
+                payload = {"error": info["message"], "code": info["code"], "retryable": info["retryable"]}
+                if "retryAfterSeconds" in info:
+                    payload["retryAfterSeconds"] = info["retryAfterSeconds"]
+                resp = jsonify(payload)
+                if "retryAfterSeconds" in info:
+                    resp.headers["Retry-After"] = str(info["retryAfterSeconds"])
+                return engine.no_store(resp, info["status"])
             if not text.strip() and not engine.finish_truncated(response):
-                return jsonify({"error": engine.GENERIC_ERROR}), 502
+                return engine.no_store(jsonify({
+                    "error": engine.GENERIC_ERROR,
+                    "code": "empty_reply",
+                    "retryable": True,
+                }), 502)
             result = {"text": text + engine.sources_footer(sources)}
             if sources:
                 result["sources"] = sources
@@ -386,9 +397,9 @@ def register_chat_routes(app):
                                     pass
                             iterator = None
                     enqueue("done")
-                except Exception:
+                except Exception as error:
                     app.logger.exception("api chat stream failed")
-                    enqueue("error")
+                    enqueue("error", engine.classify_upstream_error(error))
                 finally:
                     if iterator is not None and hasattr(iterator, "close"):
                         try:
@@ -423,11 +434,29 @@ def register_chat_routes(app):
                         yield from keepalive()
                         continue
                     if kind == "error":
-                        yield engine.sse({"type": "error", "message": engine.GENERIC_ERROR, "status": 502})
+                        info = chunk if isinstance(chunk, dict) else {}
+                        event = {
+                            "type": "error",
+                            "message": info.get("message") or engine.GENERIC_ERROR,
+                            "status": info.get("status") if isinstance(info.get("status"), int) else 502,
+                            "code": info.get("code") or "upstream_error",
+                            "retryable": info.get("retryable") if isinstance(info.get("retryable"), bool) else True,
+                        }
+                        if isinstance(info.get("retryAfterSeconds"), int) and info["retryAfterSeconds"] > 0:
+                            event["retryAfterSeconds"] = info["retryAfterSeconds"]
+                        yield engine.sse(event)
                         return
                     if kind == "fail":  # friendly, already-safe message (e.g. free model rate limit)
                         message, status = chunk
-                        yield engine.sse({"type": "error", "message": message, "status": status})
+                        code = "rate_limited" if status == 429 else "upstream_error"
+                        retryable = status in (429, 500, 502, 503, 504)
+                        yield engine.sse({
+                            "type": "error",
+                            "message": message,
+                            "status": status,
+                            "code": code,
+                            "retryable": retryable,
+                        })
                         return
                     if kind == "done":
                         truncated = truncated or chunk is True
@@ -458,7 +487,13 @@ def register_chat_routes(app):
                         # Metadata-only chunks must not reset queue polling without emitting any bytes.
                         yield from keepalive()
                 if not sent and not truncated:
-                    yield engine.sse({"type": "error", "message": engine.GENERIC_ERROR, "status": 502})
+                    yield engine.sse({
+                        "type": "error",
+                        "message": engine.GENERIC_ERROR,
+                        "status": 502,
+                        "code": "empty_reply",
+                        "retryable": True,
+                    })
                     return
                 if plain_sources:
                     yield engine.sse({"type": "sources", "sources": plain_sources})
