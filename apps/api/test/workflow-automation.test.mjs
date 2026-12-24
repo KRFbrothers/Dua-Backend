@@ -6,39 +6,32 @@ import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { minCronGapMinutes } from '../src/core/cron-ist.mjs';
 import { runWorkerOnce } from '../src/core/workflow-worker.mjs';
 import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
-import { sealSession } from '../src/core/workflow-identity.mjs';
 
 const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const secret = 'synthetic-test-signing-secret-not-valid-production';
-const PROJECT = 'dua-test-project';
-const env = { ...filesEnv, DUA_WORKFLOW_OWNER_ID: UID, DUA_WORKFLOWS_ENABLED: '1', DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED: '1', DUA_WORKFLOW_WEBHOOK_KEYS_JSON: JSON.stringify({ [id]: secret }), DUA_WORKFLOW_CREDENTIAL_KEY: Buffer.alloc(32, 7).toString('base64'), GOOGLE_CLOUD_PROJECT: PROJECT };
-const accessToken = 'fixture.' + Buffer.from(JSON.stringify({ sub: UID, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url') + '.fixture';
-function ownerSessionRoutes() {
-  const sealed = sealSession({ access_token: accessToken, refresh_token: 'fixture-refresh', expires_at: Math.floor(Date.now() / 1000) + 3600 }, env);
-  return [
-    ['http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token', () => Response.json({ access_token: 'metadata-token' })],
-    [`https://secretmanager.googleapis.com/v1/projects/${PROJECT}/secrets/DUA_WORKFLOW_OWNER_SESSION/versions/latest:access`, () => Response.json({ payload: { data: Buffer.from(sealed, 'utf8').toString('base64') } })],
-  ];
-}
+const env = { ...filesEnv, DUA_WORKFLOW_OWNER_ID: UID, DUA_WORKFLOWS_ENABLED: '1', DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED: '1', DUA_WORKFLOW_WEBHOOK_KEYS_JSON: JSON.stringify({ [id]: secret }) };
 function signed(body = { eventId: 'delivery-1' }, timestamp = String(Math.floor(Date.now() / 1000))) {
   const raw = JSON.stringify(body);
   return new Request(`https://dua.test/api/workflow-automation/deliver/${id}`, { method: 'POST', body: raw, headers: {
     'x-dua-timestamp': timestamp, 'x-dua-signature': createHmac('sha256', secret).update(`${timestamp}\n${id}\n${raw}`).digest('hex'),
   } });
 }
-test('signed external delivery only passes registered trigger and event identity to the durable RPC', async () => {
+test('signed external delivery only passes registered trigger and event identity to the durable RPC via service_role', async () => {
   const fetcher = router([
-    ...ownerSessionRoutes(),
     [SUPA + '/rest/v1/rpc/dua_workflow_deliver', (_url, _init, call) => {
       assert.deepEqual(call.json, { p_owner: UID, p_id: id, p_event: 'delivery-1' });
-      assert.equal(call.headers.get('authorization'), 'Bearer ' + accessToken);
-      assert.equal(call.headers.get('apikey'), 'sb_publishable_test');
+      assert.equal(call.headers.get('authorization'), 'Bearer ' + env.SUPABASE_SERVICE_ROLE_KEY);
+      assert.equal(call.headers.get('apikey'), env.SUPABASE_SERVICE_ROLE_KEY);
       return Response.json({ id, status: 'queued' });
     }],
   ]);
   const response = await handleWorkflowAutomation(signed(), { env, fetcher });
   assert.equal(response.status, 202);
   assert.deepEqual(await response.json(), { runId: id, status: 'queued' });
+  const missingKeyFetcher = router([]);
+  const missingKey = await handleWorkflowAutomation(signed(), { env: { ...env, SUPABASE_SERVICE_ROLE_KEY: '' }, fetcher: missingKeyFetcher });
+  assert.equal(missingKey.status, 503);
+  assert.equal(missingKeyFetcher.find(SUPA + '/rest/v1/').length, 0);
 });
 test('forged/stale deliveries and payload changes cannot enqueue a run', async () => {
   const fetcher = router([]), forged = signed(); forged.headers.set('x-dua-signature', '0'.repeat(64));

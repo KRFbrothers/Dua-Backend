@@ -2,7 +2,6 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { agentTriggerDefinition, enqueueExecution, executionConfig, executionDb, normalizeDefinition, requireEnabled, WorkflowError } from './workflow-execution.mjs';
-import { createWorkflowIdentity } from './workflow-identity.mjs';
 import { browserOriginAllowed } from './cors.mjs';
 import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
 import { latestCronSlot, MIN_SCHEDULE_GAP_MINUTES, parseCron } from './cron-ist.mjs';
@@ -59,9 +58,10 @@ async function webhook(request, id, { env, fetcher, limiter = workflowWebhookRat
   const data = JSON.parse(verified.raw.toString('utf8'));
   if (!data || typeof data.eventId !== 'string' || !data.eventId.trim() || data.eventId.length > 100 || Object.keys(data).some(k => k !== 'eventId'))
     return reply({ error: 'Only a stable eventId is accepted. Event payloads cannot change workflow instructions.' }, 400);
-  const session = await createWorkflowIdentity({ env, fetcher }).getOwner(env, fetcher, request.signal);
-  if (session.user.id !== env.DUA_WORKFLOW_OWNER_ID) throw new WorkflowError('Worker session does not belong to its configured owner.', 403);
-  const run = await executionDb('rpc/dua_workflow_deliver', { env, fetcher, signal: request.signal, token: session.token, body: { p_owner: session.user.id, p_id: id, p_event: data.eventId } });
+  const run = await executionDb('rpc/dua_workflow_deliver', {
+    env, fetcher, signal: request.signal, service: true,
+    body: { p_owner: env.DUA_WORKFLOW_OWNER_ID, p_id: id, p_event: data.eventId },
+  });
   return reply({ runId: run.id, status: run.status }, 202);
 }
 
