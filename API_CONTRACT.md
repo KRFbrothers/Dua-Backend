@@ -64,13 +64,13 @@ Trace context (optional, no client change needed): a client may send a W3C `trac
 
 Owner only (2026-12-15): only the owner (`DUA_ALLOWED_EMAIL`) signs in. Friend sign-in (`DUA_FRIEND_EMAILS`, now ignored), invite codes, people in group chats, DMs, Space shares and comments, and friend notifications were removed; any other account gets `403` on every route except `GET /api/account/session` (which grants no `ai_access` and no `realtime`). **Dua AI is 100% owner-only** (owner decision 2026-12-09, Step 1A): every AI request from another account answers `403` before any quota, model call or write: `POST /api/chat`, `POST /api/search`, `POST /api/web/chat`, `POST /api/agent/chat`, `GET /api/agent/connectors`, AI artifact revision, memory reorganize, prompt and skill generation, and every Python engine route (chat, tools, MCP). There is no gateway token. Clients read `ai_access` from `GET /api/account/session` to show or hide Dua AI.
 
-Removed routes (2026-12-15, answer `404`): `/api/invites`, `/api/invites/:id`, `/api/members/:userId`, `/api/profiles`, `POST /api/conversations/dms`, `/api/conversations/:id/members*`, and `/api/artifacts/:id/shares*`, `/view`, `/comments*` and `GET /api/conversations/:id/artifacts`. An `inviteCode` in a sign-in body is ignored.
+Removed routes (answer `404`): `/api/invites`, `/api/invites/:id`, `/api/members/:userId`, `/api/profiles`, `POST /api/conversations/dms`, `/api/conversations/:id/members*`, `/api/artifacts/:id/shares*`, `/view`, `/comments*`, `GET /api/conversations/:id/artifacts`, and `POST /api/account/email-signup` (public sign-up is disabled). An `inviteCode` in a sign-in body is ignored.
 
 Account profile (owner): `PUT /api/account/profile` accepts `{ expectedAccountId, displayName?, about?, username?, links?, location?, gender?, tags?, avatarUrl? }` (at least one editable field) and saves into Supabase `user_metadata` (`full_name`, `dua_about`, `dua_username`, `dua_links`, `dua_location`, `dua_gender`, `dua_tags`, `avatar_url`), returning `{ profileUpdated: true, user }`. `avatarUrl` is the Google/uploaded https photo when the account has one, otherwise empty. (`GET /api/profiles` was removed with the friends part.)
 
 Conversation fields kept for old apps (2026-12-15): every conversation still carries `ownerId`, `kind: "chat"`, `peerId: null` and `mine: true`, and every message `senderId: null`; these are constants now and the database columns behind `kind` and `senderId` are dropped by migration `202701010001`. Conversations and messages are the caller's own rows only. `POST /api/conversations/:id/messages` with `{ content }` (1 to 4000 characters) still saves a `role: "user"` message in the caller's own conversation (`201 { message }`), with no notification.
 
-`GET /api/conversations?kind=chat` lists every conversation; `kind=dm` returns an empty list (DMs were removed). Any other `kind` is `400`.
+`GET /api/conversations?kind=chat` (or omitted `kind`) lists every conversation. Any other `kind` (including `kind=dm`) returns `400` `{ "error": "Invalid kind." }`.
 
 User object:
 
@@ -100,7 +100,6 @@ Local default: `http://127.0.0.1:3000`. JSON body unless a row says otherwise.
 | `POST /api/account/reset-password` | `{ "email": "", "redirectTo": "" }` (`redirectTo` optional) | `{ "ok": true, "message": "Password reset email sent." }` |
 | `POST /api/account/google-token` | `{ "idToken": "", "nonce": "" }` nonce optional | session JSON above. Android, or a browser origin listed in `WEB_ORIGINS` |
 | `POST /api/account/email-login` | `{ "email": "", "password": "" }` | session JSON |
-| `POST /api/account/email-signup` | `{ "email": "", "password": "" }` | session JSON, or `{ "configured": true, "confirmationRequired": true, "message": "..." }` |
 | `POST /api/account/refresh` | `{ "refreshToken": "" }` for native; a listed origin uses its `dua_refresh` cookie | session JSON |
 | `POST /api/account/logout` | `{}` | `{ "user": null, "revoked": true, "message": "..." }` |
 | `PUT /api/account/phone` | `{ "phoneNumber": "+15551212", "expectedAccountId": "uuid" }` empty phone clears it | `{ "phoneUpdated": true, "ownerId": "uuid", "user": {} }` |
@@ -111,7 +110,7 @@ Local default: `http://127.0.0.1:3000`. JSON body unless a row says otherwise.
 | `DELETE /api/cloud` | `{ "expectedRevision": 0, "expectedAccountId": "uuid" }` | same write shape, snapshot cleared |
 | `DELETE /api/cloud/chat` | `{ "expectedRevision": 0, "expectedAccountId": "uuid", "chatId": "", "confirmation": "DELETE CHAT" }` | `{ "ownerId": "", "chatId": "", "revision": 0, "deletedChatIds": [], "deleted": true }` |
 
-On production and Cloud Run, email login, signup, Google sign-in, refresh, password change, and password reset return `429` with `Retry-After` after 10 attempts in a minute from the same client address, whatever email is typed. `DUA_AUTH_MINUTE_LIMIT` changes that cap.
+On production and Cloud Run, email login, Google sign-in, refresh, password change, and password reset return `429` with `Retry-After` after 10 attempts in a minute from the same client address, whatever email is typed. `DUA_AUTH_MINUTE_LIMIT` changes that cap. `POST /api/account/email-signup` is removed and returns `404` `{ "error": "Not found." }`.
 
 Cloud snapshot JSON is `format: "dua-cloud-snapshot"`, `version: 1`, plus `chats` and `memory`.
 

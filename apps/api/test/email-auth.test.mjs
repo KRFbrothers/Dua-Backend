@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleAccount } from '../src/core/account.mjs';
+import { handleService } from '../src/server/service-handler.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
 import { handleService } from '../src/server/service-handler.mjs';
 import { mockFetch } from './helpers.mjs';
@@ -29,20 +30,22 @@ test('email login verifies provider settings, preserves password spaces and deli
  assert.deepEqual(fetcher.calls[1].body,{email,password:' spaces are valid '});
  assert.equal(response.headers.get('cache-control'),'no-store');
 });
-test('signup without a session reports confirmation instead of falsely signing in',async()=>{
- for(const value of [user({email_confirmed_at:null}),{user:user({email_confirmed_at:null})}]){
-  const fetcher=mockFetch(settings(),Response.json(value));
-  const response=await handleAccount(req('email-signup',credentials),env(fetcher));
-  const body=await response.json();assert.equal(response.status,200);assert.equal(body.confirmationRequired,true);
-  assert.equal(body.session,undefined);assert.equal(body.user,undefined);assert.match(body.message,/confirm/);
-  assert.match(fetcher.calls[1].url,/\/auth\/v1\/signup$/);
- }
+test('email-signup route is removed and returns 404 without contacting Supabase',async()=>{
+ const fetcher=mockFetch();
+ const response=await handleService(req('email-signup',credentials),{
+  env:{SUPABASE_URL:'https://project.supabase.co',SUPABASE_ANON_KEY:'public-anon-key',DUA_ALLOWED_EMAIL:email},
+  fetcher,
+ });
+ assert.equal(response.status,404);
+ assert.equal(response.headers.get('cache-control'),'no-store');
+ assert.deepEqual(await response.json(),{error:'Not found.'});
+ assert.equal(fetcher.calls.length,0);
 });
 test('owner input, native-only access and password validation fail before contacting Supabase',async()=>{
  for(const [action,body,headers,status] of [
-  ['email-signup',{...credentials,email:'other@example.com'},{},403],
+  ['email-login',{...credentials,email:'other@example.com'},{},403],
   ['email-login',{email:'invalid',password:'x'},{},400],
-  ['email-signup',{...credentials,password:'short'},{},400],
+  ['email-login',{...credentials,password:'   '},{},400],
   ['email-login',{...credentials,password:'x'.repeat(129)},{},400],
   ['email-login',credentials,{'x-dua-native':'0'},400],
   ['email-login',credentials,{origin:'https://evil.test'},403]
@@ -50,15 +53,13 @@ test('owner input, native-only access and password validation fail before contac
   const fetcher=mockFetch();assert.equal((await handleAccount(req(action,body,'POST',headers),env(fetcher))).status,status);
   assert.equal(fetcher.calls.length,0);
  }
- const fetcher=mockFetch();assert.equal((await handleAccount(req('email-signup',credentials),{...env(fetcher),allowedEmail:''})).status,503);
+ const fetcher=mockFetch();assert.equal((await handleAccount(req('email-login',credentials),{...env(fetcher),allowedEmail:''})).status,503);
  assert.equal(fetcher.calls.length,0);
 });
 test('disabled email auth, disabled confirmation and unknown settings fail closed',async()=>{
  for(const value of [{external:{email:true},mailer_autoconfirm:true},{external:{email:false},mailer_autoconfirm:false},{}]){
-  for(const action of ['email-login','email-signup']){
-   const fetcher=mockFetch(Response.json(value));assert.equal((await handleAccount(req(action,credentials),env(fetcher))).status,503);
-   assert.equal(fetcher.calls.length,1);
-  }
+  const fetcher=mockFetch(Response.json(value));assert.equal((await handleAccount(req('email-login',credentials),env(fetcher))).status,503);
+  assert.equal(fetcher.calls.length,1);
  }
 });
 test('foreign or unconfirmed session responses are revoked and never delivered',async()=>{
@@ -72,7 +73,7 @@ test('foreign or unconfirmed session responses are revoked and never delivered',
 test('upstream errors including rate limits do not echo credentials or detailed auth responses',async()=>{
  for(const status of [400,422,429]){
   const fetcher=mockFetch(settings(),Response.json({message:'private secret test-password-only owner@example.com'},{status}));
-  const response=await handleAccount(req('email-signup',credentials),env(fetcher));
+  const response=await handleAccount(req('email-login',credentials),env(fetcher));
   assert.equal(response.status,status===429?429:400);
   const text=await response.text();assert.ok(!text.includes(credentials.password));assert.ok(!text.includes('private secret'));
  }
@@ -107,7 +108,7 @@ test('the same-origin website can sign in with email and receives HttpOnly cooki
  for(const cookie of cookies)assert.match(cookie,/HttpOnly; Secure; SameSite=Strict/);
  assert.match(fetcher.calls[1].url,/grant_type=password$/);
 });
-test('website email login keeps the owner lock, same-origin rule and Android-only signup/password',async()=>{
+test('website email login keeps the owner lock, same-origin rule and Android-only password',async()=>{
  const web={'x-dua-native':'','origin':'https://dua.test'};
  for(const [action,body,headers,status,method] of [
   ['email-login',{...credentials,email:'other@example.com'},web,403],
@@ -115,7 +116,6 @@ test('website email login keeps the owner lock, same-origin rule and Android-onl
   ['email-login',credentials,{...web,origin:'http://dua.test'},403],
   ['email-login',credentials,{...web,'sec-fetch-site':'cross-site'},400],
   ['email-login',credentials,{'x-dua-native':''},400],
-  ['email-signup',credentials,web,400],
   ['password',{password:credentials.password},web,400,'PUT']
  ]){
   const fetcher=mockFetch();
