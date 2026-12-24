@@ -28,10 +28,19 @@ def gunicorn_threads(env=None):
     return server_threads(env) + PROBE_HEADROOM_THREADS
 
 
-def main():
-    port = int(os.environ.get('PORT', '8080'))
+def server_port(env=None):
+    env = os.environ if env is None else env
+    raw = str(env.get('PORT', '8080')).strip()
+    if not re.fullmatch(r'[1-9][0-9]{0,4}', raw, re.ASCII):
+        raise ValueError('Invalid PORT')
+    port = int(raw)
     if not 1 <= port <= 65535:
         raise ValueError('Invalid PORT')
+    return port
+
+
+def main():
+    port = server_port()
     os.execvp(
         'gunicorn',
         [

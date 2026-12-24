@@ -10,6 +10,7 @@
 // The Python engine mirrors these rules in dua_engine/agent/agent_context.py (detect_chat_artifact),
 // so personal chat and agent chat save the same things. Change both together.
 
+import { isInlineSvg, prepareSvgContent } from './slides-html.mjs';
 import { prepareWebsiteHtml } from './website-html.mjs';
 
 export const ARTIFACT_KINDS = ['website', 'slides', 'document', 'image', 'code', 'data', 'other'];
@@ -155,7 +156,9 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
   if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return;
   const found = detectArtifact(assistantText, { userText });
   if (!found) return;
-  const content = found.kind === 'website' ? prepareWebsiteHtml(found.content) : found.content;
+  let content = found.content;
+  if (found.kind === 'website') content = prepareWebsiteHtml(content);
+  else if (found.kind === 'image' && isInlineSvg(content)) content = prepareSvgContent(content);
   if (!content) return;
 
   queueMicrotask(async () => {

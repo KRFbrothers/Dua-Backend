@@ -1361,7 +1361,7 @@ test('GET /api/conversations/search returns ranked snippets via RPC, respects in
   assert.equal((await handleService(call('GET', '/api/conversations/search/extra'), { env, fetcher })).status, 404);
 });
 
-test('search and archive endpoints return 503 naming migration 202701070001 when schema is not yet applied', async () => {
+test('search and archive endpoints return 503 naming migration 202701080001 when schema is not yet applied', async () => {
   const missingSchema = router([
     [SUPA + '/rest/v1/rpc/dua_search_messages', () => Response.json({ code: 'PGRST202', message: 'not found' }, { status: 404 })],
     [SUPA + '/rest/v1/dua_conversations', () => Response.json({ code: '42703', message: 'column archived_at does not exist' }, { status: 400 })],
@@ -1369,15 +1369,15 @@ test('search and archive endpoints return 503 naming migration 202701070001 when
 
   const searchRes = await handleService(call('GET', '/api/conversations/search?q=hello'), { env, fetcher: missingSchema });
   assert.equal(searchRes.status, 503);
-  assert.match((await searchRes.json()).error, /202701070001_dua_conversation_search_archive/);
+  assert.match((await searchRes.json()).error, /202701080001_dua_conversation_search_archive/);
 
   const archiveRes = await handleService(call('PUT', `/api/conversations/${C1}/archive`, { archived: true }), { env, fetcher: missingSchema });
   assert.equal(archiveRes.status, 503);
-  assert.match((await archiveRes.json()).error, /202701070001_dua_conversation_search_archive/);
+  assert.match((await archiveRes.json()).error, /202701080001_dua_conversation_search_archive/);
 
   const listRes = await handleService(call('GET', '/api/conversations'), { env, fetcher: missingSchema });
   assert.equal(listRes.status, 503);
-  assert.match((await listRes.json()).error, /202701070001_dua_conversation_search_archive/);
+  assert.match((await listRes.json()).error, /202701080001_dua_conversation_search_archive/);
 });
 
 test('GET /api/conversations/:id/export returns chronological Markdown or JSON attachments with safe filenames and caps', async () => {

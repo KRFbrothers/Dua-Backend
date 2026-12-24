@@ -1,4 +1,4 @@
--- Rollback of 202701070001_dua_conversation_search_archive.sql.
+-- Rollback of 202701080001_dua_conversation_search_archive.sql.
 -- Drops the owner-scoped message search RPC, the generated content_tsv column and GIN index
 -- on public.dua_messages, and the archived_at column and partial index on public.dua_conversations.
 -- Dropping archived_at also revokes the column-level update grant cleanly on repeated runs.

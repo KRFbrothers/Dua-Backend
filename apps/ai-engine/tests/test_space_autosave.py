@@ -243,3 +243,88 @@ def test_fields_are_redacted_before_they_are_cut_so_a_key_at_the_limit_never_lea
     assert SECRET[:6] not in row["body"] and row["body"].startswith("x" * 100)
     [[(_, result)]] = tool_results(model)
     assert result["saved"] is True and "note" in result
+
+
+def test_save_chat_artifact_sanitizes_html_and_svg_before_persisting(store):
+    marker = '<iframe srcdoc="inert-marker"></iframe>'
+    dirty_html = (
+        "<!doctype html><html><head><title>Promo</title></head><body>"
+        + "<h1>Hello</h1>"
+        + "<p>Clean paragraph text.</p>" * 12
+        + marker
+        + '<script>alert(1)</script><img src="https://evil.example/x.png" onerror="alert(1)">'
+        + '<a href="https://example.com">Link</a></body></html>'
+    )
+    art_id = agent_context.save_chat_artifact(
+        OWNER, "owner-jwt", CHAT, f"```html\n{dirty_html}\n```", opener=store
+    )
+    assert art_id and art_id.startswith("art_")
+    [html_ver] = store.posts("dua_artifact_versions")
+    for forbidden in ("iframe", "srcdoc", "inert-marker", "<script", "onerror", "evil.example"):
+        assert forbidden not in html_ver["content"].lower()
+    assert 'href="https://example.com" rel="noopener noreferrer" target="_blank"' in html_ver["content"]
+
+    store.calls.clear()
+    dirty_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">'
+        '<circle cx="50" cy="50" r="20" fill="url(#g1)"/>'
+        f"<foreignObject>{marker}</foreignObject>"
+        '<script>alert(1)</script><use href="https://evil.example/a.svg#x"/>'
+        '<set attributeName="href" to="javascript:alert(1)"/></svg>'
+    )
+    svg_id = agent_context.save_chat_artifact(
+        OWNER, "owner-jwt", CHAT, f"```svg\n{dirty_svg}\n```", opener=store
+    )
+    assert svg_id and svg_id.startswith("art_")
+    [svg_ver] = store.posts("dua_artifact_versions")
+    for forbidden in ("foreignobject", "iframe", "srcdoc", "inert-marker", "<script", "onload", "evil.example", "javascript:"):
+        assert forbidden not in svg_ver["content"].lower()
+    assert '<circle cx="50" cy="50" r="20" fill="url(#g1)"/>' in svg_ver["content"]
+
+
+def test_save_space_artifact_sanitizes_website_slides_and_svg_and_fails_closed(store):
+    marker = '<iframe srcdoc="inert-marker"></iframe>'
+    dirty_html = (
+        "<!DOCTYPE html><html><body><h1>Page</h1>"
+        + "<p>Content block.</p>" * 12
+        + marker
+        + "<script>steal()</script></body></html>"
+    )
+    res_web = agent_context.save_space_artifact(
+        OWNER, "owner-jwt", CHAT, "Landing", "website", dirty_html, opener=store
+    )
+    assert res_web and res_web["kind"] == "website"
+    [web_ver] = store.posts("dua_artifact_versions")
+    for forbidden in ("iframe", "srcdoc", "inert-marker", "<script"):
+        assert forbidden not in web_ver["content"].lower()
+
+    store.calls.clear()
+    slides_sections = "".join(f"<section><h1>Slide {i}</h1></section>" for i in range(1, 6))
+    dirty_slides = f"<!DOCTYPE html><html><body>{slides_sections}{marker}<script>x()</script></body></html>"
+    res_slides = agent_context.save_space_artifact(
+        OWNER, "owner-jwt", CHAT, "Pitch", "slides", dirty_slides, opener=store
+    )
+    assert res_slides and res_slides["kind"] == "slides"
+    [slides_ver] = store.posts("dua_artifact_versions")
+    for forbidden in ("iframe", "srcdoc", "inert-marker", "<script"):
+        assert forbidden not in slides_ver["content"].lower()
+    assert slides_ver["content"].count("<section>") == 5
+
+    store.calls.clear()
+    dirty_svg = f"<svg><rect width=\"10\" height=\"10\"/><foreignObject>{marker}</foreignObject></svg>"
+    res_svg = agent_context.save_space_artifact(
+        OWNER, "owner-jwt", CHAT, "Icon", "svg", dirty_svg, opener=store
+    )
+    assert res_svg and res_svg["kind"] == "image"
+    [svg_ver] = store.posts("dua_artifact_versions")
+    for forbidden in ("foreignobject", "iframe", "srcdoc", "inert-marker"):
+        assert forbidden not in svg_ver["content"].lower()
+    assert '<rect width="10" height="10"/>' in svg_ver["content"]
+
+    # Fail closed when sanitization produces empty content.
+    store.calls.clear()
+    assert agent_context.save_space_artifact(OWNER, "owner-jwt", CHAT, "Bad web", "website", "<script>alert(1)</script>", opener=store) is None
+    assert agent_context.save_space_artifact(OWNER, "owner-jwt", CHAT, "Bad slides", "slides", "<html><body><section>only one</section></body></html>", opener=store) is None
+    assert agent_context.save_space_artifact(OWNER, "owner-jwt", CHAT, "Bad svg", "svg", "<script>alert(1)</script>", opener=store) is None
+    assert store.posts("dua_artifacts") == []
+    assert store.posts("dua_artifact_versions") == []

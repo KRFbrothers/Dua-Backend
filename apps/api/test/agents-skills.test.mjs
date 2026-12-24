@@ -1200,35 +1200,35 @@ test('202612190001 adds only the dua_agents.avatar column and its size check, an
   assert.match(rollback, /drop column if exists avatar/);
 });
 
-test('agents, skills, instructions, triggers and loadTeamAgents send explicit select columns and limit=200', async () => {
+test('agents, skills, instructions, triggers and loadTeamAgents send explicit select columns and default limits', async () => {
   const db = database();
   const ownerEnv = { ...env, DUA_AI_OWNER_USER_ID: UID };
   const fetcher = router(db.routes);
 
   assert.equal((await handleService(call('GET', '/api/agents'), { env: ownerEnv, fetcher })).status, 200);
   const agentsQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agents`).at(-1).url).searchParams;
-  assert.equal(agentsQuery.get('limit'), '200');
+  assert.equal(agentsQuery.get('limit'), '100');
   assert.notEqual(agentsQuery.get('select'), '*');
   assert.ok(agentsQuery.get('select').split(',').includes('avatar'));
   assert.ok(!agentsQuery.get('select').split(',').includes('owner_id'));
 
   assert.equal((await handleService(call('GET', '/api/skills'), { env: ownerEnv, fetcher })).status, 200);
   const skillsQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agent_skills`).at(-1).url).searchParams;
-  assert.equal(skillsQuery.get('limit'), '200');
+  assert.equal(skillsQuery.get('limit'), '100');
   assert.notEqual(skillsQuery.get('select'), '*');
   assert.ok(skillsQuery.get('select').split(',').includes('body'));
   assert.ok(!skillsQuery.get('select').split(',').includes('owner_id'));
 
   assert.equal((await handleService(call('GET', '/api/agents/dua-ai/instructions'), { env: ownerEnv, fetcher })).status, 200);
   const instrQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agent_instructions`).at(-1).url).searchParams;
-  assert.equal(instrQuery.get('limit'), '200');
+  assert.equal(instrQuery.get('limit'), '100');
   assert.notEqual(instrQuery.get('select'), '*');
   assert.ok(instrQuery.get('select').split(',').includes('instruction'));
   assert.ok(!instrQuery.get('select').split(',').includes('owner_id'));
 
   assert.equal((await handleService(call('GET', '/api/agents/dua-ai/triggers'), { env: ownerEnv, fetcher })).status, 200);
   const trigQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agent_triggers`).at(-1).url).searchParams;
-  assert.equal(trigQuery.get('limit'), '200');
+  assert.equal(trigQuery.get('limit'), '100');
   assert.notEqual(trigQuery.get('select'), '*');
   assert.ok(trigQuery.get('select').split(',').includes('cron_expr'));
   assert.ok(!trigQuery.get('select').split(',').includes('owner_id'));
@@ -1244,5 +1244,87 @@ test('agents, skills, instructions, triggers and loadTeamAgents send explicit se
   assert.equal(teamQuery.get('select'), 'id,owner_id,name,mode,system_prompt,kind');
   assert.equal(teamQuery.get('limit'), '200');
   assert.ok(!teamQuery.get('select').split(',').includes('avatar'));
+});
+
+test('agents, skills, instructions, and triggers validate limit bounds and support fields=summary', async () => {
+  const db = database();
+  const ownerEnv = { ...env, DUA_AI_OWNER_USER_ID: UID };
+  const fetcher = router(db.routes);
+
+  // Create custom agent with large systemPrompt and custom skill with large body.
+  const longPrompt = 'P'.repeat(12000);
+  const longBody = 'B'.repeat(25000);
+  assert.equal((await handleService(call('POST', '/api/agents', {
+    id: 'heavy-agent',
+    name: 'Heavy Agent',
+    systemPrompt: longPrompt,
+  }), { env: ownerEnv, fetcher })).status, 201);
+  assert.equal((await handleService(call('POST', '/api/skills', {
+    id: 'heavy-skill',
+    title: 'Heavy Skill',
+    summary: 'Short summary',
+    body: longBody,
+  }), { env: ownerEnv, fetcher })).status, 201);
+
+  // Explicit limit and max-200 cap on all four list routes.
+  const listChecks = [
+    ['/api/agents', `${SUPA}/rest/v1/dua_agents`],
+    ['/api/skills', `${SUPA}/rest/v1/dua_agent_skills`],
+    ['/api/agents/dua-ai/instructions', `${SUPA}/rest/v1/dua_agent_instructions`],
+    ['/api/agents/dua-ai/triggers', `${SUPA}/rest/v1/dua_agent_triggers`],
+  ];
+  for (const [path, tableUrl] of listChecks) {
+    assert.equal((await handleService(call('GET', `${path}?limit=25`), { env: ownerEnv, fetcher })).status, 200);
+    assert.equal(new URL(fetcher.find(tableUrl).at(-1).url).searchParams.get('limit'), '25', `${path}?limit=25`);
+
+    assert.equal((await handleService(call('GET', `${path}?limit=500`), { env: ownerEnv, fetcher })).status, 200);
+    assert.equal(new URL(fetcher.find(tableUrl).at(-1).url).searchParams.get('limit'), '200', `${path}?limit=500 capped`);
+
+    for (const badLimit of ['0', '-1', 'abc', '2.5']) {
+      const before = fetcher.calls.filter(c => c.url.startsWith(`${SUPA}/rest/v1/`)).length;
+      const badRes = await handleService(call('GET', `${path}?limit=${badLimit}`), { env: ownerEnv, fetcher });
+      assert.equal(badRes.status, 400, `${path}?limit=${badLimit}`);
+      assert.equal(fetcher.calls.filter(c => c.url.startsWith(`${SUPA}/rest/v1/`)).length, before, 'rejected before calling Supabase');
+    }
+  }
+
+  // Invalid limit on custom agent instructions/triggers is also rejected before calling Supabase.
+  for (const path of ['/api/agents/heavy-agent/instructions', '/api/agents/heavy-agent/triggers']) {
+    const before = fetcher.calls.filter(c => c.url.startsWith(`${SUPA}/rest/v1/`)).length;
+    assert.equal((await handleService(call('GET', `${path}?limit=0`), { env: ownerEnv, fetcher })).status, 400);
+    assert.equal(fetcher.calls.filter(c => c.url.startsWith(`${SUPA}/rest/v1/`)).length, before);
+  }
+
+  // ?fields=summary on GET /api/agents omits system_prompt from query and systemPrompt from response.
+  const fullAgentsRes = await handleService(call('GET', '/api/agents'), { env: ownerEnv, fetcher });
+  const fullAgentsText = await fullAgentsRes.text();
+  const summaryAgentsRes = await handleService(call('GET', '/api/agents?fields=summary'), { env: ownerEnv, fetcher });
+  assert.equal(summaryAgentsRes.status, 200);
+  const summaryAgentsQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agents`).at(-1).url).searchParams;
+  assert.ok(!summaryAgentsQuery.get('select').split(',').includes('system_prompt'));
+  const summaryAgentsText = await summaryAgentsRes.text();
+  assert.ok(Buffer.byteLength(summaryAgentsText) < Buffer.byteLength(fullAgentsText), 'summary payload is smaller');
+  const summaryAgents = JSON.parse(summaryAgentsText).agents;
+  assert.ok(summaryAgents.every(agent => !Object.hasOwn(agent, 'systemPrompt')));
+
+  // ?fields=summary on GET /api/skills omits body from query and response.
+  const fullSkillsRes = await handleService(call('GET', '/api/skills'), { env: ownerEnv, fetcher });
+  const fullSkillsText = await fullSkillsRes.text();
+  const summarySkillsRes = await handleService(call('GET', '/api/skills?fields=summary'), { env: ownerEnv, fetcher });
+  assert.equal(summarySkillsRes.status, 200);
+  const summarySkillsQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agent_skills`).at(-1).url).searchParams;
+  assert.ok(!summarySkillsQuery.get('select').split(',').includes('body'));
+  const summarySkillsText = await summarySkillsRes.text();
+  assert.ok(Buffer.byteLength(summarySkillsText) < Buffer.byteLength(fullSkillsText), 'summary payload is smaller');
+  const summarySkills = JSON.parse(summarySkillsText).skills;
+  assert.ok(summarySkills.every(skill => !Object.hasOwn(skill, 'body')));
+
+  // Unknown fields value returns 400 before calling Supabase.
+  for (const path of ['/api/agents', '/api/skills']) {
+    const before = fetcher.calls.filter(c => c.url.startsWith(`${SUPA}/rest/v1/`)).length;
+    const badRes = await handleService(call('GET', `${path}?fields=full`), { env: ownerEnv, fetcher });
+    assert.equal(badRes.status, 400, `${path}?fields=full`);
+    assert.equal(fetcher.calls.filter(c => c.url.startsWith(`${SUPA}/rest/v1/`)).length, before);
+  }
 });
 
