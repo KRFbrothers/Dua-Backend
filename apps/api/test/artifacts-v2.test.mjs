@@ -241,15 +241,31 @@ test('auto-save writes one chat artifact plus version 1 with the owner token, ne
   assert.equal(artifact.body.conversation_id, CONV);
   assert.equal(artifact.body.agent_id, 'ui-critic');
   assert.equal(artifact.body.owner_id, UID);
-  assert.equal(artifact.body.size_bytes, Buffer.byteLength(page));
+  const expectedPage = page
+    .replace(/^<!doctype html>/i, '<!DOCTYPE html>')
+    .replace('<html>', '<html lang="en">');
+  assert.equal(artifact.body.size_bytes, Buffer.byteLength(expectedPage, 'utf8'));
   assert.match(artifact.body.artifact_id, /^art_[0-9a-f]{20}$/);
   assert.equal(version.body.artifact_id, artifact.body.artifact_id);
   assert.equal(version.body.version_num, 1);
-  assert.equal(version.body.content, page.replace(/^<!doctype html>/i, '<!DOCTYPE html>'));
+  assert.equal(version.body.content, expectedPage);
   for (const c of calls) {
     assert.equal(c.headers.get('authorization'), 'Bearer user-token');
     assert.equal(c.headers.get('apikey'), env.SUPABASE_ANON_KEY);
   }
+});
+
+test('auto-save injects lang and detected title into an untitled website page', async () => {
+  const { calls, fetcher, finished } = autosaveFetcher();
+  const untitledPage = `<!doctype html><html><body><h1>Cafe Menu</h1>${'<p>Fresh coffee.</p>'.repeat(20)}</body></html>`;
+  triggerArtifactAutoSave({
+    assistantText: '```html\n' + untitledPage + '\n```',
+    userText: 'Make a cafe menu',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await finished;
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].body.content, /<html lang="en"><head><title>Cafe Menu<\/title><\/head>/);
 });
 
 test('auto-save sanitizes a website page before storing the artifact and version', async () => {
