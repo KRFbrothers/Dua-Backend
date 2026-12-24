@@ -35,6 +35,15 @@ function supabase() {
       const account = accounts[headers.get('authorization')?.slice(7)];
       return account ? json({ ...account, email_confirmed_at: '2026-12-01T00:00:00Z', user_metadata: {} }) : json({ msg: 'bad jwt' }, 401);
     }
+    if (url.pathname === '/rest/v1/rpc/dua_computer_heartbeat_and_claim') {
+      assert.equal(method, 'POST');
+      assert.equal(headers.get('authorization'), 'Bearer ' + SERVICE, 'heartbeat RPC uses the service key only');
+      const row = rows.find(entry => entry.token_hash === body.p_token_hash);
+      if (!row) return json({ found: false });
+      row.last_seen_at = new Date().toISOString();
+      row.folders = body.p_folders ?? [];
+      return json({ found: true, computer: { ...row }, reads: [] });
+    }
     assert.equal(url.pathname, '/rest/v1/dua_computers', 'only dua_computers is touched');
     assert.equal(headers.get('authorization'), 'Bearer ' + SERVICE, 'dua_computers uses the service key only');
     const match = row => {

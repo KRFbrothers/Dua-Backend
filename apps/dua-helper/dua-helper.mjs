@@ -23,8 +23,10 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_SERVER = 'https://dua-api-228305912525.us-central1.run.app';
-/** The server counts a computer as on for 150 s after a heartbeat (ONLINE_SECONDS in computers.mjs). */
+/** The server counts a computer as on for 1500 s (25 min) after a heartbeat (ONLINE_SECONDS in computers.mjs). */
 export const HEARTBEAT_SECONDS = 60;
+/** Relaxed heartbeat interval in deep idle so Cloud Run can scale to zero between check-ins. */
+export const DEEP_IDLE_HEARTBEAT_SECONDS = 20 * 60;
 export const MAX_FOLDERS = 20;
 /** Same caps as MAX_ENTRIES and MAX_TEXT in computers.mjs: a bigger answer would be refused by the server. */
 export const MAX_ENTRIES = 200;
@@ -32,6 +34,11 @@ export const MAX_TEXT = 200_000;
 /** The database keeps an answer as JSON of at most 262,144 characters, where a quote or a new line counts twice. */
 export const MAX_STORED_TEXT = 250_000;
 export const READ_POLL_SECONDS = 2;
+/** Three-tier HTTP polling schedule when Realtime wakeup is not active: burst (2s for 2m) -> warm (15s for 10m) -> deep idle (paused). */
+export const BURST_POLL_SECONDS = READ_POLL_SECONDS;
+export const BURST_WINDOW_MS = 2 * 60 * 1000;
+export const WARM_POLL_SECONDS = 15;
+export const WARM_WINDOW_MS = 10 * 60 * 1000;
 /** After a Realtime wakeup, keep checking briefly for follow-up reads before returning to idle. */
 export const READ_BURST_MS = 2_000;
 export const READ_BURST_POLL_MS = 500;
@@ -217,10 +224,10 @@ export async function unshare(nameOrPath, { home = defaultHome() } = {}) {
   return { ok: true, message: `Stopped sharing "${wanted}".` };
 }
 
-/** One heartbeat: folder names only. Returns { ok, stop, message, wakeup? }; stop means the link is gone. */
-export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) {
+/** One heartbeat: folder names only. Returns { ok, stop, message, reads?, wakeup? }; stop means the link is gone. */
+export async function heartbeat({ home = defaultHome(), fetcher = fetch, readFile: read = readFile, stat: statFile = stat } = {}) {
   let config;
-  try { config = await loadConfig(home); } catch (error) {
+  try { config = await loadConfig(home, { readFile: read, stat: statFile }); } catch (error) {
     if (!error.code) throw error;
     return { ok: false, stop: false, message: `Cannot open the helper settings right now (${error.code}). Trying again in ${HEARTBEAT_SECONDS} seconds.` };
   }
@@ -232,13 +239,72 @@ export async function heartbeat({ home = defaultHome(), fetcher = fetch } = {}) 
   }
   if (result.status === 200) {
     const wakeup = checkWakeup(result.data?.wakeup);
-    return { ok: true, stop: false, message: `Dua sees this computer as on (${folders.length} folders shared).`, ...(wakeup ? { wakeup } : {}) };
+    const reads = Array.isArray(result.data?.reads) ? result.data.reads : [];
+    return { ok: true, stop: false, message: `Dua sees this computer as on (${folders.length} folders shared).`, reads, ...(wakeup ? { wakeup } : {}) };
   }
   if (result.status === 401) {
     return { ok: false, stop: true, message: 'This computer was removed in the app. Run "forget", then pair again.' };
   }
   if (result.status === 400) return { ok: false, stop: true, message: serverError(result.data, 'Dua refused the folder list.') };
   return { ok: false, stop: false, message: `Dua had a problem (status ${result.status}). Trying again in ${HEARTBEAT_SECONDS} seconds.` };
+}
+
+/**
+ * Tracks three idle backoff tiers based on recent read activity:
+ *   - burst:     0 .. burstWindowMs (2 min) -> 2 s read polls, 60 s heartbeats
+ *   - warm:      burstWindowMs .. burstWindowMs + warmWindowMs (+10 min) -> 15 s read polls, 60 s heartbeats
+ *   - deep_idle: after warm window -> read polls paused, 20 min heartbeats
+ */
+export function createIdleController({
+  now = () => Date.now(),
+  burstWindowMs = BURST_WINDOW_MS,
+  warmWindowMs = WARM_WINDOW_MS,
+  burstPollMs = BURST_POLL_SECONDS * 1000,
+  warmPollMs = WARM_POLL_SECONDS * 1000,
+  activeHeartbeatMs = HEARTBEAT_SECONDS * 1000,
+  deepIdleHeartbeatMs = DEEP_IDLE_HEARTBEAT_SECONDS * 1000,
+} = {}) {
+  let lastActivityAt = now();
+  const wakeWaiters = new Set();
+
+  const tier = () => {
+    const elapsed = Math.max(0, now() - lastActivityAt);
+    if (elapsed < burstWindowMs) return 'burst';
+    if (elapsed < burstWindowMs + warmWindowMs) return 'warm';
+    return 'deep_idle';
+  };
+
+  const readPollMs = () => {
+    const current = tier();
+    if (current === 'burst') return burstPollMs;
+    if (current === 'warm') return warmPollMs;
+    return null;
+  };
+
+  const heartbeatMs = () => (tier() === 'deep_idle' ? deepIdleHeartbeatMs : activeHeartbeatMs);
+
+  const noteActivity = () => {
+    lastActivityAt = now();
+    for (const finish of [...wakeWaiters]) finish('activity');
+  };
+
+  const waitForWake = waitSignal => {
+    let finish;
+    const promise = new Promise(resolve => {
+      if (waitSignal?.aborted) { resolve('abort'); return; }
+      finish = reason => {
+        wakeWaiters.delete(finish);
+        waitSignal?.removeEventListener('abort', onAbort);
+        resolve(reason);
+      };
+      const onAbort = () => finish('abort');
+      wakeWaiters.add(finish);
+      waitSignal?.addEventListener('abort', onAbort, { once: true });
+    });
+    return { promise, cancel: () => finish?.('cancel') };
+  };
+
+  return { tier, readPollMs, heartbeatMs, noteActivity, waitForWake };
 }
 
 function abortableSleep(ms, signal, sleep) {
@@ -499,19 +565,35 @@ export function createWakeupCoordinator({
   };
 }
 
-/** Sends a startup heartbeat, then stays silent while Realtime is healthy (waking on probes) or beats every 60 s. */
-export async function run({ home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, coordinator } = {}) {
+/**
+ * Sends a startup heartbeat, then stays silent while Realtime is healthy (waking on probes), or
+ * adapts between 60 s active heartbeats and 20 min deep-idle check-ins. Any waiting reads returned
+ * in the heartbeat response are answered immediately and wake the helper back into burst mode.
+ */
+export async function run({
+  home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, coordinator,
+  idle, now, platform = process.platform, readFile: read = readFile, stat: statFile = stat,
+} = {}) {
+  const activeIdle = idle ?? createIdleController({ now });
   while (!signal?.aborted) {
-    const beat = await heartbeat({ home, fetcher });
+    const beat = await heartbeat({ home, fetcher, readFile: read, stat: statFile });
     log(`${new Date().toLocaleTimeString()}  ${beat.message}`);
     if (beat.stop) {
       coordinator?.close();
       return beat;
     }
+    if (beat.ok && beat.reads?.length) {
+      let config = null;
+      try { config = await loadConfig(home, { readFile: read, stat: statFile }); } catch { config = null; }
+      if (config) {
+        await answerAndSaveReads({ config, reads: beat.reads, fetcher, log, platform });
+      }
+      activeIdle.noteActivity();
+    }
     if (coordinator) {
       coordinator.configure(beat.ok ? (beat.wakeup ?? null) : null);
       if (coordinator.isConfigured()) {
-        // Wait while Realtime is healthy (or connecting); wake immediately on probe, or fall back to 60s beats.
+        // Wait while Realtime is healthy (or connecting); wake immediately on probe, or fall back to adaptive beats.
         let needBeat = false;
         while (!needBeat && !signal?.aborted) {
           if (coordinator.isHealthy()) {
@@ -519,9 +601,10 @@ export async function run({ home = defaultHome(), fetcher = fetch, log = console
             if (event === 'abort') break;
             if (event === 'probe') needBeat = true;
           } else {
+            const waitMs = beat.ok ? activeIdle.heartbeatMs() : HEARTBEAT_SECONDS * 1000;
             const event = await Promise.race([
               coordinator.waitForBeatEvent(signal),
-              abortableSleep(HEARTBEAT_SECONDS * 1000, signal, sleep).then(() => 'timeout'),
+              abortableSleep(waitMs, signal, sleep).then(() => 'timeout'),
             ]);
             if (event === 'abort') break;
             if (event === 'probe' || event === 'timeout') needBeat = true;
@@ -530,7 +613,8 @@ export async function run({ home = defaultHome(), fetcher = fetch, log = console
         continue;
       }
     }
-    await abortableSleep(HEARTBEAT_SECONDS * 1000, signal, sleep);
+    const waitMs = beat.ok ? activeIdle.heartbeatMs() : HEARTBEAT_SECONDS * 1000;
+    await abortableSleep(waitMs, signal, sleep);
   }
   return { ok: true, stop: true, message: 'Stopped.' };
 }
@@ -720,9 +804,20 @@ export async function answerRead(config, read, platform = process.platform) {
   } catch (error) { return { error: error instanceof ReadRefused ? error.message : 'The computer could not do that.' }; }
 }
 
-async function fetchAndAnswerReads({ home, fetcher, log, platform, state }) {
+async function answerAndSaveReads({ config, reads, fetcher, log, platform }) {
+  for (const read of reads) {
+    if (typeof read?.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(read.id)) continue;
+    const answer = await answerRead(config, read, platform);
+    let saved = null;
+    try { saved = await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token); } catch { /* the owner's request ends on its own */ }
+    const outcome = saved?.status !== 200 ? `not delivered (${saved ? `status ${saved.status}` : 'no connection'})` : answer.error ? 'refused' : 'answered';
+    log(`${new Date().toLocaleTimeString()}  ${read.kind} "${String(read.folder).slice(0, 100)}": ${outcome}`);
+  }
+}
+
+async function fetchAndAnswerReads({ home, fetcher, log, platform, state, readFile: read = readFile, stat: statFile = stat }) {
   let config;
-  try { config = await loadConfig(home); } catch (error) {
+  try { config = await loadConfig(home, { readFile: read, stat: statFile }); } catch (error) {
     // Another program can lock the file for a moment (common on Windows). Damaged settings have no code and stop here.
     if (!error.code) throw error;
     if (!state.locked) log(`Cannot open the helper settings right now (${error.code}). Trying again.`);
@@ -737,26 +832,21 @@ async function fetchAndAnswerReads({ home, fetcher, log, platform, state }) {
     return { stop: { ok: false, stop: true, message: 'This computer was removed in the app. Run "forget", then pair again.' } };
   }
   const reads = next?.status === 200 && Array.isArray(next.data?.reads) ? next.data.reads : [];
-  for (const read of reads) {
-    if (typeof read?.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(read.id)) continue;
-    const answer = await answerRead(config, read, platform);
-    let saved = null;
-    try { saved = await post(fetcher, config.server, `/api/computers/reads/${read.id}`, answer, config.token); } catch { /* the owner's request ends on its own */ }
-    const outcome = saved?.status !== 200 ? `not delivered (${saved ? `status ${saved.status}` : 'no connection'})` : answer.error ? 'refused' : 'answered';
-    log(`${new Date().toLocaleTimeString()}  ${read.kind} "${String(read.folder).slice(0, 100)}": ${outcome}`);
-  }
+  await answerAndSaveReads({ config, reads, fetcher, log, platform });
   return { locked: false, count: reads.length };
 }
 
 /**
  * Answers waiting reads from Dua. When Realtime wakeup is configured and healthy, pauses HTTP polling
  * completely until a wakeup arrives, then runs a 2-second burst window before returning to idle. Falls
- * back to adaptive HTTP polling while Realtime is disconnected.
+ * back to adaptive HTTP polling while Realtime is disconnected, and uses three-tier idle backoff
+ * (2 s burst -> 15 s warm -> deep idle pause) when Realtime is not configured.
  */
 export async function serveReads({
   home = defaultHome(), fetcher = fetch, log = console.log, sleep, signal, platform = process.platform,
   coordinator, wakeup, WebSocket: WebSocketImpl = globalThis.WebSocket,
   fallbackSchedule = FALLBACK_POLL_SCHEDULE_MS, reconnectSchedule,
+  idle, now, readFile: read = readFile, stat: statFile = stat,
 } = {}) {
   let ownedCoordinator = null;
   let activeCoordinator = coordinator ?? null;
@@ -765,6 +855,7 @@ export async function serveReads({
     ownedCoordinator.configure(wakeup);
     activeCoordinator = ownedCoordinator;
   }
+  const activeIdle = idle ?? createIdleController({ now });
   const state = { locked: false };
   let fallbackIndex = 0;
 
@@ -793,8 +884,9 @@ export async function serveReads({
             continue;
           }
           if (event === 'wakeup' || event === 'healthy') {
-            const first = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+            const first = await fetchAndAnswerReads({ home, fetcher, log, platform, state, readFile: read, stat: statFile });
             if (first.stop) return first.stop;
+            if (first.count > 0) activeIdle.noteActivity();
             let remainingBurstMs = event === 'wakeup' || first.count > 0 ? READ_BURST_MS : 0;
             while (remainingBurstMs > 0 && !signal?.aborted && activeCoordinator.isHealthy()) {
               const burstEvent = await Promise.race([
@@ -802,9 +894,10 @@ export async function serveReads({
                 abortableSleep(READ_BURST_POLL_MS, signal, sleep).then(() => 'timeout'),
               ]);
               if (burstEvent === 'abort' || burstEvent === 'disconnected') break;
-              const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+              const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state, readFile: read, stat: statFile });
               if (step.stop) return step.stop;
               if (step.count > 0 || burstEvent === 'wakeup' || activeCoordinator.consumePendingWakeup()) {
+                if (step.count > 0) activeIdle.noteActivity();
                 remainingBurstMs = READ_BURST_MS;
               } else {
                 remainingBurstMs -= READ_BURST_POLL_MS;
@@ -814,9 +907,12 @@ export async function serveReads({
           continue;
         }
         // Realtime is configured but currently disconnected: adaptive HTTP fallback polling.
-        const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+        const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state, readFile: read, stat: statFile });
         if (step.stop) return step.stop;
-        if (step.count > 0) fallbackIndex = 0;
+        if (step.count > 0) {
+          fallbackIndex = 0;
+          activeIdle.noteActivity();
+        }
         const delay = fallbackSchedule[Math.min(fallbackIndex, fallbackSchedule.length - 1)];
         if (step.count === 0) fallbackIndex = Math.min(fallbackIndex + 1, fallbackSchedule.length - 1);
         const event = await Promise.race([
@@ -826,16 +922,35 @@ export async function serveReads({
         if (event === 'abort') break;
         if (event === 'healthy') {
           fallbackIndex = 0;
-          const catchup = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+          const catchup = await fetchAndAnswerReads({ home, fetcher, log, platform, state, readFile: read, stat: statFile });
           if (catchup.stop) return catchup.stop;
+          if (catchup.count > 0) activeIdle.noteActivity();
         }
         continue;
       }
 
-      // Legacy polling mode (when server has no Realtime wakeup configured).
-      const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state });
+      // Three-tier adaptive HTTP polling (burst -> warm -> deep idle pause).
+      if (activeIdle.readPollMs() === null) {
+        const wake = activeIdle.waitForWake(signal);
+        const reason = await wake.promise;
+        if (reason === 'abort') break;
+        continue;
+      }
+      const step = await fetchAndAnswerReads({ home, fetcher, log, platform, state, readFile: read, stat: statFile });
       if (step.stop) return step.stop;
-      await abortableSleep(READ_POLL_SECONDS * 1000, signal, sleep);
+      if (step.count > 0) activeIdle.noteActivity();
+      const delay = activeIdle.readPollMs();
+      if (delay === null) continue;
+      const wake = activeIdle.waitForWake(signal);
+      try {
+        const reason = await Promise.race([
+          abortableSleep(delay, signal, sleep).then(() => 'timeout'),
+          wake.promise,
+        ]);
+        if (reason === 'abort') break;
+      } finally {
+        wake.cancel();
+      }
     }
     return { ok: true, stop: true, message: 'Stopped.' };
   } finally {
@@ -871,11 +986,12 @@ export async function main(argv = process.argv.slice(2), { log = console.log, ho
     const onSigint = () => { controller.abort(); log('Stopped. Dua will show this computer as off in a few minutes.'); process.exit(0); };
     process.once('SIGINT', onSigint);
     const coordinator = createWakeupCoordinator({ WebSocketImpl, signal: controller.signal });
+    const idle = createIdleController();
     // Startup heartbeat registers folders and fetches Realtime wakeup config; serveReads answers read-only file requests.
     try {
       const [beat, reads] = await Promise.all([
-        run({ home, fetcher, log, signal: controller.signal, coordinator }).finally(() => controller.abort()),
-        serveReads({ home, fetcher, log, signal: controller.signal, coordinator }).finally(() => controller.abort()),
+        run({ home, fetcher, log, signal: controller.signal, coordinator, idle }).finally(() => controller.abort()),
+        serveReads({ home, fetcher, log, signal: controller.signal, coordinator, idle }).finally(() => controller.abort()),
       ]);
       if (!reads.ok && reads.message) log(reads.message);
       return beat.ok && reads.ok ? 0 : 1;
