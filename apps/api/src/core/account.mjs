@@ -333,34 +333,28 @@ export async function handleAccount(req,env={}){
    }
    return json({ok:true,message:'Password reset email sent.'});
   }
-  const emailAction=['/api/account/email-login','/api/account/email-signup','/api/account/password'].includes(url.pathname);
+  const emailAction=['/api/account/email-login','/api/account/password'].includes(url.pathname);
   if(emailAction){
    // The Dua AI website (served by dua-api itself) may sign in with email + password: only a
    // same-origin browser request (Origin equals this server's https origin; other origins were
-   // rejected above). Sign-up and password changes stay Android-only.
+   // rejected above). Password changes stay Android-only.
    const sameOriginWeb=!native&&req.headers.get('origin')===url.origin&&['','same-origin'].includes(req.headers.get('sec-fetch-site')||'');
    if(!native&&!web&&!(sameOriginWeb&&url.pathname==='/api/account/email-login'))return json({error:'Email authentication is only available from the Android app.'},400);
    if(!owner)return json({error:'Configure the owner email before using email authentication.'},503);
    if(req.method!==(url.pathname==='/api/account/password'?'PUT':'POST'))return json({error:'Method not allowed.'},405);
   }
-  if(['/api/account/email-login','/api/account/email-signup'].includes(url.pathname)&&req.method==='POST'){
+  if(url.pathname==='/api/account/email-login'&&req.method==='POST'){
    const limited=limitAuth(body);if(limited)return limited;
    const email=typeof body.email==='string'?body.email.trim().toLowerCase():'';
    if(!email||email.length>254||ownerEmail(email)!==email)return json({error:'Enter a valid email address.'},400);
-   const signup=url.pathname.endsWith('email-signup');
    if(email!==owner)return ownerDenied();
-   if(typeof body.password!=='string'||!body.password.trim()||body.password.length<(signup?8:1)||body.password.length>128)
-    return json({error:signup?'Use a password with 8\u2013128 characters.':'Enter your password (up to 128 characters).'},400);
+   if(typeof body.password!=='string'||!body.password.trim()||body.password.length<1||body.password.length>128)
+    return json({error:'Enter your password (up to 128 characters).'},400);
    const setting=await request('/auth/v1/settings','GET');
    if(!setting.response.ok||setting.data?.external?.email!==true||setting.data?.mailer_autoconfirm!==false)
     return json({error:'Enable Email auth and Confirm email in Supabase before using email authentication.'},503);
-   const result=await request(signup?'/auth/v1/signup':'/auth/v1/token?grant_type=password','POST',{email,password:body.password});
-   if(!result.response.ok)return json({error:signup?'Account setup failed. Check email/password settings. If you already use Google, sign in with Google and set an email password in Account.':'Email sign-in failed. Check your credentials and confirm your email. Existing Google accounts can set an email password from Account.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
-   if(signup&&result.data?.access_token==null){
-    const registered=publicUser(result.data?.user||result.data);
-    const refused=await ownerOrDeny(registered);if(refused)return refused;
-    return json({configured:true,confirmationRequired:true,message:'Check your email to confirm the account, then return here to sign in. If this account already uses Google, sign in with Google and set an email password in Account.'});
-   }
+   const result=await request('/auth/v1/token?grant_type=password','POST',{email,password:body.password});
+   if(!result.response.ok)return json({error:'Email sign-in failed. Check your credentials and confirm your email. Existing Google accounts can set an email password from Account.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
    const signedIn=validSession(result.data);
    const refused=signedIn.user.email_confirmed_at?await ownerOrDeny(publicUser(signedIn.user)):json({error:'Only the confirmed owner account can sign in.'},403);
    if(refused){
