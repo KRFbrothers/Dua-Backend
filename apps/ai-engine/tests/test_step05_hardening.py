@@ -208,6 +208,107 @@ def test_redactor_leaves_short_or_ordinary_text_alone(text):
     assert agent_policy.Redactor(secrets=[]).clean(text) == text
 
 
+def test_redactor_cache_invalidates_on_env_change_and_keeps_fresh_lists(monkeypatch):
+    first_key = "first-gemini-secret-1234"
+    second_key = "second-gemini-secret-5678"
+    first_mcp = "first-mcp-secret-abcdef12"
+    second_mcp = "second-mcp-secret-ghijkl34"
+    monkeypatch.setenv("GEMINI_API_KEY", first_key)
+    monkeypatch.setenv("ADK_MCP_SERVERS", json.dumps({"srv": {"headers": {"Authorization": "Bearer " + first_mcp}}}))
+
+    assert agent_policy.filter_text(f"{first_key} {first_mcp}") == "[redacted secret] [redacted secret]"
+    found = agent_policy.mcp_secrets()
+    assert first_mcp in found
+    found.append("mutated-entry")
+    assert "mutated-entry" not in agent_policy.mcp_secrets()
+
+    redactor = agent_policy.Redactor()
+    assert isinstance(redactor.secrets, list)
+    assert redactor.secrets == sorted(redactor.secrets, key=len, reverse=True)
+    redactor.secrets.clear()
+    assert first_key in agent_policy.Redactor().secrets
+
+    monkeypatch.setenv("GEMINI_API_KEY", second_key)
+    monkeypatch.setenv("ADK_MCP_SERVERS", json.dumps({"srv": {"env": {"TOKEN": second_mcp}}}))
+    assert agent_policy.filter_text(f"{first_key} {second_key} {second_mcp}") == f"{first_key} [redacted secret] [redacted secret]"
+    assert second_mcp in agent_policy.mcp_secrets() and first_mcp not in agent_policy.mcp_secrets()
+
+    monkeypatch.delenv("ADK_MCP_SERVERS", raising=False)
+    assert agent_policy.mcp_secrets() == []
+    assert agent_policy.filter_text(second_mcp) == second_mcp
+
+    monkeypatch.setattr(agent_policy.Redactor, "clean", lambda self, text: "patched:" + text)
+    assert agent_policy.filter_text("hello") == "patched:hello"
+
+
+def _reference_feed_chunks(secrets, chunks):
+    sorted_secrets = sorted({v for v in secrets if isinstance(v, str) and len(v) >= 8}, key=len, reverse=True)
+    secret_pattern = (agent_policy.re.compile("|".join(agent_policy.re.escape(v) for v in sorted_secrets))
+                      if sorted_secrets else None)
+    buf = ""
+    emitted = []
+
+    def clean(text):
+        if secret_pattern is not None:
+            text = secret_pattern.sub(agent_policy.REDACTED, text)
+        for pattern in agent_policy.PATTERNS:
+            text = pattern.sub(agent_policy.REDACTED, text)
+        return text
+
+    prefixes = sorted_secrets + list(agent_policy.TOKEN_PREFIXES) + ["-----BEGIN "]
+    for delta in chunks:
+        buf += delta
+        cut = len(buf)
+        for value in prefixes:
+            for size in range(1, min(len(value), len(buf)) + 1):
+                if buf.endswith(value[:size]):
+                    cut = min(cut, len(buf) - size)
+        unfinished = agent_policy.UNFINISHED.search(buf)
+        if unfinished:
+            cut = min(cut, unfinished.start())
+        begin = buf.find("-----BEGIN ")
+        if begin >= 0 and "-----END " not in buf[begin:]:
+            cut = min(cut, begin)
+        if secret_pattern is not None:
+            for match in secret_pattern.finditer(buf):
+                if match.start() < cut < match.end():
+                    cut = match.start()
+        for pattern in agent_policy.PATTERNS:
+            for match in pattern.finditer(buf):
+                if match.start() < cut < match.end():
+                    cut = match.start()
+        prefix, buf = buf[:cut], buf[cut:]
+        emitted.append(clean(prefix))
+    emitted.append(clean(buf))
+    return emitted
+
+
+def test_redactor_feed_split_token_and_edge_case_parity():
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    pem_block = f"{pem_begin}\nFAKEBODYDATA\n{pem_end}"
+    pem_inline = f"{pem_begin}body{pem_end}"
+    cases = [
+        ([], [f"pre {FAKE_TOKENS['jwt']} mid ", pem_block[:18], pem_block[18:], " tail"]),
+        ([], list(f"prefix {FAKE_TOKENS['aws_long_term']} {pem_block} end")),
+        (["overlap-secret-alpha", "secret-alpha-beta", "repeat-secret-1234", "sec.ret+val[0]$1"],
+         ["a overlap-sec", "ret-alpha-beta b repeat-secret-1234repeat-secret-1234 c sec.ret+", "val[0]$1 d"]),
+        (["overlap-secret-alpha", "secret-alpha-beta"],
+         list(f"xx overlap-secret-alpha yy secret-alpha-beta zz {pem_inline}")),
+    ]
+    for secrets, chunks in cases:
+        redactor = agent_policy.Redactor(secrets=secrets)
+        actual = [redactor.feed(chunk) for chunk in chunks] + [redactor.feed(final=True)]
+        expected = _reference_feed_chunks(secrets, chunks)
+        assert actual == expected
+        joined = "".join(actual)
+        for secret in secrets:
+            assert secret not in joined
+    first_redactor = agent_policy.Redactor(secrets=[])
+    pem_out = "".join(first_redactor.feed(c) for c in cases[0][1]) + first_redactor.feed(final=True)
+    assert "FAKEBODYDATA" not in pem_out and FAKE_TOKENS["jwt"] not in pem_out
+
+
 # ---------------------------------------------------------------- fail-fast production boot
 def test_validate_production_config_is_a_no_op_outside_production(monkeypatch):
     for name in ("ADK_PRODUCTION", "ADK_SESSION_DB_URL", "DUA_ALLOWED_EMAIL", "DUA_AI_OWNER_USER_ID"):

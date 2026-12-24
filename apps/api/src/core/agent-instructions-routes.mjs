@@ -4,20 +4,20 @@ import { isAiOwner } from './account.mjs';
 import {
   DUA_AI_INSTRUCTIONS_OWNER_ONLY_ERROR,
   INSTRUCTION_COLUMNS,
-  LIST_LIMIT,
   OFFICIAL_AGENTS,
   SLUG_REGEX,
   UUID_REGEX,
   isObject,
   noStore,
   ok,
+  parseListLimit,
   presentInstruction,
   readBody,
   upstreamFailure,
   verifyOwnedAgent,
 } from './agent-shared.mjs';
 
-export async function handleAgentInstructionsRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher }) {
+export async function handleAgentInstructionsRoutes(request, { url = new URL(request.url), parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher }) {
   const agentId = sub.toLowerCase();
   if (!SLUG_REGEX.test(agentId)) return noStore('Not found.', 404);
   const isOfficial = OFFICIAL_AGENTS.some(o => o.id === agentId);
@@ -26,14 +26,21 @@ export async function handleAgentInstructionsRoutes(request, { parts, sub, db, r
   if (isOfficial && !isAiOwner(owner.user, env)) {
     return noStore(DUA_AI_INSTRUCTIONS_OWNER_ONLY_ERROR, 403);
   }
+  const isList = parts.length === 4 && request.method === 'GET';
+  let listLimit = null;
+  if (isList) {
+    const parsedLimit = parseListLimit(url.searchParams.get('limit'));
+    if (parsedLimit.error) return noStore(parsedLimit.error, 400);
+    listLimit = parsedLimit.value;
+  }
   if (!isOfficial) {
     const denied = await verifyOwnedAgent(agentId, { db, rowsOf, ownerFilter, env, fetcher, signal: request.signal });
     if (denied) return denied;
   }
 
   // GET /api/agents/:id/instructions
-  if (parts.length === 4 && request.method === 'GET') {
-    const response = await db('dua_agent_instructions', `?select=${INSTRUCTION_COLUMNS}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc&limit=${LIST_LIMIT}`, { method: 'GET' });
+  if (isList) {
+    const response = await db('dua_agent_instructions', `?select=${INSTRUCTION_COLUMNS}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc&limit=${listLimit}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status, 'Instructions');
     const rows = await rowsOf(response);
     if (!rows) return noStore('Instructions returned an invalid list.', 502);

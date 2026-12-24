@@ -407,7 +407,7 @@ Extends `/api/artifacts` and `/api/memories` above; it adds no new table. Owner 
 | `GET /api/artifacts?limit=20&cursor=` | optional `q`, `type` (a `kind` value: `website`, `slides`, `document`, `image`, `code`, `data`, `other`), `source` (`chat`\|`agent` or `manual`\|`user`), `bookmarked=true\|false`, plus the old `saved`, `kind`, `conversation_id` | `{ "artifacts": [ artifact ], "has_more": true, "next_cursor": "eyJjYSI6..." }`. A bad filter is `400` |
 | `GET /api/artifacts/:id` | none | `{ "artifact": artifact }`; `404` when it is not the caller's or is soft-deleted |
 | `PATCH /api/artifacts/:id` | `{ "title"?: "", "tags"?: [], "saved"?: true, "is_bookmarked"?: true, "opened_at"?: "ISO-8601"\|null }` | `{ "artifact": artifact }`. `created_at`, `createdAt`, `created_at_ms` or `createdAtMs` in the body is `400` `created_at cannot be changed.`; nothing to change is `400`; `404` when not found. A title or tags change moves `updatedAtMs`; a bookmark or open does not. `PUT` is unchanged |
-| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters. `unread` also works without paging |
+| `GET /api/memories?limit=20&cursor=` | optional `q`, `unread=true\|false`, `fields=summary`, plus the old `scope`, `conversation_id`, `topic`, `tag` | `{ "memories": [ memory ], "has_more": false, "next_cursor": null, "unread_count": 3 }`. `unread_count` counts all of the caller's live unread memories, ignoring the filters, and runs concurrently with the list query. `unread` and `fields=summary` also work without paging; `fields=summary` omits `body` from the PostgREST query and each returned memory (any other `fields` value is `400`) |
 | `GET /api/memories/:id` | none | `{ "memory": memory }`; `404` when not the caller's or soft-deleted. `GET /api/memories/topics` is still the topic list |
 | `POST /api/memories/:id/read` | none | `{ "memory": memory }` with `readAt` set to now and `is_new` `false`; `404` when not found |
 | `POST /api/memories/read-all` | none | `{ "updated": 2, "unread_count": 0 }`: marks only the caller's own live unread memories. Matched before `/:id`; `PUT`/`DELETE` on this path still address a memory whose id is `read-all` |
@@ -464,7 +464,7 @@ Owner-only custom agents and specialized skills (`dua_agents`, `dua_agent_skills
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents` | none | `{ "agents": [ agent ] }`, pinned first, then most recently updated (at most 200 custom agent rows) |
+| `GET /api/agents` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`), `fields=summary` (omits `systemPrompt`; any other `fields` value is `400`) | `{ "agents": [ agent ] }`, pinned first, then most recently updated |
 | `POST /api/agents` | `{ "id"?: "slug", "name": "Name", "description"?: "", "mode"?: "auto"\|"agent"\|"reasoning"\|"build", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `201` `{ "agent": agent }`. The official agent ID (`dua-ai`) cannot be created via POST |
 | `GET /api/agents/:id` | none | `{ "agent": agent }`, `404` when not found |
 | `PUT /api/agents/:id` | `{ "name"?: "", "description"?: "", "mode"?: "", "systemPrompt"?: "", "model"?: null, "pinned"?: false, "kind"?: "personal"\|"team", "avatar"?: "look:designer.smile.pink.beret.none.palette"\|"shape:Pebble.Mint"\|"data:image/webp;base64,..."\|null }` | `{ "agent": agent }`. For official agents, custom overrides are persisted for the Dua AI owner only (`403` otherwise); mode and id are immutable |
@@ -505,7 +505,7 @@ Starter skills are loaded directly from `dua_agent_prompts.json` without requiri
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/skills` | none | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills (at most 200 custom/override rows) |
+| `GET /api/skills` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`), `fields=summary` (omits `body`; any other `fields` value is `400`) | `{ "skills": [ skill ] }`, starter skills first, followed by custom skills |
 | `POST /api/skills` | `{ "id"?: "slug", "agentId"?: "dua-ai", "title": "Title", "summary"?: "", "body"?: "", "enabled"?: true }` | `201` `{ "skill": skill }`. Starter skill IDs cannot be created via POST (`409`, use PUT) |
 | `GET /api/skills/:id` | none | `{ "skill": skill }`, `404` when not found |
 | `PUT /api/skills/:id` | `{ "title"?: "", "summary"?: "", "body"?: "", "enabled"?: true, "agentId"?: "" }` | `{ "skill": skill }`. For starter skills, overrides (e.g. enable/disable) are persisted |
@@ -615,7 +615,7 @@ On the official Dua AI agent (`dua-ai`), every route answers anyone but the Dua 
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/instructions` | none | `{ "instructions": [ instruction ] }`, newest first, at most 200 |
+| `GET /api/agents/:id/instructions` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`) | `{ "instructions": [ instruction ] }`, newest first |
 | `POST /api/agents/:id/instructions` | `{ "instruction": "Always respond in concise Kotlin", "isActive"?: true }` | `201` `{ "instruction": instruction }` |
 | `GET /api/agents/:id/instructions/:instructionId` | none | `{ "instruction": instruction }`, `404` when not found |
 | `PUT /api/agents/:id/instructions/:instructionId` | `{ "instruction"?: "...", "isActive"?: false }` | `{ "instruction": instruction }`, `404` when not found |
@@ -639,7 +639,7 @@ Owner-only proactive execution triggers (`dua_agent_triggers`). `:id` is the age
 
 | Method and path | Request | Response |
 |---|---|---|
-| `GET /api/agents/:id/triggers` | none | `{ "triggers": [ trigger ] }`, newest first, at most 200 |
+| `GET /api/agents/:id/triggers` | optional query `limit` (default `100`, max `200`, larger values capped, non-positive or non-integer is `400`) | `{ "triggers": [ trigger ] }`, newest first |
 | `POST /api/agents/:id/triggers` | `{ "triggerType": "schedule", "cronExpr"?: "0 9 * * 1-5", "prompt": "Morning summary", "conversationId"?: null, "enabled"?: true }` | `201` `{ "trigger": trigger }` |
 | `GET /api/agents/:id/triggers/:triggerId` | none | `{ "trigger": trigger }`, `404` when not found |
 | `PUT /api/agents/:id/triggers/:triggerId` | `{ "triggerType"?: "", "cronExpr"?: "", "prompt"?: "", "conversationId"?: null, "enabled"?: false }` | `{ "trigger": trigger }`, `404` when not found |
@@ -730,6 +730,7 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 | `DELETE /api/computers/:id` | owner session | none | `{ "removed": true, "id": "uuid" }`; the helper's token stops working at once. `404` for an unknown id |
 | `POST /api/computers/pair` | none (the code) | `{ "code": "DUA-7K3P-QX9M", "name": "Fareed PC", "platform": "windows"\|"macos"\|"linux" }` | `201` `{ "computer": { "id", "name", "platform" }, "token": "duapc_..." }`. The token is shown once and only its SHA-256 is stored. `403` for a used or expired code, `400` for a malformed code, name (1 to 80 characters, no slashes or control characters) or platform |
 | `POST /api/computers/heartbeat` | `Authorization: Bearer duapc_...` | `{ "folders": ["Projects", "Notes"] }` (up to 20 folder names, not paths, 1 to 100 characters each, no slashes) | `{ "computer": computer, "wakeup"?: { "url", "anonKey", "topic" } }`; sets `lastSeenAt`. `wakeup` is additive and included when `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured so the helper can listen for empty Realtime Broadcast wakeups and probes. `401` when the token is unknown or the computer was removed (the helper then stops) |
+| `POST /api/computers/disconnect` | `Authorization: Bearer duapc_...` | `{}` (or empty) | `{ "computer": computer, "disconnected": true }`; clears `lastSeenAt` so `online` is `false` immediately and `POST /api/computers/:id/files` returns `409` `offline` right away without waiting for a probe or the 150-second timeout. `401` when the token is unknown or the computer was removed |
 
 ```json
 {
@@ -751,7 +752,7 @@ Migration `202612270001_dua_computers.sql`, handler `handleComputers` in `apps/a
 }
 ```
 
-`online` is `true` when the last heartbeat is at most 150 seconds old, or when an idle helper connected to Supabase Realtime answers a lightweight empty `probe` broadcast with a fresh heartbeat.
+`online` is `true` when the last heartbeat is at most 150 seconds old, or when an idle helper connected to Supabase Realtime answers a lightweight empty `probe` broadcast with a fresh heartbeat. When the helper stops cleanly (`SIGINT` or `SIGTERM`), it finishes any active read within a short grace window and calls `POST /api/computers/disconnect` so the computer shows as offline immediately; abrupt crashes still fall back to the 150-second timeout.
 
 The helper is `apps/dua-helper/dua-helper.mjs` (commands `pair`, `share`, `unshare`, `status`, `run`, `forget`). It keeps the token and the full folder paths in `~/.dua-helper/config.json` (mode `0600`), caches `config.json` in memory by modification time, and sends only folder names. When `wakeup` is returned on startup heartbeat, `run` connects to Supabase Realtime Broadcast via Node's built-in `WebSocket` and stays silent on HTTP while idle (zero periodic `/api/computers/heartbeat` or `/api/computers/reads/next` requests), waking immediately on `probe` or `wakeup` events (with a 2-second burst window for follow-up reads). If Realtime drops or is unavailable, it reconnects with exponential backoff and falls back to adaptive HTTP polling and 60-second heartbeats. It stops on `401` or `400`.
 
@@ -996,7 +997,7 @@ The engine router is server-side only and does not change any request or respons
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/agent/capabilities` | none | `{ "adkEnabled": false, "storage": {}, "embeddingConfigured": false, "providerRoutes": {}, "customTools": [], "tools": [], "toolCatalog": [{ "id": "", "available": true, "reason": null }], "answerStreaming": true, "codingExecution": {}, "codingCheckpoints": {}, "deviceAutomation": {}, "liveProvidersVerified": false, "build": "unknown" }` |
-| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` |
+| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` (on `failed`: also `"retryable": true|false`, `"outcomeUncertain": true|false`, and optional `"retryApproval"` approval card with a fresh single-use `id`, capped at 3 retries per chain) |
 | `GET /api/agent/notes/status` | none | `{ "enabled": false, "ready": false, "reason": "" }` |
 | `POST /api/agent/notes/reindex` | `{ "offset": 0, "limit": 20 }` | `{ "indexed": 0, "nextOffset": 0, "more": false }` |
 | `GET /api/agent/documents` | none | `{ "documents": [{ "id": "", "name": "", "kind": "document" }] }` |
@@ -1009,7 +1010,7 @@ The engine router is server-side only and does not change any request or respons
 
 The Node task API calls these. A UI can also call them with the owner bearer token.
 
-`POST /api/tasks/plan` body `{ "prompt": "", "team": null }`. Response:
+`POST /api/tasks/plan` body `{ "prompt": "", "team": null }`. When `team` is provided, tools are limited to `["search"]` and step count to 12; disallowed tools return `400`. Response:
 
 ```json
 {
@@ -1023,4 +1024,4 @@ The Node task API calls these. A UI can also call them with the owner bearer tok
 }
 ```
 
-`POST /api/tasks/step` body `{ "agent": "research"|"checker"|"writer", "prompt": "", "inputs": { "research": "", "check": "" } }`. Response `{ "status": "completed", "output": "" }` or `{ "status": "failed", "error": "" }`. Any other agent id is refused.
+`POST /api/tasks/step` body `{ "agent": "research"|"checker"|"writer"|"<custom>", "prompt": "", "inputs": { "research": "", "check": "" }, "agentSpec": { "id": "", "name": "", "tools": [], "can": "", "cannot": "" } }`. Response `{ "status": "completed", "output": "" }` or `{ "status": "failed", "error": "" }`. Outputs preserve Markdown newlines. Custom agents require a matching validated `agentSpec` (tools limited to `["search"]`, reserved input keys such as `memory` blocked); any other agent id without a valid spec is refused.

@@ -3,7 +3,7 @@
 import {
   AGENT_COLUMNS,
   AGENT_KINDS,
-  LIST_LIMIT,
+  AGENT_SUMMARY_COLUMNS,
   MODES,
   OFFICIAL_AGENTS,
   SLUG_REGEX,
@@ -14,18 +14,26 @@ import {
   noStore,
   ok,
   parseAgentAvatar,
+  parseListLimit,
+  parseSummaryFields,
   presentAgent,
   readBody,
   upstreamFailure,
 } from './agent-shared.mjs';
 
-export async function handleAgentRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher }) {
+export async function handleAgentRoutes(request, { url = new URL(request.url), parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher }) {
   // Entry-point owner gate: determines Dua AI official editability and team-agent creation/sharing rights.
   const duaOwner = isDuaAiOwner(owner.user.id, env);
 
   // GET /api/agents
   if (parts.length === 2 && request.method === 'GET') {
-    const response = await db('dua_agents', `?select=${AGENT_COLUMNS}&${ownerFilter}&order=pinned.desc,updated_at.desc,id.asc&limit=${LIST_LIMIT}`, { method: 'GET' });
+    const parsedLimit = parseListLimit(url.searchParams.get('limit'));
+    if (parsedLimit.error) return noStore(parsedLimit.error, 400);
+    const parsedFields = parseSummaryFields(url.searchParams.get('fields'));
+    if (parsedFields.error) return noStore(parsedFields.error, 400);
+
+    const selectColumns = parsedFields.summary ? AGENT_SUMMARY_COLUMNS : AGENT_COLUMNS;
+    const response = await db('dua_agents', `?select=${selectColumns}&${ownerFilter}&order=pinned.desc,updated_at.desc,id.asc&limit=${parsedLimit.value}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status, 'Agents');
     const rows = await rowsOf(response);
     if (!rows) return noStore('Agents returned an invalid list.', 502);
@@ -34,21 +42,29 @@ export async function handleAgentRoutes(request, { parts, sub, db, rowsOf, owner
     const mergedOfficial = OFFICIAL_AGENTS.map(official => {
       // Only the Dua AI owner's own row customizes Dua AI; anyone else sees the default.
       const custom = duaOwner ? customMap.get(official.id) : null;
-      if (!custom) return { ...official, editable: duaOwner, createdAt: null, updatedAt: null };
-      return {
-        ...official,
-        editable: duaOwner,
-        name: custom.name || official.name,
-        description: custom.description || official.description,
-        systemPrompt: custom.system_prompt || '',
-        model: custom.model ?? null,
-        avatar: custom.avatar || null,
-        createdAt: custom.created_at,
-        updatedAt: custom.updated_at,
-      };
+      const item = !custom
+        ? { ...official, editable: duaOwner, createdAt: null, updatedAt: null }
+        : {
+            ...official,
+            editable: duaOwner,
+            name: custom.name || official.name,
+            description: custom.description || official.description,
+            systemPrompt: custom.system_prompt || '',
+            model: custom.model ?? null,
+            avatar: custom.avatar || null,
+            createdAt: custom.created_at,
+            updatedAt: custom.updated_at,
+          };
+      if (parsedFields.summary) {
+        const { systemPrompt: _systemPrompt, ...rest } = item;
+        return rest;
+      }
+      return item;
     });
 
-    const customAgents = rows.filter(r => !OFFICIAL_AGENTS.some(o => o.id === r.id)).map(presentAgent);
+    const customAgents = rows
+      .filter(r => !OFFICIAL_AGENTS.some(o => o.id === r.id))
+      .map(r => presentAgent(r, { summary: parsedFields.summary }));
     return ok({ agents: [...mergedOfficial, ...customAgents] });
   }
 

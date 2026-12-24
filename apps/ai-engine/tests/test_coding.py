@@ -382,6 +382,33 @@ def test_coding_route_runs_pipeline_and_streams_pr_link(monkeypatch, owner):
     assert any(p.endswith("/pulls") for _, p, _ in opener.calls)
 
 
+def test_coding_reproposal_after_failed_approval_succeeds_without_409(monkeypatch, owner):
+    from dua_engine.agent import agent_safety
+
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setattr(engine, "get_model", lambda system=engine.SYSTEM_PROMPT: CodingModel())
+    monkeypatch.setattr(engine, "get_agent_model", lambda system: CodingModel())
+    opener = Opener()
+    real = ca.GitHubClient
+    monkeypatch.setattr(ca, "GitHubClient", lambda token, repo: real(token, repo, opener=opener))
+    monkeypatch.setattr(agent_tools, "default_tools", lambda github, issues=False: ["TOOLS"])
+    monkeypatch.setattr(ca, "default_tool_response", lambda results: ("tool", results))
+
+    first_events = post("code likho: add a hello screen to the app")
+    first_card = next(e for e in first_events if e["type"] == "approval")
+
+    # Simulate a transient failure when the owner approves the first proposal.
+    monkeypatch.setattr(agent_safety, "execute", lambda _action, _env: (False, "GitHub 502"))
+    failed = engine.app.test_client().post("/api/agent/action", json={"id": first_card["id"], "decision": "approve"})
+    assert failed.status_code == 200 and failed.get_json()["status"] == "failed" and failed.get_json()["retryable"] is True
+
+    # Re-proposing the exact same change in a new coding turn gets a new run_id and succeeds instead of HTTP 409.
+    second_events = post("code likho: add a hello screen to the app")
+    second_card = next(e for e in second_events if e["type"] == "approval")
+    assert second_card["id"] != first_card["id"]
+    assert second_card["tool"] == "propose_changes"
+
+
 def test_router_sends_coding_words_to_code_and_ideas_to_agent():
     assert engine.route_agent([{"role": "user", "text": "fix the login bug"}], [], "s") == "code"
     assert engine.route_agent([{"role": "user", "text": "add dark mode toggle to the app"}], [], "s") == "code"

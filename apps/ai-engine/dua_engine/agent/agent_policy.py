@@ -3,9 +3,12 @@
 Authorization/tool allowlists remain enforced in server code. This is not a claim
 that a text filter can prove arbitrary model advice correct or safe.
 """
+import functools
 import json
 import os
 import re
+from collections import deque
+from typing import NamedTuple
 
 KEY_NAMES = ('OPENAI_API_KEY','ANTHROPIC_API_KEY','OPENROUTER_API_KEY','GITHUB_TOKEN',
              'SUPABASE_SERVICE_ROLE_KEY','DUA_APP_TOKEN','ADK_SESSION_DB_URL','DUA_CODING_RUNNER_TOKEN','DUA_AUTOMATION_TOKEN',
@@ -45,16 +48,24 @@ def _secret_key(name):
     return any(part in name for part in MCP_SECRET_KEYS)
 
 
-def mcp_secrets(raw=None):
-    """Credential strings from the ADK_MCP_SERVERS JSON. Bad or missing JSON gives []: never raises."""
-    raw=os.environ.get('ADK_MCP_SERVERS','') if raw is None else raw
-    if not raw or not str(raw).strip():
-        return []
+class _Matcher(NamedTuple):
+    prefixes: tuple[str, ...]
+    max_prefix_len: int
+    transitions: tuple[dict[str, int], ...]
+    fail: tuple[int, ...]
+    depths: tuple[int, ...]
+    secret_pattern: re.Pattern[str] | None
+
+
+@functools.lru_cache(maxsize=32)
+def _parse_mcp_secrets(raw) -> tuple[str, ...]:
+    if not raw or (isinstance(raw, bytes) and not raw.strip()) or (isinstance(raw, str) and not raw.strip()):
+        return ()
     try:
         config=json.loads(raw)
     except (TypeError,ValueError):
-        return []
-    found=[]
+        return ()
+    found: list[str] = []
 
     def walk(value,secret=False,depth=0):
         if depth>6:
@@ -74,20 +85,75 @@ def mcp_secrets(raw=None):
                 walk(item,secret,depth+1)
 
     walk(config)
-    return found
+    return tuple(found)
+
+
+def mcp_secrets(raw=None):
+    """Credential strings from the ADK_MCP_SERVERS JSON. Bad or missing JSON gives []: never raises."""
+    raw=os.environ.get('ADK_MCP_SERVERS','') if raw is None else raw
+    if not isinstance(raw,(str,bytes)):
+        return []
+    return list(_parse_mcp_secrets(raw))
+
+
+def _env_snapshot():
+    return (tuple(os.environ.get(k,'') for k in KEY_NAMES), os.environ.get('ADK_MCP_SERVERS',''))
+
+
+@functools.lru_cache(maxsize=32)
+def _env_secrets(env_keys, mcp_raw):
+    values=list(env_keys)+list(_parse_mcp_secrets(mcp_raw))
+    return tuple(sorted({v for v in values if isinstance(v,str) and len(v)>=8}, key=len, reverse=True))
+
+
+@functools.lru_cache(maxsize=64)
+def _compile_matcher(secrets_tuple):
+    prefixes=secrets_tuple+TOKEN_PREFIXES+('-----BEGIN ',)
+    max_prefix_len=max((len(v) for v in prefixes), default=0)
+    transitions: list[dict[str, int]] = [{}]
+    depths: list[int] = [0]
+    for value in prefixes:
+        state=0
+        for ch in value:
+            nxt=transitions[state].get(ch)
+            if nxt is None:
+                nxt=len(transitions)
+                transitions[state][ch]=nxt
+                transitions.append({})
+                depths.append(depths[state]+1)
+            state=nxt
+    fail=[0]*len(transitions)
+    queue: deque[int] = deque()
+    for nxt in transitions[0].values():
+        queue.append(nxt)
+    while queue:
+        state=queue.popleft()
+        for ch,nxt in transitions[state].items():
+            fallback=fail[state]
+            while fallback and ch not in transitions[fallback]:
+                fallback=fail[fallback]
+            fail[nxt]=transitions[fallback].get(ch,0)
+            queue.append(nxt)
+    secret_pattern=re.compile('|'.join(re.escape(v) for v in secrets_tuple)) if secrets_tuple else None
+    return _Matcher(prefixes, max_prefix_len, tuple(transitions), tuple(fail), tuple(depths), secret_pattern)
 
 
 class Redactor:
     def __init__(self, secrets=None):
-        values=list(secrets) if secrets is not None else [os.environ.get(k,'') for k in KEY_NAMES]+mcp_secrets()
-        self.secrets = sorted({v for v in values if isinstance(v,str) and len(v)>=8}, key=len, reverse=True)
+        if secrets is None:
+            secrets_tuple=_env_secrets(*_env_snapshot())
+        else:
+            secrets_tuple=tuple(sorted({v for v in secrets if isinstance(v,str) and len(v)>=8}, key=len, reverse=True))
+        self.secrets = list(secrets_tuple)
+        self._matcher = _compile_matcher(secrets_tuple)
         self.buffer = ''
 
     def clean(self,text):
-        for value in self.secrets:
-            text=text.replace(value,'[redacted secret]')
+        secret_pattern=self._matcher.secret_pattern
+        if secret_pattern is not None:
+            text=secret_pattern.sub(REDACTED,text)
         for pattern in PATTERNS:
-            text=pattern.sub('[redacted secret]',text)
+            text=pattern.sub(REDACTED,text)
         return text
 
     def clean_value(self,value):
@@ -120,26 +186,47 @@ class Redactor:
             result=self.clean(self.buffer)
             self.buffer=''
             return result
+        matcher=self._matcher
         cut=len(self.buffer)
         # Hold only a suffix that could become a key, not every ordinary word.
         # This keeps short safe answer deltas live while protecting split keys.
-        prefixes=self.secrets+list(TOKEN_PREFIXES)+['-----BEGIN ']
-        for value in prefixes:
-            for size in range(1,min(len(value),len(self.buffer))+1):
-                if self.buffer.endswith(value[:size]):cut=min(cut,len(self.buffer)-size)
+        if matcher.max_prefix_len and self.buffer:
+            transitions=matcher.transitions
+            fail=matcher.fail
+            state=0
+            for ch in self.buffer[-matcher.max_prefix_len:]:
+                while state and ch not in transitions[state]:
+                    state=fail[state]
+                state=transitions[state].get(ch,0)
+            cut=len(self.buffer)-matcher.depths[state]
         unfinished=UNFINISHED.search(self.buffer)
-        if unfinished:cut=min(cut,unfinished.start())
+        if unfinished:
+            cut=min(cut,unfinished.start())
         begin=self.buffer.find('-----BEGIN ')
-        if begin>=0 and '-----END ' not in self.buffer[begin:]:cut=min(cut,begin)
-        for value in self.secrets:
-            start=self.buffer.find(value)
-            if start>=0 and start<cut<start+len(value):cut=start
+        if begin>=0 and '-----END ' not in self.buffer[begin:]:
+            cut=min(cut,begin)
+        if matcher.secret_pattern is not None:
+            for match in matcher.secret_pattern.finditer(self.buffer):
+                if match.start()>=cut:
+                    break
+                if match.end()>cut:
+                    cut=match.start()
+                    break
         for pattern in PATTERNS:
             for match in pattern.finditer(self.buffer):
-                if match.start()<cut<match.end():cut=match.start()
+                if match.start()>=cut:
+                    break
+                if match.end()>cut:
+                    cut=match.start()
+                    break
         prefix,self.buffer=self.buffer[:cut],self.buffer[cut:]
         return self.clean(prefix)
 
 
+@functools.lru_cache(maxsize=32)
+def _default_redactor(env_keys, mcp_raw):
+    return Redactor(_env_secrets(env_keys, mcp_raw))
+
+
 def filter_text(text):
-    return Redactor().clean(text)
+    return _default_redactor(*_env_snapshot()).clean(text)
