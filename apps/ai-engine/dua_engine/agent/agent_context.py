@@ -9,6 +9,12 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
 
+from dua_engine.agent.artifact_sanitize import (
+    is_inline_svg,
+    prepare_slides_html,
+    prepare_svg_content,
+    prepare_website_html,
+)
 from dua_engine.http_config import supabase_public_config
 from owner_auth import auth_opener
 
@@ -367,8 +373,8 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
 
 # Artifacts v2: the same rules as apps/api/src/core/artifact-autosave.mjs (detectArtifact). Change both together.
 # Same kinds and labels as ARTIFACT_KIND_LABELS in apps/api/src/core/artifact-autosave.mjs (dua_artifacts_kind_check).
-ARTIFACT_KIND_LABELS = {"website": "Website", "document": "Document", "image": "Image", "code": "Code", "data": "Data",
-                        "other": "File"}
+ARTIFACT_KIND_LABELS = {"website": "Website", "slides": "Slides", "document": "Document", "image": "Image",
+                        "code": "Code", "data": "Data", "other": "File"}
 ARTIFACT_MAX_CONTENT = 200_000
 _ARTIFACT_MIN_HTML = 200
 _ARTIFACT_MIN_MARKDOWN_BLOCK = 400
@@ -492,13 +498,21 @@ def save_chat_artifact(owner_id, owner_token, conversation_id, assistant_text, u
     found = detect_chat_artifact(assistant_text, user_text)
     if not found:
         return None
+    content = found["content"]
+    if found["kind"] == "website":
+        content = prepare_website_html(content)
+    elif found["kind"] == "slides":
+        content = prepare_slides_html(content)
+    elif found["kind"] == "image" and is_inline_svg(content):
+        content = prepare_svg_content(content)
+    if not content:
+        return None
     config = supabase_config()
     if not config:
         return None
     url, key = config
     now = int(time.time() * 1000)
     artifact_id = "art_" + uuid.uuid4().hex[:20]
-    content = found["content"]
     row = {
         "owner_id": owner_id, "artifact_id": artifact_id, "title": found["title"][:200], "type": found["type"],
         "timestamp": "Just now", "size_bytes": len(content.encode("utf-8")), "url": found["url"],
@@ -538,6 +552,7 @@ MEMORY_TOPIC_MAX = 40
 MEMORY_SUMMARY_MAX = 2000
 MEMORY_BODY_MAX = 20000
 _KIND_ALIASES = {"html": "website", "web": "website", "webpage": "website", "page": "website", "site": "website",
+                 "slide": "slides", "deck": "slides", "presentation": "slides",
                  "doc": "document", "markdown": "document", "md": "document", "text": "document", "note": "document",
                  "report": "document", "svg": "image", "picture": "image", "photo": "image", "snippet": "code",
                  "script": "code", "json": "data", "csv": "data", "table": "data", "spreadsheet": "data", "file": "other"}
@@ -590,11 +605,19 @@ def save_space_artifact(owner_id, owner_token, conversation_id, title, kind_word
     text = content if isinstance(content, str) else ""
     if not text.strip() or len(text) > ARTIFACT_MAX_CONTENT:
         return None
+    kind = space_kind(kind_word)
+    if kind == "website":
+        text = prepare_website_html(text)
+    elif kind == "slides":
+        text = prepare_slides_html(text)
+    elif kind == "image" and (_one_line(kind_word).lower() == "svg" or is_inline_svg(text)):
+        text = prepare_svg_content(text)
+    if not text:
+        return None
     config = supabase_config()
     if not config:
         return None
     url, key = config
-    kind = space_kind(kind_word)
     label = ARTIFACT_KIND_LABELS[kind]
     clean_title = _clip(title, 200) or label + " from chat"
     now = int(time.time() * 1000)

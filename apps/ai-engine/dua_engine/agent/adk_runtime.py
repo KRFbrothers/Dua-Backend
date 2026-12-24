@@ -367,7 +367,7 @@ def _make_specialist_call(env, shared, registry, selected_tools, cancelled, inde
     from dua_engine.agent import agent_safety, agent_tools
     progress, thinking = env["progress"], env["thinking"]
 
-    async def call(name, args):
+    async def call(name, args, validated=False):
         if cancelled() or shared.stop_requested():
             raise agent_tools.Cancelled()
         if selected_tools is not None and name not in selected_tools:
@@ -388,7 +388,8 @@ def _make_specialist_call(env, shared, registry, selected_tools, cancelled, inde
             # Never executed here: stored server-side for the user's approval in the app.
             return await asyncio.to_thread(shared.request_approval, name,
                                            {**args, "__dua_tool_revision": custom.identity} if custom else args)
-        result = await asyncio.to_thread(shared.run_tool_timed, name, args)
+        result = await (asyncio.to_thread(shared.run_tool_timed, name, args, validated=True)
+                        if validated else asyncio.to_thread(shared.run_tool_timed, name, args))
         if shared.cancelled:
             raise agent_tools.Cancelled()
         return agent_safety.fence(name, result, untrusted=True) if custom else agent_safety.fence(name, result)

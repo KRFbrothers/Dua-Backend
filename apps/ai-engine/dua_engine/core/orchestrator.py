@@ -8,8 +8,11 @@ from dua_engine.core.routing import (
     CODING_NOT_SET_UP,
     VERIFY_SYSTEM,
     agent_route,
+    context_actions_hint,
     last_user_text,
+    reply_language_hint,
     sources_footer,
+    with_contents_suffix,
     with_context_actions,
     with_reply_language,
 )
@@ -109,7 +112,8 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         if agent_documents.enabled():
             env["documents"] = agent_documents.Documents(owner.get("id"),
                                                          agent_documents.VertexEmbeddings(engine.get_adc_client(), env["trace"]))
-        env["adk_contents"] = engine.build_contents(messages, attachments)
+        prebuilt = owner.get("built_contents") if isinstance(owner, dict) else None
+        env["adk_contents"] = prebuilt if prebuilt is not None else engine.build_contents(messages, attachments)
         env["stream_text"] = (lambda delta: enqueue("event", {"type": "text", "delta": delta}))
         engine.prepare_adk_env()
         adk_result = agent_adk.run(env, last, engine.MODEL_NAME, engine.AGENT_MODEL,
@@ -136,8 +140,12 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
                            if env.get("allowed_tools") is None else
                            agent_tools.default_tools(github is not None, issues,
                                                      allowed_tools=env.get("allowed_tools")))
+        loop_contents = env.get("adk_contents")
+        if loop_contents is None:
+            prebuilt = owner.get("built_contents") if isinstance(owner, dict) else None
+            loop_contents = prebuilt if prebuilt is not None else engine.build_contents(messages, attachments)
         try:
-            text, run = agent_tools.run(env, engine.build_contents(messages, attachments), tool_config,
+            text, run = agent_tools.run(env, loop_contents, tool_config,
                                         coding_agent.default_tool_response)
         except coding_agent.CodingError as error:
             text, run = f"Stopped: {str(error)[:300]} No pull request was opened.", None
@@ -262,10 +270,19 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             current_owner["adk_request"] = {**(current_owner.get("adk_request") or {}), "autoAgentId": chosen["id"]}
             if not enqueue("event", agent_suggest.selected_event(chosen, reason)):
                 return
+        built_contents = current_owner.get("built_contents")
         turn = messages
         if not current_owner.get("adk_resume"):
             route, turn = with_context_actions(route, messages, current_owner.get("context_actions"))
+            ctx_hint = context_actions_hint(current_owner.get("context_actions"))
+            if ctx_hint and built_contents is not None:
+                built_contents = with_contents_suffix(built_contents, ctx_hint)
             turn = with_reply_language(turn, current_owner.get("reply_language"))
+            lang_hint = reply_language_hint(current_owner.get("reply_language"))
+            if lang_hint and built_contents is not None:
+                built_contents = with_contents_suffix(built_contents, lang_hint)
+        if built_contents is not None:
+            current_owner["built_contents"] = built_contents
         engine.app.logger.info("agent route: %s", route)
         level = engine.pick_thinking_level({"messages": turn, "thinkingLevel": current_owner.get("thinking_level")}, route=route)
         if route == "chat":
@@ -281,8 +298,9 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
                 from dua_engine.agent.agent_observability import ObservedModel
                 casual = ObservedModel(casual, trace)
             show_thoughts = engine.CHAT_THINKING_EVENTS != "0"
+            casual_contents = built_contents if built_contents is not None else engine.build_contents(turn, attachments)
             for chunk in casual.generate_content(
-                engine.build_contents(turn, attachments),
+                casual_contents,
                 generation_config={
                     "max_output_tokens": engine.AGENT_ANSWER_TOKENS,
                     **({"thinking_level": level} if engine.THINKING_ROUTER != "0" else {}),
