@@ -2,6 +2,7 @@
 import asyncio
 import os
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,8 +16,12 @@ from dua_engine.agent import agent_store
 @pytest.fixture(autouse=True)
 def _clean_engine_cache():
     agent_store.dispose_engines()
+    agent_store._PREPARED.clear()
+    agent_store._WARM_UP = None
     yield
     agent_store.dispose_engines()
+    agent_store._PREPARED.clear()
+    agent_store._WARM_UP = None
 
 
 def test_sync_engine_caches_bounded_queue_pool_for_postgres(monkeypatch):
@@ -360,3 +365,112 @@ def test_pooled_postgres_engine_pins_search_path_once_across_n_operations(monkey
 
     assert len(connect_calls) == n_ops
     assert len(search_path_calls) == n_ops
+
+
+def _count_table_checks(monkeypatch, check=None):
+    """Replace the SDK's slow schema check with one that only records that it ran."""
+    pytest.importorskip("google.adk")
+    pytest.importorskip("asyncpg")
+    from google.adk.sessions import DatabaseSessionService
+
+    checks = []
+
+    async def fake_check(self):
+        checks.append(self)
+        if check is not None:
+            check()
+        self._db_schema_version = "1"
+        self._tables_created = True
+
+    monkeypatch.setattr(DatabaseSessionService, "prepare_tables", fake_check)
+    monkeypatch.setenv("ADK_SESSION_DB_URL", "postgresql://user:pass@db.example.supabase.co:5432/postgres")
+    monkeypatch.delenv("ADK_DB_POOL_MODE", raising=False)
+    return checks
+
+
+async def _prepared_service():
+    sessions = agent_store.service()
+    try:
+        await sessions.prepare_tables()
+        return sessions._tables_created, sessions._db_schema_version
+    finally:
+        await sessions.close()
+
+
+def test_session_tables_are_checked_once_per_process_and_database(monkeypatch):
+    checks = _count_table_checks(monkeypatch)
+
+    # Every reply runs on its own event loop with its own service.
+    assert [asyncio.run(_prepared_service()) for _ in range(3)] == [(True, "1")] * 3
+    assert len(checks) == 1
+
+    monkeypatch.setenv("ADK_SESSION_DB_URL", "postgresql://user:pass@db2.example.supabase.co:5432/postgres")
+    asyncio.run(_prepared_service())
+    assert len(checks) == 2
+
+
+def test_a_failed_table_check_is_not_remembered(monkeypatch):
+    failures = [OSError("database unreachable")]
+
+    def check():
+        if failures:
+            raise failures.pop()
+
+    checks = _count_table_checks(monkeypatch, check)
+    with pytest.raises(OSError):
+        asyncio.run(_prepared_service())
+    assert agent_store._PREPARED == {}
+
+    assert asyncio.run(_prepared_service()) == (True, "1")
+    assert len(checks) == 2
+
+
+def test_a_reply_waits_for_the_warm_up_instead_of_checking_again(monkeypatch):
+    started, finish = threading.Event(), threading.Event()
+
+    def check():
+        started.set()
+        assert finish.wait(10)
+
+    checks = _count_table_checks(monkeypatch, check)
+    worker = agent_store.warm_up()
+    assert worker is not None
+    assert started.wait(10)
+
+    async def reply():
+        task = asyncio.create_task(_prepared_service())
+        await asyncio.sleep(0.2)
+        assert not task.done()
+        finish.set()
+        return await task
+
+    assert asyncio.run(reply()) == (True, "1")
+    worker.join(10)
+    assert len(checks) == 1
+
+
+def test_a_reply_checks_the_tables_itself_when_the_warm_up_failed(monkeypatch, capsys):
+    failures = [OSError("postgresql://user:pass@db.example.supabase.co")]
+
+    def check():
+        if failures:
+            raise failures.pop()
+
+    checks = _count_table_checks(monkeypatch, check)
+    worker = agent_store.warm_up()
+    assert worker is not None
+    worker.join(10)
+    printed = capsys.readouterr().out
+    assert "warm-up failed: OSError" in printed
+    assert "pass" not in printed
+
+    assert asyncio.run(_prepared_service()) == (True, "1")
+    assert len(checks) == 2
+
+
+def test_warm_up_does_nothing_without_a_postgres_database(monkeypatch, tmp_path):
+    pytest.importorskip("sqlalchemy")
+    monkeypatch.delenv("ADK_SESSION_DB_URL", raising=False)
+    assert agent_store.warm_up() is None
+    monkeypatch.setenv("ADK_SESSION_DB_URL", "sqlite:///" + str(tmp_path / "local.sqlite"))
+    assert agent_store.warm_up() is None

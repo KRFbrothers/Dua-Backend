@@ -37,3 +37,8 @@ from web_cors import CorsMiddleware
 app.register_blueprint(health_blueprint)
 
 app.wsgi_app = CorsMiddleware(app.wsgi_app)
+
+if production():
+    from dua_engine.agent import agent_store
+
+    agent_store.warm_up()
