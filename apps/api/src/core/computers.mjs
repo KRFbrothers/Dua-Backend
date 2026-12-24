@@ -430,7 +430,7 @@ async function heartbeat(request, call, env) {
     row = rpc.data.computer;
     reads = normalizeReads(rpc.data.reads);
   } else if (rpc.response.status === 404) {
-    // Fallback before 202701060002_dua_computer_read_claim_rpcs.sql is applied.
+    // Fallback before 202701070002_dua_computer_read_claim_rpcs.sql is applied.
     const { response, data: rows } = await call(`/rest/v1/dua_computers?token_hash=eq.${hash}&select=${INTERNAL_COLUMNS}`, {
       method: 'PATCH', prefer: 'return=representation', body: { last_seen_at: new Date().toISOString(), folders },
     });
@@ -586,7 +586,7 @@ async function nextReads(request, call) {
   }
   if (rpc.response.status !== 404) return failed();
 
-  // Fallback before 202701060002_dua_computer_read_claim_rpcs.sql is applied.
+  // Fallback before 202701070002_dua_computer_read_claim_rpcs.sql is applied.
   const { computer, response: refused } = await computerForToken(request, call);
   if (refused) return refused;
   const { response, data } = await call(

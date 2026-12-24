@@ -5,6 +5,27 @@ import { readCookies } from './account.mjs';
 
 const ID = /^[A-Za-z0-9_-]{16,64}$/;
 
+function sanitizeRetryApproval(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.id !== 'string' || !ID.test(value.id)) return null;
+  if (typeof value.tool !== 'string' || !value.tool || typeof value.title !== 'string') return null;
+  const summary = {
+    type: 'approval',
+    id: value.id,
+    tool: value.tool.slice(0, 120),
+    title: value.title.slice(0, 300),
+    details: Array.isArray(value.details)
+      ? value.details.filter(item => typeof item === 'string').slice(0, 12).map(item => item.slice(0, 600))
+      : [],
+    expiresIn: Number.isFinite(value.expiresIn) ? Math.max(0, Math.trunc(value.expiresIn)) : 0,
+  };
+  if (typeof value.diff === 'string') {
+    summary.diff = value.diff.slice(0, 24000);
+    summary.diffTruncated = Boolean(value.diffTruncated);
+  }
+  return summary;
+}
+
 /** Browser-only bridge. The engine remains responsible for owner-bound, single-use execution. */
 export async function handleWebAgentAction(request, { env = process.env, fetcher = fetch, sessionHandler } = {}) {
   const cookies = new Headers();
@@ -69,6 +90,13 @@ export async function handleWebAgentAction(request, { env = process.env, fetcher
     const result = await readJsonLimited(response, 65536);
     if (!response.ok) return json({ error: typeof result?.error === 'string' ? result.error.slice(0, 600) : 'This approval is unavailable.' }, response.status);
     if (!['done', 'rejected', 'failed'].includes(result?.status) || typeof result.text !== 'string') return unknown();
-    return json({ status: result.status, text: result.text.slice(0, 16000) });
+    const payload = { status: result.status, text: result.text.slice(0, 16000) };
+    if (result.status === 'failed') {
+      if (typeof result.retryable === 'boolean') payload.retryable = result.retryable;
+      if (typeof result.outcomeUncertain === 'boolean') payload.outcomeUncertain = result.outcomeUncertain;
+      const retryApproval = sanitizeRetryApproval(result.retryApproval);
+      if (retryApproval) payload.retryApproval = retryApproval;
+    }
+    return json(payload);
   } catch { return unknown(); }
 }

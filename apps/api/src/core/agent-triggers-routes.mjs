@@ -4,7 +4,6 @@ import { isAiOwner } from './account.mjs';
 import { agentTriggerDefinition, enqueueExecution, requireEnabled, WorkflowError } from './workflow-execution.mjs';
 import { MIN_SCHEDULE_GAP_MINUTES, minCronGapMinutes, parseCron } from './cron-ist.mjs';
 import {
-  LIST_LIMIT,
   OFFICIAL_AGENTS,
   SLUG_REGEX,
   TRIGGER_COLUMNS,
@@ -14,6 +13,7 @@ import {
   isObject,
   noStore,
   ok,
+  parseListLimit,
   presentTrigger,
   readBody,
   upstreamFailure,
@@ -63,13 +63,20 @@ async function handleTriggerWorkflowRun(request, { agentId, triggerId, db, rowsO
   });
 }
 
-export async function handleAgentTriggersRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher }) {
+export async function handleAgentTriggersRoutes(request, { url = new URL(request.url), parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher }) {
   // Entry-point owner guard: triggers queue workflow runs, which are 100% owner-only (AGENTS.md rule 4.8).
   if (!isAiOwner(owner.user, env)) return noStore(TRIGGERS_OWNER_ONLY_ERROR, 403);
 
   const agentId = sub.toLowerCase();
   if (!SLUG_REGEX.test(agentId)) return noStore('Not found.', 404);
   const isOfficial = OFFICIAL_AGENTS.some(o => o.id === agentId);
+  const isList = parts.length === 4 && request.method === 'GET';
+  let listLimit = null;
+  if (isList) {
+    const parsedLimit = parseListLimit(url.searchParams.get('limit'));
+    if (parsedLimit.error) return noStore(parsedLimit.error, 400);
+    listLimit = parsedLimit.value;
+  }
   if (!isOfficial) {
     const denied = await verifyOwnedAgent(agentId, { db, rowsOf, ownerFilter, env, fetcher, signal: request.signal });
     if (denied) return denied;
@@ -81,8 +88,8 @@ export async function handleAgentTriggersRoutes(request, { parts, sub, db, rowsO
   }
 
   // GET /api/agents/:id/triggers
-  if (parts.length === 4 && request.method === 'GET') {
-    const response = await db('dua_agent_triggers', `?select=${TRIGGER_COLUMNS}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc&limit=${LIST_LIMIT}`, { method: 'GET' });
+  if (isList) {
+    const response = await db('dua_agent_triggers', `?select=${TRIGGER_COLUMNS}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc&limit=${listLimit}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status, 'Triggers');
     const rows = await rowsOf(response);
     if (!rows) return noStore('Triggers returned an invalid list.', 502);
