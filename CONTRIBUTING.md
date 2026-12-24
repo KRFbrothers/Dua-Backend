@@ -35,8 +35,9 @@ GitHub Actions when you open a pull request (`AGENTS.md` rule 4.17).
 Node floor is 24 (`.nvmrc`, `engines` in `apps/api/package.json`). The only runtime dependencies are
 `unpdf` and `cfb`.
 
-There is no build step, no linter, no formatter and no type checker. Do not write "lint passed" in a
-pull request, because there is nothing to pass.
+There is no build step and no formatter. Lint and type checks (Ruff, Pyright, `node --check`, and
+pinned ESLint) run only in CI, in the `guardrails` job of `.github/workflows/checks.yml`: never write
+"lint passed" in a pull request without reading that job's result.
 
 ---
 
@@ -58,6 +59,7 @@ pull request, because there is nothing to pass.
 |---|---|
 | `google-cloud` | `pytest` on `apps/ai-engine/tests`, mocked and then with the real ADK SDK |
 | `backend` | `npm run test:ci` in `apps/api` |
+| `guardrails` | Gitleaks secret scan, Ruff, Pyright on changed engine `.py` files (PRs), report-only `pip-audit`, `node --check` across all JS directories (`apps/api/src`, `apps/api/test`, `apps/api/scripts`, `apps/dua-helper`, `scripts`), and pinned ESLint (`eslint@9.39.5`) on changed `.mjs` files |
 
 `.github/workflows/duplicate-files.yml` runs on the same triggers and fails when the same fact gets a
 second home: a file name that appears twice, two byte-identical files, a second doc claiming a topic
