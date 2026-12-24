@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
-import { TOKEN_CACHE_MAX_ENTRIES, TOKEN_CACHE_TTL_MS } from '../src/core/account.mjs';
+import {
+  authCacheTtlMs,
+  DEFAULT_TOKEN_CACHE_TTL_SECONDS,
+  MAX_TOKEN_CACHE_TTL_SECONDS,
+  resetTokenCache,
+  TOKEN_CACHE_EXP_SAFETY_MARGIN_MS,
+  TOKEN_CACHE_MAX_ENTRIES,
+  TOKEN_CACHE_TTL_MS,
+} from '../src/core/account.mjs';
 import { guardChatAccess } from '../src/core/access-policy.mjs';
 import { resolveOwner } from '../src/core/storage.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
@@ -54,7 +62,7 @@ const baseEnv = {
   DUA_MINUTE_REQUEST_LIMIT: '100',
 };
 
-test('token cache serves consecutive requests within 30s with zero extra /auth/v1/user calls and expires after 30s', async (t) => {
+test('token cache serves consecutive requests within default 60s TTL with zero extra /auth/v1/user calls and expires after TTL', async (t) => {
   let now = 1_700_000_000_000;
   t.mock.method(Date, 'now', () => now);
   const fetcher = router([
@@ -76,27 +84,36 @@ test('token cache serves consecutive requests within 30s with zero extra /auth/v
   assert.equal(authCalls(fetcher).length, 2, 'expired cache entry re-verifies against /auth/v1/user');
 });
 
-test('token cache clamps TTL to JWT exp claim when exp is shorter than 30s', async (t) => {
+test('token cache clamps TTL to JWT exp minus 5s safety margin when exp is shorter than DUA_AUTH_CACHE_TTL_SECONDS', async (t) => {
   let now = 1_700_000_000_000;
   t.mock.method(Date, 'now', () => now);
-  const shortToken = makeJwt(Math.floor(now / 1000) + 5);
+  const shortToken = makeJwt(Math.floor(now / 1000) + 10);
+  const env60 = { ...baseEnv, DUA_AUTH_CACHE_TTL_SECONDS: '60' };
   const fetcher = router([
     [`${SUPA}/rest/v1/dua_cloud_snapshots`, () => Response.json([])],
   ]);
 
-  const first = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: shortToken }), { env: baseEnv, fetcher });
+  const first = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: shortToken }), { env: env60, fetcher });
   assert.equal(first.status, 200);
   assert.equal(authCalls(fetcher).length, 1);
 
+  // Within exp - 5s safety margin (10s - 5s = 5s): served from cache.
   now += 4_000;
-  const second = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: shortToken }), { env: baseEnv, fetcher });
+  const second = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: shortToken }), { env: env60, fetcher });
   assert.equal(second.status, 200);
   assert.equal(authCalls(fetcher).length, 1);
 
+  // At exp - 5s boundary (now + 5s): entry must expire and re-verify.
   now += 1_000;
-  const third = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: shortToken }), { env: baseEnv, fetcher });
+  const third = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: shortToken }), { env: env60, fetcher });
   assert.equal(third.status, 200);
-  assert.equal(authCalls(fetcher).length, 2, 'cache entry expires at JWT exp rather than 30s');
+  assert.equal(authCalls(fetcher).length, 2, 'cache entry expires at JWT exp minus 5s safety margin rather than 60s');
+
+  // Past exp boundary (now + 10s): never served from cache.
+  now += 5_000;
+  const fourth = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: shortToken }), { env: env60, fetcher });
+  assert.equal(fourth.status, 200);
+  assert.equal(authCalls(fetcher).length, 3, 'JWT is never served past its exp boundary');
 });
 
 test('token cache is bounded to 64 entries and evicts oldest entry when full', async () => {
@@ -514,4 +531,253 @@ test('reorganize, enhance-prompt, artifact revise, and agent/skill generate make
     assert.equal(res.status, 200);
     assert.equal(authCalls(fetcher).length, 2, 'POST /api/files/delete makes 2 auth calls: owner check plus a fresh reference-validation check');
   }
+});
+
+test('10 concurrent cold-start requests with the same token coalesce into 1 upstream /auth/v1/user call', async () => {
+  let releaseAuth;
+  const authGate = new Promise((resolve) => { releaseAuth = resolve; });
+  let authCount = 0;
+  const fetcher = async (url) => {
+    if (String(url) === `${SUPA}/auth/v1/user`) {
+      authCount++;
+      await authGate;
+      return Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: { full_name: 'Owner' } });
+    }
+    return Response.json([]);
+  };
+
+  const requests = Array.from({ length: 10 }, () =>
+    handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'burst-token' }), { env: baseEnv, fetcher }),
+  );
+
+  // Yield a tick so all 10 concurrent requests reach the coalescing gate.
+  await new Promise((r) => setImmediate(r));
+  assert.equal(authCount, 1, '10 concurrent cold-start requests must issue exactly 1 /auth/v1/user call');
+
+  releaseAuth();
+  const responses = await Promise.all(requests);
+  for (const res of responses) {
+    assert.equal(res.status, 200);
+  }
+  assert.equal(authCount, 1);
+});
+
+test('100 sequential requests within TTL record 1 upstream /auth/v1/user call before expiry and 2 after expiry', async (t) => {
+  let now = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const fetcher = router([
+    [`${SUPA}/rest/v1/dua_cloud_snapshots`, () => Response.json([])],
+  ]);
+
+  for (let i = 0; i < 100; i++) {
+    const res = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'seq-token' }), { env: baseEnv, fetcher });
+    assert.equal(res.status, 200);
+    if (i === 50) now += 30_000;
+  }
+  assert.equal(authCalls(fetcher).length, 1, '100 sequential requests within 60s TTL make 1 /auth/v1/user call');
+
+  now += TOKEN_CACHE_TTL_MS;
+  const afterExpiry = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'seq-token' }), { env: baseEnv, fetcher });
+  assert.equal(afterExpiry.status, 200);
+  assert.equal(authCalls(fetcher).length, 2, 'request after TTL expiry triggers 2nd /auth/v1/user call');
+});
+
+test('DUA_AUTH_CACHE_TTL_SECONDS configures TTL (default 60s, clamped 0..300s, 0 disables caching)', async (t) => {
+  assert.equal(DEFAULT_TOKEN_CACHE_TTL_SECONDS, 60);
+  assert.equal(MAX_TOKEN_CACHE_TTL_SECONDS, 300);
+  assert.equal(TOKEN_CACHE_EXP_SAFETY_MARGIN_MS, 5_000);
+  assert.equal(authCacheTtlMs({}), 60_000);
+  assert.equal(authCacheTtlMs({ DUA_AUTH_CACHE_TTL_SECONDS: '' }), 60_000);
+  assert.equal(authCacheTtlMs({ DUA_AUTH_CACHE_TTL_SECONDS: 'not-a-number' }), 60_000);
+  assert.equal(authCacheTtlMs({ DUA_AUTH_CACHE_TTL_SECONDS: '-10' }), 0);
+  assert.equal(authCacheTtlMs({ DUA_AUTH_CACHE_TTL_SECONDS: '0' }), 0);
+  assert.equal(authCacheTtlMs({ DUA_AUTH_CACHE_TTL_SECONDS: '45.9' }), 45_000);
+  assert.equal(authCacheTtlMs({ DUA_AUTH_CACHE_TTL_SECONDS: '999' }), 300_000);
+
+  let now = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const fetcher = router([
+    [`${SUPA}/rest/v1/dua_cloud_snapshots`, () => Response.json([])],
+  ]);
+
+  // DUA_AUTH_CACHE_TTL_SECONDS=0 disables caching immediately.
+  const disabledEnv = { ...baseEnv, DUA_AUTH_CACHE_TTL_SECONDS: '0' };
+  await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'zero-ttl' }), { env: disabledEnv, fetcher });
+  await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'zero-ttl' }), { env: disabledEnv, fetcher });
+  assert.equal(authCalls(fetcher).length, 2, 'DUA_AUTH_CACHE_TTL_SECONDS=0 disables caching immediately');
+
+  // Custom TTL (15s) via service-handler and resolveOwner.
+  resetTokenCache(fetcher);
+  const shortEnv = { ...baseEnv, DUA_AUTH_CACHE_TTL_SECONDS: '15' };
+  await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'custom-ttl' }), { env: shortEnv, fetcher });
+  assert.equal(authCalls(fetcher).length, 3);
+  now += 14_999;
+  await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'custom-ttl' }), { env: shortEnv, fetcher });
+  assert.equal(authCalls(fetcher).length, 3);
+  now += 1;
+  await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'custom-ttl' }), { env: shortEnv, fetcher });
+  assert.equal(authCalls(fetcher).length, 4, 'custom 15s TTL expires after 15s');
+});
+
+test('POST /api/account/logout evicts cached token and next request returns 401 after Supabase revokes it', async () => {
+  let revoked = false;
+  let authCount = 0;
+  const fetcher = async (url, init = {}) => {
+    const href = String(url);
+    if (href === `${SUPA}/auth/v1/user`) {
+      authCount++;
+      if (revoked) return Response.json({ error: 'invalid_token' }, { status: 401 });
+      return Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: {} });
+    }
+    if (href === `${SUPA}/auth/v1/logout?scope=local` && init.method === 'POST') {
+      revoked = true;
+      return new Response(null, { status: 204 });
+    }
+    return Response.json([]);
+  };
+
+  // Warm the cache.
+  const r1 = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'logout-tok' }), { env: baseEnv, fetcher });
+  assert.equal(r1.status, 200);
+  assert.equal(authCount, 1);
+
+  // Confirm warm hit.
+  const r2 = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'logout-tok' }), { env: baseEnv, fetcher });
+  assert.equal(r2.status, 200);
+  assert.equal(authCount, 1);
+
+  // Logout evicts cached token and revokes at Supabase.
+  const out = await handleService(jsonRequest('/api/account/logout', {}, { method: 'POST', token: 'logout-tok' }), { env: baseEnv, fetcher });
+  assert.equal(out.status, 200);
+
+  // Next request hits Supabase and returns 401 immediately.
+  const r3 = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'logout-tok' }), { env: baseEnv, fetcher });
+  assert.equal(r3.status, 401);
+  assert.equal(authCount, 2);
+});
+
+test('PUT /api/account/password and DELETE /api/account/delete always call live GET /auth/v1/user even when token is cached', async () => {
+  // 1. PUT /api/account/password
+  {
+    let getAuthCount = 0;
+    const base = router([
+      [`${SUPA}/rest/v1/dua_cloud_snapshots`, () => Response.json([])],
+      [`${SUPA}/auth/v1/settings`, () => Response.json({ external: { email: true }, mailer_autoconfirm: false })],
+    ]);
+    const fetcher = async (url, init = {}) => {
+      if (String(url) === `${SUPA}/auth/v1/user` && init.method === 'PUT') {
+        return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z', user_metadata: {} });
+      }
+      if (String(url) === `${SUPA}/auth/v1/user` && (!init.method || init.method === 'GET')) {
+        getAuthCount++;
+      }
+      return base(url, init);
+    };
+
+    const warm = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'pw-tok' }), { env: baseEnv, fetcher });
+    assert.equal(warm.status, 200);
+    assert.equal(getAuthCount, 1);
+
+    const pw = await handleService(
+      jsonRequest('/api/account/password', { expectedAccountId: UID, password: 'NewPassword123!' }, { method: 'PUT', token: 'pw-tok' }),
+      { env: baseEnv, fetcher },
+    );
+    assert.equal(pw.status, 200);
+    assert.equal(getAuthCount, 2, 'PUT /api/account/password must bypass cache and call live GET /auth/v1/user');
+  }
+
+  // 2. DELETE /api/account/delete
+  {
+    let getAuthCount = 0;
+    const base = router([
+      [`${SUPA}/rest/v1/dua_cloud_snapshots`, () => Response.json([])],
+      [`${SUPA}/storage/v1/object/list/dua-files`, () => Response.json([])],
+      [`${SUPA}/auth/v1/admin/users/${UID}`, () => new Response(null, { status: 200 })],
+    ]);
+    const fetcher = async (url, init = {}) => {
+      if (String(url) === `${SUPA}/auth/v1/user` && (!init.method || init.method === 'GET')) {
+        getAuthCount++;
+      }
+      return base(url, init);
+    };
+
+    const warm = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'del-tok' }), { env: baseEnv, fetcher });
+    assert.equal(warm.status, 200);
+    assert.equal(getAuthCount, 1);
+
+    const del = await handleService(
+      jsonRequest('/api/account/delete', { expectedAccountId: UID, confirmation: 'DELETE MY ACCOUNT' }, { method: 'DELETE', token: 'del-tok' }),
+      { env: { ...baseEnv, SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_admin_key' }, fetcher },
+    );
+    assert.equal(del.status, 200);
+    assert.equal(getAuthCount, 2, 'DELETE /api/account/delete must bypass cache and call live GET /auth/v1/user');
+  }
+});
+
+test('DUA_ALLOWED_EMAIL and DUA_AI_OWNER_USER_ID reject non-owner tokens with 403 even when user entry is cached', async () => {
+  const fetcher = router([
+    [`${SUPA}/rest/v1/dua_cloud_snapshots`, () => Response.json([])],
+  ], { email: 'stranger@example.com' });
+
+  // Warm the cache with stranger's verified user object via an open (no owner lock) read.
+  const openEnv = { ...baseEnv, DUA_ALLOWED_EMAIL: '' };
+  const warm = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'stranger-tok' }), { env: openEnv, fetcher });
+  assert.equal(warm.status, 200);
+  assert.equal(authCalls(fetcher).length, 1);
+
+  // Now enforce DUA_ALLOWED_EMAIL: cached user is reused, and ownerAllowed rejects with 403.
+  const emailDenied = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'stranger-tok' }), { env: baseEnv, fetcher });
+  assert.equal(emailDenied.status, 403);
+  assert.equal(authCalls(fetcher).length, 1, 'rejection ran against cached user without extra /auth/v1/user call');
+
+  // Enforce DUA_AI_OWNER_USER_ID on AI route with owner email cached but mismatched user ID.
+  const ownerFetcher = router([
+    [`${SUPA}/rest/v1/dua_cloud_snapshots`, () => Response.json([])],
+  ]);
+  const ownerWarm = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'owner-tok' }), { env: baseEnv, fetcher: ownerFetcher });
+  assert.equal(ownerWarm.status, 200);
+  assert.equal(authCalls(ownerFetcher).length, 1);
+
+  const idDenied = await handleService(
+    jsonRequest('/api/chat', { model: 'Dua', messages: [{ role: 'user', text: 'Hi' }] }, { method: 'POST', token: 'owner-tok' }),
+    { env: { ...baseEnv, DUA_AI_OWNER_USER_ID: OTHER_ID }, fetcher: ownerFetcher },
+  );
+  assert.equal(idDenied.status, 403);
+  assert.equal(authCalls(ownerFetcher).length, 1, 'DUA_AI_OWNER_USER_ID check ran against cached user and returned 403');
+});
+
+test('eviction during an in-flight /auth/v1/user lookup prevents stale cache repopulation', async () => {
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  let authCount = 0;
+  const fetcher = async (url, init = {}) => {
+    const href = String(url);
+    if (href === `${SUPA}/auth/v1/user`) {
+      authCount++;
+      if (authCount === 1) await firstGate;
+      return Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: {} });
+    }
+    if (href === `${SUPA}/auth/v1/logout?scope=local` && init.method === 'POST') {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json([]);
+  };
+
+  // Start a slow cold-start auth check.
+  const inFlightReq = handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'race-tok' }), { env: baseEnv, fetcher });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(authCount, 1);
+
+  // Logout runs while the first auth check is still in flight.
+  const logoutRes = await handleService(jsonRequest('/api/account/logout', {}, { method: 'POST', token: 'race-tok' }), { env: baseEnv, fetcher });
+  assert.equal(logoutRes.status, 200);
+
+  // Now the first auth check completes; it must NOT populate the cache.
+  releaseFirst();
+  await inFlightReq;
+
+  // Next request must miss cache and call /auth/v1/user fresh.
+  const nextRes = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'race-tok' }), { env: baseEnv, fetcher });
+  assert.equal(nextRes.status, 200);
+  assert.equal(authCount, 2, 'post-logout request must not be served from pre-logout in-flight result');
 });
