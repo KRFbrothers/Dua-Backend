@@ -1,6 +1,6 @@
 // Agents and Skills compatibility facade: dispatches /api/agents/* and /api/skills/*
 // to focused domain sub-handlers and re-exports every existing public symbol unchanged.
-import { resolveOwner, StorageError } from './storage.mjs';
+import { initOwnerSupabase } from './supabase-handler.mjs';
 import { getStarterSkills, noStore } from './agent-shared.mjs';
 import { handleAgentCatalog, handleSkillCatalog } from './agent-catalogs.mjs';
 import { handleGeneratePrompt, handleGenerateSkill } from './agent-generators.mjs';
@@ -99,30 +99,13 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
   }
   if (!allowedMethods || !allowedMethods.includes(request.method)) return noStore('Method not allowed.', 405);
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource === 'agents' ? 'Agents' : 'Skills' });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) {
-    return noStore(`${resource === 'agents' ? 'Agents' : 'Skills'} storage is not configured.`, 503);
-  }
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (table, path, init = {}) => fetcher(`${base}/rest/v1/${table}${path}`, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+  const ctx = await initOwnerSupabase(request, {
+    env,
+    fetcher,
+    feature: resource === 'agents' ? 'Agents' : 'Skills',
   });
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
-  const rowsOf = async response => {
-    const rows = await response.json().catch(() => null);
-    return Array.isArray(rows) ? rows : null;
-  };
+  if (ctx.response) return ctx.response;
+  const { owner, db, ownerFilter, rowsOf } = ctx;
 
   try {
     if (resource === 'agents') {

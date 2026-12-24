@@ -1,7 +1,7 @@
 // Shared constants, owner checks, presenters, team-agent lookup, and HTTP helpers
 // for /api/agents and /api/skills.
 import { readFileSync } from 'node:fs';
-import { readJsonLimited } from './limited-json.mjs';
+import { createUpstreamFailure, isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { memberStore, storeCall } from './members.mjs';
 
 export const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -164,21 +164,15 @@ export const presentTrigger = row => ({
   createdAt: row.created_at,
 });
 
-export function upstreamFailure(status, feature = 'Agents and skills') {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore(`This account cannot use ${feature}.`, 403);
-  if (status === 409) return noStore('That id is already used.', 409);
-  if (status === 404) return noStore(`${feature} storage is not set up. Apply the dua-agents-skills migration.`, 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore(`${feature} are temporarily unavailable. Retry.`, 502);
-}
+export const upstreamFailure = createUpstreamFailure({
+  defaultFeature: 'Agents and skills',
+  conflict: 'That id is already used.',
+  notFound: feature => `${feature} storage is not set up. Apply the dua-agents-skills migration.`,
+});
 
-export async function readBody(request) {
-  try { return { data: await readJsonLimited(request, MAX_BODY) }; }
-  catch (error) { return { response: noStore(error.status === 413 ? 'This request is too large.' : 'Invalid request.', error.status || 400) }; }
-}
+export const readBody = request => readJsonBody(request, MAX_BODY);
 
-export const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+export const isObject = isPlainObject;
 
 /** Verifies a non-official agent belongs to the caller, returning a 403/404 Response when denied. */
 export async function verifyOwnedAgent(agentId, { db, rowsOf, ownerFilter, env, fetcher, signal }) {

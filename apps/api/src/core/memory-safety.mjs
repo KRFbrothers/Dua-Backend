@@ -1,5 +1,6 @@
 // Shared memory safety, normalization, validation, cursor pagination, and HTTP response helpers
 // for /api/artifacts and /api/memories.
+import { createUpstreamFailure } from './supabase-handler.mjs';
 
 export const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 export const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -164,11 +165,9 @@ export function memoryTopic(value) {
 }
 
 /** Maps an upstream Supabase failure to a safe message; raw upstream text is never returned. */
-export function upstreamFailure(status) {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore('This account cannot use this list.', 403);
-  if (status === 409) return noStore('That item already exists.', 409);
-  if (status === 404) return noStore('This list is not set up. Apply the dua-artifacts-memories migration (see SUPABASE.md).', 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore('The list is temporarily unavailable. Retry.', 502);
-}
+export const upstreamFailure = createUpstreamFailure({
+  forbidden: 'This account cannot use this list.',
+  conflict: 'That item already exists.',
+  notFound: 'This list is not set up. Apply the dua-artifacts-memories migration (see SUPABASE.md).',
+  fallback: 'The list is temporarily unavailable. Retry.',
+});

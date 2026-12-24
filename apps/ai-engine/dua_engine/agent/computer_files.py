@@ -20,6 +20,8 @@ import urllib.request
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from dua_engine.http_config import build_no_redirect_opener
+
 DEFAULT_API_URL = "https://dua-api-228305912525.us-central1.run.app"
 NAMES = ("list_computer_files", "read_computer_file")
 TIMEOUT = 28  # the API waits up to 20 s for the helper
@@ -60,11 +62,6 @@ def api_url():
     return DEFAULT_API_URL
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def _text(value, limit):
     return " ".join(value.split())[:limit] if isinstance(value, str) else ""
 
@@ -76,7 +73,7 @@ def _call(method, path, owner_token, body=None, opener=None):
                                      headers={"Authorization": "Bearer " + owner_token, "Accept": "application/json",
                                               **({"Content-Type": "application/json"} if data else {})})
     try:
-        with (opener or urllib.request.build_opener(NoRedirect)).open(request, timeout=TIMEOUT) as response:
+        with (opener or build_no_redirect_opener()).open(request, timeout=TIMEOUT) as response:
             status, raw = getattr(response, "status", 200), response.read(MAX_REPLY + 1)
     except urllib.error.HTTPError as error:
         status, raw = error.code, error.read(64 * 1024)

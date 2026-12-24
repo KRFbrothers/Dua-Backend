@@ -135,3 +135,66 @@ def test_outside_agent_mode_the_opt_in_is_ignored(model):
     r = engine.app.test_client().post("/api/chat", json=body)
     assert r.status_code == 200
     assert all(e["type"] != "reply_suggestions" for e in events(r))
+
+
+def test_overlapped_reply_suggestions_starts_before_done_for_streamed_events():
+    import threading
+    import time
+
+    started = threading.Event()
+    done_seen_before_start = []
+
+    def generate(prompt, schema):
+        started.set()
+        return '{"replies": ["Tell me more", "Show example"]}'
+
+    def streaming_produce(enqueue):
+        # Emit streamed ADK-style text events exceeding PREFETCH_MIN_CHARS before done.
+        enqueue("event", {"type": "text", "delta": "A" * (reply_suggest.PREFETCH_MIN_CHARS + 10)})
+        # Worker should already start in parallel before the tail finishes.
+        assert started.wait(timeout=1.0), "reply suggestions should start before done once enough text arrives"
+        enqueue("event", {"type": "text", "delta": " tail."})
+        done_seen_before_start.append(True)
+        enqueue("done")
+
+    t0 = time.monotonic()
+    out = run(reply_suggest.with_reply_suggestions(streaming_produce, "Explain", generate, lambda c: c.text))
+    elapsed = time.monotonic() - t0
+    assert done_seen_before_start == [True]
+    assert [k for k, _ in out] == ["event", "event", "event", "done"]
+    assert out[-2][1] == {"type": "reply_suggestions", "replies": ["Tell me more", "Show example"]}
+    assert elapsed < 1.0
+
+
+def test_with_reply_suggestions_timeout_fails_open_within_wait_cap():
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def slow_generate(prompt, schema):
+        release.wait(timeout=2.0)
+        return '{"replies": ["Too late"]}'
+
+    try:
+        t0 = time.monotonic()
+        out = run(reply_suggest.with_reply_suggestions(
+            produce, "Trip?", slow_generate, lambda c: c.text, wait_seconds=0.1))
+        elapsed = time.monotonic() - t0
+        assert [k for k, _ in out] == ["chunk", "chunk", "done"]
+        assert elapsed < 0.6
+    finally:
+        release.set()
+
+
+def test_wait_seconds_default_reads_and_clamps_env(monkeypatch):
+    monkeypatch.delenv("REPLY_SUGGEST_WAIT_SECONDS", raising=False)
+    assert reply_suggest.wait_seconds_default() == reply_suggest.WAIT_SECONDS
+    monkeypatch.setenv("REPLY_SUGGEST_WAIT_SECONDS", "1.25")
+    assert reply_suggest.wait_seconds_default() == 1.25
+    monkeypatch.setenv("REPLY_SUGGEST_WAIT_SECONDS", "0.001")
+    assert reply_suggest.wait_seconds_default() == reply_suggest.WAIT_MIN_SECONDS
+    monkeypatch.setenv("REPLY_SUGGEST_WAIT_SECONDS", "99")
+    assert reply_suggest.wait_seconds_default() == reply_suggest.WAIT_MAX_SECONDS
+    monkeypatch.setenv("REPLY_SUGGEST_WAIT_SECONDS", "not-a-number")
+    assert reply_suggest.wait_seconds_default() == reply_suggest.WAIT_SECONDS

@@ -722,11 +722,8 @@ def agent_route(agent_mode, decide):
     return route
 
 
-def route_agent(messages, attachments, system, observer=None):
-    """Returns "chat" (direct reply, no Search) or "agent" (full pipeline).
-
-    Free checks first (greetings / clear task words), then one cheap model call (low thinking, small output,
-    JSON). Any router failure falls back to a heuristic: long messages -> agent, short ones -> chat."""
+def heuristic_route(messages):
+    """Deterministic, zero-LLM route check: "chat", "code", "agent", or None when ambiguous."""
     text = last_user_text(messages)
     if not text or _GREETING.match(text):
         return "chat"
@@ -736,6 +733,18 @@ def route_agent(messages, attachments, system, observer=None):
         return "agent"
     if _IDENTITY_FOLLOWUP.match(text):
         return "chat"
+    return None
+
+
+def route_agent(messages, attachments, system, observer=None):
+    """Returns "chat" (direct reply, no Search) or "agent" (full pipeline).
+
+    Free checks first (greetings / clear task words), then one cheap model call (low thinking, small output,
+    JSON). Any router failure falls back to a heuristic: long messages -> agent, short ones -> chat."""
+    hit = heuristic_route(messages)
+    if hit is not None:
+        return hit
+    text = last_user_text(messages)
     fallback = "agent" if len(text.split()) > 12 else "chat"
     try:
         # The router only picks a route: it needs Dua AI's identity and memory,
@@ -1172,6 +1181,10 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             route = "agent"
         elif agent_adk.enabled() and agent_models.routes():
             route = agent_route(current_owner.get("agent_mode"), lambda: "agent")
+        elif agent_adk.enabled():
+            # Unified ADK pre-answer routing: deterministic heuristics first (zero LLM calls),
+            # then let ADK's single planning path decide instead of paying route_agent + controller serially.
+            route = agent_route(current_owner.get("agent_mode"), lambda: heuristic_route(messages) or "agent")
         else:
             route = agent_route(current_owner.get("agent_mode"), lambda: (
                 route_agent(messages, attachments, system, observer=trace) if trace
