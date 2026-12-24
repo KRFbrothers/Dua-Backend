@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { handleService } from '../src/server/service-handler.mjs';
-import { buildFcmV1Payload, sendFcmV1Message, dispatchPushNotification } from '../src/core/notifications.mjs';
-import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
+import { buildFcmV1Payload, getGoogleOAuth2AccessToken, sendFcmV1Message, dispatchPushNotification } from '../src/core/notifications.mjs';
+import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
 
 const env = { ...filesEnv, FCM_PROJECT_ID: 'test-dua-firebase' };
 
@@ -371,4 +372,51 @@ test('Phase 5B: Security & owner lock: unauthenticated and non-owner requests ar
   const badOwnerFetcher = router(db.routes, { email: 'stranger@example.com' });
   const forbidden = await handleService(call('GET', '/api/notifications'), { env, fetcher: badOwnerFetcher });
   assert.equal(forbidden.status, 403);
+});
+
+test('SSRF redirect guard: all four credentialed notification fetches set redirect: error and fail closed on 3xx', async () => {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const seen = [];
+  const redirectRejectFetcher = async (url, init) => {
+    seen.push({ url: String(url), redirect: init?.redirect });
+    assert.equal(init?.redirect, 'error', `Expected redirect: 'error' for ${url}`);
+    throw new TypeError('unexpected redirect');
+  };
+
+  // 1 & 2. OAuth2 token exchange + GCE metadata token fetch both set redirect: 'error' and never follow redirects
+  const oauthToken = await getGoogleOAuth2AccessToken({
+    env: { FCM_CLIENT_EMAIL: 'svc@test.iam.gserviceaccount.com', FCM_PRIVATE_KEY: pem },
+    fetcher: redirectRejectFetcher,
+  });
+  assert.equal(oauthToken, null);
+  assert.deepEqual(seen.map(item => item.url), [
+    'https://oauth2.googleapis.com/token',
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+  ]);
+
+  // 3. sendFcmV1Message sets redirect: 'error' and rejects on redirect
+  await assert.rejects(
+    () => sendFcmV1Message({
+      projectId: 'dua-project',
+      accessToken: 'test-oauth2-token',
+      messagePayload: buildFcmV1Payload({ token: 'dev-1', title: 'Hi', body: 'Body' }),
+      fetcher: redirectRejectFetcher,
+    }),
+    TypeError
+  );
+  assert.equal(seen.at(-1).url, 'https://fcm.googleapis.com/v1/projects/dua-project/messages:send');
+  assert.equal(seen.at(-1).redirect, 'error');
+
+  // 4. dispatchPushNotification Supabase token query sets redirect: 'error' and fails closed on redirect
+  const dispatched = await dispatchPushNotification({
+    ownerId: UID,
+    ownerToken: 'user-token',
+    notification: { title: 'Hi', body: 'Body' },
+    env,
+    fetcher: redirectRejectFetcher,
+  });
+  assert.deepEqual(dispatched, { dispatched: false, reason: 'tokens_fetch_failed', count: 0 });
+  assert.match(seen.at(-1).url, /\/rest\/v1\/dua_device_tokens\?/);
+  assert.equal(seen.at(-1).redirect, 'error');
 });

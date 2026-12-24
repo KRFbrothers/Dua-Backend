@@ -11,6 +11,7 @@
 //   POST /v1beta/interactions {model, input:[{type:"text"}, {type:"image", data, mime_type}], response_format:{type:"image", aspect_ratio, image_size}, store}
 //     → {status, steps:[{type:"model_output", content:[{type:"image", data, mime_type} | {type:"text", text}]}]}. One image per call.
 import { readJsonLimited } from './limited-json.mjs';
+import { fetchPublicHttps, publicUrl, PublicHttpsError } from './public-https.mjs';
 
 export const XAI_BASE = 'https://api.x.ai';
 export const GEMINI_INTERACTIONS = 'https://generativelanguage.googleapis.com/v1beta/interactions';
@@ -146,11 +147,64 @@ export async function callProvider(provider, request, { fetcher = fetch, signal,
   return data;
 }
 
-/** Downloads a provider media URL (HTTPS only) with a byte cap. Returns null when larger than maxBytes. */
-export async function downloadMedia(url, maxBytes, { fetcher = fetch, signal, timeoutMs = 120000 } = {}) {
-  if (!/^https:\/\//.test(url)) throw new ImagineError('Invalid media link.', 502);
-  const response = await fetcher(url, { redirect: 'follow', signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(timeoutMs)]) });
-  if (!response.ok) throw new ImagineError(response.status === 404 || response.status === 403 ? 'The finished video link expired. Start the video again.' : 'The finished video could not be downloaded. Retry.', response.status === 404 || response.status === 403 ? 410 : 502, { retryable: response.status >= 500 });
+const MAX_MEDIA_REDIRECTS = 3;
+const MEDIA_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const mediaStatusError = status => new ImagineError(
+  status === 404 || status === 403 ? 'The finished video link expired. Start the video again.' : 'The finished video could not be downloaded. Retry.',
+  status === 404 || status === 403 ? 410 : 502,
+  { retryable: status >= 500 }
+);
+
+function parseMediaUrl(value, base) {
+  try { return publicUrl(value, { base, blockSensitiveQuery: false }); }
+  catch { throw new ImagineError('Invalid media link.', 502); }
+}
+
+/** Downloads a provider media URL (public HTTPS with DNS pinning and <=3 validated redirects) with a byte cap. Returns null when larger than maxBytes. */
+export async function downloadMedia(url, maxBytes, { fetcher = fetch, resolve, request, signal, timeoutMs = 120000 } = {}) {
+  if (resolve || request || !fetcher || fetcher === fetch) {
+    try {
+      const result = await fetchPublicHttps(url, {
+        signal,
+        resolve,
+        request,
+        timeoutMs,
+        maxRedirects: MAX_MEDIA_REDIRECTS,
+        maxBytes,
+        blockSensitiveQuery: false,
+        validateResponse(response) {
+          if (response.statusCode < 200 || response.statusCode >= 300) throw mediaStatusError(response.statusCode);
+        },
+      });
+      return result.body;
+    } catch (error) {
+      if (error instanceof ImagineError) throw error;
+      if (error instanceof PublicHttpsError) {
+        if (error.code === 'TOO_LARGE') return null;
+        if (error.code === 'UNSAFE_URL' || error.code === 'TOO_MANY_REDIRECTS' || error.code === 'INVALID_REDIRECT') {
+          throw new ImagineError('Invalid media link.', 502);
+        }
+        if (error.code === 'ABORTED') throw signal?.reason ?? new DOMException('Aborted', 'AbortError');
+        if (error.code === 'TIMEOUT') throw new ImagineError('The finished video could not be downloaded. Retry.', 504, { retryable: true });
+      }
+      throw new ImagineError('The finished video could not be downloaded. Retry.', 502, { retryable: true });
+    }
+  }
+  // Injected test fetcher path: still validates every hop with publicUrl and caps redirects.
+  let current = parseMediaUrl(url);
+  let response;
+  for (let redirects = 0; ; redirects++) {
+    response = await fetcher(current.href, {
+      redirect: 'manual',
+      signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(timeoutMs)]),
+    });
+    if (!MEDIA_REDIRECT_STATUSES.has(response.status)) break;
+    await response.body?.cancel().catch(() => {});
+    const location = response.headers.get('location');
+    if (!location || redirects >= MAX_MEDIA_REDIRECTS) throw new ImagineError('Invalid media link.', 502);
+    current = parseMediaUrl(location, current);
+  }
+  if (!response.ok) throw mediaStatusError(response.status);
   const length = response.headers.get('content-length');
   if (length && Number(length) > maxBytes) { await response.body?.cancel().catch(() => {}); return null; }
   const reader = response.body?.getReader();
