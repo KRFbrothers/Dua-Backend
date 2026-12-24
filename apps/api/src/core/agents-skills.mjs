@@ -113,12 +113,12 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
         return await handleAgentCatalog(request, { url, parts, db, rowsOf, ownerFilter, owner });
       }
       if (parts.length >= 4 && parts[3] === 'instructions') {
-        return await handleAgentInstructionsRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher });
+        return await handleAgentInstructionsRoutes(request, { url, parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher });
       }
       if (parts.length >= 4 && parts[3] === 'triggers') {
-        return await handleAgentTriggersRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher });
+        return await handleAgentTriggersRoutes(request, { url, parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher });
       }
-      return await handleAgentRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher });
+      return await handleAgentRoutes(request, { url, parts, sub, db, rowsOf, ownerFilter, owner, env, fetcher });
     }
 
     if (resource === 'skills') {
@@ -127,7 +127,7 @@ export async function handleAgentsSkills(request, { env = process.env, fetcher =
       if (catalogRoute || installRoute) {
         return await handleSkillCatalog(request, { url, parts, db, rowsOf, ownerFilter, owner, starterMap });
       }
-      return await handleSkillRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, starters, starterMap });
+      return await handleSkillRoutes(request, { url, parts, sub, db, rowsOf, ownerFilter, owner, starters, starterMap });
     }
 
     return noStore('Not found.', 404);

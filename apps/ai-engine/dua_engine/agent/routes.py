@@ -4,6 +4,7 @@ Moved from app.py without behaviour changes. Handlers import ``app`` at request 
 app-level helper or setting as ``engine.NAME``, so monkeypatching ``app`` in tests still applies.
 """
 
+import copy
 import os
 
 from flask import g, jsonify, request
@@ -148,21 +149,49 @@ def register_agent_routes(app):
         decision = data.get("decision") if isinstance(data, dict) else None
         if not isinstance(action_id, str) or not engine.APPROVAL_ID.fullmatch(action_id) or decision not in ("approve", "reject"):
             return engine.no_store(jsonify({"error": "Invalid request."}), 400)
+        from dua_engine.agent import agent_store
+        owner_id = getattr(g, "owner_id", None)
+        store = agent_store.approvals()
         try:
-            from dua_engine.agent import agent_store
-            action = agent_store.approvals().take(action_id, getattr(g, "owner_id", None))
+            action = store.take(action_id, owner_id)
         except agent_safety.ApprovalError as error:
             return engine.no_store(jsonify({"error": error.message}), error.status)
         except Exception:  # noqa: BLE001
-            return engine.no_store(jsonify({"error":"Approval storage is unavailable. No action was executed."}),503)
+            return engine.no_store(jsonify({"error": "Approval storage is unavailable. No action was executed."}), 503)
         if decision == "reject":
             app.logger.info("agent action rejected: %s", action["tool"])
             return engine.no_store(jsonify({"status": "rejected", "tool": action["tool"],
                                      "text": f"You declined: {action['title']}. Nothing was changed."}))
+        original_args = copy.deepcopy(action["args"])
+        outcome_uncertain = False
         try:
-            ok, text = agent_safety.execute(action, engine.approval_env(getattr(g, "owner_id", None), getattr(g, "owner_token", "")))
+            ok, text = agent_safety.execute(action, engine.approval_env(owner_id, getattr(g, "owner_token", "")))
         except Exception as error:  # noqa: BLE001
-            app.logger.error("agent action failed (%s)",type(error).__name__)
-            ok, text = False, f"{action['title']} failed. Nothing more will be retried; ask the agent again if needed."
+            app.logger.error("agent action failed (%s)", type(error).__name__)
+            ok, outcome_uncertain = False, True
+            text = ""
         app.logger.info("agent action approved: %s (%s)", action["tool"], "done" if ok else "failed")
-        return engine.no_store(jsonify({"status": "done" if ok else "failed", "tool": action["tool"], "text": text}))
+        if ok:
+            return engine.no_store(jsonify({"status": "done", "tool": action["tool"], "text": text}))
+        retry_action = None
+        try:
+            retry_action = agent_safety.reissue_retry(store, action, owner_id, args=original_args)
+        except Exception as error:  # noqa: BLE001
+            app.logger.warning("agent action retry reissue skipped (%s)", type(error).__name__)
+        if outcome_uncertain:
+            if retry_action is not None:
+                text = (f"{action['title']} failed and the outcome could not be confirmed. "
+                        "Check the destination before approving the retry card.")
+            else:
+                text = (f"{action['title']} failed and the outcome could not be confirmed. "
+                        "Check the destination before asking the agent again.")
+        payload = {
+            "status": "failed",
+            "tool": action["tool"],
+            "text": text,
+            "retryable": retry_action is not None,
+            "outcomeUncertain": outcome_uncertain,
+        }
+        if retry_action is not None:
+            payload["retryApproval"] = agent_safety.event(retry_action)
+        return engine.no_store(jsonify(payload))
