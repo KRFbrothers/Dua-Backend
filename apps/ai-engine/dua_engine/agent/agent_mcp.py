@@ -261,6 +261,9 @@ def _config_key(config):
                           .encode('utf-8')).hexdigest()
 
 
+CLOSE_TIMEOUT_SECONDS = 10.0
+
+
 class McpPool:
     """Keeps one McpToolset per server config open on a dedicated event-loop thread so calls reuse the MCP session.
 
@@ -268,13 +271,16 @@ class McpPool:
     replaced after `max_age` seconds, closed after `idle` seconds without use (swept every `sweep` seconds), and
     dropped whenever an operation on it fails or times out. Server stderr goes to /dev/null."""
 
-    def __init__(self, idle=IDLE_SECONDS, max_age=MAX_SESSION_SECONDS, sweep=60.0, clock=time.monotonic):
+    def __init__(self, idle=IDLE_SECONDS, max_age=MAX_SESSION_SECONDS, sweep=60.0, clock=time.monotonic,
+                 close_timeout=CLOSE_TIMEOUT_SECONDS):
         self.idle, self.max_age, self.sweep, self.clock = idle, max_age, sweep, clock
+        self.close_timeout = close_timeout
         self._lock = threading.Lock()
         self._loop = None
         self._pid = None
         self._sessions = {}
-        self._creating = None
+        self._key_locks = {}
+        self._closing = set()
         self._errlog = None
 
     def _ensure_loop(self):
@@ -294,9 +300,29 @@ class McpPool:
                 self._errlog = open(os.devnull, 'w', encoding='utf-8')  # noqa: SIM115 - one per process, kept open
             threading.Thread(target=main, name='dua-mcp-pool', daemon=True).start()
             started.wait(5)
-            # A forked child or a stopped loop starts clean: sessions of another loop cannot be used here.
-            self._loop, self._pid, self._sessions, self._creating = loop, os.getpid(), {}, None
+            # A forked child or a stopped loop starts clean: sessions and locks of another loop cannot be used here.
+            self._loop, self._pid = loop, os.getpid()
+            self._sessions, self._key_locks, self._closing = {}, {}, set()
             return loop
+
+    def _key_lock(self, key):
+        lock = self._key_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._key_locks[key] = lock
+        return lock
+
+    async def _close_session(self, session):
+        try:
+            await asyncio.wait_for(session.toolset.close(), timeout=self.close_timeout)
+        except Exception as exc:  # noqa: BLE001 - closing must never fail the caller; type logged
+            print(f'[dua-agent] mcp session close failed ({type(exc).__name__})', file=sys.stderr)
+
+    def _schedule_close(self, session):
+        task = asyncio.get_running_loop().create_task(self._close_session(session))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        return task
 
     def run(self, config, timeout, work) -> Any:
         """Runs `await work(toolset)` on the pooled session for `config`, under an overall deadline."""
@@ -309,27 +335,31 @@ class McpPool:
             raise
 
     async def _acquire(self, key, config, timeout):
-        if self._creating is None:
-            self._creating = asyncio.Lock()
-        async with self._creating:
-            now = self.clock()
-            session = self._sessions.get(key)
-            if session is not None and session.busy == 0 and (
-                    now - session.created >= self.max_age or now - session.used >= self.idle):
-                await self._drop(key, session)
-                session = None
-            if session is None:
-                from google.adk.tools.mcp_tool import McpToolset
-                params = connection_params(config, timeout)
-                errlog = self._errlog
-                if errlog is None:  # opened by _ensure_loop before any operation can reach here
-                    raise McpError('MCP pool is not running')
-                session = _Session(McpToolset(connection_params=params, tool_filter=tool_names(config),
-                                              errlog=errlog), now)
-                self._sessions[key] = session
-            session.busy += 1
-            session.used = now
-            return session
+        expired = None
+        try:
+            async with self._key_lock(key):
+                now = self.clock()
+                session = self._sessions.get(key)
+                if session is not None and session.busy == 0 and (
+                        now - session.created >= self.max_age or now - session.used >= self.idle):
+                    expired = session
+                    del self._sessions[key]
+                    session = None
+                if session is None:
+                    from google.adk.tools.mcp_tool import McpToolset
+                    params = connection_params(config, timeout)
+                    errlog = self._errlog
+                    if errlog is None:  # opened by _ensure_loop before any operation can reach here
+                        raise McpError('MCP pool is not running')
+                    session = _Session(McpToolset(connection_params=params, tool_filter=tool_names(config),
+                                                  errlog=errlog), now)
+                    self._sessions[key] = session
+                session.busy += 1
+                session.used = now
+                return session
+        finally:
+            if expired is not None:
+                self._schedule_close(expired)
 
     async def _operate(self, config, timeout, work):
         key = _config_key(config)
@@ -349,10 +379,7 @@ class McpPool:
     async def _drop(self, key, session):
         if self._sessions.get(key) is session:
             del self._sessions[key]
-        try:
-            await session.toolset.close()
-        except Exception as exc:  # noqa: BLE001 - closing must never fail the caller; type logged
-            print(f'[dua-agent] mcp session close failed ({type(exc).__name__})', file=sys.stderr)
+        await self._close_session(session)
 
     def _sweep_tick(self):
         loop = asyncio.get_running_loop()
@@ -364,10 +391,18 @@ class McpPool:
         for key, session in list(self._sessions.items()):
             if session.busy == 0 and (now - session.used >= self.idle or now - session.created >= self.max_age):
                 await self._drop(key, session)
+        for key, lock in list(self._key_locks.items()):
+            if key not in self._sessions and not lock.locked():
+                self._key_locks.pop(key, None)
 
     async def _close_all(self):
-        for key, session in list(self._sessions.items()):
-            await self._drop(key, session)
+        sessions = list(self._sessions.items())
+        self._sessions.clear()
+        self._key_locks.clear()
+        tasks = [self._close_session(session) for _, session in sessions]
+        pending = list(self._closing)
+        if tasks or pending:
+            await asyncio.gather(*tasks, *pending, return_exceptions=True)
 
     def size(self):
         return len(self._sessions)

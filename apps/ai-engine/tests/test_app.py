@@ -95,7 +95,7 @@ def test_unsupported_model_gets_notice(client, fake):
 def test_errors_do_not_leak(client, fake):
     fake.fail = True
     r = client.post("/api/chat", json={"messages": HISTORY, "stream": True})
-    assert events(r) == [{"type": "error", "message": engine.GENERIC_ERROR, "status": 502}]
+    assert events(r) == [{"type": "error", "message": engine.GENERIC_ERROR, "status": 502, "code": "upstream_error", "retryable": True}]
     assert "secret" not in r.get_data(as_text=True)
 
 
@@ -197,7 +197,10 @@ def test_vertex_error_after_partial_text_keeps_text_and_does_not_emit_done(clien
         return chunks()
     monkeypatch.setattr(fake, "generate_content", generate)
     response = client.post("/api/chat", json={"messages": HISTORY, "stream": True})
-    assert events(response) == [{"type": "text", "delta": "Partial"}, {"type": "error", "message": engine.GENERIC_ERROR, "status": 502}]
+    assert events(response) == [
+        {"type": "text", "delta": "Partial"},
+        {"type": "error", "message": engine.GENERIC_ERROR, "status": 502, "code": "upstream_error", "retryable": True},
+    ]
     assert "secret Vertex detail" not in response.get_data(as_text=True)
 
 
@@ -577,7 +580,8 @@ def test_save_chat_artifact_writes_a_chat_row_and_version_one_with_the_owner_tok
     assert row["size_bytes"] == len(ARTIFACT_PAGE.encode()) and row["title"] == "Bakery Landing"
     assert row["preview"] and "<" not in row["preview"] and len(row["preview"]) <= agent_context.ARTIFACT_PREVIEW_MAX
     assert version == {"owner_id": "verified-owner", "artifact_id": artifact_id, "version_num": 1,
-                       "content": ARTIFACT_PAGE, "prompt_note": "Saved from chat"}
+                       "content": ARTIFACT_PAGE.replace("<!doctype html>", "<!DOCTYPE html>", 1),
+                       "prompt_note": "Saved from chat"}
     assert all(p.get_header("Authorization") == "Bearer owner-token-xyz" for p in posts)
     assert "service-role-must-not-leak" not in str([p.header_items() for p in posts])
 
@@ -664,7 +668,7 @@ def test_plain_chat_in_a_channel_follows_the_rules_without_the_tool(client, fake
     assert "- Skip ads" in fake.systems[-1] and "save_channel_rule" not in fake.systems[-1]
 
 
-# --- Partial reply persistence with status metadata (202701070001) ------------------------------------------
+# --- Partial reply persistence with status metadata (202701070003) ------------------------------------------
 def test_disconnect_mid_stream_persists_partial_reply_and_skips_artifact_autosave(client, fake, memories, monkeypatch):
     artifact_calls = []
     monkeypatch.setattr(agent_context, "save_chat_artifact", lambda *a, **k: artifact_calls.append(a))

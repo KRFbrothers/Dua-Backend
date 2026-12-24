@@ -1,4 +1,5 @@
 """Gemini/Vertex AI client setup, retry logic, GenaiModel adapter, and content/tool factories."""
+import math
 import os
 import random
 
@@ -69,6 +70,88 @@ def rate_limited_error(error):
     """True for 429 / RESOURCE_EXHAUSTED (Vertex quota or rate limit)."""
     code = getattr(error, "code", None) or getattr(error, "status_code", None)
     return code == 429 or "RESOURCE_EXHAUSTED" in str(error).upper()
+
+
+def _retry_after_seconds(error):
+    """Extracts a bounded positive integer retry delay in seconds from an upstream exception, or None."""
+    candidates = []
+    for attr in ("retry_after", "retry_after_seconds", "retryAfterSeconds"):
+        val = getattr(error, attr, None)
+        if val is not None:
+            candidates.append(val)
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        header = headers.get("retry-after") or headers.get("Retry-After")
+        if header is not None:
+            candidates.append(header)
+    valid = []
+    for item in candidates:
+        if isinstance(item, bool):
+            continue
+        try:
+            num = float(item)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num) and 0 < num <= 604800:
+            valid.append(math.ceil(num))
+    return max(valid) if valid else None
+
+
+def classify_upstream_error(error):
+    """Maps an upstream exception to a safe structured error record without leaking raw provider text."""
+    engine = _engine()
+    code = getattr(error, "code", None) or getattr(error, "status_code", None)
+    text = str(error).upper()
+    name = type(error).__name__.upper()
+    if rate_limited_error(error):
+        delay = _retry_after_seconds(error)
+        info = {
+            "code": "rate_limited",
+            "retryable": True,
+            "message": "The AI provider is temporarily rate limited. Please wait and try again.",
+            "status": 429,
+        }
+        if delay is not None:
+            info["retryAfterSeconds"] = delay
+        return info
+    if (
+        "CONTEXT_LENGTH" in text
+        or "CONTEXT LENGTH" in text
+        or "MAX_TOKENS" in text
+        or "TOO MANY TOKENS" in text
+        or "INPUT IS TOO LONG" in text
+        or "PAYLOAD SIZE EXCEEDS" in text
+        or ("TOKEN" in text and any(k in text for k in ("LIMIT", "EXCEED", "TOO LONG", "MAXIMUM")))
+        or ("CONTEXT" in text and any(k in text for k in ("LIMIT", "EXCEED", "TOO LONG", "WINDOW")))
+    ):
+        return {
+            "code": "context_limit",
+            "retryable": False,
+            "message": "This conversation is too long for the model context limit. Start a new chat or shorten your message.",
+            "status": 400,
+        }
+    if (
+        isinstance(error, TimeoutError)
+        or code in (408, 504)
+        or "DEADLINE_EXCEEDED" in text
+        or "DEADLINEEXCEEDED" in name
+        or "TIMEOUT" in text
+        or "TIMED OUT" in text
+        or "TIMEOUT" in name
+    ):
+        return {
+            "code": "timeout",
+            "retryable": True,
+            "message": "The AI engine timed out before completing the reply. Please try again.",
+            "status": 504,
+        }
+    return {
+        "code": "upstream_error",
+        "retryable": True,
+        "message": engine.GENERIC_ERROR,
+        "status": 502,
+    }
 
 
 def chat_retry_delay():

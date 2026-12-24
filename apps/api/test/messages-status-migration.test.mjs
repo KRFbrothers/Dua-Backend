@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { MIGRATIONS } from './migration-tables.mjs';
 
-// 202701070001: dua_messages.status ('completed' | 'partial') and column-level authenticated INSERT grant.
-const MIG = MIGRATIONS + '202701070001_dua_messages_status.sql';
-const ROLLBACK = MIGRATIONS + '../rollbacks/202701070001_dua_messages_status.rollback.sql';
+// 202701070003: dua_messages.status ('completed' | 'partial') and column-level authenticated INSERT grant.
+const MIG = MIGRATIONS + '202701070003_dua_messages_status.sql';
+const ROLLBACK = MIGRATIONS + '../rollbacks/202701070003_dua_messages_status.rollback.sql';
 const strip = sql => sql.replace(/^\s*--.*$/gm, '');
 
-test('202701070001 adds dua_messages.status with check constraint and insert-only authenticated grant', async () => {
+test('202701070003 adds dua_messages.status with check constraint and insert-only authenticated grant', async () => {
   const sql = strip(await readFile(MIG, 'utf8'));
   assert.match(sql, /^\s*begin;[\s\S]*commit;\s*$/i);
   assert.match(sql, /set local lock_timeout = '10s';/i);
@@ -25,7 +25,7 @@ test('202701070001 adds dua_messages.status with check constraint and insert-onl
   assert.doesNotMatch(sql, /to anon/i);
 });
 
-test('202701070001 rollback drops status constraint and column idempotently', async () => {
+test('202701070003 rollback drops status constraint and column idempotently', async () => {
   const rollback = strip(await readFile(ROLLBACK, 'utf8'));
   assert.match(rollback, /^\s*begin;[\s\S]*commit;\s*$/i);
   assert.match(rollback, /set local lock_timeout = '10s';/i);

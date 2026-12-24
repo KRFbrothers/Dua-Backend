@@ -4,7 +4,7 @@
 -- and grants `authenticated` column-level INSERT access to `status` (matching 202611260002's
 -- narrowed INSERT grant). Existing rows default to 'completed'. Owner-only RLS policies and the
 -- single-insert model (no UPDATE on content or status) stay unchanged.
--- Rollback: supabase/rollbacks/202701070001_dua_messages_status.rollback.sql
+-- Rollback: supabase/rollbacks/202701070003_dua_messages_status.rollback.sql
 begin;
 set local lock_timeout = '10s';
 

@@ -54,13 +54,14 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
   if (parts.length >= 3 && !ID.test(id)) return noStore('Not found.', 404);
   if (parts.length === 4 && !resource.subActions.includes(action)) return noStore('Not found.', 404);
 
-  // GET /api/memories/topics and POST /api/memories/read-all are matched before /:id.
+  // GET /api/memories/topics, POST /api/memories/read-all, and POST /api/memories/forget-all are matched before /:id.
   const topicsRoute = parts.length === 3 && parts[1] === 'memories' && id === 'topics' && request.method === 'GET';
   const readAllRoute = parts.length === 3 && parts[1] === 'memories' && id === 'read-all' && request.method === 'POST';
+  const forgetAllRoute = parts.length === 3 && parts[1] === 'memories' && id === 'forget-all' && request.method === 'POST';
 
-  const allowed = parts.length === 2 ? ['GET', 'POST'] :
+  const allowed = parts.length === 2 ? (parts[1] === 'memories' ? ['GET', 'POST', 'DELETE'] : ['GET', 'POST']) :
     topicsRoute ? ['GET'] :
-    readAllRoute ? ['POST'] :
+    readAllRoute || forgetAllRoute ? ['POST'] :
     parts.length === 3 ? (parts[1] === 'artifacts' ? ['DELETE', 'GET', 'PATCH', 'PUT'] : ['DELETE', 'GET', 'PUT']) :
     (action === 'versions' || action === 'file' ? ['GET'] : ['POST']);
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
@@ -81,7 +82,7 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
       return await handleArtifactsRoute(request, { parts, id, action, base, headers, db, owner, ownerFilter, env, fetcher });
     }
     return await handleMemoriesRoute(request, {
-      parts, id, action, topicsRoute, readAllRoute, base, headers, db, owner, ownerFilter, fetcher,
+      parts, id, action, topicsRoute, readAllRoute, forgetAllRoute, base, headers, db, owner, ownerFilter, fetcher,
     });
   } catch (error) {
     if (error instanceof Response) return error;

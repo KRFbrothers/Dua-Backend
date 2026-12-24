@@ -595,16 +595,21 @@ export async function prepareConversationChat(request, data, { env = process.env
     ? AbortSignal.any([request.signal, secondaryController.signal])
     : secondaryController.signal;
 
+  const temporary = data.temporary === true;
+  const useMemory = data.useMemory !== false && !temporary;
+
   // Start all independent PostgREST reads concurrently after owner verification succeeds.
   // Only the caller's own conversation: anything else is 404 (shared groups were removed on 2026-12-15).
   const convPromise = db('dua_conversations', `?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
     method: 'GET',
   });
   // Phase 3: privacy-safe memories ('global' + 'group:<conversationId>' only; never leaks other threads).
-  const memoriesPromise = loadPrivacySafeMemories({
-    base, headers, ownerId: convOwnerId, conversationId, fetcher,
-    signal: secondarySignal, limit: 10, query: userContent,
-  });
+  const memoriesPromise = useMemory
+    ? loadPrivacySafeMemories({
+        base, headers, ownerId: convOwnerId, conversationId, fetcher,
+        signal: secondarySignal, limit: 10, query: userContent,
+      })
+    : Promise.resolve([]);
   // Phase 4A + Phase 5: assigned group agents for this conversation.
   const assignedAgentsPromise = (async () => {
     try {
@@ -808,7 +813,7 @@ export async function prepareConversationChat(request, data, { env = process.env
       });
       let saveRes = await postAssistantRow(assistantRow);
       // Pre-migration fallback: if dua_messages.status is missing (400) or lacks its insert grant (403),
-      // retry once without status so replies are never dropped before 202701070001 is applied.
+      // retry once without status so replies are never dropped before 202701070003 is applied.
       if (saveRes.status === 400 || saveRes.status === 403) {
         const { status: _omittedStatus, ...fallbackRow } = assistantRow;
         saveRes = await postAssistantRow(fallbackRow);
@@ -822,6 +827,7 @@ export async function prepareConversationChat(request, data, { env = process.env
       if (messageStatus !== 'partial') {
         // Phase 3: trigger background auto-extraction of durable facts from this turn. New memories
         // default to scope 'global' (no shared groups any more, 2026-12-15).
+        if (useMemory) {
         triggerMemoryAutoExtraction({
           userText: userContent,
           assistantText: text,
@@ -832,7 +838,9 @@ export async function prepareConversationChat(request, data, { env = process.env
           env,
           fetcher,
         });
+        }
         // Artifacts v2: a page, image or long document in this reply goes into the owner's library.
+        if (!temporary) {
         triggerArtifactAutoSave({
           assistantText: text,
           userText: userContent,
@@ -842,6 +850,7 @@ export async function prepareConversationChat(request, data, { env = process.env
           env,
           fetcher,
         });
+        }
       }
       return Array.isArray(saved) ? saved[0] : null;
     },

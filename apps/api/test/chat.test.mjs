@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handleChat, providerConfiguration, validateChat } from '../src/core/providers.mjs';
+import { handleChat, providerConfiguration, relayStream, validateChat } from '../src/core/providers.mjs';
+import { eventStreamResponse } from '../src/core/sse.mjs';
 import { handleService, chatDeadlineMs } from '../src/server/service-handler.mjs';
 import { validateCloudSnapshot } from '../src/core/cloud-snapshot.mjs';
 import { mockFetch, chatRequest, readEvents, sseResponse, sse, env, b64 } from './helpers.mjs';
@@ -98,6 +99,8 @@ test('stream: provider errors use error events while setup errors stay JSON', as
   assert.equal(events.length, 1);
   assert.equal(events[0].type, 'error');
   assert.equal(events[0].status, 429);
+  assert.equal(events[0].code, 'rate_limited');
+  assert.equal(events[0].retryable, true);
   assert.equal(events[0].upstreamStatus, 429);
   assert.equal(events[0].retryAfterSeconds, 30);
   assert.match(events[0].message, /Grok quota limit/);
@@ -188,4 +191,71 @@ test('direct_reply: invalid input through the service is a 400 JSON error before
     assert.equal(typeof (await response.json()).error, 'string');
     assert.equal(fetcher.calls.length, 0);
   }
+});
+
+test('stream: relayStream and eventStreamResponse emit normalized code and retryable fields', async () => {
+  const provider = { name: 'ChatGPT', type: 'responses' };
+  const runRelay = async (response, signal) => {
+    const sent = [];
+    await relayStream({ provider, response, reasoning: false, signal, send: event => sent.push(event) });
+    return sent;
+  };
+
+  // Empty reply -> empty_reply, retryable: true
+  const emptyEvents = await runRelay(sseResponse([sse({ type: 'response.completed' })]), new AbortController().signal);
+  assert.equal(emptyEvents[0].code, 'empty_reply');
+  assert.equal(emptyEvents[0].retryable, true);
+  assert.equal(emptyEvents[0].status, 422);
+
+  // Mid-stream provider error -> stream_interrupted, retryable: true
+  const midEvents = await runRelay(sseResponse([
+    sse({ type: 'response.output_text.delta', delta: 'Partial' }),
+    sse({ type: 'response.failed', response: { error: { message: 'secret' } } }),
+  ]), new AbortController().signal);
+  assert.equal(midEvents.at(-1).code, 'stream_interrupted');
+  assert.equal(midEvents.at(-1).retryable, true);
+  assert.equal(midEvents.at(-1).status, 502);
+
+  // Timeout -> timeout, retryable: true
+  const timeoutCtrl = new AbortController();
+  const timeoutReason = new DOMException('Timed out', 'TimeoutError');
+  const timeoutStream = new ReadableStream({
+    pull() {
+      timeoutCtrl.abort(timeoutReason);
+      throw timeoutReason;
+    },
+  });
+  const timeoutEvents = await runRelay(new Response(timeoutStream, { headers: { 'content-type': 'text/event-stream' } }), timeoutCtrl.signal);
+  assert.equal(timeoutEvents[0].code, 'timeout');
+  assert.equal(timeoutEvents[0].retryable, true);
+  assert.equal(timeoutEvents[0].status, 504);
+
+  // Client abort -> aborted, retryable: false
+  const abortCtrl = new AbortController();
+  const abortReason = new DOMException('Aborted', 'AbortError');
+  const abortStream = new ReadableStream({
+    pull() {
+      abortCtrl.abort(abortReason);
+      throw abortReason;
+    },
+  });
+  const abortEvents = await runRelay(new Response(abortStream, { headers: { 'content-type': 'text/event-stream' } }), abortCtrl.signal);
+  assert.equal(abortEvents[0].code, 'aborted');
+  assert.equal(abortEvents[0].retryable, false);
+  assert.equal(abortEvents[0].status, 504);
+
+  // Reply too long -> reply_too_long, retryable: false
+  const huge = 'x'.repeat(200001);
+  const longEvents = await runRelay(Response.json({ output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: huge }] }] }), new AbortController().signal);
+  assert.equal(longEvents[0].code, 'reply_too_long');
+  assert.equal(longEvents[0].retryable, false);
+  assert.equal(longEvents[0].status, 422);
+
+  // Unexpected throw inside eventStreamResponse -> stream_interrupted, retryable: true
+  const unexpectedRes = eventStreamResponse(async () => { throw new Error('boom'); }, { heartbeatMs: 60000 });
+  const unexpectedEvents = await readEvents(unexpectedRes);
+  assert.equal(unexpectedEvents[0].type, 'error');
+  assert.equal(unexpectedEvents[0].code, 'stream_interrupted');
+  assert.equal(unexpectedEvents[0].retryable, true);
+  assert.equal(unexpectedEvents[0].status, 502);
 });

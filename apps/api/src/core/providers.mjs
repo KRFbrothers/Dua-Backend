@@ -8,7 +8,7 @@ import { citationSources, nativeSearchProviders, preferBrave, searchPlan, xSearc
 import { searchConfiguration } from './search.mjs';
 import { contextBudget, MAX_SUMMARY_CHARS, planContext, promptCacheKey, SUMMARY_INSTRUCTIONS, summaryChunks, summaryContext, summaryPrompt, validContext } from './context.mjs';
 import { buildRequest, extractReply, parseStreamRecord, MAX_REPLY_CHARS, MAX_THINKING_CHARS } from './adapters.mjs';
-import { eventStreamResponse, readSse } from './sse.mjs';
+import { classifyUpstreamStatus, eventStreamResponse, readSse, sseErrorEvent } from './sse.mjs';
 import { validFileRef } from './file-types.mjs';
 import { resolveChatFiles, FileContextError } from './file-context.mjs';
 import { filesConfiguration } from './files.mjs';
@@ -93,7 +93,7 @@ export const MAX_HISTORY_BYTES = 2.5 * 1024 * 1024;
 export const MAX_MESSAGES = 400;
 export const MAX_FILES_PER_MESSAGE = 10;
 const MAX_FILE_REFS = 400;
-const CHAT_KEYS = ['model', 'messages', 'attachments', 'memory', 'web', 'stream', 'mode', 'context', 'xSearch', 'code', 'repository', 'projectId', 'persistence', 'personality', 'conversation_id', 'conversationId', 'agent_id', 'agentId'];
+const CHAT_KEYS = ['model', 'messages', 'attachments', 'memory', 'web', 'stream', 'mode', 'context', 'xSearch', 'code', 'repository', 'projectId', 'persistence', 'personality', 'conversation_id', 'conversationId', 'agent_id', 'agentId', 'temporary', 'useMemory'];
 export function validateChat(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).some(key => !CHAT_KEYS.includes(key))) return ['Invalid request.', 400];
   if (!definitions.some(provider => provider.name === data.model)) return ['Select a supported AI model.', 400];
@@ -115,7 +115,13 @@ export function validateChat(data) {
   if (data.mode === 'build' && !['Dua', 'Gemini'].includes(data.model)) return ['Build mode works with Dua or Gemini. Select one of them.', 400];
   if (!validContext(data.context)) return ['Invalid conversation context.', 400];
   if (data.projectId !== undefined && (!validProjectId(data.projectId) || !data.context?.id)) return ['Invalid project context.', 400];
+  if (data.temporary !== undefined && typeof data.temporary !== 'boolean') return ['Invalid temporary option.', 400];
+  if (data.useMemory !== undefined && typeof data.useMemory !== 'boolean') return ['Invalid useMemory option.', 400];
   const convId = data.conversation_id ?? data.conversationId;
+  if (data.temporary === true) {
+    if (convId !== undefined) return ['Temporary chat cannot be combined with conversation_id.', 400];
+    if (data.persistence !== undefined) return ['Temporary chat cannot be combined with persistence.', 400];
+  }
   if (convId !== undefined) {
     if (typeof convId !== 'string' || !UUID.test(convId)) return ['Invalid conversation_id.', 400];
     if (data.persistence) return ['Choose conversation_id or persistence, not both.', 400];
@@ -139,7 +145,8 @@ function upstreamError(provider, response, reasoning) {
   const retry = response.headers.get('retry-after');
   const seconds = status === 429 && /^\d+$/.test(retry || '') && Number(retry) > 0 && Number(retry) <= 604800 ? Number(retry) : undefined;
   const reasoningHint = reasoning && status === 400 ? ' Reasoning mode needs a reasoning-capable model.' : '';
-  return json({ error: `${provider.name} ${hint}.${reasoningHint} Check hosting settings and retry.`, upstreamStatus: status, ...(seconds ? { retryAfterSeconds: seconds } : {}) }, status === 429 ? 429 : 502, seconds ? { 'Retry-After': String(seconds) } : {});
+  const { code, retryable } = classifyUpstreamStatus(status);
+  return json({ error: `${provider.name} ${hint}.${reasoningHint} Check hosting settings and retry.`, code, retryable, upstreamStatus: status, ...(seconds ? { retryAfterSeconds: seconds } : {}) }, status === 429 ? 429 : 502, seconds ? { 'Retry-After': String(seconds) } : {});
 }
 
 const BASE_PROMPT = 'You are Dua, a helpful AI assistant. Reply in the language the user uses. Be clear and concise.';
@@ -218,25 +225,31 @@ export async function relayStream({ provider, response, sources = [], reasoning,
   } catch (error) {
     const hasText = Boolean(text.trim());
     if (error?.tooLong) {
-      send({ type: 'error', message: hasText ? 'Reply is too long. Partial reply kept; ask for a shorter answer.' : 'Reply is too long. Ask for a shorter answer.', status: 422 });
+      send(sseErrorEvent({ message: hasText ? 'Reply is too long. Partial reply kept; ask for a shorter answer.' : 'Reply is too long. Ask for a shorter answer.', status: 422, code: 'reply_too_long', retryable: false }));
       return;
     }
     if (aborted(error, signal)) {
+      const isTimeout = timedOut(signal);
       const timeoutMessage = hasText
         ? `${provider.name} reply hit the server time limit. Partial reply kept; retry or ask for less.`
         : `${provider.name} reply hit the server time limit. Retry or ask for less.`;
-      send({ type: 'error', message: timedOut(signal) ? timeoutMessage : 'Reply stopped.', status: 504 });
+      send(sseErrorEvent({
+        message: isTimeout ? timeoutMessage : 'Reply stopped.',
+        status: 504,
+        code: isTimeout ? 'timeout' : 'aborted',
+        retryable: isTimeout,
+      }));
       return;
     }
-    send({ type: 'error', message: hasText ? `${provider.name} connection dropped mid-reply. Partial reply kept; retry.` : `${provider.name} connection dropped before replying. Retry.`, status: 502 });
+    send(sseErrorEvent({ message: hasText ? `${provider.name} connection dropped mid-reply. Partial reply kept; retry.` : `${provider.name} connection dropped before replying. Retry.`, status: 502, code: 'stream_interrupted', retryable: true }));
     return;
   }
   if (state.error) {
     const hasText = Boolean(text.trim());
-    send({ type: 'error', message: hasText ? `${provider.name} stopped mid-reply. Partial reply kept; retry.` : `${provider.name} stopped before replying. Retry.`, status: 502 });
+    send(sseErrorEvent({ message: hasText ? `${provider.name} stopped mid-reply. Partial reply kept; retry.` : `${provider.name} stopped before replying. Retry.`, status: 502, code: 'stream_interrupted', retryable: true }));
     return;
   }
-  if (!text.trim()) { send({ type: 'error', message: `${provider.name} did not return a usable text response. Retry.`, status: 422 }); return; }
+  if (!text.trim()) { send(sseErrorEvent({ message: `${provider.name} did not return a usable text response. Retry.`, status: 422, code: 'empty_reply', retryable: true })); return; }
   // Provider-native search: citations arrive with the answer, so sources follow the text.
   if (!brave && state.citations?.length) { sources = citationSources(state.citations); send({ type: 'sources', sources }); }
   const footer = sourcesFooter(sources);
@@ -268,6 +281,8 @@ export async function handleChat(request, { env = process.env, fetcher = fetch, 
       history: { rename: true, pin: true, delete: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY), persistReplies: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY) },
       realtime: { enabled: Boolean(env.SUPABASE_URL && env.SUPABASE_ANON_KEY), tables: ['dua_conversations', 'dua_messages', 'dua_agents', 'dua_artifacts', 'dua_artifact_versions'] },
       passwordReset: true,
+      temporaryChat: true,
+      memoryToggle: true,
       code: codeExecutionConfiguration(env, definitions, configured), build: buildConfiguration(env, configured), projects: { enabled: Boolean(env.DUA_ALLOWED_EMAIL?.trim() && env.SUPABASE_URL && env.SUPABASE_ANON_KEY), tasks: true, dueDates: true, memory: true } });
   }
   if (url.pathname !== '/api/chat' || request.method !== 'POST') return json({ error: 'Method not allowed.' }, 405);
@@ -324,7 +339,14 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         const userTurnFailed = await userTurnPromise;
         if (userTurnFailed) {
           const body = await userTurnFailed.json().catch(() => ({}));
-          send({ type: 'error', message: body.error || 'Conversations storage is temporarily unavailable. Retry.', status: userTurnFailed.status });
+          send(sseErrorEvent({
+            message: body.error || 'Conversations storage is temporarily unavailable. Retry.',
+            status: userTurnFailed.status,
+            code: body.code,
+            retryable: body.retryable,
+            upstreamStatus: body.upstreamStatus,
+            retryAfterSeconds: body.retryAfterSeconds,
+          }));
           return;
         }
       }
@@ -357,13 +379,16 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
           const failed = await agentReply(streamSignal, agentSend);
           if (failed) {
             const body = await failed.json().catch(() => ({}));
-            send({
-              type: 'error',
+            send(sseErrorEvent({
               message: body.error || `${agent.name} failed to reply.`,
               status: failed.status,
+              code: body.code,
+              retryable: body.retryable,
+              upstreamStatus: body.upstreamStatus,
+              retryAfterSeconds: body.retryAfterSeconds,
               agentId: agent.id,
               agentName: agent.name,
-            });
+            }));
             return;
           }
 
@@ -411,10 +436,16 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
     try {
       const failed = await reply(streamSignal, conversationChat ? trackedSend : send, userTurnPromise);
       if (failed) {
-        const body = await failed.json();
-        send({ type: 'error', message: body.error, status: failed.status,
-          ...(Number.isInteger(body.upstreamStatus) ? { upstreamStatus: body.upstreamStatus } : {}),
-          ...(body.retryAfterSeconds ? { retryAfterSeconds: body.retryAfterSeconds } : {}) });
+        const body = await failed.json().catch(() => ({}));
+        send(sseErrorEvent({
+          message: body.error || `${provider.name} failed to reply.`,
+          status: failed.status,
+          code: body.code,
+          retryable: body.retryable,
+          upstreamStatus: body.upstreamStatus,
+          retryAfterSeconds: body.retryAfterSeconds,
+          ...(label || {}),
+        }));
         return;
       }
       if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
@@ -442,7 +473,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: streamSignal, send, commitReply });
         if (teamResponse !== null) return;
         if (!hasEnvKey(env[provider.key]) || !model) {
-          send({ type: 'error', message: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.`, status: 503 });
+          send(sseErrorEvent({ message: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.`, status: 503, code: 'provider_not_configured', retryable: false }));
           return;
         }
         const userTurnPromise = saveConversationUserTurn(conversationChat, streamSignal);
@@ -464,34 +495,109 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   }
   const userTurnFailed = await saveConversationUserTurn(conversationChat, request.signal);
   if (userTurnFailed) return userTurnFailed;
+  if (conversationChat?.isMultiAgent) {
+    const agents = conversationChat.targetAgents;
+    const settled = await Promise.allSettled(agents.map(async agent => {
+      const agentData = withAgentPersonality(data, agent);
+      const agentRes = await generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: request.signal, auth });
+      if (!agentRes.ok) {
+        const errBody = await agentRes.json().catch(() => ({}));
+        return {
+          ok: false,
+          error: {
+            agentId: agent.id,
+            agentName: agent.name,
+            status: agentRes.status,
+            message: errBody.error || `${agent.name} failed to reply.`,
+            ...(Number.isInteger(errBody.upstreamStatus) ? { upstreamStatus: errBody.upstreamStatus } : {}),
+            ...(errBody.retryAfterSeconds ? { retryAfterSeconds: errBody.retryAfterSeconds } : {}),
+          },
+        };
+      }
+      const agentBody = await agentRes.json().catch(() => null);
+      if (!agentBody?.text) {
+        return {
+          ok: false,
+          error: {
+            agentId: agent.id,
+            agentName: agent.name,
+            status: 422,
+            message: `${agent.name} did not return a usable text response. Retry.`,
+          },
+        };
+      }
+      return { ok: true, agent, res: agentRes, body: agentBody };
+    }));
+
+    const replies = [];
+    const errors = [];
+    let primaryRes = null;
+    let primaryBody = null;
+    let saveFailed = false;
+
+    for (let index = 0; index < settled.length; index += 1) {
+      const outcome = settled[index];
+      const agent = agents[index];
+      if (outcome.status === 'rejected') {
+        errors.push({
+          agentId: agent.id,
+          agentName: agent.name,
+          status: aborted(outcome.reason, request.signal) ? 504 : 502,
+          message: aborted(outcome.reason, request.signal)
+            ? `${agent.name} response stopped or timed out. Retry.`
+            : `${agent.name} failed to reply.`,
+        });
+        continue;
+      }
+      if (!outcome.value.ok) {
+        errors.push(outcome.value.error);
+        continue;
+      }
+      const { res: agentRes, body: agentBody } = outcome.value;
+      if (!primaryBody) {
+        primaryRes = agentRes;
+        primaryBody = agentBody;
+      }
+      const agentNotice = await commitReply(conversationChat, { text: agentBody.text, agentId: agent.id, model, usage: agentBody.usage }, request.signal);
+      if (agentNotice) saveFailed = true;
+      replies.push({
+        agentId: agent.id,
+        agentName: agent.name,
+        text: agentBody.text,
+        usage: agentBody.usage,
+        ...(agentNotice ? { notice: agentNotice } : {}),
+      });
+    }
+
+    if (!replies.length) {
+      const firstError = errors[0] || { status: 502, message: 'All agents failed to reply. Retry.' };
+      return json(
+        {
+          error: firstError.message,
+          errors,
+          ...(Number.isInteger(firstError.upstreamStatus) ? { upstreamStatus: firstError.upstreamStatus } : {}),
+          ...(firstError.retryAfterSeconds ? { retryAfterSeconds: firstError.retryAfterSeconds } : {}),
+        },
+        firstError.status || 502,
+        firstError.retryAfterSeconds ? { 'Retry-After': String(firstError.retryAfterSeconds) } : {},
+      );
+    }
+
+    const errorNotice = errors.length
+      ? (errors.length === 1
+        ? `${errors[0].agentName} could not reply: ${errors[0].message}`
+        : `${errors.map(item => item.agentName).join(', ')} could not reply.`)
+      : null;
+    const groupNotice = joinNotice(primaryBody.notice, saveFailed ? SAVE_FAILED_NOTICE : null, errorNotice);
+    return json(
+      { ...primaryBody, ...(groupNotice ? { notice: groupNotice } : {}), replies, ...(errors.length ? { errors } : {}) },
+      primaryRes.status,
+      Object.fromEntries(primaryRes.headers.entries()),
+    );
+  }
   const res = await reply(request.signal);
   if (conversationChat && res.ok) {
     const body = await res.json();
-    if (conversationChat.isMultiAgent) {
-      const remainingAgents = conversationChat.targetAgents.slice(1);
-      const usage = body.usage;
-      const first = conversationChat.targetAgents[0];
-      const firstNotice = await commitReply(conversationChat, { text: body.text, agentId: first.id, model, usage }, request.signal);
-
-      const replies = [{ agentId: first.id, agentName: first.name, text: body.text, usage, ...(firstNotice ? { notice: firstNotice } : {}) }];
-      let saveFailed = Boolean(firstNotice);
-
-      await Promise.allSettled(remainingAgents.map(async agent => {
-        const agentData = withAgentPersonality(data, agent);
-        const extraRes = await generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: request.signal, auth });
-        if (!extraRes.ok) return;
-        const extraBody = await extraRes.json().catch(() => null);
-        if (!extraBody?.text) return;
-        const u = extraBody.usage;
-        const extraNotice = await commitReply(conversationChat, { text: extraBody.text, agentId: agent.id, model, usage: u }, request.signal);
-        if (extraNotice) saveFailed = true;
-        replies.push({ agentId: agent.id, agentName: agent.name, text: extraBody.text, usage: u, ...(extraNotice ? { notice: extraNotice } : {}) });
-      }));
-
-      const groupNotice = joinNotice(body.notice, saveFailed ? SAVE_FAILED_NOTICE : null);
-      return json({ ...body, ...(groupNotice ? { notice: groupNotice } : {}), replies }, res.status, Object.fromEntries(res.headers.entries()));
-    }
-
     const saveNotice = await commitReply(conversationChat, { text: body.text, agentId: conversationChat.agentId, model, usage: body.usage }, request.signal);
     const replyNotice = joinNotice(body.notice, saveNotice);
     return json({ ...body, ...(replyNotice ? { notice: replyNotice } : {}) }, res.status, Object.fromEntries(res.headers.entries()));
@@ -585,11 +691,19 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
     }
     if (!response.ok) return provider.type === 'gemini' ? await geminiUpstreamError(response, signal) : upstreamError(provider, response, reasoning);
   } catch (error) {
-    if (aborted(error, signal)) return json({ error: `${provider.name} response stopped or timed out. Retry.` }, 504);
-    return json({ error: `${provider.name} connection or response failed. Retry.` }, 502);
+    if (aborted(error, signal)) {
+      const isTimeout = timedOut(signal);
+      return json({ error: `${provider.name} response stopped or timed out. Retry.`, code: isTimeout ? 'timeout' : 'aborted', retryable: isTimeout }, 504);
+    }
+    return json({ error: `${provider.name} connection or response failed. Retry.`, code: 'upstream_error', retryable: true }, 502);
   }
   const contextEvent = covered ? { summary, covered } : null;
-  const notice = [reasoning && !provider.reasoning ? `${provider.name} has no visible thinking in Dua yet, so it answered normally.` : null, searchNotice, codeNotice, contextNotice].filter(Boolean).join(' ') || null;
+  const omitted = stored.omittedFiles || [];
+  const filesNotice = !omitted.length ? null
+    : omitted.length === 1 ? `Earlier attachment "${omitted[0]}" was not re-sent in this turn.`
+      : omitted.length <= 3 ? `Earlier attachments (${omitted.map(name => `"${name}"`).join(', ')}) were not re-sent in this turn.`
+        : `Earlier attachments (${omitted.slice(0, 3).map(name => `"${name}"`).join(', ')}, and ${omitted.length - 3} more) were not re-sent in this turn.`;
+  const notice = [reasoning && !provider.reasoning ? `${provider.name} has no visible thinking in Dua yet, so it answered normally.` : null, searchNotice, codeNotice, contextNotice, filesNotice].filter(Boolean).join(' ') || null;
   if (data.stream === true) {
     if (contextEvent) sendEvent({ type: 'context', ...contextEvent });
     if (stored.transcripts.length) sendEvent({ type: 'files', files: stored.transcripts });
@@ -675,9 +789,16 @@ async function handleBuildChat(request, data, provider, { env, fetcher, startedA
         activeSend({ type: 'done', truncated: Boolean(result.truncated || result.text.length > MAX_REPLY_CHARS), ...(result.usage ? { usage: result.usage } : {}) });
       } catch (error) {
         let failed;
-        try { failed = await failure(error, streamSignal); } catch { failed = json({ error: 'Build mode stopped or timed out. Retry.' }, 504); }
+        try { failed = await failure(error, streamSignal); } catch { failed = json({ error: 'Build mode stopped or timed out. Retry.', code: 'timeout', retryable: true }, 504); }
         const body = await failed.json().catch(() => ({}));
-        activeSend({ type: 'error', message: body.error || 'Build mode failed. Retry.', status: failed.status });
+        activeSend(sseErrorEvent({
+          message: body.error || 'Build mode failed. Retry.',
+          status: failed.status,
+          code: body.code,
+          retryable: body.retryable,
+          upstreamStatus: body.upstreamStatus,
+          retryAfterSeconds: body.retryAfterSeconds,
+        }));
       }
       if (conversationChat && assistantText.trim()) {
         const isComplete = Boolean(doneEvent && !streamFailed);
