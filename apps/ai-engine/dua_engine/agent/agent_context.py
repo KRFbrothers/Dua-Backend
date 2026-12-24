@@ -319,7 +319,8 @@ MAX_MESSAGE_CHARS = 200000  # dua_messages.content check (char_length <= 200000)
 
 
 TRACE_ID = re.compile(r"[0-9a-f]{32}")  # dua_messages_trace_id_check (migration 202612220001)
-MAX_STORED_SOURCES_BYTES = 65536  # dua_messages_sources_check (migration 202701070001)
+MAX_STORED_SOURCES_BYTES = 65536  # dua_messages_sources_check (migration 202701080003)
+MESSAGE_STATUSES = ("completed", "partial")  # dua_messages_status_check (migration 202701070003)
 
 
 def _normalize_stored_sources(payload):
@@ -388,14 +389,16 @@ def _normalize_stored_sources(payload):
 
 
 def save_conversation_message(owner_id, owner_token, conversation_id, role, content, agent_id=None,
-                              timeout=5.0, opener=None, trace_id=None, sources=None):
+                              timeout=5.0, opener=None, trace_id=None, status=None, sources=None):
     """Insert one dua_messages row for the owner's conversation. Returns True when the row was stored.
 
-    trace_id (32 lowercase hex, assistant rows only) links the reply to its engine trace for feedback, and
-    sources (`{sources, queries, citations}`, assistant rows only) stores structured web citation metadata.
-    When an insert with either optional column is refused with 400 (column not migrated yet) or 403
-    (missing column grant), the row is retried without `sources` first and then without `trace_id`, so an
-    unmigrated environment never loses a reply.
+    trace_id (32 lowercase hex, assistant rows only) links the reply to its engine trace for feedback.
+    status ('completed' or 'partial', assistant rows only) records whether the reply finished normally
+    or was persisted from an interrupted stream. sources (`{sources, queries, citations}`, assistant
+    rows only) stores structured web citation metadata. When an insert naming optional columns is
+    refused with 400 (column not migrated yet) or 403 (no column grant), the row is retried dropping
+    optional columns one by one (`sources`, then `status`, then `trace_id`) so a missing migration
+    never loses a reply.
 
     Written with the anon/publishable key plus the owner's own bearer token, so RLS
     (dua_messages_insert_own) only accepts the owner's own rows, and the (conversation_id, owner_id)
@@ -418,6 +421,8 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
         row["agent_id"] = agent_id
     if role == "assistant" and isinstance(trace_id, str) and TRACE_ID.fullmatch(trace_id):
         row["trace_id"] = trace_id
+    if role == "assistant" and isinstance(status, str) and status in MESSAGE_STATUSES:
+        row["status"] = status
     if role == "assistant":
         normalized_sources = _normalize_stored_sources(sources)
         if normalized_sources is not None:
@@ -430,20 +435,17 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
         with (opener or auth_opener).open(request, timeout=timeout) as response:
             return getattr(response, "status", 201) in (200, 201, 204)
 
-    current = dict(row)
-    for drop_key in (None, "sources", "trace_id"):
-        if drop_key is not None:
-            if drop_key not in current:
-                continue
-            current = {k: v for k, v in current.items() if k != drop_key}
+    optional_cols = [col for col in ("sources", "status", "trace_id") if col in row]
+    body = dict(row)
+    while True:
         try:
-            return insert(current)
+            return insert(body)
         except HTTPError as error:
-            if error.code not in (400, 403):
+            if error.code not in (400, 403) or not optional_cols:
                 return False
+            body.pop(optional_cols.pop(0), None)
         except Exception:  # noqa: BLE001
             return False
-    return False
 
 
 # Artifacts v2: the same rules as apps/api/src/core/artifact-autosave.mjs (detectArtifact). Change both together.

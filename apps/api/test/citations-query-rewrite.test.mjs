@@ -322,16 +322,16 @@ test('normalizeStoredSources rejects invalid payloads and enforces 64 KB cap', (
   assert.deepEqual(valid.citations, [{ start: 0, end: 5, sourceIds: [1] }]);
 });
 
-test('202701080001 migration and rollback SQL follow dua_messages conventions', async () => {
+test('202701080003 migration and rollback SQL follow dua_messages conventions', async () => {
   const strip = sql => sql.replace(/^\s*--.*$/gm, '');
-  const mig = strip(await readFile(MIGRATIONS + '202701080001_dua_messages_sources.sql', 'utf8'));
+  const mig = strip(await readFile(MIGRATIONS + '202701080003_dua_messages_sources.sql', 'utf8'));
   assert.match(mig, /add column if not exists sources jsonb;/);
   assert.match(mig, /dua_messages_sources_check/);
   assert.match(mig, /octet_length\(sources::text\) <= 65536/);
   assert.match(mig, /grant insert \(sources\) on public\.dua_messages to authenticated;/);
   assert.doesNotMatch(mig, /revoke [^;]*on public\.dua_messages/i);
 
-  const rollback = strip(await readFile(MIGRATIONS + '../rollbacks/202701080001_dua_messages_sources.rollback.sql', 'utf8'));
+  const rollback = strip(await readFile(MIGRATIONS + '../rollbacks/202701080003_dua_messages_sources.rollback.sql', 'utf8'));
   assert.match(rollback, /drop constraint if exists dua_messages_sources_check;/);
   assert.match(rollback, /drop column if exists sources;/);
   assert.doesNotMatch(rollback, /drop table/i);

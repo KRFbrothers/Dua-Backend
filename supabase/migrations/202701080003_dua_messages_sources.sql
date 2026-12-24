@@ -4,7 +4,7 @@
 -- source snippets, executed search queries, and inline citation spans on reloaded threads without parsing
 -- plain-text `Sources:` footers. Null for user messages, non-web replies, and older rows.
 --
--- Rollback: supabase/rollbacks/202701080001_dua_messages_sources.rollback.sql
+-- Rollback: supabase/rollbacks/202701080003_dua_messages_sources.rollback.sql
 begin;
 set local lock_timeout = '10s';
 

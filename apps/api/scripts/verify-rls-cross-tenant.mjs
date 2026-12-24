@@ -40,6 +40,8 @@ export const OWNED_TABLES = Object.freeze([
   'dua_chat_channels', 'dua_chat_channel_rules',
   // 202701070001: original filename metadata for stored files (composite PK owner_id, path; owner-only RLS).
   'dua_file_metadata',
+  // 202701080001: versioned assistant replies point at A's own message (composite FK on message_id, owner_id).
+  'dua_message_versions',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -98,6 +100,7 @@ const NEEDS_PARENT = Object.freeze({
   dua_artifact_versions: 'dua_artifacts',
   // A chain: each parent gets the previous parent's id, so the message lands in A's conversation.
   dua_feedback_events: ['dua_conversations', 'dua_messages'],
+  dua_message_versions: ['dua_conversations', 'dua_messages'],
   // Two independent parents (the link's two ends), both A's.
   space_edges: ['dua_artifacts', 'dua_memories'],
   dua_chat_channels: 'dua_conversations',
@@ -134,6 +137,7 @@ function insertBody(table, ownerId, parentId) {
     case 'agent_notes': return { note: 'rls-cross-tenant' };
     case 'dua_memory_versions': return { memory_id: `rls-${randomUUID().slice(0, 8)}`, title: 'rls-cross-tenant' };
     case 'dua_feedback_events': return { message_id: parentId.dua_messages, kind: 'thumbs_up' };
+    case 'dua_message_versions': return { message_id: parentId.dua_messages, version_number: 1, content: 'rls-cross-tenant' };
     case 'space_edges': return { from_type: 'artifact', from_id: parentId.dua_artifacts, to_type: 'memory', to_id: parentId.dua_memories, kind: 'related' };
     case 'dua_morning_briefs': return { text: 'rls-cross-tenant', status: 'ok', slot_day: '2026-12-14' };
     case 'dua_chat_channels': return { conversation_id: parentId, group_name: 'rls', subtitle: 'rls-cross-tenant' };

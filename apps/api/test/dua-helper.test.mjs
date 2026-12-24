@@ -8,9 +8,10 @@ import { join } from 'node:path';
 import {
   cleanCode, cleanName, checkServer, platformName, pair, share, unshare, heartbeat, disconnect, abortableSleep,
   run, serveReads, status, forget, loadConfig, main,
-  MAX_FOLDERS, HEARTBEAT_SECONDS,
+  createIdleController, MAX_FOLDERS, HEARTBEAT_SECONDS, DEEP_IDLE_HEARTBEAT_SECONDS,
+  BURST_POLL_SECONDS, BURST_WINDOW_MS, WARM_POLL_SECONDS, WARM_WINDOW_MS,
 } from '../../dua-helper/dua-helper.mjs';
-import { cleanLabel, ONLINE_SECONDS } from '../src/core/computers.mjs';
+import { cleanLabel, ONLINE_SECONDS, READ_WAIT_MS } from '../src/core/computers.mjs';
 import { normalizeInviteCode } from '../src/core/members.mjs';
 
 const TOKEN = 'duapc_' + 'A'.repeat(43);
@@ -51,6 +52,8 @@ test('the helper rules match the server: platform, name, code and heartbeat timi
   assert.equal(normalizeInviteCode(cleanCode('7K3PQX9M')), '7K3PQX9M');
   assert.equal(cleanCode('DUA-1234-5678'), null, 'the code alphabet has no 1');
   assert.ok(HEARTBEAT_SECONDS * 2 < ONLINE_SECONDS, 'one missed heartbeat does not show the computer as off');
+  assert.ok(DEEP_IDLE_HEARTBEAT_SECONDS < ONLINE_SECONDS, 'deep idle check-ins do not mark the computer offline prematurely');
+  assert.ok(WARM_POLL_SECONDS * 1000 < READ_WAIT_MS, 'warm polling interval stays below server READ_WAIT_MS');
   assert.equal(checkServer('https://dua.test/'), 'https://dua.test');
   assert.equal(checkServer('http://127.0.0.1:8080'), 'http://127.0.0.1:8080');
   assert.equal(checkServer('http://dua.example.com'), null, 'plain http only for this machine');
@@ -343,6 +346,192 @@ test('serveReads falls back to adaptive HTTP polling when Realtime drops and pau
 
   controller.abort();
   await loop;
+});
+
+test('serveReads reads unchanged config.json once on startup and picks up share/unshare changes on the next check', async t => {
+  const { root, home } = await paired(t);
+  const alpha = join(root, 'Alpha');
+  await mkdir(alpha, { recursive: true });
+  await writeFile(join(alpha, 'note.txt'), 'picked up');
+
+  let diskReads = 0;
+  const spyRead = (...args) => { diskReads += 1; return readFile(...args); };
+  let polls = 0;
+  const savedAnswers = [];
+  const readId1 = '11111111-1111-4111-8111-111111111112';
+  const readId2 = '11111111-1111-4111-8111-111111111113';
+
+  const fetcher = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/computers/reads/next') {
+      polls += 1;
+      if (polls <= 3) return Response.json({ reads: [] });
+      if (polls === 4) {
+        return Response.json({ reads: [{ id: readId1, kind: 'read', folder: 'Alpha', path: 'note.txt' }] });
+      }
+      if (polls === 5) {
+        return Response.json({ reads: [{ id: readId2, kind: 'read', folder: 'Alpha', path: 'note.txt' }] });
+      }
+      return Response.json({ error: 'gone' }, { status: 401 });
+    }
+    savedAnswers.push(JSON.parse(init.body));
+    return Response.json({ saved: true });
+  };
+
+  await serveReads({
+    home,
+    fetcher,
+    log: () => {},
+    readFile: spyRead,
+    sleep: async () => {
+      // Share before poll 4; unshare before poll 5.
+      if (polls === 3) assert.equal((await share(alpha, { home })).ok, true);
+      if (polls === 4) assert.equal((await unshare('Alpha', { home })).ok, true);
+    },
+  });
+  // Poll 1 reads config.json once; polls 2-3 reuse cache (0 disk reads);
+  // share before poll 4 invalidates cache -> poll 4 reloads (2nd disk read);
+  // unshare before poll 5 invalidates cache -> poll 5 reloads (3rd disk read);
+  // poll 6 reuses cache (0 extra disk reads).
+  assert.equal(diskReads, 3, 'unchanged ticks perform zero disk reads; share and unshare trigger reloads');
+  assert.equal(savedAnswers[0]?.result?.text, 'picked up', 'newly shared folder is picked up on next check');
+  assert.match(savedAnswers[1]?.error ?? '', /not shared/, 'unshared folder is refused on next check');
+});
+
+test('idle backoff transitions from 2s burst to 15s warm to 20m deep idle and resets to 2s burst on read or heartbeat', async t => {
+  const { root, home } = await paired(t);
+  const shared = join(root, 'Projects');
+  await mkdir(shared, { recursive: true });
+  await writeFile(join(shared, 'wake.txt'), 'woken by heartbeat');
+  assert.equal((await share(shared, { home })).ok, true);
+
+  let clock = 1_000_000;
+  const now = () => clock;
+  const idle = createIdleController({ now });
+
+  // Verify controller transitions across all three tiers.
+  assert.equal(idle.tier(), 'burst');
+  assert.equal(idle.readPollMs(), BURST_POLL_SECONDS * 1000);
+  assert.equal(idle.heartbeatMs(), HEARTBEAT_SECONDS * 1000);
+
+  clock += BURST_WINDOW_MS;
+  assert.equal(idle.tier(), 'warm');
+  assert.equal(idle.readPollMs(), WARM_POLL_SECONDS * 1000);
+  assert.equal(idle.heartbeatMs(), HEARTBEAT_SECONDS * 1000);
+
+  clock += WARM_WINDOW_MS;
+  assert.equal(idle.tier(), 'deep_idle');
+  assert.equal(idle.readPollMs(), null, 'read polling pauses in deep idle');
+  assert.equal(idle.heartbeatMs(), DEEP_IDLE_HEARTBEAT_SECONDS * 1000, 'heartbeat relaxes to 20 minutes in deep idle');
+
+  // Verify serveReads transitions burst -> warm -> resets to burst on warm read -> warm -> deep_idle pause -> wakes on heartbeat read.
+  clock = 2_000_000;
+  const sharedIdle = createIdleController({ now });
+  const pollDelays = [];
+  const heartbeatDelays = [];
+  const savedAnswers = [];
+  const warmReadId = '22222222-2222-4222-8222-222222222221';
+  const wakeReadId = '22222222-2222-4222-8222-222222222222';
+  let nextCount = 0;
+  let beatCount = 0;
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+
+  let deepIdleReached;
+  const deepIdlePromise = new Promise(resolve => { deepIdleReached = resolve; });
+
+  const fetcher = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/computers/reads/next') {
+      nextCount += 1;
+      // After entering warm (poll 3), deliver a read to verify immediate reset to 2s burst.
+      if (nextCount === 3) {
+        return Response.json({ reads: [{ id: warmReadId, kind: 'read', folder: 'Projects', path: 'wake.txt' }] });
+      }
+      return Response.json({ reads: [] });
+    }
+    if (path === '/api/computers/heartbeat') {
+      beatCount += 1;
+      if (beatCount === 2) {
+        // Deep-idle check-in returns a waiting read directly.
+        return Response.json({
+          computer: { id: 'c1' },
+          reads: [{ id: wakeReadId, kind: 'read', folder: 'Projects', path: 'wake.txt' }],
+        });
+      }
+      return Response.json({ computer: { id: 'c1' }, reads: [] });
+    }
+    savedAnswers.push({ path, body: JSON.parse(init.body) });
+    return Response.json({ saved: true });
+  };
+
+  const readsLoop = serveReads({
+    home,
+    fetcher,
+    log: () => {},
+    signal: controller.signal,
+    idle: sharedIdle,
+    sleep: async ms => {
+      pollDelays.push(ms);
+      if (pollDelays.length === 1) {
+        // Advance past burst window into warm.
+        clock += BURST_WINDOW_MS;
+      } else if (pollDelays.length === 2) {
+        // Stay in warm for poll 3 (which receives warmReadId and resets to burst).
+        clock += ms;
+      } else if (pollDelays.length === 3) {
+        // After warm read reset to 2s burst, jump all the way into deep_idle.
+        clock += BURST_WINDOW_MS + WARM_WINDOW_MS;
+        deepIdleReached();
+      } else {
+        // Woken from deep_idle back into burst -> stop test.
+        controller.abort();
+      }
+    },
+  });
+
+  await deepIdlePromise;
+  // Let serveReads enter its deep_idle wait.
+  await new Promise(done => setTimeout(done, 10));
+  const pollsBeforeDeepIdle = nextCount;
+
+  // Run two heartbeats while in deep_idle: beat 1 sleeps 20 min, beat 2 returns wakeReadId and wakes serveReads into 2s burst.
+  const beatLoop = run({
+    home,
+    fetcher,
+    log: () => {},
+    signal: controller.signal,
+    idle: sharedIdle,
+    sleep: async ms => {
+      heartbeatDelays.push(ms);
+      if (heartbeatDelays.length === 1) {
+        // Still no extra read polls occurred during deep idle.
+        assert.equal(nextCount, pollsBeforeDeepIdle, 'zero read polls while paused in deep idle');
+        clock += ms;
+      } else {
+        // Wait briefly for woken serveReads to record its new burst delay and abort.
+        await new Promise(done => setTimeout(done, 20));
+        controller.abort();
+      }
+    },
+  });
+
+  await Promise.all([readsLoop, beatLoop]);
+
+  // Burst (2s) -> Warm (15s) -> Reset to Burst (2s) after warm read -> Woken into Burst (2s) after heartbeat read.
+  assert.deepEqual(pollDelays, [
+    BURST_POLL_SECONDS * 1000,
+    WARM_POLL_SECONDS * 1000,
+    BURST_POLL_SECONDS * 1000,
+    BURST_POLL_SECONDS * 1000,
+  ]);
+  // Beat 1 in deep_idle slept 20 min; Beat 2 delivered a read and reset heartbeat back to 60 s.
+  assert.deepEqual(heartbeatDelays, [
+    DEEP_IDLE_HEARTBEAT_SECONDS * 1000,
+    HEARTBEAT_SECONDS * 1000,
+  ]);
+  assert.equal(savedAnswers.length, 2, 'both the warm read and the heartbeat-delivered read were answered');
+  assert.equal(savedAnswers[1].body.result.text, 'woken by heartbeat');
 });
 
 test('abortableSleep resolves immediately when its AbortSignal fires', async () => {

@@ -157,7 +157,7 @@ export function triggerArtifactAutoSave({ assistantText, userText = '', conversa
   const found = detectArtifact(assistantText, { userText });
   if (!found) return;
   let content = found.content;
-  if (found.kind === 'website') content = prepareWebsiteHtml(content);
+  if (found.kind === 'website') content = prepareWebsiteHtml(content, { title: found.title });
   else if (found.kind === 'image' && isInlineSvg(content)) content = prepareSvgContent(content);
   if (!content) return;
 

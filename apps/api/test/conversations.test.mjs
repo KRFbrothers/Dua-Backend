@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
-import { searchPattern, parseMentions, usageTokenCount, loadAvailableAgents, prepareConversationChat } from '../src/core/conversations.mjs';
-import { validateChat } from '../src/core/providers.mjs';
+import { searchPattern, parseMentions, usageTokenCount, loadAvailableAgents, prepareConversationChat, exportFilename, EXPORT_PAGE_SIZE, EXPORT_MAX_PAGES } from '../src/core/conversations.mjs';
+import { validateChat, handleChat } from '../src/core/providers.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 import { readEvents, sseResponse, sse } from './helpers.mjs';
 
@@ -54,6 +54,11 @@ function database() {
       } else if (query.has(name) && row[name] !== eq(query, name)) return false;
     }
     if (query.has('pinned') && String(row.pinned === true) !== eq(query, 'pinned')) return false;
+    if (query.has('archived_at')) {
+      const archivedFilter = query.get('archived_at');
+      if (archivedFilter === 'is.null' && row.archived_at !== null && row.archived_at !== undefined) return false;
+      if (archivedFilter === 'not.is.null' && (row.archived_at === null || row.archived_at === undefined)) return false;
+    }
     if (query.has('title') && !ilike(query.get('title').replace(/^ilike\./, '')).test(row.title)) return false;
     if (query.has('created_at') && !(row.created_at < query.get('created_at').replace(/^lt\./, ''))) return false;
     if (query.has('or')) {
@@ -90,11 +95,48 @@ function database() {
   const conversationAgentColumns = new Set(['conversation_id', 'agent_id', 'owner_id', 'added_at']);
   const routes = [[url => url.startsWith(`${SUPA}/rest/v1/`), (url, init) => {
     const parsed = new URL(url);
+    const owner = ownerOf(init);
+    const method = init.method || 'GET';
+    if (parsed.pathname === '/rest/v1/rpc/dua_search_messages' && method === 'POST') {
+      const body = JSON.parse(init.body);
+      const q = String(body.p_query || '').trim().toLowerCase();
+      const terms = q.split(/\s+/).filter(Boolean);
+      const includeArchived = body.p_include_archived === true;
+      const limit = Math.min(Math.max(Number(body.p_limit || 20), 1), 101);
+      const offset = Math.min(Math.max(Number(body.p_offset || 0), 0), 10000);
+      const matches = [];
+      for (const m of messages) {
+        if (m.owner_id !== owner) continue;
+        const conv = conversations.find(c => c.id === m.conversation_id && c.owner_id === owner);
+        if (!conv) continue;
+        if (!includeArchived && conv.archived_at) continue;
+        const text = String(m.content || '');
+        const lower = text.toLowerCase();
+        if (!terms.length || !terms.every(term => lower.includes(term))) continue;
+        const count = terms.reduce((sum, term) => sum + (lower.split(term).length - 1), 0);
+        const snippet = terms.reduce(
+          (acc, term) => acc.replace(new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'ig'), hit => `<mark>${hit}</mark>`),
+          text,
+        );
+        matches.push({
+          message_id: m.id,
+          conversation_id: conv.id,
+          conversation_title: conv.title,
+          conversation_agent_id: conv.agent_id,
+          conversation_archived_at: conv.archived_at ?? null,
+          role: m.role,
+          agent_id: m.agent_id ?? null,
+          snippet,
+          rank: count / Math.max(text.length, 1),
+          created_at: m.created_at,
+        });
+      }
+      matches.sort((a, b) => (b.rank - a.rank) || (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+      return Response.json(matches.slice(offset, offset + limit));
+    }
     const table = parsed.pathname.split('/').pop();
     const rows = tables[table] || [];
     const query = parsed.searchParams;
-    const owner = ownerOf(init);
-    const method = init.method || 'GET';
     if (table === 'dua_conversation_agents') {
       for (const name of query.keys()) {
         if (!conversationAgentColumns.has(name) && !restControls.has(name)) {
@@ -117,7 +159,7 @@ function database() {
         return Response.json([row], { status: 201 });
       }
       const row = { id: body.id || crypto.randomUUID(), agent_id: 'dua-ai', title: 'New chat', pinned: false,
-        last_message_preview: '', last_message_at: stamp(), created_at: stamp(), ...body };
+        archived_at: null, last_message_preview: '', last_message_at: stamp(), created_at: stamp(), ...body };
       if (rows.some(existing => existing.id === row.id)) {
         if (query.get('on_conflict') === 'id' && /ignore-duplicates/.test(new Headers(init.headers).get('prefer'))) return Response.json([], { status: 201 });
         return Response.json({ message: 'duplicate' }, { status: 409 });
@@ -154,7 +196,7 @@ function database() {
   }]];
   const addConversation = (fields = {}) => {
     const row = { id: crypto.randomUUID(), owner_id: UID, agent_id: 'dua-ai', title: 'New chat', pinned: false,
-      last_message_preview: '', last_message_at: stamp(), created_at: stamp(), ...fields };
+      archived_at: null, last_message_preview: '', last_message_at: stamp(), created_at: stamp(), ...fields };
     conversations.push(row);
     return row;
   };
@@ -180,7 +222,9 @@ test('conversations: create, list, pin and delete round-trip with the documented
   assert.equal(created.status, 201);
   assert.equal(created.headers.get('cache-control'), 'no-store');
   const { conversation } = await created.json();
-  assert.deepEqual(Object.keys(conversation).sort(), ['agentId', 'createdAt', 'id', 'kind', 'lastMessageAt', 'lastMessagePreview', 'mine', 'ownerId', 'peerId', 'pinned', 'title']);
+  assert.deepEqual(Object.keys(conversation).sort(), ['agentId', 'archived', 'archivedAt', 'createdAt', 'id', 'kind', 'lastMessageAt', 'lastMessagePreview', 'mine', 'ownerId', 'peerId', 'pinned', 'title']);
+  assert.equal(conversation.archived, false);
+  assert.equal(conversation.archivedAt, null);
   assert.equal(conversation.mine, true);
   assert.equal(conversation.kind, 'chat');
   assert.equal(conversation.peerId, null);
@@ -339,8 +383,9 @@ test('messages: owner-checked, oldest-first pages with a before cursor and hasMo
   const body = await page.json();
   assert.deepEqual(body.messages.map(m => m.content), ['m4', 'm5']);
   assert.equal(body.hasMore, true);
-  assert.deepEqual(Object.keys(body.messages[0]).sort(), ['agentId', 'content', 'conversationId', 'createdAt', 'id', 'model', 'role', 'senderId', 'sources', 'tokenCount', 'usage']);
+  assert.deepEqual(Object.keys(body.messages[0]).sort(), ['agentId', 'content', 'conversationId', 'createdAt', 'id', 'model', 'role', 'senderId', 'sources', 'status', 'tokenCount', 'usage']);
   assert.equal(body.messages[0].sources, null);
+  assert.equal(body.messages[0].status, 'completed');
   assert.equal(body.messages[0].tokenCount, null);
 
   const older = await (await handleService(call('GET', `/api/conversations/${C1}/messages?limit=2&before=${encodeURIComponent(body.messages[0].createdAt)}`), { env, fetcher })).json();
@@ -354,7 +399,7 @@ test('messages: owner-checked, oldest-first pages with a before cursor and hasMo
   assert.equal(query.get('order'), 'created_at.desc,id.desc');
   // before-only requests are byte-identical to the pre-beforeId shape.
   assert.equal(fetcher.find(SUPA + '/rest/v1/dua_messages').at(-1).url,
-    `${SUPA}/rest/v1/dua_messages?select=id,conversation_id,agent_id,role,content,model,token_count,usage,sources,created_at&conversation_id=eq.${C1}&owner_id=eq.${UID}&created_at=lt.${encodeURIComponent(rows[1].created_at)}&order=created_at.desc,id.desc&limit=3`);
+    `${SUPA}/rest/v1/dua_messages?select=id,conversation_id,agent_id,role,content,model,token_count,usage,status,sources,created_at&conversation_id=eq.${C1}&owner_id=eq.${UID}&created_at=lt.${encodeURIComponent(rows[1].created_at)}&order=created_at.desc,id.desc&limit=3`);
 
   const other = await handleService(call('GET', `/api/conversations/${C2}/messages`), { env, fetcher });
   assert.equal(other.status, 404);
@@ -1212,4 +1257,366 @@ test('a failed lazy system_prompt load returns a retryable 503 instead of replyi
   const prepared = await prepareConversationChat(call('POST', '/api/chat', body), body, { env, fetcher: healthy });
   assert.equal(prepared.targetAgents[0].id, 'frontend-pro');
   assert.equal(prepared.targetAgents[0].systemPrompt, 'You write clean React.');
+});
+
+test('PUT /api/conversations/:id/archive toggles archived_at and GET /api/conversations filters by archived', async () => {
+  const db = database();
+  const active = db.addConversation({ id: C1, title: 'Active thread' });
+  const finished = db.addConversation({ id: C2, title: 'Finished thread' });
+  const foreign = db.addConversation({ title: 'Foreign thread', owner_id: OTHER });
+  const fetcher = router(db.routes);
+
+  // Archive finished thread.
+  const archivedRes = await handleService(call('PUT', `/api/conversations/${finished.id}/archive`, { archived: true }), { env, fetcher });
+  assert.equal(archivedRes.status, 200);
+  assert.equal(archivedRes.headers.get('cache-control'), 'no-store');
+  const archivedBody = await archivedRes.json();
+  assert.equal(archivedBody.conversation.archived, true);
+  assert.ok(typeof archivedBody.conversation.archivedAt === 'string' && archivedBody.conversation.archivedAt.length > 0);
+
+  // Default list hides archived threads.
+  const defaultList = await (await handleService(call('GET', '/api/conversations'), { env, fetcher })).json();
+  assert.deepEqual(defaultList.conversations.map(c => c.id), [active.id]);
+
+  // archived=true returns only archived threads.
+  const onlyArchived = await (await handleService(call('GET', '/api/conversations?archived=true'), { env, fetcher })).json();
+  assert.deepEqual(onlyArchived.conversations.map(c => c.id), [finished.id]);
+  assert.equal(onlyArchived.conversations[0].archived, true);
+
+  // archived=all returns both active and archived threads.
+  const allList = await (await handleService(call('GET', '/api/conversations?archived=all'), { env, fetcher })).json();
+  assert.deepEqual(allList.conversations.map(c => c.id).sort(), [active.id, finished.id].sort());
+
+  // Unarchive restores thread to active list.
+  const unarchivedRes = await handleService(call('PUT', `/api/conversations/${finished.id}/archive`, { archived: false }), { env, fetcher });
+  assert.equal(unarchivedRes.status, 200);
+  const unarchivedBody = await unarchivedRes.json();
+  assert.equal(unarchivedBody.conversation.archived, false);
+  assert.equal(unarchivedBody.conversation.archivedAt, null);
+
+  const restoredList = await (await handleService(call('GET', '/api/conversations'), { env, fetcher })).json();
+  assert.equal(restoredList.conversations.length, 2);
+
+  // Validation and owner isolation.
+  for (const badBody of [{}, { archived: 'true' }, { archived: true, extra: 1 }]) {
+    const bad = await handleService(call('PUT', `/api/conversations/${active.id}/archive`, badBody), { env, fetcher });
+    assert.equal(bad.status, 400);
+  }
+  assert.equal((await handleService(call('GET', '/api/conversations?archived=maybe'), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('POST', `/api/conversations/${active.id}/archive`, { archived: true }), { env, fetcher })).status, 405);
+  assert.equal((await handleService(call('PUT', `/api/conversations/${foreign.id}/archive`, { archived: true }), { env, fetcher })).status, 404);
+});
+
+test('GET /api/conversations/search returns ranked snippets via RPC, respects includeArchived, and isolates owners', async () => {
+  const db = database();
+  const cActive = db.addConversation({ id: C1, title: 'Deployment notes' });
+  const cArchived = db.addConversation({ id: C2, title: 'Old archive', archived_at: '2026-12-01T00:00:00Z' });
+  const cForeign = db.addConversation({ title: 'Foreign chat', owner_id: OTHER });
+
+  db.addMessage(cActive, { role: 'user', content: 'How do we configure Postgres failover?' });
+  db.addMessage(cActive, { role: 'assistant', agent_id: 'dua-ai', content: 'Postgres failover uses streaming replication and postgres health checks.' });
+  db.addMessage(cArchived, { role: 'user', content: 'Legacy postgres migration checklist' });
+  db.addMessage(cForeign, { role: 'user', content: 'Secret foreign postgres credentials' });
+
+  const fetcher = router(db.routes);
+
+  // Default search excludes archived and foreign messages, ranks higher density first.
+  const res = await handleService(call('GET', '/api/conversations/search?q=postgres'), { env, fetcher });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const body = await res.json();
+  assert.equal(body.query, 'postgres');
+  assert.equal(body.includeArchived, false);
+  assert.equal(body.limit, 20);
+  assert.equal(body.offset, 0);
+  assert.equal(body.hasMore, false);
+  assert.equal(body.results.length, 2);
+  assert.ok(body.results[0].snippet.includes('<mark>'), 'snippet highlights matches');
+  assert.equal(body.results[0].conversationId, cActive.id);
+  assert.equal(body.results[0].conversationTitle, 'Deployment notes');
+  assert.equal(body.results[0].archived, false);
+
+  // Verify RPC uses caller token and anon key, never service role key.
+  const rpcCall = fetcher.find(SUPA + '/rest/v1/rpc/dua_search_messages').at(-1);
+  assert.ok(rpcCall);
+  assert.equal(rpcCall.headers.get('apikey'), env.SUPABASE_ANON_KEY);
+  assert.equal(rpcCall.headers.get('authorization'), 'Bearer user-token');
+
+  // includeArchived=true includes archived conversation matches, still excludes foreign owner.
+  const withArchived = await (await handleService(call('GET', '/api/conversations/search?q=postgres&includeArchived=true'), { env, fetcher })).json();
+  assert.equal(withArchived.includeArchived, true);
+  assert.equal(withArchived.results.length, 3);
+  assert.ok(withArchived.results.some(r => r.conversationId === cArchived.id && r.archived === true && r.archivedAt === '2026-12-01T00:00:00Z'));
+  assert.equal(withArchived.results.some(r => r.conversationId === cForeign.id), false);
+
+  // Pagination with limit & hasMore.
+  const paged = await (await handleService(call('GET', '/api/conversations/search?q=postgres&includeArchived=true&limit=2&offset=0'), { env, fetcher })).json();
+  assert.equal(paged.results.length, 2);
+  assert.equal(paged.hasMore, true);
+
+  // Validation and method checks.
+  for (const bad of ['', '?q=', '?q=+++', `?q=${'x'.repeat(101)}`, '?q=ok&includeArchived=yes', '?q=ok&limit=0', '?q=ok&limit=101', '?q=ok&offset=10001']) {
+    const r = await handleService(call('GET', '/api/conversations/search' + bad), { env, fetcher });
+    assert.equal(r.status, 400, bad);
+  }
+  assert.equal((await handleService(call('POST', '/api/conversations/search', {}), { env, fetcher })).status, 405);
+  assert.equal((await handleService(call('GET', '/api/conversations/search/extra'), { env, fetcher })).status, 404);
+});
+
+test('search and archive endpoints return 503 naming migration 202701080002 when schema is not yet applied', async () => {
+  const missingSchema = router([
+    [SUPA + '/rest/v1/rpc/dua_search_messages', () => Response.json({ code: 'PGRST202', message: 'not found' }, { status: 404 })],
+    [SUPA + '/rest/v1/dua_conversations', () => Response.json({ code: '42703', message: 'column archived_at does not exist' }, { status: 400 })],
+  ]);
+
+  const searchRes = await handleService(call('GET', '/api/conversations/search?q=hello'), { env, fetcher: missingSchema });
+  assert.equal(searchRes.status, 503);
+  assert.match((await searchRes.json()).error, /202701080002_dua_conversation_search_archive/);
+
+  const archiveRes = await handleService(call('PUT', `/api/conversations/${C1}/archive`, { archived: true }), { env, fetcher: missingSchema });
+  assert.equal(archiveRes.status, 503);
+  assert.match((await archiveRes.json()).error, /202701080002_dua_conversation_search_archive/);
+
+  const listRes = await handleService(call('GET', '/api/conversations'), { env, fetcher: missingSchema });
+  assert.equal(listRes.status, 503);
+  assert.match((await listRes.json()).error, /202701080002_dua_conversation_search_archive/);
+});
+
+test('GET /api/conversations/:id/export returns chronological Markdown or JSON attachments with safe filenames and caps', async () => {
+  assert.equal(exportFilename('Q4 Budget / Plan "2026"\r\n', C1, 'md'), 'q4-budget-plan-2026.md');
+  assert.equal(exportFilename('!!!', C1, 'json'), `conversation-${C1.slice(0, 8)}.json`);
+
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Architecture Review: v2!' });
+  const foreign = db.addConversation({ id: C2, title: 'Private', owner_id: OTHER });
+  db.addMessage(conv, { role: 'user', content: 'First question', created_at: '2026-12-01T10:00:00Z' });
+  db.addMessage(conv, { role: 'assistant', agent_id: 'dua-ai', model: 'gemini-2.5-flash', content: 'Detailed answer', token_count: 42, created_at: '2026-12-01T10:00:05Z' });
+  db.addMessage(foreign, { role: 'user', content: 'Foreign secret' });
+
+  const fetcher = router(db.routes);
+
+  // Default format is markdown.
+  const mdRes = await handleService(call('GET', `/api/conversations/${conv.id}/export`), { env, fetcher });
+  assert.equal(mdRes.status, 200);
+  assert.equal(mdRes.headers.get('cache-control'), 'no-store');
+  assert.match(mdRes.headers.get('content-type'), /^text\/markdown/);
+  assert.equal(mdRes.headers.get('content-disposition'), 'attachment; filename="architecture-review-v2.md"');
+  const md = await mdRes.text();
+  assert.ok(md.includes('# Architecture Review: v2!'));
+  assert.ok(md.indexOf('First question') < md.indexOf('Detailed answer'), 'chronological order');
+  assert.ok(md.includes('dua-ai, gemini-2.5-flash'));
+
+  // JSON format preserves full conversation and message metadata.
+  const jsonRes = await handleService(call('GET', `/api/conversations/${conv.id}/export?format=json`), { env, fetcher });
+  assert.equal(jsonRes.status, 200);
+  assert.equal(jsonRes.headers.get('cache-control'), 'no-store');
+  assert.match(jsonRes.headers.get('content-type'), /^application\/json/);
+  assert.equal(jsonRes.headers.get('content-disposition'), 'attachment; filename="architecture-review-v2.json"');
+  const exported = await jsonRes.json();
+  assert.equal(exported.conversation.id, conv.id);
+  assert.equal(exported.conversation.title, 'Architecture Review: v2!');
+  assert.equal(exported.messages.length, 2);
+  assert.deepEqual(exported.messages.map(m => m.content), ['First question', 'Detailed answer']);
+  assert.equal(exported.messages[1].tokenCount, 42);
+  assert.equal(exported.messages[1].model, 'gemini-2.5-flash');
+
+  // Foreign owner gets 404; invalid format gets 400; wrong method gets 405.
+  assert.equal((await handleService(call('GET', `/api/conversations/${foreign.id}/export`), { env, fetcher })).status, 404);
+  assert.equal((await handleService(call('GET', `/api/conversations/${conv.id}/export?format=pdf`), { env, fetcher })).status, 400);
+  assert.equal((await handleService(call('POST', `/api/conversations/${conv.id}/export`, {}), { env, fetcher })).status, 405);
+
+  // Oversized conversation export is capped with 413.
+  const hugeFetcher = router([
+    [`${SUPA}/rest/v1/dua_conversations`, () => Response.json([conv])],
+    [`${SUPA}/rest/v1/dua_messages`, url => {
+      const limit = Number(new URL(url).searchParams.get('limit'));
+      const rows = Array.from({ length: limit }, (_, i) => ({
+        id: `30000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+        conversation_id: conv.id,
+        agent_id: null,
+        role: 'user',
+        content: 'short',
+        model: null,
+        token_count: null,
+        usage: null,
+        created_at: '2026-12-01T10:00:00Z',
+      }));
+      return Response.json(rows);
+    }],
+  ]);
+  const tooMany = await handleService(call('GET', `/api/conversations/${conv.id}/export?format=json`), { env, fetcher: hugeFetcher });
+  assert.equal(tooMany.status, 413);
+  assert.equal(tooMany.headers.get('cache-control'), 'no-store');
+  assert.equal(hugeFetcher.find(`${SUPA}/rest/v1/dua_messages`).length, EXPORT_MAX_PAGES);
+  assert.equal(EXPORT_PAGE_SIZE, 500);
+});
+
+test('partial reply persistence: single-agent stream abort persists partial reply with fresh signal and skips memory/artifact hooks', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Partial abort', agent_id: 'dua-ai' });
+  const abortController = new AbortController();
+  let assistantPostSignalAborted = null;
+  let memoryPosts = 0;
+  let artifactPosts = 0;
+  const encoder = new TextEncoder();
+
+  const partialStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(sse({
+        candidates: [{ content: { parts: [{ text: 'First paragraph of partial answer.' }] } }],
+      })));
+      // Abort the client request after the first text delta is enqueued.
+      setTimeout(() => {
+        abortController.abort(new DOMException('Client stopped', 'AbortError'));
+        controller.error(new DOMException('Client stopped', 'AbortError'));
+      }, 15);
+    },
+  });
+
+  const fetcher = router([
+    [url => url.includes(':streamGenerateContent'), () => new Response(partialStream, { status: 200, headers: { 'content-type': 'text/event-stream' } })],
+    [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_memories`) && (init.method || 'GET') === 'POST', () => { memoryPosts++; return Response.json([], { status: 201 }); }],
+    [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_artifacts`) && (init.method || 'GET') === 'POST', () => { artifactPosts++; return Response.json([], { status: 201 }); }],
+    [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_messages`) && (init.method || 'GET') === 'POST', (url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.role === 'assistant') assistantPostSignalAborted = init.signal?.aborted ?? false;
+      return db.routes[0][1](url, init);
+    }],
+    ...db.routes,
+  ]);
+
+  const req = new Request('https://dua.test/api/chat', {
+    method: 'POST',
+    signal: abortController.signal,
+    headers: { authorization: 'Bearer user-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'Dua', stream: true, conversation_id: conv.id, messages: [{ role: 'user', text: 'Write a long guide' }] }),
+  });
+
+  const res = await handleChat(req, { env, fetcher });
+  assert.equal(res.status, 200);
+  const events = await readEvents(res);
+  assert.equal(events.some(e => e.type === 'text' && e.delta.includes('First paragraph')), true);
+  assert.equal(events.some(e => e.type === 'done'), false);
+
+  // Wait briefly for any async background hooks if they had been triggered.
+  await new Promise(resolve => setTimeout(resolve, 25));
+
+  assert.equal(db.messages.length, 2);
+  assert.equal(db.messages[0].role, 'user');
+  assert.equal(db.messages[1].role, 'assistant');
+  assert.equal(db.messages[1].content, 'First paragraph of partial answer.');
+  assert.equal(db.messages[1].status, 'partial');
+  assert.equal(assistantPostSignalAborted, false, 'partial commit must use a fresh non-aborted timeout signal');
+  assert.equal(memoryPosts, 0, 'partial replies must skip memory auto-extraction');
+  assert.equal(artifactPosts, 0, 'partial replies must skip artifact auto-save');
+
+  // GET /api/conversations/:id/messages exposes status ('completed' and 'partial').
+  const listRes = await handleService(call('GET', `/api/conversations/${conv.id}/messages`), { env, fetcher });
+  assert.equal(listRes.status, 200);
+  const listed = await listRes.json();
+  assert.deepEqual(listed.messages.map(m => [m.role, m.status]), [['user', 'completed'], ['assistant', 'partial']]);
+});
+
+test('partial reply persistence: stream error before any text skips assistant insert and omits Partial reply kept', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Early fail', agent_id: 'dua-ai' });
+  const brokenStream = new ReadableStream({
+    start(controller) {
+      controller.error(new Error('socket reset'));
+    },
+  });
+  const fetcher = router([
+    [url => url.includes(':streamGenerateContent'), () => new Response(brokenStream, { status: 200, headers: { 'content-type': 'text/event-stream' } })],
+    ...db.routes,
+  ]);
+  const res = await handleChat(call('POST', '/api/chat', {
+    model: 'Dua', stream: true, conversation_id: conv.id, messages: [{ role: 'user', text: 'Hello' }],
+  }), { env, fetcher });
+  assert.equal(res.status, 200);
+  const events = await readEvents(res);
+  const errEvent = events.find(e => e.type === 'error');
+  assert.ok(errEvent);
+  assert.doesNotMatch(errEvent.message, /Partial reply kept/);
+  assert.equal(db.messages.length, 1, 'only user turn saved; no empty assistant row');
+  assert.equal(db.messages[0].role, 'user');
+});
+
+test('partial reply persistence: multi-agent stream saves partial replies for agents that emitted text', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Group partial', agent_id: 'dua-ai' });
+  db.customAgents.push(
+    { id: 'writer', owner_id: UID, name: 'Writer', mode: 'chat', system_prompt: 'You are Writer.' },
+    { id: 'critic', owner_id: UID, name: 'Critic', mode: 'chat', system_prompt: 'You are Critic.' },
+  );
+  db.conversationAgents.push(
+    { conversation_id: conv.id, agent_id: 'writer', owner_id: UID, added_at: '2026-11-19T00:00:01+00:00' },
+    { conversation_id: conv.id, agent_id: 'critic', owner_id: UID, added_at: '2026-11-19T00:00:02+00:00' },
+  );
+  const encoder = new TextEncoder();
+  const fetcher = router([
+    [url => url.includes(':streamGenerateContent'), (_url, init) => {
+      const prompt = String(init.body || '');
+      if (prompt.includes('You are Writer.')) {
+        return sseResponse([
+          sse({ candidates: [{ content: { parts: [{ text: 'Writer full answer.' }] }, finishReason: 'STOP' }] }),
+        ]);
+      }
+      // Critic emits partial text then connection drops mid-reply.
+      const broken = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(sse({
+            candidates: [{ content: { parts: [{ text: 'Critic partial note' }] } }],
+          })));
+          setTimeout(() => controller.error(new Error('upstream reset')), 10);
+        },
+      });
+      return new Response(broken, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }],
+    ...db.routes,
+  ]);
+  const res = await handleChat(call('POST', '/api/chat', {
+    model: 'Dua', stream: true, conversation_id: conv.id, messages: [{ role: 'user', text: 'Review this' }],
+  }), { env, fetcher });
+  assert.equal(res.status, 200);
+  const events = await readEvents(res);
+  const criticErr = events.find(e => e.type === 'error' && e.agentId === 'critic');
+  assert.ok(criticErr);
+  assert.match(criticErr.message, /Partial reply kept/);
+
+  const assistants = db.messages.filter(m => m.role === 'assistant');
+  assert.equal(assistants.length, 2);
+  const writerRow = assistants.find(m => m.agent_id === 'writer');
+  const criticRow = assistants.find(m => m.agent_id === 'critic');
+  assert.equal(writerRow.status, 'completed');
+  assert.equal(writerRow.content, 'Writer full answer.');
+  assert.equal(criticRow.status, 'partial');
+  assert.equal(criticRow.content, 'Critic partial note');
+});
+
+test('commitAssistantMessage falls back to inserting without status on 400 or 403 before migration', async () => {
+  for (const rejectStatus of [400, 403]) {
+    const db = database();
+    const conv = db.addConversation({ id: C1, title: 'Pre-migration', agent_id: 'dua-ai' });
+    const postedBodies = [];
+    const fetcher = router([
+      [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_messages`) && (init.method || 'GET') === 'POST', (url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.role === 'assistant') {
+          postedBodies.push(body);
+          if ('status' in body) {
+            return Response.json({ message: 'column status missing or forbidden' }, { status: rejectStatus });
+          }
+        }
+        return db.routes[0][1](url, init);
+      }],
+      ...db.routes,
+    ]);
+    const body = { model: 'Dua', conversation_id: conv.id, messages: [{ role: 'user', text: 'hi' }] };
+    const chat = await prepareConversationChat(call('POST', '/api/chat', body), body, { env, fetcher });
+    const saved = await chat.commitAssistantMessage({ text: 'Partial text', model: 'gemini', status: 'partial' });
+    assert.ok(saved, `fallback succeeds on ${rejectStatus}`);
+    assert.equal(postedBodies.length, 2);
+    assert.equal(postedBodies[0].status, 'partial');
+    assert.equal('status' in postedBodies[1], false);
+  }
 });
