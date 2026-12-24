@@ -1,26 +1,30 @@
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeSpreadsheet, zip, xml } from './spreadsheet-fixtures.mjs';
 import { officeDocumentToText } from '../src/core/office-docs.mjs';
 import { handleChat, validateChat } from '../src/core/providers.mjs';
+import { handleFiles } from '../src/core/files.mjs';
+import { resolveChatFiles, FileContextCache, GEMINI_FILE_TTL_MS, resetFileContextCache } from '../src/core/file-context.mjs';
 import { buildRequest } from '../src/core/adapters.mjs';
 import { PROVIDER_DEFINITIONS } from '../src/core/providers.mjs';
 import { transcribeOrder, transcribe } from '../src/core/transcribe.mjs';
 import { readEvents, sseResponse, sse } from './helpers.mjs';
-import { SUPA, OTHER, filesEnv, path, router, storageRoutes, authedChat, makePdf } from './files-helpers.mjs';
+import { SUPA, UID, OTHER, filesEnv, path, router, storageRoutes, filesRequest, authedChat, makePdf } from './files-helpers.mjs';
 
 const PDF = path('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'pdf');
 const PNG = path('bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'png');
 const XLS = path('cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'xlsx');
 const M4A = path('dddddddd-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'm4a');
+const TXT = path('11111111-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'txt');
 const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
 const book = [{ name: 'Budget', rows: [['item', 'cost'], ['rent', 900], ['food', 300]] }];
-const objects = { [PDF]: makePdf('Invoice total 4200 rupees'), [PNG]: pngBytes, [XLS]: makeSpreadsheet(book), [M4A]: Buffer.from('fake-audio') };
+const objects = { [PDF]: makePdf('Invoice total 4200 rupees'), [PNG]: pngBytes, [XLS]: makeSpreadsheet(book), [M4A]: Buffer.from('fake-audio'), [TXT]: Buffer.from('Quarterly notes: revenue up 12%.') };
 const ref = (p, name, mimeType, extra = {}) => ({ path: p, name, mimeType, size: objects[p]?.length || 10, ...extra });
 const pdfRef = ref(PDF, 'invoice.pdf', 'application/pdf');
 const pngRef = ref(PNG, 'photo.png', 'image/png');
 const xlsRef = ref(XLS, 'budget.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 const audioRef = ref(M4A, 'voice note.m4a', 'audio/mp4');
+const txtRef = ref(TXT, 'notes.txt', 'text/plain');
 const providerUrls = { Dua: 'https://generativelanguage.googleapis.com/v1beta/models/', Grok: 'https://api.x.ai/v1/responses', ChatGPT: 'https://api.openai.com/v1/responses', Claude: 'https://api.anthropic.com/v1/messages', Kimi: 'https://api.moonshot.ai/v1/chat/completions' };
 const replies = {
   Dua: () => Response.json({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] }),
@@ -35,6 +39,10 @@ function chatFetcher(model, extra = []) {
 const providerBody = (fetcher, model) => fetcher.calls.find(call => call.url.startsWith(providerUrls[model])).json;
 const ask = (model, files, extra = {}) => ({ model, messages: [{ role: 'user', text: 'What is in these?', files }], ...extra });
 const ENV = { ...filesEnv, OPENAI_ATTACHMENT_TYPES: 'image/png,application/pdf', ANTHROPIC_ATTACHMENT_TYPES: 'image/png,application/pdf', KIMI_ATTACHMENT_TYPES: 'image/png', GROK_ATTACHMENT_TYPES: 'image/png' };
+const signCalls = fetcher => fetcher.calls.filter(call => call.method === 'POST' && call.url.startsWith(SUPA + '/storage/v1/object/sign/'));
+const downloadCalls = fetcher => fetcher.calls.filter(call => call.method === 'GET' && call.url.startsWith(SUPA + '/storage/v1/object/sign/dua-files/'));
+
+beforeEach(() => resetFileContextCache());
 
 test('validateChat accepts stored-file refs only on user turns and caps them', () => {
   assert.equal(validateChat(ask('Dua', [pdfRef])), null);
@@ -324,4 +332,183 @@ test('omitted earlier attachments beyond DUA_HISTORY_FILES emit a client notice 
   assert.ok(noticeEvent, 'expected SSE notice event for omitted attachments');
   assert.match(noticeEvent.message, /"invoice\.pdf"/);
   assert.match(noticeEvent.message, /"photo\.png"/);
+});
+
+test('batch signing signs all uncached resolvable files once and excludes skipped, transcribed, and unsupported files', async () => {
+  const skipped = ref(path('22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'pdf'), 'old.pdf', 'application/pdf');
+  const webp = ref(path('33333333-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'webp'), 'old.webp', 'image/webp');
+  const fetcher = chatFetcher('Grok');
+  const messages = [
+    { role: 'user', text: 'oldest', files: [skipped] }, { role: 'model', text: 'ok' },
+    { role: 'user', text: 'earlier', files: [webp, { ...audioRef, transcript: 'Already transcribed' }, xlsRef] }, { role: 'model', text: 'ok' },
+    { role: 'user', text: 'now', files: [pdfRef, pngRef, txtRef] }
+  ];
+  const response = await handleChat(authedChat({ model: 'Grok', messages }), { env: { ...ENV, DUA_HISTORY_FILES: '2' }, fetcher });
+  assert.equal(response.status, 200);
+  const signs = signCalls(fetcher);
+  assert.equal(signs.length, 1, 'all uncached resolvable paths are signed in one batch call');
+  assert.equal(signs[0].url, SUPA + '/storage/v1/object/sign/dua-files');
+  assert.equal(signs[0].json.expiresIn, 3600);
+  assert.deepEqual(signs[0].json.paths.slice().sort(), [PDF, PNG, TXT, XLS].sort());
+});
+
+test('warm follow-up turns reuse cached spreadsheet, text, non-native PDF, and inline payloads with zero storage downloads', async () => {
+  const firstFetcher = chatFetcher('Kimi');
+  const firstMessages = [{ role: 'user', text: 'Inspect these', files: [xlsRef, txtRef, pdfRef, pngRef] }];
+  assert.equal((await handleChat(authedChat({ model: 'Kimi', messages: firstMessages }), { env: ENV, fetcher: firstFetcher })).status, 200);
+  assert.equal(signCalls(firstFetcher).length, 1);
+  assert.equal(downloadCalls(firstFetcher).length, 4);
+
+  const warmFetcher = chatFetcher('Kimi');
+  const warmMessages = [...firstMessages, { role: 'model', text: 'ok' }, { role: 'user', text: 'Follow-up question' }];
+  assert.equal((await handleChat(authedChat({ model: 'Kimi', messages: warmMessages }), { env: ENV, fetcher: warmFetcher })).status, 200);
+  assert.equal(signCalls(warmFetcher).length, 0, 'warm turn performs zero signing calls');
+  assert.equal(downloadCalls(warmFetcher).length, 0, 'warm turn performs zero storage downloads');
+  const content = providerBody(warmFetcher, 'Kimi').messages[1].content;
+  assert.match(content[1].text, /Spreadsheet "budget\.xlsx" as CSV/);
+  assert.match(content[2].text, /Quarterly notes: revenue up 12%/);
+  assert.match(content[3].text, /Invoice total 4200 rupees/);
+  assert.match(content[5].image_url.url, /^data:image\/png;base64,/);
+
+  // Changing transform limits misses the cache and re-fetches with the new limit.
+  const resizedFetcher = chatFetcher('Kimi');
+  assert.equal((await handleChat(authedChat({ model: 'Kimi', messages: [{ role: 'user', text: 'Tight', files: [txtRef] }] }), { env: { ...ENV, DUA_FILE_TEXT_MAX_CHARS: '2000' }, fetcher: resizedFetcher })).status, 200);
+  assert.equal(signCalls(resizedFetcher).length, 1);
+  assert.equal(downloadCalls(resizedFetcher).length, 1);
+});
+
+test('Gemini Files API URIs are cached for warm turns and re-uploaded after the 40-hour TTL expires', async () => {
+  const big = path('44444444-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'pdf');
+  objects[big] = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(19 * 1024 * 1024)]);
+  const bigRef = ref(big, 'big.pdf', 'application/pdf');
+  const provider = PROVIDER_DEFINITIONS.find(item => item.name === 'Dua');
+  let uploads = 0;
+  const makeFetcher = () => router([
+    ...storageRoutes(objects),
+    [url => url === 'https://generativelanguage.googleapis.com/upload/v1beta/files', () => {
+      uploads++;
+      return new Response('{}', { headers: { 'x-goog-upload-url': `https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=u${uploads}` } });
+    }],
+    [url => url.startsWith('https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id='), () =>
+      Response.json({ file: { name: `files/u${uploads}`, uri: `https://generativelanguage.googleapis.com/v1beta/files/u${uploads}`, mimeType: 'application/pdf', state: 'ACTIVE' } })]
+  ]);
+  let clock = 1_700_000_000_000;
+  const cache = new FileContextCache({ clock: () => clock });
+  try {
+    const firstFetcher = makeFetcher();
+    const first = await resolveChatFiles({
+      messages: [{ role: 'user', text: 'read', files: [bigRef] }],
+      provider, attachmentTypes: ['application/pdf'], request: authedChat({}), env: ENV, fetcher: firstFetcher, cache, now: () => clock
+    });
+    assert.equal(uploads, 1);
+    assert.equal(signCalls(firstFetcher).length, 1);
+    assert.equal(downloadCalls(firstFetcher).length, 1);
+    assert.equal(first.turnParts.get(0)[1].fileData.fileUri, 'https://generativelanguage.googleapis.com/v1beta/files/u1');
+
+    // Warm turn 1 hour later reuses the cached Gemini URI with zero signing, downloads, or uploads.
+    clock += 60 * 60 * 1000;
+    const warmFetcher = makeFetcher();
+    const warm = await resolveChatFiles({
+      messages: [{ role: 'user', text: 'read', files: [bigRef] }, { role: 'model', text: 'ok' }, { role: 'user', text: 'more' }],
+      provider, attachmentTypes: ['application/pdf'], request: authedChat({}), env: ENV, fetcher: warmFetcher, cache, now: () => clock
+    });
+    assert.equal(uploads, 1);
+    assert.equal(signCalls(warmFetcher).length, 0);
+    assert.equal(downloadCalls(warmFetcher).length, 0);
+    assert.equal(warm.turnParts.get(0)[1].fileData.fileUri, 'https://generativelanguage.googleapis.com/v1beta/files/u1');
+
+    // After the 40-hour TTL expires, the URI is re-uploaded.
+    clock += GEMINI_FILE_TTL_MS;
+    const expiredFetcher = makeFetcher();
+    const expired = await resolveChatFiles({
+      messages: [{ role: 'user', text: 'read', files: [bigRef] }],
+      provider, attachmentTypes: ['application/pdf'], request: authedChat({}), env: ENV, fetcher: expiredFetcher, cache, now: () => clock
+    });
+    assert.equal(uploads, 2);
+    assert.equal(signCalls(expiredFetcher).length, 1);
+    assert.equal(downloadCalls(expiredFetcher).length, 1);
+    assert.equal(expired.turnParts.get(0)[1].fileData.fileUri, 'https://generativelanguage.googleapis.com/v1beta/files/u2');
+  } finally {
+    delete objects[big];
+  }
+});
+
+test('FileContextCache enforces entry-count and byte caps with LRU eviction', () => {
+  let clock = 1000;
+  const cache = new FileContextCache({ maxEntries: 3, maxBytes: 100, clock: () => clock });
+  assert.equal(cache.set('k1', 'a', { path: `${UID}/a.txt`, bytes: 40 }), true);
+  assert.equal(cache.set('k2', 'b', { path: `${UID}/b.txt`, bytes: 40 }), true);
+  // Touch k1 so k2 becomes least-recently-used.
+  assert.equal(cache.get('k1'), 'a');
+  // Adding k3 (40 bytes) exceeds 100-byte cap (80 + 40 > 100), so LRU entry k2 is evicted.
+  assert.equal(cache.set('k3', 'c', { path: `${UID}/c.txt`, bytes: 40 }), true);
+  assert.equal(cache.get('k2'), undefined);
+  assert.equal(cache.get('k1'), 'a');
+  assert.equal(cache.get('k3'), 'c');
+  assert.deepEqual(cache.stats(), { entries: 2, bytes: 80, maxEntries: 3, maxBytes: 100 });
+
+  // Oversized single entry (> maxBytes) is not stored and does not evict existing entries.
+  assert.equal(cache.set('huge', 'x', { path: `${UID}/h.txt`, bytes: 101 }), false);
+  assert.equal(cache.get('k1'), 'a');
+
+  // Entry-count cap evicts oldest entry even when total bytes are under maxBytes.
+  const countBounded = new FileContextCache({ maxEntries: 2, maxBytes: 1000, clock: () => clock });
+  countBounded.set('e1', '1', { path: `${UID}/1.txt`, bytes: 10 });
+  countBounded.set('e2', '2', { path: `${UID}/2.txt`, bytes: 10 });
+  countBounded.get('e1');
+  countBounded.set('e3', '3', { path: `${UID}/3.txt`, bytes: 10 });
+  assert.equal(countBounded.get('e2'), undefined);
+  assert.equal(countBounded.get('e1'), '1');
+  assert.equal(countBounded.get('e3'), '3');
+});
+
+test('deleting via /api/files/delete and /api/files/delete-all invalidates cached entries immediately', async () => {
+  const tempPath = path('55555555-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'txt');
+  const tempRef = ref(tempPath, 'temp.txt', 'text/plain');
+  objects[tempPath] = Buffer.from('temporary secret note');
+  try {
+    // Warm the cache on turn 1.
+    const warm = chatFetcher('Dua');
+    assert.equal((await handleChat(authedChat(ask('Dua', [tempRef])), { env: ENV, fetcher: warm })).status, 200);
+    assert.equal(downloadCalls(warm).length, 1);
+
+    // Delete via /api/files/delete and remove from fake storage.
+    const deleteFetcher = router([
+      [SUPA + '/rest/v1/dua_cloud_snapshots?', () => Response.json([])],
+      [(url, init) => url === SUPA + '/storage/v1/object/dua-files' && init.method === 'DELETE', (url, init) => {
+        const prefixes = JSON.parse(init.body).prefixes;
+        for (const removed of prefixes) delete objects[removed];
+        return Response.json(prefixes.map(name => ({ name })));
+      }]
+    ]);
+    const deleted = await handleFiles(filesRequest('delete', { paths: [tempPath] }), { env: filesEnv, fetcher: deleteFetcher });
+    assert.equal(deleted.status, 200);
+
+    // Current turn now observes 404 instead of stale cached text; history turn gets unavailable note.
+    const afterCurrent = await handleChat(authedChat(ask('Dua', [tempRef])), { env: ENV, fetcher: chatFetcher('Dua') });
+    assert.equal(afterCurrent.status, 404);
+    const historyFetcher = chatFetcher('Dua');
+    const afterHistory = await handleChat(authedChat({ model: 'Dua', messages: [{ role: 'user', text: 'old', files: [tempRef] }, { role: 'model', text: 'ok' }, { role: 'user', text: 'again' }] }), { env: ENV, fetcher: historyFetcher });
+    assert.equal(afterHistory.status, 200);
+    assert.match(providerBody(historyFetcher, 'Dua').contents[0].parts[1].text, /"temp\.txt" is no longer available/);
+
+    // Re-populate cache and test /api/files/delete-all invalidation.
+    objects[tempPath] = Buffer.from('recreated note');
+    assert.equal((await handleChat(authedChat(ask('Dua', [tempRef])), { env: ENV, fetcher: chatFetcher('Dua') })).status, 200);
+    let listed = [{ id: '1', name: tempPath.split('/')[1], metadata: { size: 14 } }];
+    const deleteAllFetcher = router([
+      [SUPA + '/storage/v1/object/list/dua-files', () => Response.json(listed)],
+      [SUPA + '/storage/v1/object/dua-files', (url, init) => {
+        const prefixes = JSON.parse(init.body).prefixes;
+        for (const removed of prefixes) delete objects[removed];
+        listed = [];
+        return Response.json(prefixes.map(name => ({ name })));
+      }]
+    ]);
+    assert.equal((await handleFiles(filesRequest('delete-all', {}), { env: filesEnv, fetcher: deleteAllFetcher })).status, 200);
+    const afterDeleteAll = await handleChat(authedChat(ask('Dua', [tempRef])), { env: ENV, fetcher: chatFetcher('Dua') });
+    assert.equal(afterDeleteAll.status, 404);
+  } finally {
+    delete objects[tempPath];
+  }
 });
