@@ -98,7 +98,7 @@ test('Message pinning 503 hides migration name from user and logs it to server',
   const fetcher = async (url) => {
     const u = String(url);
     if (u === `${SUPA}/auth/v1/user`) {
-      return Response.json({ id: UID, email: 'owner@example.com' });
+      return Response.json({ id: UID, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
     }
     if (u.includes('/rest/v1/dua_conversations')) {
       return Response.json([{ id: convId, owner_id: UID, title: 'Test' }]);
