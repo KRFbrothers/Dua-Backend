@@ -222,8 +222,8 @@ testPosix('Cloud Run deployment stages api-candidate at 0% traffic, checks /read
   assert.equal(deploy[deploy.indexOf('--tag') + 1], 'api-candidate', 'deploy must tag candidate revision');
   const probes = passed.calls.filter(args => args[0] === 'curl');
   assert.equal(probes.length, 1);
-  assert.ok(probes[0].includes('https://api-candidate---dua-api.example.run.app/readyz'), 'smoke check must target the api-candidate URL');
-  assert.ok(!probes[0].includes('https://dua-api.example.run.app/readyz'), 'smoke check must not target the live service URL');
+  assert.equal(probes[0].at(-1), 'https://api-candidate---dua-api.example.run.app/readyz', 'smoke check must target the api-candidate URL');
+  assert.ok(!probes[0].some(arg => arg === 'https://dua-api.example.run.app/readyz'), 'smoke check must not target the live service URL');
   assert.match(passed.stdout, /Smoke check passed/);
   const promotions = passed.calls.filter(args => args[0] === 'run' && args[1] === 'services' && args[2] === 'update-traffic');
   assert.deepEqual(promotions, [[
@@ -237,7 +237,7 @@ testPosix('Cloud Run deployment stages api-candidate at 0% traffic, checks /read
   assert.equal(failed.status, 1);
   const failedProbes = failed.calls.filter(args => args[0] === 'curl');
   assert.equal(failedProbes.length, 6);
-  for (const probe of failedProbes) assert.ok(probe.includes('https://api-candidate---dua-api.example.run.app/readyz'));
+  for (const probe of failedProbes) assert.equal(probe.at(-1), 'https://api-candidate---dua-api.example.run.app/readyz');
   assert.equal(failed.calls.filter(args => args[0] === 'run' && args[1] === 'services' && args[2] === 'update-traffic').length, 0,
     'live traffic must not shift when /readyz fails');
   assert.match(failed.stderr, /Smoke check failed: https:\/\/api-candidate---dua-api\.example\.run\.app\/readyz answered '503'/);
