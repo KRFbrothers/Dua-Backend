@@ -41,9 +41,9 @@ def _facade():
     return agent_adk
 
 
-def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
-              on_text=None, observer=None, stream_author=None, session_options=None):
-    """Bridge the request thread to ADK's production async API.
+async def run_agent_async(adk, agent, message, max_calls, on_thought=None, cancelled=None,
+                          on_text=None, observer=None, stream_author=None, session_options=None):
+    """Run ADK's async invocation API with cancellation polling and resource cleanup.
 
     Consume events and emit thought updates as they arrive. Poll cancellation
     while waiting for the next event, then close the async stream and runner on
@@ -75,8 +75,9 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
         try:
             if session_options:
                 from dua_engine.agent import agent_store
-                lease = agent_store.acquire(session_options["owner"], session_options["id"],
-                                            seconds=total_seconds + 600)
+                lease = await asyncio.to_thread(
+                    agent_store.acquire, session_options["owner"], session_options["id"],
+                    seconds=total_seconds + 600)
             if cancelled is not None and cancelled():
                 raise agent_tools.Cancelled()
             user_id = session_options["owner"] if session_options else "owner"
@@ -153,7 +154,8 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
                         finally:
                             if lease:
                                 from dua_engine.agent import agent_store
-                                agent_store.release(session_options["owner"], session_options["id"], lease)  # pyright: ignore[reportOptionalSubscript] - lease implies session_options
+                                await asyncio.to_thread(
+                                    agent_store.release, session_options["owner"], session_options["id"], lease)  # pyright: ignore[reportOptionalSubscript] - lease implies session_options
 
     async def invoke():
         # The resource owner also closes them, in the same asyncio task. The
@@ -174,7 +176,24 @@ def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    return asyncio.run(invoke())
+    return await invoke()
+
+
+def run_agent(adk, agent, message, max_calls, on_thought=None, cancelled=None,
+              on_text=None, observer=None, stream_author=None, session_options=None):
+    """Bridge the request thread to ADK's production async API."""
+    return asyncio.run(run_agent_async(
+        adk, agent, message, max_calls, on_thought=on_thought, cancelled=cancelled,
+        on_text=on_text, observer=observer, stream_author=stream_author,
+        session_options=session_options))
+
+
+async def _invoke_agent(*args, **kwargs):
+    """Run on the current loop unless agent_adk.run_agent was patched (e.g. in tests)."""
+    facade_run = _facade().run_agent
+    if facade_run is run_agent:
+        return await run_agent_async(*args, **kwargs)
+    return await asyncio.to_thread(facade_run, *args, **kwargs)
 
 
 class Result:
@@ -348,7 +367,7 @@ def _make_specialist_call(env, shared, registry, selected_tools, cancelled, inde
     from dua_engine.agent import agent_safety, agent_tools
     progress, thinking = env["progress"], env["thinking"]
 
-    async def call(name, args):
+    async def call(name, args, validated=False):
         if cancelled() or shared.stop_requested():
             raise agent_tools.Cancelled()
         if selected_tools is not None and name not in selected_tools:
@@ -369,7 +388,8 @@ def _make_specialist_call(env, shared, registry, selected_tools, cancelled, inde
             # Never executed here: stored server-side for the user's approval in the app.
             return await asyncio.to_thread(shared.request_approval, name,
                                            {**args, "__dua_tool_revision": custom.identity} if custom else args)
-        result = await asyncio.to_thread(shared.run_tool_timed, name, args)
+        result = await (asyncio.to_thread(shared.run_tool_timed, name, args, validated=True)
+                        if validated else asyncio.to_thread(shared.run_tool_timed, name, args))
         if shared.cancelled:
             raise agent_tools.Cancelled()
         return agent_safety.fence(name, result, untrusted=True) if custom else agent_safety.fence(name, result)
@@ -396,7 +416,7 @@ def _attach_helper_task(adk, cb, task_text, sub_spec):
     return wrapped
 
 
-def _run_direct_lane(ctx):
+async def _run_direct_lane(ctx):
     """ADK direct lane: one LlmAgent with the allowed tools and every guard, no controller/merger call."""
     from dua_engine.agent import agent_models, agent_safety, agent_verify
     adk, env, shared = ctx["adk"], ctx["env"], ctx["shared"]
@@ -429,7 +449,7 @@ def _run_direct_lane(ctx):
         after_model_callback=ctx["after_cb"], after_tool_callback=ctx["tool_guard"], tools=tools)
     live = ctx["stream_text"] if env.get("stream_text") is not None and not agent_verify.enabled() else None
     lane_started = time.monotonic()
-    events = _facade().run_agent(adk, agent, ctx["request_text"], DIRECT_STEPS + 1, on_thought=thinking,
+    events = await _invoke_agent(adk, agent, ctx["request_text"], DIRECT_STEPS + 1, on_thought=thinking,
                                  cancelled=ctx["cancelled"], on_text=live, stream_author="dua_direct", observer=shared.trace)
     ctx["log"](f"[dua-agent] adk direct {time.monotonic() - lane_started:.1f}s")
     if shared.steps:
@@ -437,15 +457,17 @@ def _run_direct_lane(ctx):
     return final_text(events, "dua_direct")
 
 
-def _restore_resumed_task(env, shared):
-    """Load a saved ADK task and replay its tool counts and sources into [shared]."""
+async def _restore_resumed_task(env, shared):
+    """Load a saved ADK task (reusing env['adk_saved_session'] when present) and replay its counts and sources."""
     from dua_engine.agent import agent_safety, agent_store, agent_tools
-    saved = asyncio.run(agent_store.get_task(env["owner_id"], env["adk_run_id"]))
+    saved = env.get("adk_saved_session")
+    if saved is None:
+        saved = await agent_store.get_task(env["owner_id"], env["adk_run_id"])
     if saved is None or saved.state.get("dua_schema") != 1:
         raise ValueError("Compatible owned task not found")
     if saved.state.get("dua_answer"):
         return saved, str(saved.state["dua_answer"])
-    for event in saved.events:
+    for event in getattr(saved, "events", None) or ():
         for part in getattr(getattr(event, "content", None), "parts", None) or []:
             fc = getattr(part, "function_call", None)
             if fc is not None:
@@ -589,7 +611,7 @@ def _build_review_stages(ctx, subtasks):
     return [reviewer, reviser]
 
 
-def _run_pipeline(ctx):
+async def _run_pipeline_async(ctx):
     from dua_engine.agent import agent_models, agent_store, agent_verify
     adk, env, shared = ctx["adk"], ctx["env"], ctx["shared"]
     allowed, request_text = ctx["allowed"], ctx["request_text"]
@@ -597,11 +619,11 @@ def _run_pipeline(ctx):
 
     saved = None
     if env.get("adk_resume"):
-        saved, finished_answer = _restore_resumed_task(env, shared)
+        saved, finished_answer = await _restore_resumed_task(env, shared)
         if finished_answer is not None:
             return finished_answer
     if ctx["direct_only"] and saved is None:
-        return _run_direct_lane(ctx)
+        return await _run_direct_lane(ctx)
     if saved is not None:
         subtasks = saved.state["dua_plan"]
     elif len([k for k in allowed if k != "actions"]) < 2 or _facade().is_simple_direct_prompt(request_text, allowed):
@@ -615,13 +637,13 @@ def _run_pipeline(ctx):
                 code_note="" if "code" in allowed else "; NOT available now",
                 connectors_note="" if "connectors" in allowed else "; NOT available now"))
         plan_started = time.monotonic()
-        subtasks = parse_plan(final_text(_facade().run_agent(
+        plan_events = await _invoke_agent(
             adk, planner, request_text, 2,
-            on_thought=lambda t: thinking(f"[Plan] {t}"), cancelled=ctx["cancelled"], observer=shared.trace),
-            "controller"), allowed)
+            on_thought=lambda t: thinking(f"[Plan] {t}"), cancelled=ctx["cancelled"], observer=shared.trace)
+        subtasks = parse_plan(final_text(plan_events, "controller"), allowed)
         ctx["log"](f"[dua-agent] adk plan {time.monotonic() - plan_started:.1f}s")
     if not subtasks:
-        return None if ctx["legacy"] else _run_direct_lane(ctx)
+        return None if ctx["legacy"] else await _run_direct_lane(ctx)
     ctx["log"](f"[dua-agent] adk plan: {', '.join(s['kind'] for s in subtasks)}")
     helpers, wave_helpers, limited = _build_helper_waves(ctx, subtasks)
     stage_marks: dict[str, float] = {}
@@ -642,7 +664,7 @@ def _run_pipeline(ctx):
         env["enqueue"]("event", {"type": "agent_session", "runId": env["adk_run_id"], "resumable": True})
     stage_marks["helpers"] = time.monotonic()
     sub_steps = _facade().SUB_STEPS
-    events = _facade().run_agent(
+    events = await _invoke_agent(
         adk, root, request_text, sub_steps * len(helpers) + 2 + (2 if review else 0),
         on_thought=lambda t: thinking(f"[Merge] {t}"), cancelled=ctx["cancelled"],
         on_text=live, stream_author="merger", observer=shared.trace, session_options=session_options)
@@ -659,6 +681,10 @@ def _run_pipeline(ctx):
     revised = final_text(events, "reviser")
     links = set(re.findall(r"https://github\.com/\S+/pull/\d+", draft))
     return revised if revised and all(link in revised for link in links) else draft
+
+
+def _run_pipeline(ctx):
+    return asyncio.run(_run_pipeline_async(ctx))
 
 
 def _deadline_seconds(shared):

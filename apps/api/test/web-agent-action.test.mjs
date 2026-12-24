@@ -73,3 +73,61 @@ test('lost or invalid execution responses have unknown outcome and are never ret
     assert.ok(!body.error.includes('private detail')); assert.equal(calls, 1);
   }
 });
+test('forwards retryApproval, retryable, and outcomeUncertain on failed responses without leaking extra fields', async () => {
+  const retryId = 'b'.repeat(24);
+  const response = await run(req(), {
+    fetcher: async () => Response.json({
+      status: 'failed',
+      tool: 'propose_changes',
+      text: 'Upstream 502; check the destination before retrying.',
+      retryable: true,
+      outcomeUncertain: true,
+      internal: 'must-not-leak',
+      retryApproval: {
+        type: 'approval',
+        id: retryId,
+        tool: 'propose_changes',
+        title: 'Open a pull request',
+        details: ['Title: Fix'],
+        expiresIn: 300,
+        diff: '+hello',
+        diffTruncated: false,
+        owner: 'must-not-leak',
+      },
+    }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    status: 'failed',
+    text: 'Upstream 502; check the destination before retrying.',
+    retryable: true,
+    outcomeUncertain: true,
+    retryApproval: {
+      type: 'approval',
+      id: retryId,
+      tool: 'propose_changes',
+      title: 'Open a pull request',
+      details: ['Title: Fix'],
+      expiresIn: 300,
+      diff: '+hello',
+      diffTruncated: false,
+    },
+  });
+});
+test('forwards non-retryable failed responses without retryApproval', async () => {
+  const response = await run(req(), {
+    fetcher: async () => Response.json({
+      status: 'failed',
+      text: 'Retry limit reached.',
+      retryable: false,
+      outcomeUncertain: false,
+    }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    status: 'failed',
+    text: 'Retry limit reached.',
+    retryable: false,
+    outcomeUncertain: false,
+  });
+});
