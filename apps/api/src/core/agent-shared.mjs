@@ -14,12 +14,32 @@ export const TRIGGERS_OWNER_ONLY_ERROR = 'Only the Dua AI owner can use agent tr
 export const DUA_AI_INSTRUCTIONS_OWNER_ONLY_ERROR = 'Only the Dua AI owner can change Dua AI instructions.';
 export const TEAM_AGENT_EDIT_ERROR = 'Only the owner can change a team agent.';
 export const MAX_BODY = 64 * 1024;
+export const LIST_DEFAULT_LIMIT = 100;
 export const LIST_LIMIT = 200;
 export const AGENT_COLUMNS = 'id,name,description,mode,system_prompt,model,pinned,is_official,kind,avatar,created_at,updated_at';
+export const AGENT_SUMMARY_COLUMNS = 'id,name,description,mode,model,pinned,is_official,kind,avatar,created_at,updated_at';
 export const TEAM_AGENT_COLUMNS = 'id,owner_id,name,mode,system_prompt,kind';
 export const SKILL_COLUMNS = 'id,agent_id,title,summary,body,enabled,created_at,updated_at';
+export const SKILL_SUMMARY_COLUMNS = 'id,agent_id,title,summary,enabled,created_at,updated_at';
 export const INSTRUCTION_COLUMNS = 'id,agent_id,instruction,is_active,created_at';
 export const TRIGGER_COLUMNS = 'id,agent_id,conversation_id,trigger_type,cron_expr,prompt,enabled,last_run_at,created_at';
+
+export function pageNumber(raw, fallback) {
+  if (raw === null || raw === '') return fallback;
+  return /^\d{1,7}$/.test(raw) ? Number(raw) : NaN;
+}
+
+export function parseListLimit(raw, { defaultLimit = LIST_DEFAULT_LIMIT, maxLimit = LIST_LIMIT } = {}) {
+  const requested = pageNumber(raw, defaultLimit);
+  if (!Number.isInteger(requested) || requested < 1) return { error: 'Invalid limit.' };
+  return { value: Math.min(requested, maxLimit) };
+}
+
+export function parseSummaryFields(raw) {
+  if (raw === null || raw === '') return { summary: false };
+  if (raw === 'summary') return { summary: true };
+  return { error: 'Invalid fields.' };
+}
 export const MODES = new Set(['auto', 'agent', 'reasoning', 'build']);
 export const AGENT_KINDS = new Set(['personal', 'team']);
 
@@ -75,12 +95,12 @@ export function getStarterSkills() {
   return STARTER_SKILLS;
 }
 
-export const presentAgent = row => ({
+export const presentAgent = (row, { summary = false } = {}) => ({
   id: row.id,
   name: row.name,
   description: row.description || '',
   mode: row.mode || 'auto',
-  systemPrompt: row.system_prompt || '',
+  ...(summary ? {} : { systemPrompt: row.system_prompt || '' }),
   model: row.model ?? null,
   pinned: row.pinned === true,
   isOfficial: row.is_official === true,
@@ -138,12 +158,12 @@ export async function isTeamAgentId(id, { env = process.env, fetcher = fetch, si
   return (await loadTeamAgents({ env, fetcher, signal, id })).length > 0;
 }
 
-export const presentSkill = (row, isStarter = false) => ({
+export const presentSkill = (row, isStarter = false, { summary = false } = {}) => ({
   id: row.id,
   agentId: row.agent_id || OFFICIAL_AGENT_ID,
   title: row.title,
   summary: row.summary || '',
-  body: row.body || '',
+  ...(summary ? {} : { body: row.body || '' }),
   enabled: row.enabled !== false,
   isStarter,
   createdAt: row.created_at || null,

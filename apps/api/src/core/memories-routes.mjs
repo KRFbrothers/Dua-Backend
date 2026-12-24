@@ -34,6 +34,7 @@ import {
 const MEMORY_VERSIONS_MAX = 30;
 const MEMORY_VERSION_COLUMNS = 'id,memory_id,title,summary,body,tags,topic,edited_at_ms,recorded_at';
 const MEMORY_LIST_COLUMNS = 'memory_id,title,summary,timestamp,category,url,scope,source_conversation_id,source_type,source_label,body,tags,topic,created_at_ms,updated_at_ms,importance,read_at,created_at,updated_at,forgotten,forgotten_at';
+const MEMORY_SUMMARY_COLUMNS = 'memory_id,title,summary,timestamp,category,url,scope,source_conversation_id,source_type,source_label,tags,topic,created_at_ms,updated_at_ms,importance,read_at,created_at,updated_at,forgotten,forgotten_at';
 
 const presentMemoryVersion = row => ({
   id: Number(row.id) || 0,
@@ -48,7 +49,7 @@ const presentMemoryVersion = row => ({
 });
 
 /** The app's shape of one dua_memories row, shared with the reorganize job. */
-export const presentMemory = row => {
+export const presentMemory = (row, { summary = false } = {}) => {
   const rawTitle = typeof row.title === 'string' ? row.title.trim() : '';
   const rawSummary = typeof row.summary === 'string' ? row.summary.trim() : '';
   const memoryText = typeof row.text === 'string' && row.text.trim()
@@ -73,7 +74,7 @@ export const presentMemory = row => {
     source_type: sourceType,
     source_label: sourceLabel,
     // Memory pages (202612080001). A row read before that migration has none of these columns.
-    body: typeof row.body === 'string' ? row.body : '',
+    ...(summary ? {} : { body: typeof row.body === 'string' ? row.body : '' }),
     tags: Array.isArray(row.tags) ? row.tags.filter(tag => typeof tag === 'string') : [],
     topic: typeof row.topic === 'string' ? row.topic : '',
     createdAtMs: Number(row.created_at_ms) || 0,
@@ -272,6 +273,11 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
 
   if (request.method === 'GET') {
     const params = new URL(request.url).searchParams;
+    const fieldsParam = params.get('fields');
+    if (fieldsParam !== null && fieldsParam !== '' && fieldsParam !== 'summary') {
+      return noStore('Invalid fields.', 400);
+    }
+    const summaryOnly = fieldsParam === 'summary';
     const paged = params.has('cursor') || params.has('limit');
     let limit = 0;
     let cursor = null;
@@ -323,7 +329,8 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
     else if (groups.length > 1) filter += `&and=${encodeURIComponent(`(${groups.map(group => `or(${group})`).join(',')})`)}`;
     filter += paged ? `&order=created_at.desc,memory_id.desc&limit=${limit + 1}` : `&order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
 
-    const listPromise = db(`?select=${MEMORY_LIST_COLUMNS}&${filter}`, { method: 'GET' });
+    const selectColumns = summaryOnly ? MEMORY_SUMMARY_COLUMNS : MEMORY_LIST_COLUMNS;
+    const listPromise = db(`?select=${selectColumns}&${filter}`, { method: 'GET' });
     const unreadPromise = paged
       ? unreadCount(db, ownerFilter).then(
           value => ({ ok: true, value }),
@@ -336,7 +343,7 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
     if (!Array.isArray(rows)) return noStore('Memory returned an invalid list.', 502);
     const visibleRows = rows.filter(row => row?.forgotten !== true);
     const pageRows = paged ? visibleRows.slice(0, limit) : visibleRows;
-    const items = pageRows.map(presentMemory);
+    const items = pageRows.map(row => presentMemory(row, { summary: summaryOnly }));
     if (!paged) return ok({ memories: items });
     const hasMore = visibleRows.length > limit;
     let nextCursor = null;
