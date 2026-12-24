@@ -10,7 +10,7 @@ const owner = '11111111-1111-4111-8111-111111111111';
 const settings = { ...env, SUPABASE_URL: 'https://project.supabase.co', SUPABASE_ANON_KEY: 'public-anon-key', DUA_ALLOWED_EMAIL: 'owner@example.com' };
 const snapshot = () => ({ format: 'dua-cloud-snapshot', version: 1, memory: ['Private personal note'], projects: testProjects().map(p => p.id === 'coding' ? { ...p, instructions: 'Use Kotlin and show a diff.' } : p), chats: [] });
 const body = (projectId = 'coding') => ({ model: 'Dua', projectId, context: { id: 'chat-id-1234' }, memory: 'Private personal note', messages: [{ role: 'user', text: 'Review code' }] });
-const user = email => Response.json({ id: owner, email: email || 'owner@example.com' });
+const user = email => Response.json({ id: owner, email: email || 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
 const reader = (value, ...extra) => mockFetch(user(), Response.json([{ revision: 1, payload: value }]), ...extra);
 const request = data => chatRequest(data, { headers: { 'x-dua-native': '1', authorization: 'Bearer fake-access' } });
 

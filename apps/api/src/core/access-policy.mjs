@@ -16,7 +16,7 @@ function adminKey(value) {
 }
 
 const OWNER_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const isProduction = env => String(env?.NODE_ENV || '').trim().toLowerCase() === 'production';
+const isProduction = env => String(env?.NODE_ENV || '').trim().toLowerCase() === 'production' || Boolean(String(env?.K_SERVICE || '').trim());
 
 /**
  * Startup owner-lock check (docs/MASTER_PLAN.md): production must name one valid owner email in
@@ -25,8 +25,8 @@ const isProduction = env => String(env?.NODE_ENV || '').trim().toLowerCase() ===
 export function ownerLockProblem(env = process.env) {
   if (!isProduction(env)) return null;
   const owner = String(env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase();
-  if (!owner) return 'DUA_ALLOWED_EMAIL is required when NODE_ENV=production (single-owner lock).';
-  if (!OWNER_EMAIL.test(owner)) return 'DUA_ALLOWED_EMAIL must be one valid email address when NODE_ENV=production.';
+  if (!owner) return 'DUA_ALLOWED_EMAIL is required in production (single-owner lock).';
+  if (!OWNER_EMAIL.test(owner)) return 'DUA_ALLOWED_EMAIL must be one valid email address in production.';
   return null;
 }
 

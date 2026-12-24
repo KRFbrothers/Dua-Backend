@@ -184,7 +184,7 @@ test('direct GET /api/account/session bypasses cross-request cache and returns f
   const fetcher = async (url) => {
     if (String(url) === `${SUPA}/auth/v1/user`) {
       fetcher.userCalls++;
-      return Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: { full_name: displayName } });
+      return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z', user_metadata: { full_name: displayName } });
     }
     return Response.json([]);
   };
@@ -214,14 +214,14 @@ test('logout, profile, phone, password, and delete immediately evict the cached 
     {
       name: 'profile',
       run: (fetcher) => handleService(jsonRequest('/api/account/profile', { expectedAccountId: UID, displayName: 'New Name' }, { method: 'PUT' }), { env: baseEnv, fetcher }),
-      putUser: () => Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: { full_name: 'New Name' } }),
+      putUser: () => Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z', user_metadata: { full_name: 'New Name' } }),
       routes: [],
       expectedStatus: 200,
     },
     {
       name: 'phone',
       run: (fetcher) => handleService(jsonRequest('/api/account/phone', { expectedAccountId: UID, phoneNumber: '+14155550100' }, { method: 'PUT' }), { env: baseEnv, fetcher }),
-      putUser: () => Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: { dua_phone_number: '+14155550100' } }),
+      putUser: () => Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z', user_metadata: { dua_phone_number: '+14155550100' } }),
       routes: [],
       expectedStatus: 200,
     },
@@ -544,7 +544,7 @@ test('10 concurrent cold-start requests with the same token coalesce into 1 upst
     if (String(url) === `${SUPA}/auth/v1/user`) {
       authCount++;
       await authGate;
-      return Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: { full_name: 'Owner' } });
+      return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z', user_metadata: { full_name: 'Owner' } });
     }
     return Response.json([]);
   };
@@ -630,7 +630,7 @@ test('POST /api/account/logout evicts cached token and next request returns 401 
     if (href === `${SUPA}/auth/v1/user`) {
       authCount++;
       if (revoked) return Response.json({ error: 'invalid_token' }, { status: 401 });
-      return Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: {} });
+      return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z', user_metadata: {} });
     }
     if (href === `${SUPA}/auth/v1/logout?scope=local` && init.method === 'POST') {
       revoked = true;
@@ -722,9 +722,9 @@ test('DUA_ALLOWED_EMAIL and DUA_AI_OWNER_USER_ID reject non-owner tokens with 40
     [`${SUPA}/rest/v1/dua_cloud_snapshots`, () => Response.json([])],
   ], { email: 'stranger@example.com' });
 
-  // Warm the cache with stranger's verified user object via an open (no owner lock) read.
-  const openEnv = { ...baseEnv, DUA_ALLOWED_EMAIL: '' };
-  const warm = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'stranger-tok' }), { env: openEnv, fetcher });
+  // Warm the cache with stranger's verified user object under stranger's owner lock.
+  const strangerEnv = { ...baseEnv, DUA_ALLOWED_EMAIL: 'stranger@example.com' };
+  const warm = await handleService(jsonRequest('/api/cloud', undefined, { method: 'GET', token: 'stranger-tok' }), { env: strangerEnv, fetcher });
   assert.equal(warm.status, 200);
   assert.equal(authCalls(fetcher).length, 1);
 
@@ -758,7 +758,7 @@ test('eviction during an in-flight /auth/v1/user lookup prevents stale cache rep
     if (href === `${SUPA}/auth/v1/user`) {
       authCount++;
       if (authCount === 1) await firstGate;
-      return Response.json({ id: UID, email: OWNER_EMAIL, user_metadata: {} });
+      return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z', user_metadata: {} });
     }
     if (href === `${SUPA}/auth/v1/logout?scope=local` && init.method === 'POST') {
       return new Response(null, { status: 204 });

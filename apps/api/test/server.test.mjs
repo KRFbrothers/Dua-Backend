@@ -102,16 +102,25 @@ test('server entry point honors container binding and serves unauthenticated con
   }
 });
 
-test('owner lock check: production needs one valid DUA_ALLOWED_EMAIL; development is unchanged', () => {
+test('owner lock check: production needs one valid DUA_ALLOWED_EMAIL; development is unchanged', async () => {
   assert.equal(ownerLockProblem({}), null);
   assert.equal(ownerLockProblem({ NODE_ENV: 'development' }), null);
+  assert.equal(ownerLockProblem({ K_SERVICE: '   ' }), null);
   assert.match(ownerLockProblem({ NODE_ENV: 'production' }), /DUA_ALLOWED_EMAIL is required/);
+  assert.match(ownerLockProblem({ K_SERVICE: 'dua-api' }), /DUA_ALLOWED_EMAIL is required/);
   assert.match(ownerLockProblem({ NODE_ENV: 'production', DUA_ALLOWED_EMAIL: '   ' }), /DUA_ALLOWED_EMAIL is required/);
   assert.match(ownerLockProblem({ NODE_ENV: 'production', DUA_ALLOWED_EMAIL: 'not-an-email' }), /valid email/);
+  assert.match(ownerLockProblem({ K_SERVICE: 'dua-api', DUA_ALLOWED_EMAIL: 'not-an-email' }), /valid email/);
   assert.match(ownerLockProblem({ NODE_ENV: 'production', DUA_ALLOWED_EMAIL: 'a@b.test, c@d.test' }), /valid email/);
   assert.equal(ownerLockProblem({ NODE_ENV: 'production', DUA_ALLOWED_EMAIL: ' Owner@Example.Invalid ' }), null);
+  assert.equal(ownerLockProblem({ K_SERVICE: 'dua-api', DUA_ALLOWED_EMAIL: ' Owner@Example.Invalid ' }), null);
   // The problem message never echoes the configured value.
   assert.doesNotMatch(ownerLockProblem({ NODE_ENV: 'production', DUA_ALLOWED_EMAIL: 'secret-value' }), /secret-value/);
+  assert.doesNotMatch(ownerLockProblem({ K_SERVICE: 'dua-api', DUA_ALLOWED_EMAIL: 'secret-value' }), /secret-value/);
+  // guardChatAccess also treats non-empty K_SERVICE as production and fails closed without DUA_ALLOWED_EMAIL.
+  const denied = await guardChatAccess(new Request('https://dua.test/api/chat'), { env: { K_SERVICE: 'dua-api' } });
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.response.status, 503);
 });
 
 for (const [label, email] of [['missing', undefined], ['empty', ''], ['invalid', 'not-an-email']]) {

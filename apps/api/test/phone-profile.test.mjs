@@ -4,7 +4,7 @@ import { handleAccount } from '../src/core/account.mjs';
 import { mockFetch } from './helpers.mjs';
 const id = '11111111-1111-4111-8111-111111111111';
 const email = 'fareed@example.com';
-const user = (phone = '', overrides = {}) => Response.json({ id, email, user_metadata: { full_name: 'Fareed', avatar_url: 'https://example.com/photo', dua_phone_number: phone }, ...overrides });
+const user = (phone = '', overrides = {}) => Response.json({ id, email, email_confirmed_at: '2026-01-01T00:00:00Z', user_metadata: { full_name: 'Fareed', avatar_url: 'https://example.com/photo', dua_phone_number: phone }, ...overrides });
 const env = fetcher => ({ url: 'https://project.supabase.co', key: 'public-anon-key', allowedEmail: email, fetcher });
 const request = (phoneNumber, extras = {}, headers = {}) => new Request('https://dua.example/api/account/phone', {
     method: 'PUT', headers: { authorization: 'Bearer access', 'x-dua-native': '1', 'content-type': 'application/json', ...headers },
@@ -40,7 +40,7 @@ test('phone updates require authentication and configured owner lock', async () 
     assert.equal((await handleAccount(request('+919876543210'), env(missing))).status, 401);
     const noOwner = mockFetch(user());
     assert.equal((await handleAccount(request('+919876543210'), { ...env(noOwner), allowedEmail: '' })).status, 503);
-    assert.equal(noOwner.calls.length, 1);
+    assert.equal(noOwner.calls.length, 0);
     const origin = mockFetch();
     assert.equal((await handleAccount(request('+919876543210', {}, { origin: 'https://evil.example' }), env(origin))).status, 403);
     assert.equal(origin.calls.length, 0);

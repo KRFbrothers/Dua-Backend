@@ -333,6 +333,16 @@ def test_app_token_fails_closed_in_production_when_unset(flag, monkeypatch):
         assert engine.app_token_matches() is False
 
 
+def test_app_token_fails_closed_when_k_service_set_and_token_unset(monkeypatch):
+    monkeypatch.delenv("ADK_PRODUCTION", raising=False)
+    monkeypatch.setenv("K_SERVICE", "dua-ai-engine")
+    monkeypatch.delenv("DUA_APP_TOKEN", raising=False)
+    with engine.app.test_request_context("/api/chat", headers={"X-Dua-App-Token": "anything"}):
+        assert engine.app_token_matches() is False
+    with engine.app.test_request_context("/api/chat"):
+        assert engine.app_token_matches() is False
+
+
 def test_production_without_app_token_refuses_even_the_owner(auth, monkeypatch):
     monkeypatch.setenv("ADK_PRODUCTION", "1")
     response = post("/api/chat")
@@ -341,6 +351,7 @@ def test_production_without_app_token_refuses_even_the_owner(auth, monkeypatch):
 
 @pytest.mark.parametrize("flag", [None, "", "0", "false", "off"])
 def test_app_token_is_optional_outside_production(flag, monkeypatch):
+    monkeypatch.delenv("K_SERVICE", raising=False)
     if flag is None:
         monkeypatch.delenv("ADK_PRODUCTION", raising=False)
     else:
