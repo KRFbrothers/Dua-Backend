@@ -997,7 +997,7 @@ The engine router is server-side only and does not change any request or respons
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/agent/capabilities` | none | `{ "adkEnabled": false, "storage": {}, "embeddingConfigured": false, "providerRoutes": {}, "customTools": [], "tools": [], "toolCatalog": [{ "id": "", "available": true, "reason": null }], "answerStreaming": true, "codingExecution": {}, "codingCheckpoints": {}, "deviceAutomation": {}, "liveProvidersVerified": false, "build": "unknown" }` |
-| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` |
+| `POST /api/agent/action` | `{ "id": "", "decision": "approve"|"reject" }` | `{ "status": "done"|"failed"|"rejected", "tool": "", "text": "" }` (on `failed`: also `"retryable": true|false`, `"outcomeUncertain": true|false`, and optional `"retryApproval"` approval card with a fresh single-use `id`, capped at 3 retries per chain) |
 | `GET /api/agent/notes/status` | none | `{ "enabled": false, "ready": false, "reason": "" }` |
 | `POST /api/agent/notes/reindex` | `{ "offset": 0, "limit": 20 }` | `{ "indexed": 0, "nextOffset": 0, "more": false }` |
 | `GET /api/agent/documents` | none | `{ "documents": [{ "id": "", "name": "", "kind": "document" }] }` |

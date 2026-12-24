@@ -158,3 +158,42 @@ def test_sql_store_reaps_expired_rows_on_create(sql, monkeypatch):
 def test_production_with_session_db_uses_the_sql_store(sql, monkeypatch):
     monkeypatch.setenv("ADK_PRODUCTION", "1")
     assert isinstance(agent_store.approvals(), agent_store.SqlPendingStore)
+
+
+def test_sql_store_retry_reissue_preserves_claimed_row_and_uuid_run_id(sql):
+    import uuid
+
+    from sqlalchemy import select
+
+    original = sql.create("owner-a", "create_issue", {"title": "Bug", "body": "Steps"})
+    claimed = sql.take(original["id"], "owner-a")
+    with pytest.raises(agent_safety.ApprovalError) as again:
+        sql.take(original["id"], "owner-a")
+    assert again.value.status == 404
+
+    current = claimed
+    retry_ids = []
+    for attempt in range(1, agent_safety.MAX_RETRY_ATTEMPTS + 1):
+        reissued = agent_safety.reissue_retry(sql, current, "owner-a")
+        assert reissued is not None and reissued["id"] != current["id"] and reissued["retry_count"] == attempt
+        retry_ids.append(reissued["id"])
+        current = sql.take(reissued["id"], "owner-a")
+        with pytest.raises(agent_safety.ApprovalError) as dup:
+            sql.take(reissued["id"], "owner-a")
+        assert dup.value.status == 404
+
+    assert agent_safety.reissue_retry(sql, current, "owner-a") is None
+
+    _, table = agent_store.tables()
+    db = agent_store.engine()
+    try:
+        with db.connect() as con:
+            rows = {row["id"]: row for row in con.execute(select(table)).mappings().all()}
+        assert rows[original["id"]]["state"] == "claimed"
+        for rid in retry_ids:
+            assert rows[rid]["state"] == "claimed"
+            run_id = rows[rid]["run_id"]
+            assert isinstance(run_id, str) and len(run_id) == 36
+            uuid.UUID(run_id)
+    finally:
+        db.dispose()
