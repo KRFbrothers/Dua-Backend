@@ -662,3 +662,100 @@ def test_plain_chat_in_a_channel_follows_the_rules_without_the_tool(client, fake
     r = client.post("/api/chat", headers=OWNER_HEADERS, json={"model": "Dua", "messages": HISTORY, "conversationId": CONV_ID})
     assert r.status_code == 200
     assert "- Skip ads" in fake.systems[-1] and "save_channel_rule" not in fake.systems[-1]
+
+
+# --- Partial reply persistence with status metadata (202701060001) ------------------------------------------
+def test_disconnect_mid_stream_persists_partial_reply_and_skips_artifact_autosave(client, fake, memories, monkeypatch):
+    artifact_calls = []
+    monkeypatch.setattr(agent_context, "save_chat_artifact", lambda *a, **k: artifact_calls.append(a))
+
+    def agent_producer(messages, attachments, system, owner, cancelled=None):
+        def run(enqueue):
+            enqueue("event", {"type": "text", "delta": "```html\n" + ARTIFACT_PAGE + "\n```"})
+            # Keep producer alive until client disconnects (cancelled becomes True).
+            while not (cancelled and cancelled()):
+                engine.threading.Event().wait(0.01)
+        return run
+
+    monkeypatch.setattr(engine, "agent_producer", agent_producer)
+    r = client.post("/api/chat", headers=OWNER_HEADERS, buffered=False, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID})
+    assert r.status_code == 200
+    stream_iter = iter(r.response)
+    saw_text = False
+    for raw_chunk in stream_iter:
+        if b'"type": "text"' in raw_chunk:
+            saw_text = True
+            break
+    assert saw_text is True
+    # Simulate client disconnect before "done".
+    r.close()
+
+    rows = _posted_rows(memories)
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[1]["status"] == "partial"
+    assert "Bakery Landing" in rows[1]["content"]
+    assert artifact_calls == [], "partial replies must skip artifact auto-save"
+
+
+def test_stream_error_after_text_persists_partial_reply_and_before_text_skips_insert(client, fake, memories, monkeypatch):
+    def mid_stream_fail(messages, attachments, system, owner, cancelled=None):
+        def run(enqueue):
+            enqueue("event", {"type": "text", "delta": "Halfway answer"})
+            enqueue("error")
+        return run
+
+    monkeypatch.setattr(engine, "agent_producer", mid_stream_fail)
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID})
+    assert r.status_code == 200
+    ev = events(r)
+    assert any(e.get("type") == "text" for e in ev) and ev[-1]["type"] == "error"
+    rows = _posted_rows(memories)
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[1]["content"] == "Halfway answer"
+    assert rows[1]["status"] == "partial"
+
+    # Error before any text arrives must not insert an empty assistant row.
+    memories.requests.clear()
+
+    def early_fail(messages, attachments, system, owner, cancelled=None):
+        def run(enqueue):
+            enqueue("error")
+        return run
+
+    monkeypatch.setattr(engine, "agent_producer", early_fail)
+    r2 = client.post("/api/chat", headers=OWNER_HEADERS, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID})
+    assert r2.status_code == 200
+    assert events(r2)[-1]["type"] == "error"
+    assert [row["role"] for row in _posted_rows(memories)] == ["user"]
+
+
+class _RefuseColumns(MemoryOpener):
+    def __init__(self, refused_cols, status=400):
+        super().__init__()
+        self.refused_cols = set(refused_cols)
+        self.status = status
+
+    def open(self, request, timeout=None):
+        if request.get_method() == "POST":
+            body = json.loads(request.data)
+            if any(col in body for col in self.refused_cols):
+                self.requests.append(request)
+                raise _HTTPError(request.full_url, self.status, "refused", _Message(), _io.BytesIO(b""))
+        return super().open(request, timeout)
+
+
+@pytest.mark.parametrize("status_code", [400, 403])
+def test_save_conversation_message_falls_back_without_status_before_migration(memories, status_code):
+    opener = _RefuseColumns({"status"}, status=status_code)
+    trace_id = "b" * 32
+    assert agent_context.save_conversation_message(
+        "o", "t", CONV_ID, "assistant", "partial hi", trace_id=trace_id, status="partial", opener=opener
+    ) is True
+    bodies = [json.loads(r.data) for r in opener.requests]
+    assert len(bodies) == 2
+    assert bodies[0]["status"] == "partial" and bodies[0]["trace_id"] == trace_id
+    assert "status" not in bodies[1] and bodies[1]["trace_id"] == trace_id
+

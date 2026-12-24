@@ -313,15 +313,18 @@ MAX_MESSAGE_CHARS = 200000  # dua_messages.content check (char_length <= 200000)
 
 
 TRACE_ID = re.compile(r"[0-9a-f]{32}")  # dua_messages_trace_id_check (migration 202612220001)
+MESSAGE_STATUSES = ("completed", "partial")  # dua_messages_status_check (migration 202701060001)
 
 
 def save_conversation_message(owner_id, owner_token, conversation_id, role, content, agent_id=None,
-                              timeout=5.0, opener=None, trace_id=None):
+                              timeout=5.0, opener=None, trace_id=None, status=None):
     """Insert one dua_messages row for the owner's conversation. Returns True when the row was stored.
 
-    trace_id (32 lowercase hex, assistant rows only) links the reply to its engine trace for feedback. When
-    the insert with it is refused with 400 (the column is not migrated yet) or 403 (no column grant), the
-    row is written once more without it, so a missing migration never loses a reply.
+    trace_id (32 lowercase hex, assistant rows only) links the reply to its engine trace for feedback.
+    status ('completed' or 'partial', assistant rows only) records whether the reply finished normally
+    or was persisted from an interrupted stream. When an insert naming status or trace_id is refused
+    with 400 (column not migrated yet) or 403 (no column grant), the row is retried dropping optional
+    columns one by one so a missing migration never loses a reply.
 
     Written with the anon/publishable key plus the owner's own bearer token, so RLS
     (dua_messages_insert_own) only accepts the owner's own rows, and the (conversation_id, owner_id)
@@ -344,6 +347,8 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
         row["agent_id"] = agent_id
     if role == "assistant" and isinstance(trace_id, str) and TRACE_ID.fullmatch(trace_id):
         row["trace_id"] = trace_id
+    if role == "assistant" and isinstance(status, str) and status in MESSAGE_STATUSES:
+        row["status"] = status
 
     def insert(body):
         request = Request(url + "/rest/v1/dua_messages", data=json.dumps(body).encode(), method="POST", headers={
@@ -352,17 +357,17 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
         with (opener or auth_opener).open(request, timeout=timeout) as response:
             return getattr(response, "status", 201) in (200, 201, 204)
 
-    try:
-        return insert(row)
-    except HTTPError as error:
-        if error.code not in (400, 403) or "trace_id" not in row:
+    optional_cols = [col for col in ("status", "trace_id") if col in row]
+    body = dict(row)
+    while True:
+        try:
+            return insert(body)
+        except HTTPError as error:
+            if error.code not in (400, 403) or not optional_cols:
+                return False
+            body.pop(optional_cols.pop(0), None)
+        except Exception:  # noqa: BLE001
             return False
-    except Exception:  # noqa: BLE001
-        return False
-    try:
-        return insert({k: v for k, v in row.items() if k != "trace_id"})
-    except Exception:  # noqa: BLE001
-        return False
 
 
 # Artifacts v2: the same rules as apps/api/src/core/artifact-autosave.mjs (detectArtifact). Change both together.

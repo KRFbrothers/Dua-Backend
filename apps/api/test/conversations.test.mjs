@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
 import { searchPattern, parseMentions, usageTokenCount, loadAvailableAgents, prepareConversationChat } from '../src/core/conversations.mjs';
-import { validateChat } from '../src/core/providers.mjs';
+import { validateChat, handleChat } from '../src/core/providers.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 import { readEvents, sseResponse, sse } from './helpers.mjs';
 
@@ -334,7 +334,8 @@ test('messages: owner-checked, oldest-first pages with a before cursor and hasMo
   const body = await page.json();
   assert.deepEqual(body.messages.map(m => m.content), ['m4', 'm5']);
   assert.equal(body.hasMore, true);
-  assert.deepEqual(Object.keys(body.messages[0]).sort(), ['agentId', 'content', 'conversationId', 'createdAt', 'id', 'model', 'role', 'senderId', 'tokenCount', 'usage']);
+  assert.deepEqual(Object.keys(body.messages[0]).sort(), ['agentId', 'content', 'conversationId', 'createdAt', 'id', 'model', 'role', 'senderId', 'status', 'tokenCount', 'usage']);
+  assert.equal(body.messages[0].status, 'completed');
   assert.equal(body.messages[0].tokenCount, null);
 
   const older = await (await handleService(call('GET', `/api/conversations/${C1}/messages?limit=2&before=${encodeURIComponent(body.messages[0].createdAt)}`), { env, fetcher })).json();
@@ -348,7 +349,7 @@ test('messages: owner-checked, oldest-first pages with a before cursor and hasMo
   assert.equal(query.get('order'), 'created_at.desc,id.desc');
   // before-only requests are byte-identical to the pre-beforeId shape.
   assert.equal(fetcher.find(SUPA + '/rest/v1/dua_messages').at(-1).url,
-    `${SUPA}/rest/v1/dua_messages?select=id,conversation_id,agent_id,role,content,model,token_count,usage,created_at&conversation_id=eq.${C1}&owner_id=eq.${UID}&created_at=lt.${encodeURIComponent(rows[1].created_at)}&order=created_at.desc,id.desc&limit=3`);
+    `${SUPA}/rest/v1/dua_messages?select=id,conversation_id,agent_id,role,content,model,token_count,usage,status,created_at&conversation_id=eq.${C1}&owner_id=eq.${UID}&created_at=lt.${encodeURIComponent(rows[1].created_at)}&order=created_at.desc,id.desc&limit=3`);
 
   const other = await handleService(call('GET', `/api/conversations/${C2}/messages`), { env, fetcher });
   assert.equal(other.status, 404);
@@ -1206,4 +1207,174 @@ test('a failed lazy system_prompt load returns a retryable 503 instead of replyi
   const prepared = await prepareConversationChat(call('POST', '/api/chat', body), body, { env, fetcher: healthy });
   assert.equal(prepared.targetAgents[0].id, 'frontend-pro');
   assert.equal(prepared.targetAgents[0].systemPrompt, 'You write clean React.');
+});
+
+test('partial reply persistence: single-agent stream abort persists partial reply with fresh signal and skips memory/artifact hooks', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Partial abort', agent_id: 'dua-ai' });
+  const abortController = new AbortController();
+  let assistantPostSignalAborted = null;
+  let memoryPosts = 0;
+  let artifactPosts = 0;
+  const encoder = new TextEncoder();
+
+  const partialStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(sse({
+        candidates: [{ content: { parts: [{ text: 'First paragraph of partial answer.' }] } }],
+      })));
+      // Abort the client request after the first text delta is enqueued.
+      setTimeout(() => {
+        abortController.abort(new DOMException('Client stopped', 'AbortError'));
+        controller.error(new DOMException('Client stopped', 'AbortError'));
+      }, 15);
+    },
+  });
+
+  const fetcher = router([
+    [url => url.includes(':streamGenerateContent'), () => new Response(partialStream, { status: 200, headers: { 'content-type': 'text/event-stream' } })],
+    [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_memories`) && (init.method || 'GET') === 'POST', () => { memoryPosts++; return Response.json([], { status: 201 }); }],
+    [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_artifacts`) && (init.method || 'GET') === 'POST', () => { artifactPosts++; return Response.json([], { status: 201 }); }],
+    [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_messages`) && (init.method || 'GET') === 'POST', (url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.role === 'assistant') assistantPostSignalAborted = init.signal?.aborted ?? false;
+      return db.routes[0][1](url, init);
+    }],
+    ...db.routes,
+  ]);
+
+  const req = new Request('https://dua.test/api/chat', {
+    method: 'POST',
+    signal: abortController.signal,
+    headers: { authorization: 'Bearer user-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'Dua', stream: true, conversation_id: conv.id, messages: [{ role: 'user', text: 'Write a long guide' }] }),
+  });
+
+  const res = await handleChat(req, { env, fetcher });
+  assert.equal(res.status, 200);
+  const events = await readEvents(res);
+  assert.equal(events.some(e => e.type === 'text' && e.delta.includes('First paragraph')), true);
+  assert.equal(events.some(e => e.type === 'done'), false);
+
+  // Wait briefly for any async background hooks if they had been triggered.
+  await new Promise(resolve => setTimeout(resolve, 25));
+
+  assert.equal(db.messages.length, 2);
+  assert.equal(db.messages[0].role, 'user');
+  assert.equal(db.messages[1].role, 'assistant');
+  assert.equal(db.messages[1].content, 'First paragraph of partial answer.');
+  assert.equal(db.messages[1].status, 'partial');
+  assert.equal(assistantPostSignalAborted, false, 'partial commit must use a fresh non-aborted timeout signal');
+  assert.equal(memoryPosts, 0, 'partial replies must skip memory auto-extraction');
+  assert.equal(artifactPosts, 0, 'partial replies must skip artifact auto-save');
+
+  // GET /api/conversations/:id/messages exposes status ('completed' and 'partial').
+  const listRes = await handleService(call('GET', `/api/conversations/${conv.id}/messages`), { env, fetcher });
+  assert.equal(listRes.status, 200);
+  const listed = await listRes.json();
+  assert.deepEqual(listed.messages.map(m => [m.role, m.status]), [['user', 'completed'], ['assistant', 'partial']]);
+});
+
+test('partial reply persistence: stream error before any text skips assistant insert and omits Partial reply kept', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Early fail', agent_id: 'dua-ai' });
+  const brokenStream = new ReadableStream({
+    start(controller) {
+      controller.error(new Error('socket reset'));
+    },
+  });
+  const fetcher = router([
+    [url => url.includes(':streamGenerateContent'), () => new Response(brokenStream, { status: 200, headers: { 'content-type': 'text/event-stream' } })],
+    ...db.routes,
+  ]);
+  const res = await handleChat(call('POST', '/api/chat', {
+    model: 'Dua', stream: true, conversation_id: conv.id, messages: [{ role: 'user', text: 'Hello' }],
+  }), { env, fetcher });
+  assert.equal(res.status, 200);
+  const events = await readEvents(res);
+  const errEvent = events.find(e => e.type === 'error');
+  assert.ok(errEvent);
+  assert.doesNotMatch(errEvent.message, /Partial reply kept/);
+  assert.equal(db.messages.length, 1, 'only user turn saved; no empty assistant row');
+  assert.equal(db.messages[0].role, 'user');
+});
+
+test('partial reply persistence: multi-agent stream saves partial replies for agents that emitted text', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Group partial', agent_id: 'dua-ai' });
+  db.customAgents.push(
+    { id: 'writer', owner_id: UID, name: 'Writer', mode: 'chat', system_prompt: 'You are Writer.' },
+    { id: 'critic', owner_id: UID, name: 'Critic', mode: 'chat', system_prompt: 'You are Critic.' },
+  );
+  db.conversationAgents.push(
+    { conversation_id: conv.id, agent_id: 'writer', owner_id: UID, added_at: '2026-11-19T00:00:01+00:00' },
+    { conversation_id: conv.id, agent_id: 'critic', owner_id: UID, added_at: '2026-11-19T00:00:02+00:00' },
+  );
+  const encoder = new TextEncoder();
+  const fetcher = router([
+    [url => url.includes(':streamGenerateContent'), (_url, init) => {
+      const prompt = String(init.body || '');
+      if (prompt.includes('You are Writer.')) {
+        return sseResponse([
+          sse({ candidates: [{ content: { parts: [{ text: 'Writer full answer.' }] }, finishReason: 'STOP' }] }),
+        ]);
+      }
+      // Critic emits partial text then connection drops mid-reply.
+      const broken = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(sse({
+            candidates: [{ content: { parts: [{ text: 'Critic partial note' }] } }],
+          })));
+          setTimeout(() => controller.error(new Error('upstream reset')), 10);
+        },
+      });
+      return new Response(broken, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }],
+    ...db.routes,
+  ]);
+  const res = await handleChat(call('POST', '/api/chat', {
+    model: 'Dua', stream: true, conversation_id: conv.id, messages: [{ role: 'user', text: 'Review this' }],
+  }), { env, fetcher });
+  assert.equal(res.status, 200);
+  const events = await readEvents(res);
+  const criticErr = events.find(e => e.type === 'error' && e.agentId === 'critic');
+  assert.ok(criticErr);
+  assert.match(criticErr.message, /Partial reply kept/);
+
+  const assistants = db.messages.filter(m => m.role === 'assistant');
+  assert.equal(assistants.length, 2);
+  const writerRow = assistants.find(m => m.agent_id === 'writer');
+  const criticRow = assistants.find(m => m.agent_id === 'critic');
+  assert.equal(writerRow.status, 'completed');
+  assert.equal(writerRow.content, 'Writer full answer.');
+  assert.equal(criticRow.status, 'partial');
+  assert.equal(criticRow.content, 'Critic partial note');
+});
+
+test('commitAssistantMessage falls back to inserting without status on 400 or 403 before migration', async () => {
+  for (const rejectStatus of [400, 403]) {
+    const db = database();
+    const conv = db.addConversation({ id: C1, title: 'Pre-migration', agent_id: 'dua-ai' });
+    const postedBodies = [];
+    const fetcher = router([
+      [(url, init) => url.startsWith(`${SUPA}/rest/v1/dua_messages`) && (init.method || 'GET') === 'POST', (url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.role === 'assistant') {
+          postedBodies.push(body);
+          if ('status' in body) {
+            return Response.json({ message: 'column status missing or forbidden' }, { status: rejectStatus });
+          }
+        }
+        return db.routes[0][1](url, init);
+      }],
+      ...db.routes,
+    ]);
+    const body = { model: 'Dua', conversation_id: conv.id, messages: [{ role: 'user', text: 'hi' }] };
+    const chat = await prepareConversationChat(call('POST', '/api/chat', body), body, { env, fetcher });
+    const saved = await chat.commitAssistantMessage({ text: 'Partial text', model: 'gemini', status: 'partial' });
+    assert.ok(saved, `fallback succeeds on ${rejectStatus}`);
+    assert.equal(postedBodies.length, 2);
+    assert.equal(postedBodies[0].status, 'partial');
+    assert.equal('status' in postedBodies[1], false);
+  }
 });

@@ -302,7 +302,7 @@ def register_chat_routes(app):
             reply_agent = "dua-ai" if agent else None
             reply_trace = trace_context.get("trace_id") if agent else None
 
-            def save_reply(text):
+            def save_reply(text, status="completed"):
                 try:
                     user_saved = bool(user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT))
                 except Exception:  # noqa: BLE001 - fail open if user-turn save timed out or failed
@@ -310,9 +310,17 @@ def register_chat_routes(app):
                 if not user_saved:
                     return
                 author = auto_agent[0] if auto_agent else reply_agent
-                if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
-                                                           "assistant", text, agent_id=author,
-                                                           trace_id=reply_trace) and not space_artifact_saved:
+                if status == "partial":
+                    saved = agent_context.save_conversation_message(
+                        save_owner[0], save_owner[1], conversation_id, "assistant", text,
+                        agent_id=author, trace_id=reply_trace, status="partial",
+                    )
+                else:
+                    saved = agent_context.save_conversation_message(
+                        save_owner[0], save_owner[1], conversation_id, "assistant", text,
+                        agent_id=author, trace_id=reply_trace,
+                    )
+                if saved and status != "partial" and not space_artifact_saved:
                     # Artifacts v2: a page, image or long document in the reply goes into the library,
                     # unless save_space_artifact already saved it in this request (no second copy).
                     agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
@@ -450,13 +458,15 @@ def register_chat_routes(app):
                 # On client disconnect (GeneratorExit at a yield) or normal end: stop enqueuing, close the iterator on its
                 # owning worker, and tell the Agent loop to stop calling the model and tools (stopped.is_set).
                 stopped.set()
-                # Save reply in finally so a client closing immediately on "done" (GeneratorExit)
-                # never skips Supabase persistence.
-                if stream_done and save_reply is not None and reply_parts:
+                # Save reply in finally so both a client closing immediately on "done" (GeneratorExit)
+                # and a mid-stream disconnect or failure after emitting text persist the assistant row.
+                reply_text = "".join(reply_parts) if reply_parts else ""
+                if save_reply is not None and reply_text.strip():
+                    reply_status = "completed" if stream_done else "partial"
                     try:
-                        save_reply("".join(reply_parts))
+                        save_reply(reply_text, status=reply_status)
                     except Exception:
-                        app.logger.exception("post-done save_reply failed")
+                        app.logger.exception("post-stream save_reply failed")
                 elif stream_done and user_save_future is not None:
                     try:
                         user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT)

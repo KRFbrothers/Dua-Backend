@@ -216,15 +216,26 @@ export async function relayStream({ provider, response, sources = [], reasoning,
       }
     }
   } catch (error) {
-    if (error?.tooLong) { send({ type: 'error', message: 'Reply is too long. Partial reply kept; ask for a shorter answer.', status: 422 }); return; }
-    if (aborted(error, signal)) {
-      send({ type: 'error', message: timedOut(signal) ? `${provider.name} reply hit the server time limit. Partial reply kept; retry or ask for less.` : 'Reply stopped.', status: 504 });
+    const hasText = Boolean(text.trim());
+    if (error?.tooLong) {
+      send({ type: 'error', message: hasText ? 'Reply is too long. Partial reply kept; ask for a shorter answer.' : 'Reply is too long. Ask for a shorter answer.', status: 422 });
       return;
     }
-    send({ type: 'error', message: `${provider.name} connection dropped mid-reply. Partial reply kept; retry.`, status: 502 });
+    if (aborted(error, signal)) {
+      const timeoutMessage = hasText
+        ? `${provider.name} reply hit the server time limit. Partial reply kept; retry or ask for less.`
+        : `${provider.name} reply hit the server time limit. Retry or ask for less.`;
+      send({ type: 'error', message: timedOut(signal) ? timeoutMessage : 'Reply stopped.', status: 504 });
+      return;
+    }
+    send({ type: 'error', message: hasText ? `${provider.name} connection dropped mid-reply. Partial reply kept; retry.` : `${provider.name} connection dropped before replying. Retry.`, status: 502 });
     return;
   }
-  if (state.error) { send({ type: 'error', message: `${provider.name} stopped mid-reply. Partial reply kept; retry.`, status: 502 }); return; }
+  if (state.error) {
+    const hasText = Boolean(text.trim());
+    send({ type: 'error', message: hasText ? `${provider.name} stopped mid-reply. Partial reply kept; retry.` : `${provider.name} stopped before replying. Retry.`, status: 502 });
+    return;
+  }
   if (!text.trim()) { send({ type: 'error', message: `${provider.name} did not return a usable text response. Retry.`, status: 422 }); return; }
   // Provider-native search: citations arrive with the answer, so sources follow the text.
   if (!brave && state.citations?.length) { sources = citationSources(state.citations); send({ type: 'sources', sources }); }
@@ -333,31 +344,40 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         };
 
         const agentReply = (sig, sEvent) => generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: sig, sendEvent: sEvent, auth });
+        let committed = false;
+        try {
+          const failed = await agentReply(streamSignal, agentSend);
+          if (failed) {
+            const body = await failed.json().catch(() => ({}));
+            send({
+              type: 'error',
+              message: body.error || `${agent.name} failed to reply.`,
+              status: failed.status,
+              agentId: agent.id,
+              agentName: agent.name,
+            });
+            return;
+          }
 
-        const failed = await agentReply(streamSignal, agentSend);
-        if (failed) {
-          const body = await failed.json().catch(() => ({}));
+          if (agentDone && !agentFailed && agentText.trim()) {
+            committed = true;
+            const saveNotice = await commitReply(conversationChat, { text: agentText, agentId: agent.id, model, usage: agentDone.usage, status: 'completed' }, streamSignal);
+            if (saveNotice) send({ type: 'notice', message: saveNotice, agentId: agent.id, agentName: agent.name });
+          }
+
           send({
-            type: 'error',
-            message: body.error || `${agent.name} failed to reply.`,
-            status: failed.status,
+            type: 'agent_done',
             agentId: agent.id,
             agentName: agent.name,
+            usage: agentDone?.usage || null,
           });
-          return;
+        } finally {
+          if (!committed && agentText.trim()) {
+            committed = true;
+            const saveNotice = await commitReply(conversationChat, { text: agentText, agentId: agent.id, model, usage: null, status: 'partial' }, streamSignal);
+            if (saveNotice) send({ type: 'notice', message: saveNotice, agentId: agent.id, agentName: agent.name });
+          }
         }
-
-        if (agentDone && !agentFailed && agentText.trim()) {
-          const saveNotice = await commitReply(conversationChat, { text: agentText, agentId: agent.id, model, usage: agentDone.usage }, streamSignal);
-          if (saveNotice) send({ type: 'notice', message: saveNotice, agentId: agent.id, agentName: agent.name });
-        }
-
-        send({
-          type: 'agent_done',
-          agentId: agent.id,
-          agentName: agent.name,
-          usage: agentDone?.usage || null,
-        });
       }));
 
       send({ type: 'done' });
@@ -367,6 +387,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
     let assistantText = '';
     let streamFailed = false;
     let doneEvent = null;
+    let committed = false;
 
     const label = conversationChat?.labelReplies && firstAgent ? { agentId: firstAgent.id, agentName: firstAgent.name } : null;
     const trackedSend = event => {
@@ -379,21 +400,30 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       send(label ? { ...event, ...label } : event);
     };
 
-    const failed = await reply(streamSignal, conversationChat ? trackedSend : send);
-    if (failed) {
-      const body = await failed.json();
-      send({ type: 'error', message: body.error, status: failed.status,
-        ...(Number.isInteger(body.upstreamStatus) ? { upstreamStatus: body.upstreamStatus } : {}),
-        ...(body.retryAfterSeconds ? { retryAfterSeconds: body.retryAfterSeconds } : {}) });
-      return;
-    }
-    if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
-      const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model, usage: doneEvent.usage }, streamSignal);
-      if (saveNotice) send({ type: 'notice', message: saveNotice, ...label });
-    }
-    if (label && doneEvent) send({ type: 'agent_done', ...label, usage: doneEvent.usage || null });
-    if (doneEvent) {
-      send(doneEvent);
+    try {
+      const failed = await reply(streamSignal, conversationChat ? trackedSend : send);
+      if (failed) {
+        const body = await failed.json();
+        send({ type: 'error', message: body.error, status: failed.status,
+          ...(Number.isInteger(body.upstreamStatus) ? { upstreamStatus: body.upstreamStatus } : {}),
+          ...(body.retryAfterSeconds ? { retryAfterSeconds: body.retryAfterSeconds } : {}) });
+        return;
+      }
+      if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
+        committed = true;
+        const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model, usage: doneEvent.usage, status: 'completed' }, streamSignal);
+        if (saveNotice) send({ type: 'notice', message: saveNotice, ...label });
+      }
+      if (label && doneEvent) send({ type: 'agent_done', ...label, usage: doneEvent.usage || null });
+      if (doneEvent) {
+        send(doneEvent);
+      }
+    } finally {
+      if (conversationChat && !committed && assistantText.trim()) {
+        committed = true;
+        const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model, usage: null, status: 'partial' }, streamSignal);
+        if (saveNotice) send({ type: 'notice', message: saveNotice, ...label });
+      }
     }
   };
 
@@ -644,8 +674,13 @@ async function handleBuildChat(request, data, provider, { env, fetcher, startedA
         const body = await failed.json().catch(() => ({}));
         activeSend({ type: 'error', message: body.error || 'Build mode failed. Retry.', status: failed.status });
       }
-      if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
-        const saveNotice = await commitReply(conversationChat, { text: assistantText, model, usage: doneEvent.usage }, streamSignal);
+      if (conversationChat && assistantText.trim()) {
+        const isComplete = Boolean(doneEvent && !streamFailed);
+        const saveNotice = await commitReply(
+          conversationChat,
+          { text: assistantText, model, usage: isComplete ? doneEvent.usage : null, status: isComplete ? 'completed' : 'partial' },
+          streamSignal,
+        );
         if (saveNotice) send({ type: 'notice', message: saveNotice });
       }
       if (doneEvent) send(doneEvent);
