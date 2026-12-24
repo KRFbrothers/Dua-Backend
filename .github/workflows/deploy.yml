@@ -9,7 +9,7 @@ name: Deploy
 # One-time setup: scripts/setup-github-deploy.sh (Cloud Shell), then the repository variables it prints.
 #
 # engine: plan (read-only) | deploy (new revision at 0% traffic) | promote (revision, percent) | rollback
-# api:    plan (read-only) | deploy (straight to 100%, then a /readyz smoke check) | rollback
+# api:    plan (read-only) | deploy (stage at 0% with tag api-candidate, check /readyz, then promote to 100%) | rollback
 
 on:
   workflow_dispatch:
@@ -192,11 +192,25 @@ jobs:
             plan) describe ;;
             deploy)
               before=$(describe)
-              bash apps/api/deploy-cloudrun.sh
-              {
-                echo "### dua-api deployed (100% traffic, /readyz smoke check passed)"
-                echo "- Serving before this run: \`$before\`"
-              } >> "$GITHUB_STEP_SUMMARY"
+              if bash apps/api/deploy-cloudrun.sh; then
+                candidate=$(gcloud run services describe dua-api --project "$PROJECT_ID" --region us-central1 --format='value(status.latestCreatedRevisionName)')
+                {
+                  echo "### dua-api promoted to 100% traffic after /readyz passed"
+                  echo "- Staged candidate revision: \`$candidate\` (tag \`api-candidate\`)"
+                  echo "- Serving before this run: \`$before\`"
+                  echo "- Readiness-gated promotion: \`/readyz\` passed on \`api-candidate\`; promoted \`$candidate\` to 100% traffic."
+                } >> "$GITHUB_STEP_SUMMARY"
+              else
+                status=$?
+                candidate=$(gcloud run services describe dua-api --project "$PROJECT_ID" --region us-central1 --format='value(status.latestCreatedRevisionName)' 2>/dev/null || echo unknown)
+                {
+                  echo "### dua-api deploy failed before traffic promotion"
+                  echo "- Staged candidate revision: \`$candidate\` (tag \`api-candidate\`)"
+                  echo "- Serving before this run: \`$before\`"
+                  echo "- Readiness-gated promotion: aborted (exit $status); live traffic was not shifted."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit "$status"
+              fi
               ;;
             rollback)
               gcloud run services update-traffic dua-api --project "$PROJECT_ID" --region us-central1 --to-revisions "$ROLLBACK_INPUT"
