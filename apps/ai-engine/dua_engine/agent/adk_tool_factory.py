@@ -1,6 +1,6 @@
 """Metadata-driven async ADK tool wrapper factory (replaces 33 manual closures)."""
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
@@ -270,7 +270,7 @@ def _build_async_wrapper(spec: ToolWrapperSpec, call: Callable[[str, dict[str, A
     return wrapped
 
 
-def make_tools(names, call, documents=False, allowed_tools=None):
+def make_tools(names, call, documents=False, allowed_tools=None) -> list[Callable[..., Coroutine[Any, Any, dict]]]:
     """Async ADK function tools generated from metadata; every call goes through call(name, args)."""
     requested = tuple(names)
     from dua_engine.agent import computer_files

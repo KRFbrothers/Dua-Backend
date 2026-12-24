@@ -429,7 +429,7 @@ class AgentRun:
                 from dua_engine.agent.agent_policy import filter_text
                 result["output"] = filter_text(result["output"])
             return result
-        except ValueError as error:
+        except (ValueError, TypeError) as error:
             return {"error": str(error)[:600]}
 
     def _handle_google_search(self, _name, args, _command_progress):
