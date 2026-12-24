@@ -124,7 +124,8 @@ def test_model_failure_does_not_leak(setup):
 def test_missing_migration_is_explained(setup):
     setup.opener.rpc_status = 404
     r = post({"prompt": "x"})
-    assert r.status_code == 503 and "migration" in r.get_json()["error"]
+    err = r.get_json()["error"]
+    assert r.status_code == 503 and "temporarily unavailable" in err and "SUPABASE.md" not in err and "migration" not in err
 
 
 def test_capability_flag_and_switch(setup):

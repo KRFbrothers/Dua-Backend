@@ -420,7 +420,8 @@ def test_memory_tap_runs_tools_even_in_instant_mode(model, monkeypatch):
 ])
 def test_context_actions_are_validated(model, body):
     r = engine.app.test_client().post("/api/chat", json=body)
-    assert r.status_code == 400 and "contextActions" in r.get_json()["error"]
+    err = r.get_json()["error"]
+    assert r.status_code == 400 and "Quick actions" in err and "contextActions" not in err
     assert model.calls == []
 
 
@@ -431,7 +432,8 @@ def test_context_actions_are_validated(model, body):
 ])
 def test_agent_mode_is_validated(model, body):
     r = engine.app.test_client().post("/api/chat", json=body)
-    assert r.status_code == 400 and "agentMode" in r.get_json()["error"]
+    err = r.get_json()["error"]
+    assert r.status_code == 400 and "Agent mode" in err and "agentMode" not in err
     assert model.calls == []
 
 
@@ -443,7 +445,8 @@ def test_agent_mode_is_validated(model, body):
 ])
 def test_thinking_level_is_validated(model, body):
     r = engine.app.test_client().post("/api/chat", json=body)
-    assert r.status_code == 400 and "thinkingLevel" in r.get_json()["error"]
+    err = r.get_json()["error"]
+    assert r.status_code == 400 and "Thinking level" in err and "thinkingLevel" not in err
     assert model.calls == []
 
 
@@ -544,7 +547,8 @@ def test_reply_language_adds_an_instruction_to_the_last_user_turn_only_for_a_lis
 ])
 def test_reply_language_is_validated(model, body):
     r = engine.app.test_client().post("/api/chat", json=body)
-    assert r.status_code == 400 and "replyLanguage" in r.get_json()["error"]
+    err = r.get_json()["error"]
+    assert r.status_code == 400 and "reply language" in err and "replyLanguage" not in err
 
 
 def test_reply_language_reaches_the_model_on_an_agent_turn(model, monkeypatch):

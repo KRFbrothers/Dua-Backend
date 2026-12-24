@@ -34,6 +34,12 @@ from dua_engine.agent.adk_planning import (
     plan_waves,
     review_enabled,
 )
+from dua_engine.core.error_catalog import (
+    agent_deadline_note,
+    agent_mid_run_error_note,
+    format_completed_steps,
+    log_config_error,
+)
 
 
 def _facade():
@@ -623,6 +629,7 @@ async def _run_pipeline_async(ctx):
         if finished_answer is not None:
             return finished_answer
     if ctx["direct_only"] and saved is None:
+        ctx["lane"] = "direct"
         return await _run_direct_lane(ctx)
     if saved is not None:
         subtasks = saved.state["dua_plan"]
@@ -643,7 +650,11 @@ async def _run_pipeline_async(ctx):
         subtasks = parse_plan(final_text(plan_events, "controller"), allowed)
         ctx["log"](f"[dua-agent] adk plan {time.monotonic() - plan_started:.1f}s")
     if not subtasks:
-        return None if ctx["legacy"] else await _run_direct_lane(ctx)
+        if ctx["legacy"]:
+            return None
+        ctx["lane"] = "direct"
+        return await _run_direct_lane(ctx)
+    ctx["lane"] = "parallel"
     ctx["log"](f"[dua-agent] adk plan: {', '.join(s['kind'] for s in subtasks)}")
     helpers, wave_helpers, limited = _build_helper_waves(ctx, subtasks)
     stage_marks: dict[str, float] = {}
@@ -743,6 +754,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         # The conversation already burned its AGENT_SESSION_TOKEN_CAP on earlier turns: stop before any model call.
         shared.status = "token_cap"
         log("[dua-agent] adk session token cap reached; no model call")
+        log_config_error("AGENT_SESSION_TOKEN_CAP_REACHED", env_vars=("AGENT_SESSION_TOKEN_CAP",))
         return budget.note, Result(shared)
     gate, meter = token_cap_callbacks(adk, budget)
     redactor = Redactor()
@@ -774,6 +786,7 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         "adk": adk, "env": env, "shared": shared, "request_text": request_text,
         "flash_model": flash_model, "agent_model": agent_model, "config_for": config_for,
         "log": log, "legacy": legacy, "allowed": allowed, "direct_only": direct_only,
+        "lane": "direct" if direct_only else "agent",
         "registry": registry, "selected_tools": selected_tools, "cancelled": cancelled,
         "gate": gate, "context": context, "guard_in": guard_in, "stop_cb": stop_cb,
         "after_cb": after_cb, "extra": extra, "tool_guard": tool_guard, "stream_text": stream_text,
@@ -788,7 +801,10 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
     except agent_tools.DeadlineExceeded:
         shared.status = "deadline"
         log(f"[dua-agent] adk deadline {_deadline_seconds(shared)}s reached")
-        answer = "Agent stopped: the parallel helpers took longer than the time limit. Please try a smaller request."
+        answer = agent_deadline_note(ctx["lane"])
+        completed = format_completed_steps(shared.steps)
+        if completed:
+            answer += "\n\n" + completed
         if pr_text:
             answer += "\n\n" + pr_text[0]
         elif shared.prflow is not None and shared.prflow.pr:
@@ -798,7 +814,10 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         shared.status = "error"
         if shared.steps or pr_text or shared.streamed or env.get("adk_resume") or os.environ.get("ADK_MODELS_JSON"):
             log(f"[dua-agent] adk failed mid-run ({type(error).__name__})")
-            answer = "Agent stopped: the parallel helpers hit an error. Please try again."
+            answer = agent_mid_run_error_note(ctx["lane"])
+            completed = format_completed_steps(shared.steps)
+            if completed:
+                answer += "\n\n" + completed
             return with_pending(answer + ("\n\n" + pr_text[0] if pr_text else ""), shared), Result(shared)
         log(f"[dua-agent] adk failed ({type(error).__name__}); using the normal loop")
         return None
@@ -817,10 +836,14 @@ def run(env, request_text, flash_model, agent_model, config_for, adk=None, log=p
         # Graceful stop: keep any real answer, else list the steps done, and add the note once.
         shared.status = "token_cap"
         log(f"[dua-agent] adk token cap reached ({budget.used} used this run)")
+        if budget.session_exceeded:
+            log_config_error("AGENT_SESSION_TOKEN_CAP_REACHED", env_vars=("AGENT_SESSION_TOKEN_CAP",))
+        else:
+            log_config_error("AGENT_RUN_TOKEN_CAP_REACHED", env_vars=("AGENT_RUN_TOKEN_CAP", "MAX_RUN_TOTAL_TOKENS"))
         note = budget.note
         body = (answer or "").replace(note, "").strip()
         if not body and shared.steps:
-            body = "Steps completed so far:\n" + "".join(shared.steps).strip()
+            body = format_completed_steps(shared.steps)
         if shared.streamed and note not in (answer or ""):
             env["stream_text"]("\n\n" + note)
         answer = (body + "\n\n" if body else "") + note
