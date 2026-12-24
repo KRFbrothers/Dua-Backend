@@ -404,6 +404,124 @@ def test_real_adk_team_run_offline(client, monkeypatch):
     assert helper_users == ["find the prices"]
 
 
+def scripted_team_model(fail=(), wait_for=0):
+    """Real-SDK offline model for the TEAM_RUN_WORKFLOW=1 tests. 50 tokens per call.
+
+    fail: helper names ("Research", ...) whose model call raises. wait_for: helpers block until that many are
+    running at once (proves the Workflow fans out), with a timeout so a serial run fails instead of hanging.
+    """
+    import asyncio
+
+    from google.adk.models import BaseLlm, LlmResponse
+    from google.genai import types
+
+    seen, running = [], {"n": 0}
+
+    class Scripted(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            system = str(llm_request.config.system_instruction or "")
+            user = " ".join(p.text or "" for c in llm_request.contents for p in (c.parts or []))
+            seen.append((system, user))
+            if "lead of the owner's agent team" in system:
+                text = json.dumps(TEAM_PLAN)
+            elif "Helper results" in system:
+                text = "FINAL\nWho did what:\n- Research: prices"
+            else:
+                agent = next(a["name"] for a in AGENTS if system.startswith(f"You are {a['name']}"))
+                if wait_for:
+                    running["n"] += 1
+                    for _ in range(200):
+                        if running["n"] >= wait_for:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert running["n"] >= wait_for, "helpers did not run at the same time"
+                if agent in fail:
+                    raise RuntimeError("provider down")
+                text = f"{agent} part done"
+            yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]),
+                              usage_metadata=types.GenerateContentResponseUsageMetadata(
+                                  prompt_token_count=30, candidates_token_count=20, total_token_count=50))
+
+    return Scripted(model="scripted"), seen
+
+
+def use_workflow(monkeypatch, model):
+    from google.genai import types
+    monkeypatch.setenv("TEAM_RUN_WORKFLOW", "1")
+    monkeypatch.setattr("dua_engine.agent.agent_models.resolve", lambda role, default, tiered=True: model)
+    monkeypatch.setattr(engine, "adk_config",
+                        lambda name, tokens, json_out=False, thinking_level=None: types.GenerateContentConfig(
+                            max_output_tokens=tokens))
+
+    def no_pool(*_args, **_kwargs):
+        raise AssertionError("TEAM_RUN_WORKFLOW=1 must not use the thread pool")
+
+    monkeypatch.setattr(team_run, "ThreadPoolExecutor", no_pool)
+
+
+def test_workflow_switch_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("TEAM_RUN_WORKFLOW", raising=False)
+    assert team_run.workflow_enabled() is False
+    for value in ("0", "true", "yes", ""):
+        monkeypatch.setenv("TEAM_RUN_WORKFLOW", value)
+        assert team_run.workflow_enabled() is False
+    monkeypatch.setenv("TEAM_RUN_WORKFLOW", "1")
+    assert team_run.workflow_enabled() is True
+
+
+def test_real_adk_workflow_team_run_offline(client, monkeypatch):
+    pytest.importorskip("google.adk")
+    model, seen = scripted_team_model(wait_for=3)
+    use_workflow(monkeypatch, model)
+    response = client.post("/api/team/run", json=body())
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["route"] == "team"
+    assert data["answer"].startswith("FINAL")
+    assert data["usage"] == {"total_tokens": 250}  # lead + 3 helpers + merger, 50 each
+    assert engine.tokens_used_today("owner-1") == 250
+    for agent, task in (("Research", "find the prices"), ("Writer", "write the intro"), ("Coder", "write the script")):
+        assert [user for system, user in seen if system.startswith(f"You are {agent}")] == [task]
+    merger = next(system for system, _ in seen if "Helper results" in system)
+    assert "Research part done" in merger and "Writer part done" in merger and "Coder part done" in merger
+
+
+def test_real_adk_workflow_one_helper_error_keeps_the_others_and_merges(client, monkeypatch):
+    pytest.importorskip("google.adk")
+    model, seen = scripted_team_model(fail=("Writer",))
+    use_workflow(monkeypatch, model)
+    events = sse_events(client.post("/api/team/run", json=body(stream=True)))
+    done = {e["agent_id"]: e["status"] for e in events if e["type"] == "agent_done"}
+    assert done == {"research": "done", "writer": "failed", "coder": "done"}
+    merger = next(system for system, _ in seen if "Helper results" in system)
+    assert "This agent's part failed" in merger and "Research part done" in merger and "Coder part done" in merger
+    assert "".join(e["delta"] for e in events if e["type"] == "text").startswith("FINAL")
+    assert events[-1]["type"] == "done"
+
+
+def test_real_adk_workflow_token_cap_skips_helpers_and_merges_locally(client, monkeypatch):
+    pytest.importorskip("google.adk")
+    model, seen = scripted_team_model()
+    use_workflow(monkeypatch, model)
+    monkeypatch.setenv("TEAM_RUN_MAX_TOKENS", "50")  # the lead alone reaches it
+    events = sse_events(client.post("/api/team/run", json=body(stream=True)))
+    assert len(seen) == 1  # only the lead: no helper and no merger model call
+    done = {e["agent_id"]: e["status"] for e in events if e["type"] == "agent_done"}
+    assert done == {"research": "skipped", "writer": "skipped", "coder": "skipped"}
+    answer = "".join(e["delta"] for e in events if e["type"] == "text")
+    assert answer.startswith(team_run.CAP_NOTE) and "skipped" in answer
+    assert events[-1] == {"type": "done", "route": "team", "usage": {"total_tokens": 50}}
+
+
+def test_real_adk_workflow_all_helpers_failing_is_a_generic_502(client, monkeypatch):
+    pytest.importorskip("google.adk")
+    model, _ = scripted_team_model(fail=("Research", "Writer", "Coder"))
+    use_workflow(monkeypatch, model)
+    response = client.post("/api/team/run", json=body())
+    assert response.status_code == 502
+    assert response.get_json() == {"error": engine.GENERIC_ERROR}
+
+
 GENAI_ENV = ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_CLOUD_LOCATION")
 
 

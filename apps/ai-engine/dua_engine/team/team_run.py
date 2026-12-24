@@ -8,6 +8,9 @@ Flow (one request):
    "team": each agent gets ONLY its own subtask plus its systemPrompt (include_contents="none", no chat), all
    started together in parallel, then one merger call (agent_models "merger" tier) that writes ONE answer and
    names which agent did what in one short line each.
+   TEAM_RUN_WORKFLOW=1 (default off) runs those helpers as one ADK Workflow, START -> (helpers in parallel)
+   -> JoinNode, in run_helpers_workflow instead of the thread pool: same tasks, events, cap and merger, and a
+   helper whose model call errors ends as "failed" without stopping the others (agent_adk.helper_error_callback).
 Cost guards: the route checks AGENT_DAILY_TOKEN_LIMIT before any model call (app.tokens_used_today); every
 call's tokens go to app.add_tokens once the run ends; TEAM_RUN_MAX_TOKENS (default 20000) caps one run: once
 the run total reaches it no new model call starts, and the answer is built from the results that exist
@@ -71,6 +74,11 @@ class TeamRunError(Exception):
 
 def enabled():
     return os.environ.get("TEAM_RUN_ENABLED", "0").strip() == "1"
+
+
+def workflow_enabled():
+    """TEAM_RUN_WORKFLOW=1 runs the team helpers as one ADK Workflow (parallel fan-out + JoinNode). Default off."""
+    return os.environ.get("TEAM_RUN_WORKFLOW", "").strip() == "1"
 
 
 def max_run_tokens():
@@ -245,6 +253,87 @@ def local_merge(plan, results, note=CAP_NOTE):
     return "\n\n".join([note, *sections, "Who did what:\n" + "\n".join(credits)])
 
 
+SKIPPED_TEXT = "Skipped: the team run token limit was reached before this agent started."
+WORKFLOW_MESSAGE = "Work on your assigned task."
+
+
+def run_helpers_workflow(adk, plan, by_id, default_model, used, cap, trace, send, cancelled=None, log=print):
+    """TEAM_RUN_WORKFLOW=1 path: the team helpers as ONE ADK Workflow, START -> (helpers in parallel) -> JoinNode.
+
+    Same contract as the thread pool path: each helper is one model call with only its own systemPrompt and its
+    own task (the task replaces the request contents, so no helper sees the chat or another helper's task), and
+    the result is {agent_id: {"status": "done" | "failed" | "skipped", "text"}} with one "agent_done" event per
+    agent. Isolation: a helper whose model call errors ends as "failed" through agent_adk.helper_error_callback;
+    without it one error raises out of the whole Workflow and loses the other helpers' results. Token cap and a
+    stop are checked before each helper's model call: no call starts, the helper is "skipped". The merger stays a
+    separate call in run_team, so the cap, local merge and merger-failure fallback are unchanged.
+    """
+    import app as engine
+    from dua_engine.agent import agent_adk, agent_models, agent_tools
+
+    statuses, reported, lock = {}, set(), threading.Lock()
+    model_name = agent_models.tier_model("helper", default_model)
+
+    def report(agent_id, status):
+        with lock:
+            if agent_id in reported:
+                return
+            reported.add(agent_id)
+        send({"type": "agent_done", "agent_id": agent_id, "status": status})
+
+    def synthetic(text):
+        return adk.LlmResponse(content=adk.types.Content(role="model", parts=[adk.types.Part(text=text)]))
+
+    helpers, names = [], {}
+    for index, item in enumerate(plan):
+        agent_id, name = item["agent_id"], f"team_agent_{index + 1}"
+        names[agent_id] = name
+
+        def before(callback_context=None, llm_request=None, agent_id=agent_id, task=item["task"], **_):
+            if (cancelled is not None and cancelled()) or used() >= cap:
+                statuses[agent_id] = "skipped"
+                return synthetic(SKIPPED_TEXT)
+            if llm_request is not None and getattr(llm_request, "contents", None) is not None:
+                llm_request.contents[:] = [adk.types.Content(role="user", parts=[adk.types.Part(text=task)])]
+            return None
+
+        def on_error(_error_name, agent_id=agent_id):
+            statuses[agent_id] = "failed"
+
+        def after(callback_context=None, llm_response=None, agent_id=agent_id, **_):
+            if agent_id in statuses:
+                report(agent_id, statuses[agent_id])
+            else:
+                parts = getattr(getattr(llm_response, "content", None), "parts", None) or []
+                report(agent_id, "done" if any((getattr(p, "text", None) or "").strip() for p in parts) else "failed")
+
+        instruction = helper_instruction(by_id[agent_id])
+        helpers.append(adk.LlmAgent(
+            name=name, model=agent_models.resolve("helper", default_model), include_contents="none",
+            generate_content_config=engine.adk_config(model_name, agent_adk.SUB_TOKENS),
+            instruction=lambda _ctx, fixed=instruction: fixed,
+            output_key=f"{name}_result", before_model_callback=before, after_model_callback=after,
+            on_model_error_callback=agent_adk.helper_error_callback(adk, on_error)))
+
+    root = adk.Workflow(name="dua_team", edges=[("START", tuple(helpers), adk.JoinNode(name="team_join"))],
+                        retry_config=adk.RetryConfig(max_attempts=agent_adk.NODE_RETRY_ATTEMPTS))
+    events = []
+    try:
+        events = agent_adk.run_agent(adk, root, WORKFLOW_MESSAGE, len(helpers), cancelled=cancelled, observer=trace)
+    except agent_tools.Cancelled:
+        statuses.update({item["agent_id"]: "skipped" for item in plan if item["agent_id"] not in statuses})
+    except Exception:  # noqa: BLE001 - same as every helper failing: the caller decides 502 vs partial merge
+        log("[team-run] workflow failed")
+    results = {}
+    for item in plan:
+        agent_id = item["agent_id"]
+        text = agent_adk.final_text(events, names[agent_id]) if agent_id not in statuses else ""
+        status = statuses.get(agent_id) or ("done" if text else "failed")
+        results[agent_id] = {"status": status, "text": text if status == "done" else ""}
+        report(agent_id, status)
+    return results
+
+
 def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print):
     """Run one team request. Returns {"route", "plan", "answer", "usage": {"total_tokens"}}.
 
@@ -340,12 +429,16 @@ def run_team(payload, owner_id, trace, adk, emit=None, cancelled=None, log=print
                     return item["agent_id"], {"status": "failed", "text": ""}
                 return item["agent_id"], {"status": "done" if text else "failed", "text": text}
 
-            with ThreadPoolExecutor(max_workers=len(plan), thread_name_prefix="team-run") as pool:
-                futures = [pool.submit(work, index, item) for index, item in enumerate(plan)]
-                for future in as_completed(futures):
-                    agent_id, result = future.result()
-                    results[agent_id] = result
-                    send({"type": "agent_done", "agent_id": agent_id, "status": result["status"]})
+            if workflow_enabled():
+                results = run_helpers_workflow(adk, plan, by_id, flash_default, used, cap, trace, send,
+                                               cancelled=cancelled, log=log)
+            else:
+                with ThreadPoolExecutor(max_workers=len(plan), thread_name_prefix="team-run") as pool:
+                    futures = [pool.submit(work, index, item) for index, item in enumerate(plan)]
+                    for future in as_completed(futures):
+                        agent_id, result = future.result()
+                        results[agent_id] = result
+                        send({"type": "agent_done", "agent_id": agent_id, "status": result["status"]})
             if cancelled is not None and cancelled():
                 raise agent_tools.Cancelled()
             done = [r for r in results.values() if r["status"] == "done"]
