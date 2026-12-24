@@ -14,13 +14,46 @@ export const SLIDES_HTML_MAX_BYTES = 100 * 1024;
 export const SLIDES_MIN = 5;
 export const SLIDES_MAX = 10;
 
-const DROP_WITH_CONTENT = new Set(['script']);
-const DROP_TAG = new Set(['iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'link', 'base', 'form', 'noscript']);
+const DROP_WITH_CONTENT = new Set(['script', 'iframe', 'noembed', 'noframes', 'xmp', 'plaintext', 'noscript']);
+const RCDATA_TAGS = new Set(['title', 'textarea']);
+const DROP_TAG = new Set([
+  'frame', 'frameset', 'object', 'embed', 'applet', 'link', 'base', 'form',
+  'animate', 'animatemotion', 'animatetransform', 'set', 'mpath', 'foreignobject', 'use', 'handler',
+]);
 const URL_ATTRS = new Set(['src', 'href', 'action', 'formaction', 'poster', 'srcset', 'data', 'xlink:href', 'background', 'ping', 'cite', 'longdesc', 'manifest', 'codebase']);
-const SAFE_URL = /^(#[\w-]*|data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,])/i;
+const SAFE_URL = /^(#[\w-]*|data:image\/(png|jpe?g|gif|webp)[;,])/i;
+
+function decodeBasicEntities(value) {
+  return String(value || '')
+    .replace(/&#(\d+);?/g, (_, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&(quot|apos|lt|gt|amp);/gi, (m, name) => ({
+      quot: '"',
+      apos: "'",
+      lt: '<',
+      gt: '>',
+      amp: '&',
+    }[name.toLowerCase()] || m));
+}
+
+function escapeAttr(value) {
+  return String(value)
+    .replace(/&(?!#(?:\d+|x[0-9a-f]+);|[a-z][a-z0-9]+;)/gi, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
 
 function cleanCss(css, website = false) {
   let out = String(css || '').replace(/\\/g, '');
+  out = out.replace(/<\/\s*style\b/gi, '');
+  out = out.replace(/<(?=[a-z/!?])/gi, '&lt;');
   out = out.replace(/@import\b[^;]*;?/gi, '');
   if (website) out = out.replace(/expression\s*\([^)]*\)/gi, '');
   out = out.replace(/url\s*\(\s*(["']?)([^)"']*)\1\s*\)/gi, (match, _q, value) => (SAFE_URL.test(value.trim()) ? match : 'none'));
@@ -82,11 +115,11 @@ function rebuildTag(tag, website = false) {
       if (seen.has(lower)) continue;
       seen.add(lower);
     }
-    if (lower === 'style') kept.push([lower, cleanCss(value, website)]);
+    if (lower === 'style') kept.push([lower, cleanCss(decodeBasicEntities(value), website)]);
     else kept.push([lower, value]);
   }
   if (website && tag.name === 'a' && safeAnchorHref) kept.push(['rel', 'noopener noreferrer'], ['target', '_blank']);
-  const text = kept.map(([n, v]) => ` ${n}="${v.replace(/"/g, '&quot;')}"`).join('');
+  const text = kept.map(([n, v]) => ` ${n}="${escapeAttr(v)}"`).join('');
   return `<${tag.name}${text}>`;
 }
 
@@ -100,6 +133,25 @@ function tagEnd(source, start) {
     else if (ch === '>') return i + 1;
   }
   return -1;
+}
+
+/** Start index of the next HTML5 closing tag `</tagName` followed by whitespace, '/', '>', or EOF. */
+function findRawClose(lower, tagName, fromIndex) {
+  const needle = `</${tagName}`;
+  let pos = fromIndex;
+  while (pos < lower.length) {
+    const idx = lower.indexOf(needle, pos);
+    if (idx < 0) return -1;
+    const after = lower[idx + needle.length] || '';
+    if (!after || /[\t\n\f\r />]/.test(after)) return idx;
+    pos = idx + needle.length;
+  }
+  return -1;
+}
+
+function rawCloseEnd(source, close) {
+  const end = tagEnd(source, close);
+  return end < 0 ? source.length : end;
 }
 
 function sanitizeOnce(source, website = false) {
@@ -135,24 +187,35 @@ function sanitizeOnce(source, website = false) {
     i = end;
     if (!tag.name) continue;
     if (tag.closing) {
-      if (!DROP_WITH_CONTENT.has(tag.name) && !DROP_TAG.has(tag.name)) out += `</${tag.name}>`;
+      if (!DROP_WITH_CONTENT.has(tag.name) && !DROP_TAG.has(tag.name) && !RCDATA_TAGS.has(tag.name) && tag.name !== 'style') {
+        out += `</${tag.name}>`;
+      }
       continue;
     }
     if (DROP_WITH_CONTENT.has(tag.name)) {
-      const close = lower.indexOf(`</${tag.name}`, i);
+      if (tag.name === 'plaintext') { i = source.length; break; }
+      const close = findRawClose(lower, tag.name, i);
       if (close < 0) { i = source.length; break; }
-      const closeEnd = source.indexOf('>', close);
-      i = closeEnd < 0 ? source.length : closeEnd + 1;
+      i = rawCloseEnd(source, close);
       continue;
     }
     if (DROP_TAG.has(tag.name)) continue;
     if (tag.name === 'meta' && tag.attrs.some(([n]) => n.toLowerCase() === 'http-equiv')) continue;
     out += rebuildTag(tag, website);
+    if (RCDATA_TAGS.has(tag.name)) {
+      const close = findRawClose(lower, tag.name, i);
+      const textEnd = close < 0 ? source.length : close;
+      out += source.slice(i, textEnd).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      out += `</${tag.name}>`;
+      i = close < 0 ? source.length : rawCloseEnd(source, close);
+      continue;
+    }
     if (tag.name === 'style') {
-      const close = lower.indexOf('</style', i);
+      const close = findRawClose(lower, 'style', i);
       const cssEnd = close < 0 ? source.length : close;
       out += cleanCss(source.slice(i, cssEnd), website);
-      i = cssEnd;
+      out += '</style>';
+      i = close < 0 ? source.length : rawCloseEnd(source, close);
     }
   }
   return out;
