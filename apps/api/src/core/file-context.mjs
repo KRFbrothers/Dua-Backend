@@ -266,7 +266,6 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
       return url;
     };
     const download = async ref => downloadSigned(signed(ref), config.maxBytes, { fetcher, signal });
-
     const resolve = async job => {
       const { ref, current, full, kind, native } = job;
       const label = { text: `Attached file: ${ref.name}` };
@@ -341,7 +340,6 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
       }
       return [label, { fileUrl: { mimeType: ref.mimeType, url: signed(ref) }, name: ref.name }];
     };
-
     const results = await Promise.all(jobs.map(async job => {
       try { return { job, parts: await resolve(job) }; }
       catch (error) {

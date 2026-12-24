@@ -3,7 +3,15 @@ import { readJsonLimited } from './limited-json.mjs';
 import { StorageError, storageConfig, signDownload } from './storage.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { artifactPreview } from './artifact-autosave.mjs';
-import { validateSlidesHtml } from './slides-html.mjs';
+import {
+  isInlineSvg,
+  prepareSlidesHtml,
+  prepareSvgContent,
+  sanitizeSlidesHtml,
+  sanitizeSvg,
+  sanitizeWebsiteHtml,
+  validateSlidesHtml,
+} from './slides-html.mjs';
 import { validateWebsiteHtml } from './website-html.mjs';
 import { geminiModel, geminiUpstreamError } from './gemini.mjs';
 import {
@@ -63,20 +71,35 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
     if (!vRes.ok) return upstreamFailure(vRes.status);
     const vRows = await vRes.json().catch(() => []);
     if (!Array.isArray(vRows)) return noStore('Artifact versions returned an invalid list.', 502);
+    const kind = artifactKind(currentArtifact);
+    const sanitizeRead = content => {
+      const text = String(content || '');
+      if (kind === 'website') return sanitizeWebsiteHtml(text);
+      if (kind === 'slides') return sanitizeSlidesHtml(text);
+      if (kind === 'image' && isInlineSvg(text)) return sanitizeSvg(text);
+      return text;
+    };
     return ok({
       versions: vRows.map(r => ({
         id: r.id, artifactId: r.artifact_id, versionNum: r.version_num,
-        content: r.content, promptNote: r.prompt_note, createdAt: r.created_at,
+        content: sanitizeRead(r.content), promptNote: r.prompt_note, createdAt: r.created_at,
       })),
     });
   }
 
   const saveArtifactVersion = async (contentText, promptNoteText) => {
-    if (artifactKind(currentArtifact) === 'website') {
+    const kind = artifactKind(currentArtifact);
+    if (kind === 'website') {
       const prepared = prepareWebsiteHtmlResult(contentText);
       if (prepared.oversized) return { errorResponse: noStore(WEBSITE_HTML_TOO_LARGE_ERROR, 413) };
       contentText = prepared.html;
       if (!contentText) return { errorResponse: noStore('This page could not be saved.', 400) };
+    } else if (kind === 'slides') {
+      contentText = prepareSlidesHtml(contentText);
+      if (!contentText) return { errorResponse: noStore('This slides deck could not be saved.', 400) };
+    } else if (kind === 'image' && isInlineSvg(contentText)) {
+      contentText = prepareSvgContent(contentText);
+      if (!contentText) return { errorResponse: noStore('This image could not be saved.', 400) };
     }
     const versionUrl = `${base}/rest/v1/dua_artifact_versions?select=version_num&artifact_id=eq.${encodeURIComponent(id)}&owner_id=eq.${encodeURIComponent(owner.user.id)}&order=version_num.desc&limit=1`;
     const insertNextVersion = async () => {
@@ -248,6 +271,10 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
       const validated = validateSlidesHtml(revisedContent);
       if (!validated.html) return withAccessHeaders(noStore(validated.error, 422), access);
       revisedContent = validated.html;
+    }
+    if (kind === 'image' && isInlineSvg(revisedContent)) {
+      revisedContent = prepareSvgContent(revisedContent);
+      if (!revisedContent) return withAccessHeaders(noStore('Artifact revision failed. Retry.', 502), access);
     }
 
     const saved = await saveArtifactVersion(revisedContent, instruction);
