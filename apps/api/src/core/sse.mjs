@@ -34,7 +34,7 @@
  *   event: done      data: {"type":"done","truncated":false,"usage":{...}}  last event of a successful reply
  *   event: saved     owner/chat/message-bound receipt with revision, chat metadata, replyHash and original metadata
  *                    before done, only when persistence was requested (see reply-persistence.mjs)
- *   event: error     data: {"type":"error","message":"...","status":504}    last event of a failed reply
+ *   event: error     data: {"type":"error","message":"...","status":504,"code":"timeout","retryable":true,"retryAfterSeconds":30}  last event of a failed reply (retryAfterSeconds optional)
  * Lines starting with ":" are heartbeats sent every 15 s so idle-timeouts on the client measure
  * the gap between bytes rather than total reply time.
  */
@@ -49,6 +49,34 @@ const TYPES = new Set(['thinking', 'text', 'sources', 'notice', 'files', 'contex
   'space_artifact_saved', 'space_memory_saved',
   // Chat channels: the engine saved a channel rule the owner asked for.
   'channel_rule_saved']);
+
+export function classifyUpstreamStatus(status) {
+  if (status === 429) return { code: 'rate_limited', retryable: true };
+  if (status === 400) return { code: 'invalid_request', retryable: false };
+  if (status === 401 || status === 403) return { code: 'auth_error', retryable: false };
+  if (status === 404) return { code: 'model_unavailable', retryable: false };
+  if (status === 504) return { code: 'timeout', retryable: true };
+  if (status >= 400 && status < 500) return { code: 'upstream_error', retryable: false };
+  return { code: 'upstream_error', retryable: true };
+}
+
+export function sseErrorEvent({ message, status = 502, code, retryable, upstreamStatus, retryAfterSeconds, ...extra } = {}) {
+  const safeStatus = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
+  const fallback = classifyUpstreamStatus(safeStatus);
+  const event = {
+    type: 'error',
+    message: typeof message === 'string' && message ? message : 'Connection failed while replying. Partial reply kept; retry.',
+    status: safeStatus,
+    code: typeof code === 'string' && code ? code : fallback.code,
+    retryable: typeof retryable === 'boolean' ? retryable : fallback.retryable,
+  };
+  if (Number.isInteger(upstreamStatus)) event.upstreamStatus = upstreamStatus;
+  if (Number.isInteger(retryAfterSeconds) && retryAfterSeconds > 0) event.retryAfterSeconds = retryAfterSeconds;
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined) event[key] = value;
+  }
+  return event;
+}
 
 export function formatEvent(event) {
   if (!event || !TYPES.has(event.type)) throw new TypeError('Unknown stream event type.');
@@ -71,7 +99,13 @@ export function eventStreamResponse(run, { signal, heartbeatMs = 15000, headers 
         if (closed) return;
         try { controller.enqueue(encoder.encode(text)); } catch { closed = true; }
       };
-      const send = event => write(formatEvent(event));
+      let emittedText = false;
+      const send = event => {
+        if (event?.type === 'text' && typeof event.delta === 'string' && event.delta.trim()) {
+          emittedText = true;
+        }
+        write(formatEvent(event));
+      };
       // An initial comment flushes headers through proxies before the provider answers.
       write(': stream\n\n');
       timer = setInterval(() => write(': ping\n\n'), heartbeatMs);
@@ -79,7 +113,14 @@ export function eventStreamResponse(run, { signal, heartbeatMs = 15000, headers 
         try { await run(send, combined); }
         catch (error) {
           onUnexpected?.(error);
-          send({ type: 'error', message: 'Connection failed while replying. Partial reply kept; retry.', status: 502 });
+          send(sseErrorEvent({
+            message: emittedText
+              ? 'Connection failed while replying. Partial reply kept; retry.'
+              : 'Connection failed while replying. Retry.',
+            status: 502,
+            code: 'stream_interrupted',
+            retryable: true,
+          }));
         } finally {
           clearInterval(timer);
           if (!closed) { closed = true; try { controller.close(); } catch {} }

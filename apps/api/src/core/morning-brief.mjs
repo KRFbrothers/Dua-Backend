@@ -12,6 +12,7 @@ import { executionConfig, WorkflowError } from './workflow-execution.mjs';
 import { isMorningBriefTrigger, parseCron, latestCronSlot } from './workflow-automation.mjs';
 import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
 import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
+import { API_ERRORS } from './error-catalog.mjs';
 
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const TASK_STUCK_AFTER_MS = 10 * 60 * 1000;
@@ -19,8 +20,8 @@ const FAILED_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 export const BRIEF_RETRY_COOLDOWN_MS = 60 * 1000;
 
 export const DEFAULT_BRIEF_CRON = '0 11 * * *';
-export const EMPTY_BRIEF_TEXT = 'Aaj kuch pending nahi hai. Aaj ka din clear hai.';
-export const FAILED_BRIEF_TEXT = 'brief failed';
+export const EMPTY_BRIEF_TEXT = API_ERRORS.emptyBrief;
+export const FAILED_BRIEF_TEXT = API_ERRORS.failedBrief;
 
 const BRIEF_FAILURE_MESSAGES = Object.freeze({
   context_fetch: 'Morning brief could not load your tasks or schedules. Tap Retry to try again.',

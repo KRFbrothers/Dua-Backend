@@ -2,6 +2,7 @@
 import json
 import re
 
+from dua_engine.core.error_catalog import ENGINE_ERRORS
 from dua_engine.core.request_auth import BadRequest
 from env_config import env_int
 
@@ -92,8 +93,7 @@ CODING_NOT_SET_UP = (
     "still chat and research."
 )
 VERIFY_SYSTEM = "You are a careful fact-checker for an AI assistant's answers."
-ADK_UNAVAILABLE = ("Agent could not start right now. Please try again in a moment. "
-                   "(The legacy agent loop is off: DUA_ENABLE_LEGACY_LOOP.)")
+ADK_UNAVAILABLE = ENGINE_ERRORS.AGENT_UNAVAILABLE
 
 
 def _engine():

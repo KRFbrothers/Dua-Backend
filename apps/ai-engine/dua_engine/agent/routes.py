@@ -164,6 +164,8 @@ def _stream_action_resume(engine, action_event, owner_id, run_id, resume_state, 
     return Response(stream_with_context(events()), headers=engine.SSE_HEADERS,
                     content_type="text/event-stream; charset=utf-8")
 
+from dua_engine.core.error_catalog import ENGINE_ERRORS, log_config_error
+
 
 def register_agent_routes(app):
     @app.route("/api/agent/capabilities", methods=["GET"])
@@ -221,8 +223,13 @@ def register_agent_routes(app):
                 "codingCheckpoints": {"configured": coding_checkpoints.enabled(), "liveVerified": False},
                 "deviceAutomation": agent_automation.status(),
                 "liveProvidersVerified": False, "build": os.environ.get("DUA_BUILD_SHA","unknown")}))
-        except Exception:  # noqa: BLE001
-            return engine.no_store(jsonify({"error": "ADK configuration is invalid or an optional adapter is missing."}), 503)
+        except Exception as error:  # noqa: BLE001
+            log_config_error(
+                "AGENT_CAPABILITIES_UNAVAILABLE",
+                detail=type(error).__name__,
+                logger=app.logger,
+            )
+            return engine.no_store(jsonify({"error": ENGINE_ERRORS.AGENT_CAPABILITIES_UNAVAILABLE}), 503)
 
     @app.route("/api/agent/connectors", methods=["GET"])
     def agent_connectors():
@@ -269,7 +276,12 @@ def register_agent_routes(app):
                 return engine.no_store(jsonify({"error": kill_switches.AGENT_PAUSED, "paused": "agent"}), 503)
         from dua_engine.agent import agent_documents
         if not agent_documents.enabled():
-            return engine.no_store(jsonify({"error": "ADK document storage/embeddings are not configured."}), 503)
+            log_config_error(
+                "AGENT_DOCUMENTS_UNCONFIGURED",
+                env_vars=("ADK_SESSION_DB_URL",),
+                logger=app.logger,
+            )
+            return engine.no_store(jsonify({"error": ENGINE_ERRORS.AGENT_DOCUMENTS_UNAVAILABLE}), 503)
         try:
             store = agent_documents.Documents(g.owner_id, agent_documents.VertexEmbeddings(engine.get_adc_client()))
             if request.method == "GET":

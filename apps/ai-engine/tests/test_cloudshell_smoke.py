@@ -130,7 +130,7 @@ def test_smoke_resume_probe_shape_is_accepted(smoke, monkeypatch):
     status, body = smoke.http_json("https://candidate.run.app/api/chat", {"resumeRun": "11111111-2222-4333-8444-555555555555"},
                                    {"Authorization": "Bearer " + TOKEN, "x-dua-native": "1"})
     # Not a shape error: without durable storage configured the handler says so explicitly.
-    assert status == 503 and "Durable ADK sessions" in body["error"]
+    assert status == 503 and "Resumable agent sessions" in body["error"] and "ADK" not in body["error"]
 
 
 # ---------------------------------------------------------------- why the first real smoke had no runId

@@ -142,15 +142,23 @@ function aiOwnerSettings(env={}){
 }
 /** A message (never the value) when DUA_AI_OWNER_USER_ID is set but is not one UUID, else null. */
 export function aiOwnerProblem(env={}){return aiOwnerSettings(env).id===null?'DUA_AI_OWNER_USER_ID must be one Supabase user id (UUID).':null;}
+/** True only when the Supabase account has a confirmed email and is not anonymous (matches owner_auth.py). */
+export function isConfirmedNonAnonymousUser(user){
+ if(!user||typeof user!=='object')return false;
+ if(user.is_anonymous===true)return false;
+ return typeof user.email_confirmed_at==='string'&&user.email_confirmed_at.trim().length>0;
+}
 /**
  * True only when `user` is the configured Dua AI owner: every configured identifier must match
- * (DUA_ALLOWED_EMAIL case-insensitively, DUA_AI_OWNER_USER_ID exactly). False when neither is set or
- * either is malformed (fail closed). Dua AI is owner-only.
+ * (DUA_ALLOWED_EMAIL case-insensitively, DUA_AI_OWNER_USER_ID exactly) and the account must be
+ * email-confirmed and non-anonymous. False when neither is set or either is malformed (fail closed).
+ * Dua AI is owner-only.
  */
 export function isAiOwner(user,env={}){
  const {email,id}=aiOwnerSettings(env);
  if(email===null||id===null||(!email&&!id))return false;
  if(!user||typeof user.id!=='string'||typeof user.email!=='string')return false;
+ if(!isConfirmedNonAnonymousUser(user))return false;
  if(email&&user.email.trim().toLowerCase()!==email)return false;
  return !id||user.id.trim().toLowerCase()===id;
 }
@@ -187,6 +195,8 @@ export function metadataProfileExtras(metadata){
  };
 }
 function publicUser(user){if(!user||typeof user.id!=='string'||!USER_ID.test(user.id))throw Error('Invalid account response');return {id:user.id,email:typeof user.email==='string'?user.email:'',displayName:metadataName(user.user_metadata),avatarUrl:metadataAvatar(user.user_metadata),phoneNumber:typeof user.user_metadata?.dua_phone_number==='string'&&/^\+[1-9][0-9]{6,14}$/.test(user.user_metadata.dua_phone_number)?user.user_metadata.dua_phone_number:'',...metadataProfileExtras(user.user_metadata)};}
+function verifiedUser(user){const pub=publicUser(user);const email_confirmed_at=typeof user?.email_confirmed_at==='string'&&user.email_confirmed_at.trim()?user.email_confirmed_at.trim():null;const is_anonymous=user?.is_anonymous===true;return {...pub,email_confirmed_at,is_anonymous};}
+function stripInternalUser(user){if(!user)return null;const {email_confirmed_at:_confirmed,is_anonymous:_anon,...pub}=user;return pub;}
 function sessionCookies(session,clear=false){return [cookieNames.access,cookieNames.refresh].map((name,index)=>`${name}=${clear?'':index===0?session.access_token:session.refresh_token}; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=${clear?0:index===0?Math.min(86400,Math.max(60,session.expires_in||3600)):2592000}`);}
 // A listed web origin never receives the refresh token in a response body. It gets it in this
 // HttpOnly cookie instead, so page scripts (and an XSS on that origin) cannot read it. SameSite=None
@@ -257,7 +267,7 @@ export async function handleAccount(req,env={}){
      entry.promise=(async()=>{
       const result=await request('/auth/v1/user','GET',undefined,token,AbortSignal.timeout(15000));
       if(result.response.ok){
-       const verified=publicUser(result.data);
+       const verified=verifiedUser(result.data);
        if(!entry.evicted)writeCachedUser(fetcher,config.url,token,verified,ttlMs);
        return {ok:true,user:verified};
       }
@@ -278,7 +288,7 @@ export async function handleAccount(req,env={}){
    }else{
     const result=await request('/auth/v1/user','GET',undefined,token);
     if(result.response.ok){
-     const verified=publicUser(result.data);
+     const verified=verifiedUser(result.data);
      if(!env.bypassTokenCache&&ttlMs>0)writeCachedUser(fetcher,config.url,token,verified,ttlMs);
      return verified;
     }
@@ -286,7 +296,7 @@ export async function handleAccount(req,env={}){
     else throw Error('Account unavailable');
    }
   }
-  if(!native&&stored[cookieNames.refresh]){const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:stored[cookieNames.refresh]});if(result.response.ok){const session=validSession(result.data);token=session.access_token;extraCookies=web?[webRefreshCookie(session)]:sessionCookies(session);const verified=publicUser(session.user);if(!env.bypassTokenCache&&ttlMs>0)writeCachedUser(fetcher,config.url,token,verified,ttlMs);return verified;}}
+  if(!native&&stored[cookieNames.refresh]){const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:stored[cookieNames.refresh]});if(result.response.ok){const session=validSession(result.data);token=session.access_token;extraCookies=web?[webRefreshCookie(session)]:sessionCookies(session);const verified=verifiedUser(session.user);if(!env.bypassTokenCache&&ttlMs>0)writeCachedUser(fetcher,config.url,token,verified,ttlMs);return verified;}}
   return null;
  }
  try{
@@ -297,7 +307,7 @@ export async function handleAccount(req,env={}){
    const allowed=Boolean(user)&&await accountAllowed(user);
    return json({
     configured:true,
-    user,
+    user:env.includeVerificationFields===true?user:stripInternalUser(user),
     ai_access:Boolean(user)&&isAiOwner(user,env),
     ...(allowed?{realtime:{enabled:true,url:config.url,anonKey:config.key,tables:['dua_conversations','dua_messages','dua_agents','dua_artifacts','dua_artifact_versions']}}:{}),
    });
@@ -545,7 +555,7 @@ export async function handleCloudRead(req,env={}){
   if(owner&&String(user.email).toLowerCase()!==owner){console.warn('[dua-access] Cloud read from non-allowed account rejected (403).');return Response.json({error:'Only the configured personal account can use this Dua server.'},{status:403,headers:{'Cache-Control':'no-store'}});}
  }else{
   // Reuse authenticated account validation; then forward the same access token through RLS.
-  const session=await handleAccount(new Request(new URL('/api/account/session',req.url),{headers:req.headers,signal:req.signal}),{...env,allowTokenCache:!bypass,bypassTokenCache:bypass||env.bypassTokenCache===true});const details=await session.json();
+  const session=await handleAccount(new Request(new URL('/api/account/session',req.url),{headers:req.headers,signal:req.signal}),{...env,allowTokenCache:!bypass,bypassTokenCache:bypass||env.bypassTokenCache===true,includeVerificationFields:true});const details=await session.json();
   if(!session.ok)return Response.json(details,{status:session.status,headers:{'Cache-Control':'no-store'}});
   if(!details.configured)return Response.json({error:'Supabase account setup is not configured.'},{status:503,headers:{'Cache-Control':'no-store'}});
   if(!details.user)return Response.json({error:'Sign in from Profile to continue.'},{status:401,headers:{'Cache-Control':'no-store'}});

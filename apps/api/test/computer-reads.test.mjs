@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { handleService } from '../src/server/service-handler.mjs';
-import { cleanPath, cleanResult, tokenHash, MAX_ENTRIES, MAX_TEXT } from '../src/core/computers.mjs';
+import { cleanPath, cleanResult, tokenHash, MAX_ENTRIES, MAX_TEXT, ONLINE_SECONDS } from '../src/core/computers.mjs';
 import { filesEnv } from './files-helpers.mjs';
 import { MIGRATIONS } from './migration-tables.mjs';
 
@@ -16,11 +16,11 @@ const COMPUTER_ID = '00000000-0000-4000-8000-0000000000c1';
 const TOKEN = 'duapc_' + 'a'.repeat(43);
 const env = { ...filesEnv, DUA_FRIEND_EMAILS: 'friend@example.com' };
 
-function supabase({ online = true, ownerId = OWNER_ID, onBroadcast } = {}) {
+function supabase({ online = true, ownerId = OWNER_ID, onBroadcast, rpcMissing = false } = {}) {
   const tables = {
     dua_computers: [{ id: COMPUTER_ID, owner_id: ownerId, name: 'Fareed PC', platform: 'windows', folders: ['Projects'],
       token_hash: tokenHash(TOKEN), paired_at: '2026-12-14T00:00:00Z',
-      last_seen_at: new Date(Date.now() - (online ? 10 : 600) * 1000).toISOString() }],
+      last_seen_at: new Date(Date.now() - (online ? 10 : ONLINE_SECONDS + 60) * 1000).toISOString() }],
     dua_computer_reads: [],
   };
   const calls = [];
@@ -45,6 +45,26 @@ function supabase({ online = true, ownerId = OWNER_ID, onBroadcast } = {}) {
       broadcasts.push(body);
       onBroadcast?.(body);
       return json({}, 202);
+    }
+    if (url.pathname === '/rest/v1/rpc/dua_computer_claim_reads' || url.pathname === '/rest/v1/rpc/dua_computer_heartbeat_and_claim') {
+      assert.equal(method, 'POST');
+      assert.equal(headers.get('authorization'), 'Bearer ' + SERVICE, 'RPC uses the service key only');
+      if (rpcMissing) return json({ message: 'function not found' }, 404);
+      const comp = tables.dua_computers.find(row => row.token_hash === body.p_token_hash);
+      if (!comp) return json({ found: false, reads: [] });
+      if (url.pathname.endsWith('dua_computer_heartbeat_and_claim')) {
+        comp.last_seen_at = new Date().toISOString();
+        comp.folders = body.p_folders ?? [];
+      }
+      const sinceMs = Date.parse(body.p_since);
+      const claimed = tables.dua_computer_reads.filter(row =>
+        row.computer_id === comp.id && row.status === 'queued' && Date.parse(row.created_at) > sinceMs);
+      for (const row of claimed) row.status = 'sent';
+      const reads = claimed.map(row => ({ id: row.id, kind: row.kind, folder: row.folder, path: row.path || '' }));
+      if (url.pathname.endsWith('dua_computer_heartbeat_and_claim')) {
+        return json({ found: true, computer: { ...comp }, reads });
+      }
+      return json({ found: true, computer_id: comp.id, reads });
     }
     const table = url.pathname.replace('/rest/v1/', '');
     assert.ok(table in tables, 'only the computer tables are touched: ' + table);
@@ -296,11 +316,61 @@ test('presence probe wakes an idle computer for GET /api/computers and POST /api
   assert.equal(listed.computers[0].online, true, 'idle computer woke up on presence probe');
 
   // Simulate another idle period past ONLINE_SECONDS, then verify readFiles probes before queuing.
-  fake.tables.dua_computers[0].last_seen_at = new Date(Date.now() - 600_000).toISOString();
+  fake.tables.dua_computers[0].last_seen_at = new Date(Date.now() - (ONLINE_SECONDS + 60) * 1000).toISOString();
   const res = await files(fake, { action: 'list', folder: 'Projects', path: '' });
   assert.equal(res.status, 200);
   assert.deepEqual((await res.json()).entries, [{ name: 'a.txt', type: 'file', size: 1 }]);
   assert.equal(fake.tables.dua_computer_reads.length, 0);
+});
+
+test('POST /api/computers/reads/next executes one Supabase RPC call (and falls back cleanly on 404)', async () => {
+  const fake = supabase();
+  fake.tables.dua_computer_reads.push({
+    id: '00000000-0000-4000-8000-0000000000f1', owner_id: OWNER_ID, computer_id: COMPUTER_ID,
+    kind: 'read', folder: 'Projects', path: 'one.txt', status: 'queued', created_at: new Date().toISOString(),
+  });
+  fake.calls.length = 0;
+  const res = await send(fake, '/api/computers/reads/next', { method: 'POST', token: TOKEN, body: {} });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).reads, [{ id: '00000000-0000-4000-8000-0000000000f1', kind: 'read', folder: 'Projects', path: 'one.txt' }]);
+  assert.equal(fake.calls.length, 1, 'nextReads executes at most one Supabase call');
+  assert.equal(fake.calls[0].path, '/rest/v1/rpc/dua_computer_claim_reads');
+
+  // Unknown token also takes at most one Supabase call and returns 401.
+  fake.calls.length = 0;
+  const denied = await send(fake, '/api/computers/reads/next', { method: 'POST', token: 'duapc_' + 'z'.repeat(43), body: {} });
+  assert.equal(denied.status, 401);
+  assert.equal(fake.calls.length, 1);
+
+  // Pre-migration 404 fallback still claims queued reads.
+  const legacy = supabase({ rpcMissing: true });
+  legacy.tables.dua_computer_reads.push({
+    id: '00000000-0000-4000-8000-0000000000f2', owner_id: OWNER_ID, computer_id: COMPUTER_ID,
+    kind: 'list', folder: 'Projects', path: '', status: 'queued', created_at: new Date().toISOString(),
+  });
+  const fallback = await send(legacy, '/api/computers/reads/next', { method: 'POST', token: TOKEN, body: {} });
+  assert.equal(fallback.status, 200);
+  assert.deepEqual((await fallback.json()).reads, [{ id: '00000000-0000-4000-8000-0000000000f2', kind: 'list', folder: 'Projects', path: '' }]);
+});
+
+test('POST /api/computers/heartbeat claims and returns waiting reads in one Supabase call', async () => {
+  const fake = supabase();
+  fake.tables.dua_computer_reads.push({
+    id: '00000000-0000-4000-8000-0000000000f3', owner_id: OWNER_ID, computer_id: COMPUTER_ID,
+    kind: 'read', folder: 'Projects', path: 'wake.txt', status: 'queued', created_at: new Date().toISOString(),
+  });
+  fake.calls.length = 0;
+  const beat = await send(fake, '/api/computers/heartbeat', { method: 'POST', token: TOKEN, body: { folders: ['Projects'] } });
+  assert.equal(beat.status, 200);
+  const body = await beat.json();
+  assert.equal(body.computer.online, true);
+  assert.deepEqual(body.reads, [{ id: '00000000-0000-4000-8000-0000000000f3', kind: 'read', folder: 'Projects', path: 'wake.txt' }]);
+  assert.equal(fake.calls.length, 1, 'heartbeat updates computer and claims reads in one Supabase call');
+  assert.equal(fake.calls[0].path, '/rest/v1/rpc/dua_computer_heartbeat_and_claim');
+
+  // Second heartbeat does not re-claim the already-sent read.
+  const second = await send(fake, '/api/computers/heartbeat', { method: 'POST', token: TOKEN, body: { folders: ['Projects'] } });
+  assert.deepEqual((await second.json()).reads, []);
 });
 
 test('after explicit disconnect, GET /api/computers is offline and readFiles returns 409 immediately without probing or queuing', async () => {

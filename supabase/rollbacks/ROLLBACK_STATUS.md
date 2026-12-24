@@ -6,35 +6,35 @@ The rollback scripts themselves live in `supabase/rollbacks/`, not beside the fo
 directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
-`supabase/rollbacks/` for every migration. The current inventory has 70 migrations, with rollback
-files for 45; each migration's rollback status is listed in its row below.
+`supabase/rollbacks/` for every migration. The current inventory has 74 migrations, with rollback
+files for 49; each migration's rollback status is listed in its row below.
 
 ## Summary
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 70 |
-| Rollback possible (YES) | 64 |
+| Total migrations | 74 |
+| Rollback possible (YES) | 68 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 45 |
+| Rollback file present | 49 |
 
-Read the counts as: 64 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 45 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+Read the counts as: 68 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 49 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
 ## How this was produced
 
 The 62 migrations already in this inventory were read end to end (1859 lines total). Row 63 is
-checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, row 68 by `apps/api/test/search-hot-indexes-migration.test.mjs`, row 69 by `apps/api/test/tasks-reap-running-index-migration.test.mjs`, and row 70 by `apps/api/test/files-types-metadata-migration.test.mjs`; this task does not run or apply SQL.
+checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, row 68 by `apps/api/test/search-hot-indexes-migration.test.mjs`, row 69 by `apps/api/test/tasks-reap-running-index-migration.test.mjs`, row 70 by `apps/api/test/files-types-metadata-migration.test.mjs`, row 71 by `apps/api/test/messages-status-migration.test.mjs`, row 72 by `apps/api/test/computer-read-claim-rpc-migration.test.mjs`, row 73 by `apps/api/test/message-edit-versions.test.mjs`, and row 74 by `apps/api/test/conversation-search-archive-migration.test.mjs`; this task does not run or apply SQL.
 No existing migration file was edited, renamed or deleted to produce this document.
 
 ## Naming convention
 
 Forward migrations stay in `supabase/migrations/` and are the only `.sql` files there.
 Rollback scripts live in `supabase/rollbacks/` with the same timestamp and a `.rollback.sql`
-suffix. The 43 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
+suffix. The 49 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
 no `supabase migration` down step in any workflow. Apply a rollback by hand against staging.
 Do not use `supabase db push` to run one.
 
@@ -121,6 +121,10 @@ into `supabase/rollbacks/`.
 | 68 | `202701050001_dua_search_and_hot_indexes.sql` | Search and hot-path indexes plus `agent_notes` RLS initplan fix: enables `pg_trgm`, adds partial GIN trigram indexes on `dua_artifacts` (`title`, `tags_text`) and `dua_memories` (`title`, `topic`, `summary`, `tags_text`), a GIN trigram index on `dua_conversations` (`title`), a partial GIN index on `dua_memories` (`tags`), B-tree indexes on `dua_workflow_executions` (`owner_id, updated_at desc`), `dua_memories` (`owner_id, source_conversation_id, created_at desc` for `space_autolink_chat`), and `dua_memories` (`owner_id, memory_id` for `unreadCount`), and recreates `agent_notes_select`, `agent_notes_insert`, and `agent_notes_delete` using `owner_id = (select auth.uid())` | YES | `supabase/rollbacks/202701050001_dua_search_and_hot_indexes.rollback.sql`: drops all 11 indexes with `if exists` and restores the 202610160001 `agent_notes` policies; keeps `pg_trgm` installed; safe to run twice | No data loss. Search, workflow history, auto-link, and unread-count queries fall back to sequential scans and `agent_notes` RLS evaluates `auth.uid()` per row again |
 | 69 | `202701060001_dua_tasks_reap_running_index.sql` | Cross-owner running-task reaper index: adds partial index `dua_tasks_running_started_idx` on `public.dua_tasks (started_at_ms) where status = 'running'` for `dua_tasks_reap` with a `pg_indexes.indexdef` shape guard | YES | `supabase/rollbacks/202701060001_dua_tasks_reap_running_index.rollback.sql`: drops `public.dua_tasks_running_started_idx` with `if exists`; safe to run twice | No data loss. `dua_tasks_reap` falls back to scanning `dua_tasks_owner_running_started` or `dua_tasks` |
 | 70 | `202701070001_dua_files_types_and_metadata.sql` | Expanded stored file types and original filename metadata: appends `.docx`, `.pptx`, and 27 inline code/text MIME types to `storage.buckets.allowed_mime_types` for `dua-files`, and creates owner-scoped `dua_file_metadata` (`owner_id`, `path`, `original_name`, `mime_type`, `size_bytes`, `created_at`, PK `(owner_id, path)`) with owner-only RLS policies using `(select auth.uid())` | YES | `supabase/rollbacks/202701070001_dua_files_types_and_metadata.rollback.sql`: drops `public.dua_file_metadata` and removes the 29 added MIME types from `storage.buckets.allowed_mime_types`; safe to run twice | Lossy for saved original filenames (`GET /api/files/list` falls back to UUID basenames). Existing bucket objects stay untouched; new uploads of the removed MIME types fail until re-applied |
+| 71 | `202701070003_dua_messages_status.sql` | Partial reply persistence metadata: adds `dua_messages.status` (`text not null default 'completed'`, check `dua_messages_status_check` in `'completed'` / `'partial'`) and grants `authenticated` column-level `insert (status)` on `public.dua_messages` without changing RLS or adding `update` grants | YES | `supabase/rollbacks/202701070003_dua_messages_status.rollback.sql`: drops `dua_messages_status_check` and `status` with `if exists` and reloads PostgREST schema; safe to run twice | Lossy: every `partial` vs `completed` status marker is removed. Message text stays intact. Roll back the Node API first so `GET /api/conversations/:id/messages` no longer selects `status` (writes fall back on `400`/`403`) |
+| 72 | `202701070002_dua_computer_read_claim_rpcs.sql` | Single-call helper read-claim and heartbeat RPCs: adds `public.dua_computer_claim_reads(text, timestamptz)` and `public.dua_computer_heartbeat_and_claim(text, text[], timestamptz)` (`security invoker`, `set search_path = ''`, granted to `service_role` only) so `POST /api/computers/reads/next` and `POST /api/computers/heartbeat` each run one Supabase call and return waiting reads directly on heartbeat | YES | `supabase/rollbacks/202701070002_dua_computer_read_claim_rpcs.rollback.sql`: drops both RPC functions with `if exists`; safe to run twice | No data loss. `nextReads` and `heartbeat` in `apps/api/src/core/computers.mjs` fall back to the multi-call REST path on `404` |
+| 73 | `202701080001_dua_message_versions_edit.sql` | Linear prompt edit-and-truncate and versioned assistant replies: adds `dua_messages.edited_at`, grants owner-only `update (content, edited_at, model, token_count, usage)` on `dua_messages` to `authenticated`, creates `dua_message_versions` with composite FK `(message_id, owner_id)` -> `dua_messages (id, owner_id)` (`on delete cascade`) and owner-only RLS (`select`, `insert`, `delete`), and adds `dua_messages_sync_conversation_preview()` after-update and after-delete triggers on `dua_messages` | YES | `supabase/rollbacks/202701080001_dua_message_versions_edit.rollback.sql`: drops both preview sync triggers and function, drops `dua_message_versions`, revokes column-level `update (content, model, token_count, usage)` on `dua_messages`, and drops `edited_at`; safe to run twice | Lossy: archived reply versions and `edited_at` timestamps are deleted; active messages, pins, and feedback events stay intact. Roll back the API first, or edit and version routes answer `503` |
+| 74 | `202701080002_dua_conversation_search_archive.sql` | Full-text message search and conversation archiving: adds nullable `archived_at` and partial index `dua_conversations_owner_active_recent` plus `authenticated` update grant on `archived_at` to `dua_conversations`, adds stored generated `content_tsv` (`english`) and GIN index `dua_messages_content_tsv_gin_idx` to `dua_messages`, and creates `security invoker` owner-scoped RPC `public.dua_search_messages(text, boolean, integer, integer)` returning ranked `ts_headline` snippets | YES | `supabase/rollbacks/202701080002_dua_conversation_search_archive.rollback.sql`: drops `dua_search_messages`, the GIN index, `content_tsv`, the active-conversations partial index, and `archived_at`; safe to run twice | Lossy for archive timestamps only: every archived conversation becomes active again, while conversations and messages themselves are untouched. Roll back the API first, or search/archive endpoints answer `503` |
 
 ## The six that cannot be rolled back
 
@@ -186,7 +190,7 @@ order, with these extra constraints:
 
 ## What this document does not do
 
-- It does not add rollback files. The 43 that exist are in `supabase/rollbacks/`.
+- It does not add rollback files. The 49 that exist are in `supabase/rollbacks/`.
 - It does not change any forward migration. Every file in `supabase/migrations/` stays untouched.
 - It does not claim any rollback was run by this inventory. Applying one needs an explicit
   owner yes and a staging database. Do not use `supabase db push` to run a rollback.

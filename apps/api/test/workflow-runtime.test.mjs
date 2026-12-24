@@ -13,6 +13,7 @@ import {
   runtimeIntervals,
 } from '../src/core/workflow-runtime.mjs';
 import { WorkflowError } from '../src/core/workflow-execution.mjs';
+import { readAgentOutput, runWorkerOnce } from '../src/core/workflow-worker.mjs';
 import { sealSession } from '../src/core/workflow-identity.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 
@@ -100,7 +101,7 @@ function withAuthUser(id, baseFetcher) {
   const fetcher = async (url, init = {}) => {
     if (String(url) === SUPA + '/auth/v1/user') {
       baseFetcher.calls.push({ url: String(url), method: init.method || 'GET', headers: new Headers(init.headers), body: init.body });
-      return Response.json({ id, email: 'owner@example.com' });
+      return Response.json({ id, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
     }
     return baseFetcher(url, init);
   };
@@ -391,4 +392,106 @@ test('workflow-worker.env.example documents all new worker tuning variables', ()
   ]) {
     assert.ok(template.includes(name), `Missing ${name} in workflow-worker.env.example`);
   }
+});
+
+test('readAgentOutput propagates bounded SSE error details and ignores unknown keys', async () => {
+  const sseBody = events => new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('')));
+      controller.close();
+    },
+  });
+  const signal = new AbortController().signal;
+
+  await assert.rejects(
+    readAgentOutput(sseBody([{
+      type: 'error',
+      message: 'Rate limit exceeded. '.repeat(20),
+      status: 429,
+      code: 'rate_limited',
+      retryable: true,
+      retryAfterSeconds: 45,
+      rawProviderSecret: 'should-be-ignored',
+    }]), signal),
+    err => {
+      assert.ok(err instanceof WorkflowError);
+      assert.equal(err.message.length, 300);
+      assert.equal(err.status, 429);
+      assert.equal(err.code, 'rate_limited');
+      assert.equal(err.retryable, true);
+      assert.equal(err.retryAfterSeconds, 45);
+      assert.equal(Object.hasOwn(err, 'rawProviderSecret'), false);
+      return true;
+    },
+  );
+
+  // Missing message falls back to the generic message.
+  await assert.rejects(
+    readAgentOutput(sseBody([{ type: 'error', code: 'upstream_error', retryable: true }]), signal),
+    err => {
+      assert.ok(err instanceof WorkflowError);
+      assert.equal(err.message, 'Agent execution failed. Check engine/provider configuration and retry.');
+      assert.equal(err.code, 'upstream_error');
+      assert.equal(err.retryable, true);
+      return true;
+    },
+  );
+});
+
+test('runWorkerOnce preserves WorkflowError message and structured fields on failed steps', async () => {
+  const runRow = {
+    id: 'run-err-1',
+    owner_id: UID,
+    status: 'queued',
+    definition: {
+      steps: [{ id: 's1', agentName: 'Researcher', prompt: 'Check status', instructions: '', allowedTools: ['google_search'] }],
+      trigger: { type: 'manual' },
+    },
+    steps: [{ id: 's1', agentName: 'Researcher', status: 'queued', output: '' }],
+  };
+  let finalCheckpoint = null;
+  const sseErr = new ReadableStream({
+    start(controller) {
+      const payload = JSON.stringify({
+        type: 'error',
+        message: 'Provider quota exhausted; retry shortly.',
+        status: 429,
+        code: 'rate_limited',
+        retryable: true,
+        retryAfterSeconds: 30,
+      });
+      controller.enqueue(new TextEncoder().encode(`event: error\ndata: ${payload}\n\n`));
+      controller.close();
+    },
+  });
+  const fetcher = router([
+    [SUPA + '/rest/v1/rpc/dua_workflow_claim', () => Response.json([runRow])],
+    [SUPA + '/rest/v1/rpc/dua_workflow_checkpoint', (_url, _init, call) => {
+      finalCheckpoint = call.json;
+      return Response.json({ ...runRow, status: call.json.p_status, steps: call.json.p_steps ?? runRow.steps });
+    }],
+    [ENGINE_URL + '/api/agent/capabilities', () => Response.json({ tools: ['google_search'], toolCatalog: [] })],
+    [SUPA + '/auth/v1/user', () => Response.json({ id: UID, email: 'owner@example.com' })],
+    [ENGINE_URL + '/api/chat', () => new Response(sseErr, { status: 200, headers: { 'content-type': 'text/event-stream' } })],
+  ]);
+
+  const owner = {
+    user: { id: UID, email: 'owner@example.com' },
+    token: 'user-token',
+    request: new Request('https://dua.test/api/chat', { headers: { authorization: 'Bearer user-token' } }),
+  };
+  const ran = await runWorkerOnce({
+    env: baseEnv,
+    fetcher,
+    getOwner: async () => owner,
+    log: () => {},
+  });
+  assert.equal(ran, true);
+  assert.equal(finalCheckpoint.p_status, 'failed');
+  assert.equal(finalCheckpoint.p_error, 'Provider quota exhausted; retry shortly.');
+  assert.equal(finalCheckpoint.p_steps[0].status, 'failed');
+  assert.equal(finalCheckpoint.p_steps[0].error, 'Provider quota exhausted; retry shortly.');
+  assert.equal(finalCheckpoint.p_steps[0].code, 'rate_limited');
+  assert.equal(finalCheckpoint.p_steps[0].retryable, true);
+  assert.equal(finalCheckpoint.p_steps[0].retryAfterSeconds, 30);
 });

@@ -6,7 +6,7 @@
 //   POST   /api/computers/pair-code  owner  -> 201 { code, expiresAt }   (code shown once, only its hash stored)
 //   DELETE /api/computers/:id        owner  -> { removed: true, id }      (its token stops working)
 //   POST   /api/computers/pair       helper -> 201 { computer, token }    (body { code, name, platform }; token shown once)
-//   POST   /api/computers/heartbeat  helper -> { computer }               (Bearer duapc_ token; body { folders })
+//   POST   /api/computers/heartbeat  helper -> { computer, reads, wakeup? } (Bearer duapc_ token; body { folders })
 //   POST   /api/computers/disconnect helper -> { computer, disconnected } (Bearer duapc_ token; clears last_seen_at)
 //
 // Phase 2 (migration 202701030001_dua_computer_reads.sql): Dua AI reads inside a shared folder. Read only.
@@ -31,8 +31,8 @@ import { memberStore, newInviteCode, normalizeInviteCode, storeCall } from './me
 export const PAIR_MINUTES = 10;
 export const MAX_COMPUTERS = 10;
 export const MAX_FOLDERS = 20;
-/** A computer counts as on when its last heartbeat is newer than this. */
-export const ONLINE_SECONDS = 150;
+/** A computer counts as on when its last heartbeat is newer than this (covers 20-minute deep-idle check-ins). */
+export const ONLINE_SECONDS = 1500;
 const MAX_BODY = 8 * 1024;
 /** How long Dua AI waits for the helper. */
 export const READ_WAIT_MS = 20_000;
@@ -402,6 +402,10 @@ async function pair(request, call) {
   return reply({ computer: { id: rows[0].id, name: rows[0].name, platform: rows[0].platform }, token }, 201);
 }
 
+const normalizeReads = rows => (Array.isArray(rows)
+  ? rows.map(row => ({ id: row.id, kind: row.kind, folder: row.folder, path: row.path || '' }))
+  : []);
+
 async function heartbeat(request, call, env) {
   const header = request.headers.get('authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
@@ -412,15 +416,42 @@ async function heartbeat(request, call, env) {
   const folders = cleanFolders(data.folders ?? []);
   if (!folders) return reply({ error: `Send up to ${MAX_FOLDERS} folder names (not paths), each up to 100 characters.` }, 400);
   const hash = tokenHash(token);
-  const { response, data: rows } = await call(`/rest/v1/dua_computers?token_hash=eq.${hash}&select=${INTERNAL_COLUMNS}`, {
-    method: 'PATCH', prefer: 'return=representation', body: { last_seen_at: new Date().toISOString(), folders },
+  const since = new Date(Date.now() - READ_PICKUP_SECONDS * 1000).toISOString();
+
+  let row = null;
+  let reads = [];
+  const rpc = await call('/rest/v1/rpc/dua_computer_heartbeat_and_claim', {
+    method: 'POST',
+    body: { p_token_hash: hash, p_folders: folders, p_since: since },
   });
-  if (!response.ok || !Array.isArray(rows)) return failed();
-  if (!rows.length) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
-  const computer = presentComputer(rows[0]);
+  if (rpc.response.ok) {
+    if (!rpc.data || typeof rpc.data !== 'object') return failed();
+    if (!rpc.data.found) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
+    row = rpc.data.computer;
+    reads = normalizeReads(rpc.data.reads);
+  } else if (rpc.response.status === 404) {
+    // Fallback before 202701070002_dua_computer_read_claim_rpcs.sql is applied.
+    const { response, data: rows } = await call(`/rest/v1/dua_computers?token_hash=eq.${hash}&select=${INTERNAL_COLUMNS}`, {
+      method: 'PATCH', prefer: 'return=representation', body: { last_seen_at: new Date().toISOString(), folders },
+    });
+    if (!response.ok || !Array.isArray(rows)) return failed();
+    if (!rows.length) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
+    row = rows[0];
+    const claimed = await call(
+      `/rest/v1/dua_computer_reads?select=id,kind,folder,path&computer_id=eq.${row.id}&status=eq.queued&created_at=gt.${encodeURIComponent(since)}`,
+      { method: 'PATCH', prefer: 'return=representation', body: { status: 'sent' } },
+    ).catch(() => null);
+    if (claimed?.response?.ok && Array.isArray(claimed.data)) {
+      reads = normalizeReads(claimed.data);
+    }
+  } else {
+    return failed();
+  }
+
+  const computer = presentComputer(row);
   notifyHeartbeatWaiters(computer.id, computer);
-  const wakeup = buildWakeupConfig(rows[0], env, hash);
-  return reply({ computer, ...(wakeup ? { wakeup } : {}) });
+  const wakeup = buildWakeupConfig(row, env, hash);
+  return reply({ computer, reads, ...(wakeup ? { wakeup } : {}) });
 }
 
 async function disconnect(request, call) {
@@ -538,16 +569,31 @@ async function readFiles(request, call, ownerId, computerId, env, fetcher) {
   }
 }
 
-/** Helper: hands over this computer's waiting reads (each once) and marks them sent. */
+/** Helper: hands over this computer's waiting reads (each once) and marks them sent in one DB call. */
 async function nextReads(request, call) {
+  const header = request.headers.get('authorization') || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!TOKEN.test(token)) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
+  const since = new Date(Date.now() - READ_PICKUP_SECONDS * 1000).toISOString();
+  const rpc = await call('/rest/v1/rpc/dua_computer_claim_reads', {
+    method: 'POST',
+    body: { p_token_hash: tokenHash(token), p_since: since },
+  });
+  if (rpc.response.ok) {
+    if (!rpc.data || typeof rpc.data !== 'object') return failed();
+    if (!rpc.data.found) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
+    return reply({ reads: normalizeReads(rpc.data.reads) });
+  }
+  if (rpc.response.status !== 404) return failed();
+
+  // Fallback before 202701070002_dua_computer_read_claim_rpcs.sql is applied.
   const { computer, response: refused } = await computerForToken(request, call);
   if (refused) return refused;
-  const since = new Date(Date.now() - READ_PICKUP_SECONDS * 1000).toISOString();
   const { response, data } = await call(
     `/rest/v1/dua_computer_reads?select=id,kind,folder,path&computer_id=eq.${computer.id}&status=eq.queued&created_at=gt.${encodeURIComponent(since)}`,
     { method: 'PATCH', prefer: 'return=representation', body: { status: 'sent' } });
   if (!response.ok || !Array.isArray(data)) return failed();
-  return reply({ reads: data.map(row => ({ id: row.id, kind: row.kind, folder: row.folder, path: row.path || '' })) });
+  return reply({ reads: normalizeReads(data) });
 }
 
 /** Helper: stores the answer to one read it was handed (status sent), as done or failed. */

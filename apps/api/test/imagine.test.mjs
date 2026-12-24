@@ -306,7 +306,9 @@ test('video status: moderation, failures, expiry, forged or foreign jobs, storag
   assert.equal((await status(world(), signJob({ r: 'x', p: `${UID}/bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee.mp4`, s: 5, u: UID, t: Math.floor(Date.now() / 1000) }, 'another-key'))).status, 404);
   const refused = await status(world({ mimeRefused: true }), token());
   assert.equal(refused.status, 503);
-  assert.match((await refused.json()).error, /Phase 3 migration/);
+  const refusedError = (await refused.json()).error;
+  assert.match(refusedError, /Video storage is not available/);
+  assert.doesNotMatch(refusedError, /Phase 3 migration|\.sql/i);
   const big = await (await status(world({ videoBytes: Buffer.alloc(2 * 1024 * 1024 + 10) }), token(), { ...imagineEnv, DUA_FILES_MAX_MB: '2' })).json();
   assert.equal(big.status, 'done'); assert.equal(big.video.stored, false); assert.equal(big.video.url, VIDEO_URL); assert.match(big.notice, /2 MB storage limit/);
   // Polling keeps working after video generation is switched off, so paid jobs still land.

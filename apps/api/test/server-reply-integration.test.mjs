@@ -15,7 +15,7 @@ function fixture(email = settings.DUA_ALLOWED_EMAIL) {
   const calls = [];
   const fetcher = async (url, init = {}) => {
     calls.push(url);
-    if (url.endsWith('/auth/v1/user')) return Response.json({ id: owner, email });
+    if (url.endsWith('/auth/v1/user')) return Response.json({ id: owner, email, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (url.includes('/rest/v1/dua_cloud_snapshots?')) return Response.json(revision ? [{ revision, payload }] : []);
     if (url.endsWith('/rpc/dua_write_cloud_snapshot')) {
       const data = JSON.parse(init.body); assert.equal(data.expected_revision, revision);
