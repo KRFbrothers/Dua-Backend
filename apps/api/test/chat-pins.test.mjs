@@ -10,7 +10,7 @@ const snapshot = () => ({ format: 'dua-cloud-snapshot', version: 1, memory: ['Pr
   { id: 'chat', model: 'Dua', draft: 'Draft', updatedAt: 1, title: 'Notes', messages: [{ role: 'user', text: 'Question', state: 'complete' }] }
 ] });
 const env = fetcher => ({ url: 'https://project.supabase.co', key: 'public-anon-key', allowedEmail: 'owner@example.com', fetcher });
-const user = email => Response.json({ id: owner, email: email || 'owner@example.com' });
+const user = email => Response.json({ id: owner, email: email || 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
 const row = payload => Response.json([{ revision: 3, payload }]);
 const req = value => new Request('https://dua.test/api/cloud', { method: 'PUT', headers: {
   'content-type': 'application/json', 'x-dua-native': '1', authorization: 'Bearer fake-access'

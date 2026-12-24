@@ -84,7 +84,7 @@ test('streaming POST /api/chat with conversation_id and 3 stored attachments ver
     calls.push({ url: u, method, json, headers: new Headers(init.headers) });
 
     if (u === `${SUPA}/auth/v1/user`) {
-      return Response.json({ id: UID, email: OWNER_EMAIL });
+      return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     }
     if (u.startsWith(`${SUPA}/rest/v1/dua_conversations?`)) {
       startedTables.push('dua_conversations');
@@ -203,7 +203,7 @@ test('missing or foreign conversation_id returns HTTP 404 and writes zero rows t
   const fetcher = async (url, init = {}) => {
     const u = String(url);
     const method = init.method || 'GET';
-    if (u === `${SUPA}/auth/v1/user`) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u === `${SUPA}/auth/v1/user`) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.startsWith(`${SUPA}/rest/v1/dua_conversations?`)) return Response.json([]);
     if (u.startsWith(`${SUPA}/rest/v1/dua_memories?`) || u.startsWith(`${SUPA}/rest/v1/dua_conversation_agents?`) || u.startsWith(`${SUPA}/rest/v1/dua_agents?`)) {
       return Response.json([]);
@@ -240,7 +240,7 @@ test('missing earlier stored attachment falls back to unavailable note without f
   const fetcher = async (url, init = {}) => {
     const u = String(url);
     const method = init.method || 'GET';
-    if (u === `${SUPA}/auth/v1/user`) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u === `${SUPA}/auth/v1/user`) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u === `${SUPA}/storage/v1/object/sign/dua-files` && method === 'POST') {
       const { paths } = JSON.parse(init.body);
       return Response.json(paths.map(p => (
@@ -285,7 +285,7 @@ test('streaming user-turn save failure aborts in-flight file prep, emits SSE err
   const fetcher = async (url, init = {}) => {
     const u = String(url);
     const method = init.method || 'GET';
-    if (u === `${SUPA}/auth/v1/user`) return Response.json({ id: UID, email: OWNER_EMAIL });
+    if (u === `${SUPA}/auth/v1/user`) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
     if (u.startsWith(`${SUPA}/rest/v1/dua_conversations?`)) return Response.json([{ id: CID, owner_id: UID, agent_id: 'dua-ai', title: 'Chat' }]);
     if (u.startsWith(`${SUPA}/rest/v1/dua_memories?`) || u.startsWith(`${SUPA}/rest/v1/dua_conversation_agents?`) || u.startsWith(`${SUPA}/rest/v1/dua_agents?`)) {
       return Response.json([]);
@@ -340,7 +340,7 @@ test('guardChatAccess returns verified owner with refreshed dua_access cookie an
         access_token: 'fresh-access-token',
         refresh_token: 'fresh-refresh-token',
         expires_in: 3600,
-        user: { id: UID, email: OWNER_EMAIL },
+        user: { id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' },
       });
     }
     throw new Error(`Unexpected fetch: ${u}`);
@@ -424,7 +424,7 @@ test('before-and-after benchmark with 50 ms mocked Supabase delay confirms lower
       if (u.startsWith(SUPA)) {
         supabaseRequests++;
         await sleep(DELAY_MS);
-        if (u === `${SUPA}/auth/v1/user`) return Response.json({ id: UID, email: OWNER_EMAIL });
+        if (u === `${SUPA}/auth/v1/user`) return Response.json({ id: UID, email: OWNER_EMAIL, email_confirmed_at: '2026-01-01T00:00:00Z' });
         if (u.startsWith(`${SUPA}/rest/v1/dua_conversations?`) && method === 'GET') {
           return Response.json([{ id: CID, owner_id: UID, agent_id: 'dua-ai', title: 'Bench' }]);
         }

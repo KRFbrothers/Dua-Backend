@@ -10,9 +10,9 @@ import { filesEnv, SUPA, UID, OTHER } from './files-helpers.mjs';
 
 const STRANGER = 'cccccccc-2222-4333-8444-555555555555';
 const USERS = {
-  'owner-token': { id: UID, email: 'owner@example.com' },
-  'friend-token': { id: OTHER, email: 'friend@example.com' },
-  'stranger-token': { id: STRANGER, email: 'stranger@example.com' },
+  'owner-token': { id: UID, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' },
+  'friend-token': { id: OTHER, email: 'friend@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' },
+  'stranger-token': { id: STRANGER, email: 'stranger@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' },
 };
 const REPLY = 'aaaaaaaa-0000-4000-8000-000000000001';
 const QUESTION = 'aaaaaaaa-0000-4000-8000-000000000002';

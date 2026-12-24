@@ -1,7 +1,7 @@
 // Supabase Storage REST calls for the private `dua-files` bucket. Every call uses the owner's own
 // access token, so the bucket's row-level security policies (supabase/migrations/202610080001_dua_files_storage.sql)
 // decide access. No service-role key is needed or used here.
-import { handleAccount, matchVerifiedAuth, readCookies } from './account.mjs';
+import { aiOwnerProblem, handleAccount, isAiOwner, isConfirmedNonAnonymousUser, matchVerifiedAuth, ownerEmail, readCookies } from './account.mjs';
 import { getRequestAuth, setRequestAuth } from './request-logging.mjs';
 import { readJsonLimited } from './limited-json.mjs';
 import { envInteger } from './adapters.mjs';
@@ -37,30 +37,38 @@ export function userToken(request) {
 }
 
 /**
- * Every signed-in feature is owner-only: requires Supabase sign-in and DUA_ALLOWED_EMAIL. Any other
+ * Every signed-in feature is owner-only: requires Supabase sign-in, DUA_ALLOWED_EMAIL,
+ * DUA_AI_OWNER_USER_ID (when configured), email confirmation, and non-anonymous status. Any other
  * account is refused (the friends part was removed by owner decision on 2026-12-15).
  * Returns {user, token, role: 'owner'} or throws StorageError with a user-facing message.
  */
 export async function resolveOwner(request, { env = {}, fetcher = fetch, feature = 'stored files', auth = null, owner: preverifiedOwner = null, bypassCache = false } = {}) {
-  const owner = String(env.DUA_ALLOWED_EMAIL || '').trim().toLowerCase();
-  if (!owner) throw new StorageError(`Set DUA_ALLOWED_EMAIL (your personal account) before enabling ${feature}.`, 503);
+  const owner = ownerEmail(env.DUA_ALLOWED_EMAIL);
+  if (owner === '') throw new StorageError(`Set DUA_ALLOWED_EMAIL (your personal account) before enabling ${feature}.`, 503);
+  if (owner === null) throw new StorageError('Allowed account email setup is invalid.', 503);
+  const ownerIdProblem = aiOwnerProblem(env);
+  if (ownerIdProblem) throw new StorageError(ownerIdProblem, 503);
   const supabaseUrl = String(env.SUPABASE_URL || '').trim().replace(/\/$/, '');
   const reused = bypassCache ? null : matchVerifiedAuth(auth || preverifiedOwner || getRequestAuth(), request, supabaseUrl);
   if (reused) {
-    const email = String(reused.user.email).toLowerCase();
-    if (email === owner) return { user: reused.user, token: reused.token, role: 'owner' };
+    if (!isConfirmedNonAnonymousUser(reused.user)) {
+      throw new StorageError('A verified owner account is required. Sign in and retry.', 403);
+    }
+    if (isAiOwner(reused.user, env)) return { user: reused.user, token: reused.token, role: 'owner' };
     throw new StorageError(`Only the configured personal account can use ${feature}.`, 403);
   }
   const token = userToken(request);
   if (!token) throw new StorageError(feature === 'stored files' ? 'Sign in from Profile to upload and use stored files.' : `Sign in from Profile to use ${feature}.`, 401);
   const session = await handleAccount(new Request(new URL('/api/account/session', request.url), { headers: { authorization: 'Bearer ' + token, 'x-dua-native': '1' }, signal: request.signal }),
-    { url: env.SUPABASE_URL, key: env.SUPABASE_ANON_KEY, DUA_AUTH_CACHE_TTL_SECONDS: env.DUA_AUTH_CACHE_TTL_SECONDS, fetcher, allowTokenCache: !bypassCache, bypassTokenCache: bypassCache });
+    { url: env.SUPABASE_URL, key: env.SUPABASE_ANON_KEY, DUA_AUTH_CACHE_TTL_SECONDS: env.DUA_AUTH_CACHE_TTL_SECONDS, fetcher, allowTokenCache: !bypassCache, bypassTokenCache: bypassCache, includeVerificationFields: true });
   let details;
   try { details = await session.json(); } catch { throw new StorageError('Account verification is unavailable. Retry.', 503); }
   if (!session.ok || !details?.configured) throw new StorageError('Account verification is unavailable. Retry.', 503);
   if (!details.user) throw new StorageError(`Session expired. Sign in again to use ${feature}.`, 401);
-  const email = String(details.user.email).toLowerCase();
-  if (email === owner) {
+  if (!isConfirmedNonAnonymousUser(details.user)) {
+    throw new StorageError('A verified owner account is required. Sign in and retry.', 403);
+  }
+  if (isAiOwner(details.user, env)) {
     if (!bypassCache && supabaseUrl) setRequestAuth({ user: details.user, token, role: 'owner', url: supabaseUrl });
     return { user: details.user, token, role: 'owner' };
   }
