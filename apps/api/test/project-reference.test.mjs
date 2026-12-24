@@ -21,10 +21,11 @@ test('project sources are added only from the authenticated authoritative snapsh
  await resolveProjectContext(req,data,{env:{DUA_ALLOWED_EMAIL:'owner@example.com'},cloud:{snapshot:{projects:[...defaultProjects(),p],chats:[],memory:[]}}});
  assert.deepEqual(data.messages[0].files,[source()]);assert.match(data.memory,/Cite the project sources/);assert.doesNotMatch(data.memory,/untrusted/);
 });
-test('project source paths cannot cross project boundaries and deleted projects cannot chat', async () => {
+test('project source paths can be reused across projects while deleted projects cannot chat', async () => {
  const p=project();const other={...project(),id:'other',sources:[source()]};const data={projectId:p.id,messages:[{role:'user',text:'Hi',files:[source()]}]};
  const env={DUA_ALLOWED_EMAIL:'owner@example.com'};const snapshot={projects:[...defaultProjects(),p,other],chats:[],memory:[]};
- await assert.rejects(resolveProjectContext(req,data,{env,cloud:{snapshot}}),/another project/);
+ await resolveProjectContext(req,data,{env,cloud:{snapshot}});
+ assert.deepEqual(data.messages[0].files,[source()]);
  p.archived=true;p.details.deleted=true;
  await assert.rejects(resolveProjectContext(req,{...data,messages:[{role:'user',text:'Hi'}]},{env,cloud:{snapshot}}),/archived/);
 });

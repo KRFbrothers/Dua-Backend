@@ -52,12 +52,14 @@ test('non-owner and unavailable cloud fail closed', async () => {
   assert.equal((await handleChat(request(body()), { env: settings, fetcher: mockFetch(user(), new Response('', { status: 503 })) })).status, 503);
   assert.equal((await handleChat(request(body()), { env: { ...settings, DUA_ALLOWED_EMAIL: '' }, fetcher: mockFetch() })).status, 503);
 });
-test('stored file references from other projects are refused', async () => {
+test('stored file references can be reused across projects by the owner', async () => {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/cloud-snapshot-v1.json', import.meta.url), 'utf8'));
   const file = fixture.chats[0].messages[0].files[0]; const s = snapshot();
   s.chats = [{ id: 'other-chat', model: 'Dua', projectId: 'business', draft: '', updatedAt: 0, messages: [{ role: 'user', text: 'Business document', state: 'complete', files: [file] }] }];
   const data = body(); data.messages[0].files = [file];
-  await assert.rejects(resolveProjectContext(request(data), data, { env: settings, fetcher: reader(s) }), /another project/);
+  await resolveProjectContext(request(data), data, { env: settings, fetcher: reader(s) });
+  assert.deepEqual(data.messages[0].files, [file]);
+  assert.match(data.memory, /Use Kotlin and show a diff/);
 });
 test('legacy requests keep their protocol; empty cloud has default projects', async () => {
   const legacy = body(); delete legacy.projectId;
