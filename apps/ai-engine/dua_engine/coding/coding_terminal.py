@@ -12,11 +12,11 @@ import secrets
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
 import dua_engine.coding.coding_agent as coding
-import dua_engine.coding.coding_snapshot as coding_snapshot
-import dua_engine.coding.coding_profiles as coding_profiles
+from dua_engine.coding import coding_profiles, coding_snapshot
+from dua_engine.http_config import build_no_redirect_opener
 
 MAX_OUTPUT_BYTES = 32_000
 MAX_COMMAND_SECONDS = 120
@@ -69,8 +69,7 @@ class Client:
     def __init__(self, endpoint, token):
         self.endpoint, self.token = endpoint, token
         self.scope = secrets.token_hex(16)
-        self.opener = build_opener(type("NoRunnerRedirect", (HTTPRedirectHandler,),
-                                   {"redirect_request": lambda *a, **k: None}))
+        self.opener = build_no_redirect_opener()
 
     def request(self, method, path, payload=None):
         if not (path == "/v1/capabilities" and method == "GET") and not (path == "/v1/runs" and method == "POST") and not (
@@ -87,7 +86,7 @@ class Client:
                 raise coding.CodingError("Runner returned an oversized response.")
             result = json.loads(raw)
             if not isinstance(result, dict):
-                raise ValueError()
+                raise ValueError()  # noqa: TRY004
             return result
         except HTTPError as error:
             if error.code == 429:
@@ -107,7 +106,7 @@ def list_profiles():
 
 
 def run(workspace, args, cancelled=None, progress=None):
-    import dua_engine.coding.coding_artifacts as coding_artifacts
+    from dua_engine.coding import coding_artifacts
     argv, cwd, seconds = validate_command(args)
     profile = coding_profiles.name(args.get("profile", "python"))
     exports = coding_artifacts.export_paths(args)

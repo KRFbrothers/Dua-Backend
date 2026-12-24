@@ -12,6 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import { readJsonLimited } from './limited-json.mjs';
 import { envInteger } from './adapters.mjs';
+import { hasEnvKey, isBoolOff, isBoolOn, parseModelId } from './env-config.mjs';
 import { ownsPath } from './file-types.mjs';
 import { saveFileArtifacts } from './artifact-autosave.mjs';
 import { storageConfig, resolveOwner, signDownload, downloadSigned, uploadObject, StorageError } from './storage.mjs';
@@ -28,10 +29,6 @@ export const MAX_IMAGES = 4;
 export const MAX_SOURCES = 3;
 export const RESULT_URL_SECONDS = 3600;
 const SOURCE_EXT = /\.(jpg|png|webp)$/;
-const hasKey = value => typeof value === 'string' && Boolean(value.trim());
-const off = value => String(value ?? '').trim() === '0' || String(value ?? '').trim().toLowerCase() === 'false';
-const on = value => ['1', 'true'].includes(String(value ?? '').trim().toLowerCase());
-const modelId = (value, fallback) => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/.test(value.trim()) && !/^(?:sk-|AIza|xai-)/.test(value.trim()) ? value.trim() : fallback;
 
 /**
  * Public Imagine capabilities for /api/config (no secrets). Older apps ignore it; apps that do not
@@ -45,23 +42,23 @@ const modelId = (value, fallback) => typeof value === 'string' && /^[a-zA-Z0-9][
 export function imagineConfiguration(env = {}) {
   const storage = storageConfig(env);
   const owner = Boolean(String(env.DUA_ALLOWED_EMAIL || '').trim());
-  const keys = { xai: hasKey(env.GROK_API_KEY), gemini: hasKey(env.GEMINI_API_KEY) };
-  const models = { xai: modelId(env.DUA_IMAGINE_XAI_IMAGE_MODEL, DEFAULT_MODELS.xaiImage), gemini: modelId(env.DUA_IMAGINE_GEMINI_IMAGE_MODEL, DEFAULT_MODELS.geminiImage) };
+  const keys = { xai: hasEnvKey(env.GROK_API_KEY), gemini: hasEnvKey(env.GEMINI_API_KEY) };
+  const models = { xai: parseModelId(env.DUA_IMAGINE_XAI_IMAGE_MODEL, DEFAULT_MODELS.xaiImage), gemini: parseModelId(env.DUA_IMAGINE_GEMINI_IMAGE_MODEL, DEFAULT_MODELS.geminiImage) };
   const imageProviders = ['xai', 'gemini'].filter(id => keys[id]);
   const preferred = String(env.DUA_IMAGINE_IMAGE_PROVIDER || '').trim().toLowerCase();
   const defaultProvider = imageProviders.includes(preferred) ? preferred : imageProviders[0] || null;
   const dailyImages = envInteger(env, 'DUA_IMAGINE_DAILY_IMAGES', 20, 0, 1000);
   const dailyVideoSeconds = envInteger(env, 'DUA_IMAGINE_DAILY_VIDEO_SECONDS', 60, 0, 3600);
-  const videoModel = modelId(env.DUA_IMAGINE_XAI_VIDEO_MODEL, DEFAULT_MODELS.xaiVideo);
+  const videoModel = parseModelId(env.DUA_IMAGINE_XAI_VIDEO_MODEL, DEFAULT_MODELS.xaiVideo);
   const maxSeconds = envInteger(env, 'DUA_IMAGINE_VIDEO_MAX_SECONDS', 15, 1, 15);
   // xAI documents 1080p only for grok-imagine-video-1.5 (text- and image-to-video); it stays opt-in.
-  const fullHd = videoModel === 'grok-imagine-video-1.5' && on(env.DUA_IMAGINE_VIDEO_1080P);
+  const fullHd = videoModel === 'grok-imagine-video-1.5' && isBoolOn(env.DUA_IMAGINE_VIDEO_1080P);
   const base = !storage.enabled ? 'Imagine needs stored files: Supabase settings and the dua-files migration (see SUPABASE.md).'
     : !owner ? 'Imagine is owner-only. Set DUA_ALLOWED_EMAIL in hosting settings.' : null;
-  const imageReason = base || (off(env.DUA_IMAGINE_IMAGE) ? 'Image generation is turned off on the server (DUA_IMAGINE_IMAGE=0).'
+  const imageReason = base || (isBoolOff(env.DUA_IMAGINE_IMAGE) ? 'Image generation is turned off on the server (DUA_IMAGINE_IMAGE=0).'
     : !imageProviders.length ? 'Image generation needs GROK_API_KEY (xAI) or GEMINI_API_KEY on the server.'
     : !dailyImages ? 'Image generation is off: DUA_IMAGINE_DAILY_IMAGES is 0.' : null);
-  const videoReason = base || (off(env.DUA_IMAGINE_VIDEO) ? 'Video generation is turned off on the server (DUA_IMAGINE_VIDEO=0).'
+  const videoReason = base || (isBoolOff(env.DUA_IMAGINE_VIDEO) ? 'Video generation is turned off on the server (DUA_IMAGINE_VIDEO=0).'
     : !keys.xai ? 'Video generation needs GROK_API_KEY (xAI) on the server.'
     : !dailyVideoSeconds ? 'Video generation is off: DUA_IMAGINE_DAILY_VIDEO_SECONDS is 0.' : null);
   return {
@@ -71,7 +68,7 @@ export function imagineConfiguration(env = {}) {
     image: {
       enabled: !imageReason, ...(imageReason ? { reason: imageReason } : {}),
       providers: imageProviders.map(id => ({ id, name: PROVIDER_NAMES[id], model: models[id] })), defaultProvider,
-      fallback: imageProviders.length > 1 && !off(env.DUA_IMAGINE_IMAGE_FALLBACK),
+      fallback: imageProviders.length > 1 && !isBoolOff(env.DUA_IMAGINE_IMAGE_FALLBACK),
       aspectRatios: IMAGE_ASPECTS, maxImages: MAX_IMAGES, maxSourceImages: MAX_SOURCES, dailyLimit: dailyImages
     },
     video: {
@@ -259,7 +256,7 @@ export async function handleImagine(request, { env = process.env, fetcher = fetc
   const config = imagineConfiguration(env);
   const storage = { ...storageConfig(env), serviceRoleKey: String(env.SUPABASE_SERVICE_ROLE_KEY || '').trim() };
   // A video already started keeps polling even if video generation is switched off afterwards.
-  const statusPossible = storage.enabled && hasKey(env.GROK_API_KEY) && Boolean(String(env.DUA_ALLOWED_EMAIL || '').trim());
+  const statusPossible = storage.enabled && hasEnvKey(env.GROK_API_KEY) && Boolean(String(env.DUA_ALLOWED_EMAIL || '').trim());
   if (action === 'image' && !config.image.enabled) return json({ error: config.image.reason }, 503);
   if (action === 'video' && !config.video.enabled) return json({ error: config.video.reason }, 503);
   if (action === 'status' && !statusPossible) return json({ error: config.video.reason || 'Video status is unavailable.' }, 503);

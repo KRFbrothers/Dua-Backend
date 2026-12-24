@@ -325,11 +325,12 @@ def test_valid_conversation_id_injects_scoped_memories_as_a_separate_system_bloc
     r = client.post("/api/chat", headers=OWNER_HEADERS,
                     json={"model": "Dua", "messages": HISTORY, "memory": "likes tea", "conversation_id": CONV_ID})
     assert r.status_code == 200
-    url = _unquote(memories.requests[0].full_url)
+    [memory_request] = [req for req in memories.requests if "/rest/v1/dua_memories?" in req.full_url]
+    url = _unquote(memory_request.full_url)
     assert f"scope=in.(global,group:{CONV_ID})" in url and "owner_id=eq.verified-owner" in url
-    assert memories.requests[0].get_header("Authorization") == "Bearer owner-token-xyz"
-    assert memories.requests[0].get_header("Apikey") == "sb_publishable_test"
-    assert "service-role-must-not-leak" not in str(memories.requests[0].header_items())
+    assert memory_request.get_header("Authorization") == "Bearer owner-token-xyz"
+    assert memory_request.get_header("Apikey") == "sb_publishable_test"
+    assert "service-role-must-not-leak" not in str(memory_request.header_items())
     system = fake.systems[-1]
     assert agent_context.SCOPED_MEMORY_HEADER + MEMORY_TEXT in system
     assert system.index("likes tea") < system.index(agent_context.SCOPED_MEMORY_HEADER)

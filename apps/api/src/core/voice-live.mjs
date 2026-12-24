@@ -11,7 +11,9 @@
 //    Video goes in as JPEG frames, at most 1 per second. Audio-only sessions are limited to 15 minutes and
 //    audio plus video sessions to 2 minutes by Google.
 // Minutes are capped durably per UTC day with the RPCs in supabase/migrations/202610100001_dua_voice.sql.
+import { hasEnvKey, isBoolOff, parseModelId } from './env-config.mjs';
 import { readJsonLimited } from './limited-json.mjs';
+import { callSupabaseRpc } from './supabase-handler.mjs';
 import { GEMINI_VOICES, SPEED, VoiceError } from './voice-tts.mjs';
 
 export const GEMINI_LIVE_AUTH_TOKENS_URL = 'https://generativelanguage.googleapis.com/v1beta/auth_tokens';
@@ -43,20 +45,17 @@ export const VOICE_PROMPT = 'You are Dua AI, a warm and helpful personal AI assi
   'Reply in the language the user speaks: Hinglish, English, Hindi or Urdu, and they may mix them. If you are interrupted, stop speaking at once and listen. If you do not know something current, say so.';
 const VISION_PROMPT = 'The user may also share their camera or screen as still frames, about one per second. Describe or use what you see only when it helps; say so if a frame is unclear.';
 
-const hasKey = value => typeof value === 'string' && Boolean(value.trim());
-const off = value => ['0', 'false'].includes(String(value ?? '').trim().toLowerCase());
 const intEnv = (value, fallback, min, max) => {
   const text = String(value ?? '').trim();
   if (!/^\d+$/.test(text)) return fallback;
   return Math.min(max, Math.max(min, Number(text)));
 };
-const modelId = (value, fallback) => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$/.test(value.trim()) && !/^(?:sk-|xai-|AIza)/.test(value.trim()) ? value.trim() : fallback;
 
 /** Live voice settings from the environment. */
 export function liveSettings(env = {}) {
   return {
-    disabled: off(env.DUA_VOICE_REALTIME),
-    model: modelId(env.DUA_VOICE_REALTIME_MODEL, DEFAULT_REALTIME_MODEL),
+    disabled: isBoolOff(env.DUA_VOICE_REALTIME),
+    model: parseModelId(env.DUA_VOICE_REALTIME_MODEL, DEFAULT_REALTIME_MODEL, { allowSlash: false }),
     dailyMinutes: intEnv(env.DUA_VOICE_DAILY_MINUTES, 30, 0, 1440),
     sessionMinutes: intEnv(env.DUA_VOICE_SESSION_MAX_MINUTES, 10, 1, 120),
   };
@@ -67,7 +66,7 @@ export function liveConfiguration(env = {}, baseReason = null) {
   const settings = liveSettings(env);
   const reason = baseReason
     || (settings.disabled ? 'Live voice is turned off on the server (DUA_VOICE_REALTIME=0).' : null)
-    || (!hasKey(env.GEMINI_API_KEY) ? 'Live voice needs GEMINI_API_KEY on the server.' : null)
+    || (!hasEnvKey(env.GEMINI_API_KEY) ? 'Live voice needs GEMINI_API_KEY on the server.' : null)
     || (settings.dailyMinutes === 0 ? 'Live voice is off: DUA_VOICE_DAILY_MINUTES is 0.' : null);
   return {
     enabled: !reason, ...(reason ? { reason } : {}), provider: 'gemini', model: settings.model, wsUrl: GEMINI_LIVE_WS_URL,
@@ -159,26 +158,16 @@ export async function mintEphemeralToken(key, { model, lifetimeSeconds, fetcher 
   return { value: data.name, expiresAt: Math.floor(nowMs / 1000) + lifetimeSeconds };
 }
 
-async function rpc(config, token, name, body, { fetcher = fetch, signal, service = false } = {}) {
-  const serviceKey = service ? String(config.serviceRoleKey || '').trim() : '';
-  if (service && !serviceKey) throw new VoiceError('Live voice usage storage needs SUPABASE_SERVICE_ROLE_KEY on the server after the F-01 migration.', 503, { code: 'setup' });
-  let response;
-  try {
-    response = await fetcher(`${config.url}/rest/v1/rpc/${name}`, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
-      headers: { apikey: service ? serviceKey : config.key, Authorization: 'Bearer ' + (service ? serviceKey : token), 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-    });
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    fail('Live voice usage storage is unavailable. Retry.', 503);
-  }
-  let data = null;
-  try { data = await readJsonLimited(response, 65536); } catch {}
-  if (response.status === 404 || data?.code === 'PGRST202' || data?.code === '42883') throw new VoiceError(SETUP, 503, { code: 'setup' });
-  if (response.status === 401) fail('Session expired. Sign in again to use live voice.', 401);
-  if (!response.ok) fail('Live voice usage storage is unavailable. Retry after checking setup.', 503);
-  return data;
-}
+const RPC_OPTIONS = {
+  ErrorClass: VoiceError,
+  messages: {
+    missingServiceKey: 'Live voice usage storage needs SUPABASE_SERVICE_ROLE_KEY on the server after the F-01 migration.',
+    unavailable: 'Live voice usage storage is unavailable. Retry.',
+    setup: SETUP,
+    unauthorized: 'Session expired. Sign in again to use live voice.',
+    failed: 'Live voice usage storage is unavailable. Retry after checking setup.',
+  },
+};
 const seconds = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const usageOf = (data, limitSeconds) => ({ usedSeconds: seconds(data?.usedSeconds), activeSeconds: seconds(data?.activeSeconds), limitSeconds,
   resetAt: Number.isSafeInteger(data?.resetAt) ? data.resetAt : null });
@@ -193,8 +182,8 @@ export async function startLiveSession(valid, { env, fetcher, signal, config, to
   // F-01: dua_start_voice_session is service_role-only now, so auth.uid() is empty; the owner
   // verified by resolveOwner is passed as `owner`, and only the server may choose the daily limit.
   if (typeof ownerId !== 'string' || !ownerId) fail('Live voice usage storage is unavailable. Retry.', 503);
-  const data = await rpc(config, token, 'dua_start_voice_session',
-    { owner: ownerId, session_id: sessionId, reserve_seconds: settings.sessionMinutes * 60, daily_limit_seconds: limitSeconds, min_seconds: MIN_SESSION_SECONDS }, { fetcher, signal, service: true });
+  const data = await callSupabaseRpc(config, token, 'dua_start_voice_session',
+    { owner: ownerId, session_id: sessionId, reserve_seconds: settings.sessionMinutes * 60, daily_limit_seconds: limitSeconds, min_seconds: MIN_SESSION_SECONDS }, { fetcher, signal, service: true, ...RPC_OPTIONS });
   if (typeof data?.allowed !== 'boolean') fail('Live voice usage storage returned an invalid response. Retry.', 503);
   const usage = usageOf(data, limitSeconds);
   if (!data.allowed) {
@@ -210,7 +199,7 @@ export async function startLiveSession(valid, { env, fetcher, signal, config, to
     // The token lives for the reserved time plus a minute to connect; a new connection must open within that minute.
     secret = await mintEphemeralToken(env.GEMINI_API_KEY.trim(), { model: settings.model, lifetimeSeconds: granted + CONNECT_SECONDS, fetcher, signal });
   } catch (error) {
-    try { await rpc(config, token, 'dua_end_voice_session', { session_id: sessionId }, { fetcher }); } catch {}
+    try { await callSupabaseRpc(config, token, 'dua_end_voice_session', { session_id: sessionId }, { fetcher, ...RPC_OPTIONS }); } catch {}
     throw error;
   }
   return {
@@ -223,12 +212,12 @@ export async function startLiveSession(valid, { env, fetcher, signal, config, to
 
 export async function endLiveSession(sessionId, { env, fetcher, signal, config, token }) {
   if (typeof sessionId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) fail('Invalid live voice session.');
-  const data = await rpc(config, token, 'dua_end_voice_session', { session_id: sessionId.toLowerCase() }, { fetcher, signal });
+  const data = await callSupabaseRpc(config, token, 'dua_end_voice_session', { session_id: sessionId.toLowerCase() }, { fetcher, signal, ...RPC_OPTIONS });
   if (data?.found !== true) fail('Live voice session not found.', 404);
   return { chargedSeconds: seconds(data.chargedSeconds), usedSeconds: seconds(data.usedSeconds), limitSeconds: liveSettings(env).dailyMinutes * 60 };
 }
 
 export async function readLiveUsage({ env, fetcher, signal, config, token }) {
-  const data = await rpc(config, token, 'dua_read_voice_usage', {}, { fetcher, signal });
+  const data = await callSupabaseRpc(config, token, 'dua_read_voice_usage', {}, { fetcher, signal, ...RPC_OPTIONS });
   return usageOf(data, liveSettings(env).dailyMinutes * 60);
 }

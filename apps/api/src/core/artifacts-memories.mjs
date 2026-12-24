@@ -29,7 +29,8 @@
 // - GET /:id, PATCH /api/artifacts/:id, POST /api/memories/:id/read, POST /api/memories/read-all.
 import { readJsonLimited } from './limited-json.mjs';
 import { isAiOwner } from './account.mjs';
-import { resolveOwner, StorageError, storageConfig, signDownload, signDownloads } from './storage.mjs';
+import { StorageError, storageConfig, signDownload, signDownloads } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase } from './supabase-handler.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { ownsPath, storedType } from './file-types.mjs';
 import { searchPattern } from './conversations.mjs';
@@ -261,9 +262,6 @@ const presentMemoryVersion = row => ({
   recordedAt: row.recorded_at || null,
 });
 
-/** The app's shape of one dua_artifacts row. */
-export const presentArtifact = row => RESOURCES.artifacts.present(row);
-
 /** The app's shape of one dua_memories row, shared with the reorganize job. */
 export const presentMemory = row => RESOURCES.memories.present(row);
 
@@ -449,71 +447,12 @@ async function withThumbnails(rows, owner, env, fetcher, signal) {
 }
 
 /** Maps an upstream Supabase failure to a safe message; raw upstream text is never returned. */
-function upstreamFailure(status) {
-  if (status === 401) return noStore('Session expired. Sign in again.', 401);
-  if (status === 403) return noStore('This account cannot use this list.', 403);
-  if (status === 409) return noStore('That item already exists.', 409);
-  if (status === 404) return noStore('This list is not set up. Apply the dua-artifacts-memories migration (see SUPABASE.md).', 503);
-  if (status === 429) return noStore('Too many requests. Retry shortly.', 429);
-  return noStore('The list is temporarily unavailable. Retry.', 502);
-}
-
-/** True when this opening tag loads a file (`src=`), not an inline script. */
-function scriptTagLoadsFile(openTag) {
-  return /\bsrc\s*=/i.test(openTag);
-}
-
-/**
- * One pass: copy the page, skipping every `<script` that has `src=`.
- * A closed tag drops through `</script>`. A tag that never closes drops the opening tag only.
- * Inline scripts stay. This does not use `replace`, because deleting the letters `<script`
- * in one substitution can assemble a new script tag from the pieces around it.
- */
-function stripOutsideScriptsOnce(source) {
-  const lower = source.toLowerCase();
-  let out = '';
-  let i = 0;
-  while (i < source.length) {
-    const start = lower.indexOf('<script', i);
-    if (start < 0) return out + source.slice(i);
-    out += source.slice(i, start);
-    const openEnd = source.indexOf('>', start);
-    if (openEnd < 0) {
-      if (scriptTagLoadsFile(source.slice(start))) return out;
-      return out + source.slice(start);
-    }
-    const openTag = source.slice(start, openEnd + 1);
-    if (!scriptTagLoadsFile(openTag)) {
-      out += openTag;
-      i = openEnd + 1;
-      continue;
-    }
-    const close = lower.indexOf('</script', openEnd + 1);
-    if (close < 0) {
-      i = openEnd + 1;
-      continue;
-    }
-    const closeEnd = source.indexOf('>', close);
-    i = closeEnd < 0 ? source.length : closeEnd + 1;
-  }
-  return out;
-}
-
-/**
- * Drop every script tag that loads a file.
- * Repeat until the text stops changing: `<scrip` + a removed tag + `t src="…">` is a new
- * script tag, and one pass would leave it behind. A page that is still changing after
- * 32 passes is refused (empty), so a leftover outside script is never saved.
- */
-export function stripOutsideScripts(html) {
-  let source = String(html || '');
-  for (let pass = 0; pass < 32; pass += 1) {
-    const next = stripOutsideScriptsOnce(source);
-    if (next === source) return source;
-    source = next;
-  }
-  return '';
-}
+const upstreamFailure = createUpstreamFailure({
+  forbidden: 'This account cannot use this list.',
+  conflict: 'That item already exists.',
+  notFound: 'This list is not set up. Apply the dua-artifacts-memories migration (see SUPABASE.md).',
+  fallback: 'The list is temporarily unavailable. Retry.',
+});
 
 function artifactKind(row) {
   return ARTIFACT_KINDS.includes(row?.kind) ? row.kind : kindFromType(row?.type);
@@ -615,26 +554,16 @@ export async function handleArtifactsMemories(request, { env = process.env, fetc
     (action === 'versions' || action === 'file' ? ['GET'] : ['POST']);
   if (!allowed.includes(request.method)) return noStore('Method not allowed.', 405);
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: resource.feature });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-  // Space Phase 1: owner-only, the same check as ai_access (isAiOwner, DUA_AI_OWNER_USER_ID when set).
-  if (!isAiOwner(owner.user, env)) return noStore(`${resource.feature} is only for the owner account.`, 403);
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore(`${resource.feature} storage is not configured.`, 503);
-  const endpoint = `${base}/rest/v1/${resource.table}`;
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (path, init = {}) => fetcher(endpoint + path, {
-    redirect: 'error',
-    ...init,
-    headers: { ...headers, ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+  const ctx = await initOwnerSupabase(request, {
+    env,
+    fetcher,
+    feature: resource.feature,
+    // Space Phase 1: owner-only, the same check as ai_access (isAiOwner, DUA_AI_OWNER_USER_ID when set).
+    afterOwner: owner => (!isAiOwner(owner.user, env) ? noStore(`${resource.feature} is only for the owner account.`, 403) : null),
   });
+  if (ctx.response) return ctx.response;
+  const { owner, base, headers } = ctx;
+  const db = (path, init = {}) => ctx.db(resource.table, path, init);
 
   try {
     if (topicsRoute) return await memoryTopics(db, owner.user.id);
@@ -1277,7 +1206,6 @@ async function memoryTopics(db, ownerId) {
  * Loads privacy-safe memories for the owner:
  * - If conversationId is given: loads where scope is 'global' OR 'group:<conversationId>'.
  * - If no conversationId: loads where scope is 'global' only.
- * - groupOnly (a shared group with members): only 'group:<conversationId>', never 'global'.
  * - Never returns memories tagged with other group:<id> scopes.
  */
 const GRAPH_STOPWORDS = new Set([
@@ -1384,14 +1312,10 @@ export function rankMemoryGraph(rows, query, { limit = 10 } = {}) {
   return order.slice(0, safeLimit).map(entry => entry.row);
 }
 
-export async function loadPrivacySafeMemories({ base, headers, ownerId, conversationId = null, fetcher = fetch, signal = null, limit = 10, groupOnly = false, query = '' }) {
+export async function loadPrivacySafeMemories({ base, headers, ownerId, conversationId = null, fetcher = fetch, signal = null, limit = 10, query = '' }) {
   if (!base || !headers || !ownerId) return [];
   const validConversation = conversationId && UUID_REGEX.test(conversationId);
-  // A shared group (groupOnly) never gets the owner's global memories; without a valid id it gets none.
-  if (groupOnly && !validConversation) return [];
-  const scopeFilter = groupOnly ? `scope=eq.group:${conversationId}`
-    : validConversation ? `scope=in.(global,group:${conversationId})`
-    : 'scope=eq.global';
+  const scopeFilter = validConversation ? `scope=in.(global,group:${conversationId})` : 'scope=eq.global';
   const ownerFilter = `owner_id=eq.${encodeURIComponent(ownerId)}${LIVE}${ACTIVE_MEMORY}`;
   const hasQuery = typeof query === 'string' && query.trim().length > 0;
   const fetchLimit = hasQuery ? Math.min(80, Math.max((Number(limit) || 10) * 6, 40)) : limit;
@@ -1473,10 +1397,8 @@ async function loadForgottenFacts({ base, key, owner, fetcher }) {
  * Background auto-extraction: extracts durable facts/preferences from a chat or task turn.
  * Runs non-blockingly via queueMicrotask, never affects the ongoing chat stream/response.
  */
-export function triggerMemoryAutoExtraction({ userText, assistantText, conversationId = null, groupOnly = false, sourceType = 'chat', sourceLabel = '', owner, env = process.env, fetcher = fetch }) {
+export function triggerMemoryAutoExtraction({ userText, assistantText, conversationId = null, sourceType = 'chat', sourceLabel = '', owner, env = process.env, fetcher = fetch }) {
   if (env.DISABLE_MEMORY_EXTRACTION === '1' || !owner?.user?.id || !owner?.token) return;
-  // A shared group keeps what is said there inside the group: nothing from it becomes a global memory.
-  if (groupOnly && !(conversationId && UUID_REGEX.test(conversationId))) return;
   if (!userText || typeof userText !== 'string' || userText.length < 5) return;
   const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
   const key = String(env.SUPABASE_ANON_KEY || '');
@@ -1522,7 +1444,7 @@ export function triggerMemoryAutoExtraction({ userText, assistantText, conversat
         const topicRaw = memoryTopic(item.topic);
         const topic = topicRaw && !isUnsafeMemory(topicRaw) ? topicRaw : '';
 
-        const isThread = Boolean(conversationId) && (groupOnly || item.scope === 'thread');
+        const isThread = Boolean(conversationId) && item.scope === 'thread';
         const scope = isThread ? `group:${conversationId}` : 'global';
         const now = Date.now();
         const memId = 'mem_' + crypto.randomUUID().replace(/-/g, '').slice(0, 20);

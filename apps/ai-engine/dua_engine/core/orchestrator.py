@@ -229,6 +229,10 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
             route = "agent"
         elif agent_adk.enabled() and agent_models.routes():
             route = agent_route(current_owner.get("agent_mode"), lambda: "agent")
+        elif agent_adk.enabled():
+            # Unified ADK pre-answer routing: deterministic heuristics first (zero LLM calls),
+            # then let ADK's single planning path decide instead of paying route_agent + controller serially.
+            route = agent_route(current_owner.get("agent_mode"), lambda: engine.heuristic_route(messages) or "agent")
         else:
             route = agent_route(current_owner.get("agent_mode"), lambda: (
                 engine.route_agent(messages, attachments, system, observer=trace) if trace

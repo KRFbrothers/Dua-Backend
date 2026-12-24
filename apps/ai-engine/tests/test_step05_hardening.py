@@ -130,9 +130,12 @@ def test_session_db_failure_never_leaks_the_url_or_the_error():
 
 
 def test_health_module_imports_no_db_driver_at_top_level():
+    from dua_engine import http_config
     source = Path(health_module.__file__).read_text()
     top = [line for line in source.splitlines() if line.startswith(("import ", "from "))]
-    assert all(any(ok in line for ok in ("__future__", " os", " time", "urllib", "flask")) for line in top), top
+    assert all(any(ok in line for ok in ("__future__", " os", " time", "urllib", "flask", "dua_engine.http_config")) for line in top), top
+    cfg_top = [line for line in Path(http_config.__file__).read_text().splitlines() if line.startswith(("import ", "from "))]
+    assert all(any(ok in line for ok in ("__future__", " os", "urllib")) for line in cfg_top), cfg_top
 
 
 # ---------------------------------------------------------------- Redactor

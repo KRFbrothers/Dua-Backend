@@ -602,18 +602,18 @@ def _run_pipeline(ctx):
             return finished_answer
     if ctx["direct_only"] and saved is None:
         return _run_direct_lane(ctx)
-    cfg_plan = ctx["config_for"](agent_models.tier_model("controller", ctx["agent_model"]), PLAN_TOKENS, json_out=True)
-    planner = adk.LlmAgent(
-        name="controller", model=_resolve_model(adk, shared, "controller", ctx["agent_model"]),
-        generate_content_config=cfg_plan, **ctx["extra"],
-        instruction=lambda _ctx: PLAN_PROMPT.format(
-            code_note="" if "code" in allowed else "; NOT available now",
-            connectors_note="" if "connectors" in allowed else "; NOT available now"))
     if saved is not None:
         subtasks = saved.state["dua_plan"]
-    elif len([k for k in allowed if k != "actions"]) < 2:
+    elif len([k for k in allowed if k != "actions"]) < 2 or _facade().is_simple_direct_prompt(request_text, allowed):
         subtasks = []
     else:
+        cfg_plan = ctx["config_for"](agent_models.tier_model("controller", ctx["agent_model"]), PLAN_TOKENS, json_out=True)
+        planner = adk.LlmAgent(
+            name="controller", model=_resolve_model(adk, shared, "controller", ctx["agent_model"]),
+            generate_content_config=cfg_plan, **ctx["extra"],
+            instruction=lambda _ctx: PLAN_PROMPT.format(
+                code_note="" if "code" in allowed else "; NOT available now",
+                connectors_note="" if "connectors" in allowed else "; NOT available now"))
         plan_started = time.monotonic()
         subtasks = parse_plan(final_text(_facade().run_agent(
             adk, planner, request_text, 2,
