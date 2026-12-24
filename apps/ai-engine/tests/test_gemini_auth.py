@@ -4,13 +4,14 @@ import os
 import sys
 import threading
 import types as pytypes
+from typing import Any, cast
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import dua_engine.agent.agent_models as agent_models  # noqa: E402
-import app as engine  # noqa: E402
+import app as engine
+from dua_engine.agent import agent_models
 
 KEY = "test-key-not-real"
 
@@ -24,7 +25,7 @@ class FakeClient:
 def fake_genai(monkeypatch):
     """Records genai.Client(...) kwargs; works without google-genai installed (light CI)."""
     genai = pytypes.ModuleType("google.genai")
-    genai.Client = FakeClient
+    monkeypatch.setattr(genai, "Client", FakeClient, raising=False)
     google = sys.modules.get("google") or pytypes.ModuleType("google")
     monkeypatch.setitem(sys.modules, "google", google)
     monkeypatch.setattr(google, "genai", genai, raising=False)
@@ -78,7 +79,8 @@ def test_imagine_and_embeddings_stay_on_adc(fake_genai):
     adc = engine.get_adc_client()
     assert adc.kwargs == {"vertexai": True, "project": "proj-test", "location": engine.LOCATION}
     assert engine.get_client() is not adc
-    source = open(engine.__file__, encoding="utf-8").read()
+    with open(engine.__file__, encoding="utf-8") as handle:
+        source = handle.read()
     assert "VertexEmbeddings(get_client()" not in source
     assert "imagine.handle(body, owner[\"token\"], owner[\"id\"], get_adc_client())" in source
     assert "token, user_id, get_adc_client())" in source
@@ -98,7 +100,7 @@ def test_adk_model_gets_key_client(monkeypatch, retry):
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj-test")
     monkeypatch.setenv("GEMINI_AUTH", "apikey")
     monkeypatch.setenv("GOOGLE_API_KEY", KEY)
-    model = agent_models.resolve("controller", "gemini-4-argon")
+    model = cast(Any, agent_models.resolve("controller", "gemini-4-argon"))
     assert isinstance(model, Gemini) and model.model == "gemini-4-argon"
     api = model.api_client._api_client
     assert api.vertexai and api.api_key == KEY and api.project is None  # key client, not ADC
@@ -146,7 +148,7 @@ def test_adk_model_stays_adc_by_default(monkeypatch):
     monkeypatch.delenv("ADK_MODELS_JSON", raising=False)
     monkeypatch.delenv("GEMINI_AUTH", raising=False)
     monkeypatch.setenv("ADK_GEMINI_RETRY", "1")
-    model = agent_models.resolve("controller", "gemini-4-argon")
+    model = cast(Any, agent_models.resolve("controller", "gemini-4-argon"))
     assert getattr(model, "client_kwargs", None) is None or "api_key" not in model.client_kwargs
     monkeypatch.setenv("ADK_GEMINI_RETRY", "0")
     assert agent_models.resolve("controller", "gemini-4-argon") == "gemini-4-argon"

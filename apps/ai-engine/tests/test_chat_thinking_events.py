@@ -1,7 +1,7 @@
 """Plain (non-agent) streaming chat forwards Gemini thought summaries as "thinking" SSE events."""
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest

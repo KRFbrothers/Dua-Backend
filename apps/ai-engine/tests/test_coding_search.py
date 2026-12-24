@@ -10,12 +10,9 @@ import tarfile
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_adk as agent_adk
-import dua_engine.agent.agent_safety as agent_safety
 import dua_engine.coding.coding_agent as coding
-import dua_engine.coding.coding_search as coding_search
-import dua_engine.coding.coding_snapshot as coding_snapshot
-import dua_engine.coding.coding_workspace as coding_workspace
+from dua_engine.agent import agent_adk, agent_safety
+from dua_engine.coding import coding_search, coding_snapshot, coding_workspace
 
 BASE = "a" * 40
 
@@ -161,6 +158,7 @@ def test_active_search_blocks_workspace_replacement_and_releases_guard(monkeypat
 
     monkeypatch.setattr(coding_search, "search", checking)
     assert session.run_tool("search_workspace", {"query": "needle"}) == {"error": "Stopped"}
+    assert session.workspace is not None
     assert session.workspace.active_searches == 0
 
 

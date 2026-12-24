@@ -5,8 +5,8 @@ import re
 import secrets
 import time
 
-import dua_engine.agent.agent_store as agent_store
 import dua_engine.coding.coding_agent as coding
+from dua_engine.agent import agent_store
 
 MAX_WORKSPACES = 20
 TTL_SECONDS = 7 * 86400
@@ -32,7 +32,7 @@ def _table():
 def _engine():
     try:
         return agent_store.engine()
-    except Exception:
+    except Exception:  # noqa: BLE001 - any engine/config failure becomes a safe message
         raise coding.CodingError("Private workspace checkpoint database configuration is unavailable.") from None
 
 
@@ -43,11 +43,11 @@ def _bound_query(connection):
 
 def save(workspace, owner):
     require_owner(owner)
-    from sqlalchemy import delete, insert, select, update, func
+    from sqlalchemy import delete, func, insert, select, update
     files = coding.validate_changes([{"path": p, "content": c} for p, c in sorted(workspace.staged.items())])
     target = workspace.pr_target
     if target is not None:
-        import dua_engine.coding.coding_pr as coding_pr
+        from dua_engine.coding import coding_pr
         target = coding_pr.clean_target(target, workspace.base_sha)
     payload = {"version": 2, "files": files, "pr_target": target}
     # JSON escaping can expand source. The file/byte caps are authoritative;
@@ -81,10 +81,8 @@ def save(workspace, owner):
         return {"id": checkpoint_id, "revision": revision, "saved": True, "expires": now + TTL_SECONDS}
     except coding.CodingError:
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable; check init-db and the private database configuration.") from None
-    finally:
-        db.dispose()
 
 
 def load(owner, checkpoint_id, repository):
@@ -113,15 +111,13 @@ def load(owner, checkpoint_id, repository):
             raise coding.CodingError("Invalid workspace checkpoint revision.")
         target = payload.get("pr_target") if payload["version"] == 2 else None
         if target is not None:
-            import dua_engine.coding.coding_pr as coding_pr
+            from dua_engine.coding import coding_pr
             target = coding_pr.clean_target(target, row["base_sha"])
         return {"id": row["id"], "revision": row["revision"], "base_sha": row["base_sha"], "files": files, "pr_target": target}
     except coding.CodingError:
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable.") from None
-    finally:
-        db.dispose()
 
 
 def list_owned(owner, repository):
@@ -135,7 +131,5 @@ def list_owned(owner, repository):
                 table.c.owner == owner, table.c.repository == repository, table.c.expires > time.time()).order_by(
                 table.c.updated.desc()).limit(MAX_WORKSPACES)).mappings().all()
         return {"checkpoints": [dict(row) for row in rows]}
-    except Exception:
+    except Exception:  # noqa: BLE001 - any storage failure becomes a safe message
         raise coding.CodingError("Workspace checkpoint storage is unavailable.") from None
-    finally:
-        db.dispose()

@@ -639,7 +639,7 @@ def execute(action, env):
             if "error" in result:
                 return False, str(result["error"])[:600]
             return True, "Approved device action result: " + json.dumps(result, ensure_ascii=False)[:2000]
-        except ValueError as error:
+        except (ValueError, TypeError) as error:
             return False, str(error)[:600]
     registry = env.get("custom_tools")
     spec = registry.tools.get(name) if registry else None

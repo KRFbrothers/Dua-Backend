@@ -5,11 +5,15 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import dua_engine.agent.agent_adk as agent_adk  # noqa: E402
-import dua_engine.agent.agent_tools as agent_tools  # noqa: E402
-import app as engine  # noqa: E402
-import dua_engine.coding.coding_checkpoints as coding_checkpoints  # noqa: E402
-import dua_engine.coding.coding_terminal as coding_terminal  # noqa: E402
+import app as engine
+from dua_engine.agent import (
+    agent_adk,
+    agent_tools,
+)
+from dua_engine.coding import (
+    coding_checkpoints,
+    coding_terminal,
+)
 
 RUNNER = set(agent_tools.RUNNER_TOOLS)
 CHECKPOINT = set(agent_tools.CHECKPOINT_TOOLS)
@@ -66,7 +70,7 @@ def test_adk_code_helper_filters_tools(monkeypatch):
 
 # ------------------------------------------------------------------ 2. helpers + documents
 def test_actions_helper_has_image_and_memory():
-    title, tools, _ = agent_adk.SPECIALISTS["actions"]
+    _title, tools, _ = agent_adk.SPECIALISTS["actions"]
     assert {"generate_image", "remember", "recall"} <= set(tools)
     fns = {f.__name__: f for f in agent_adk.make_tools(tools, call)}
     assert asyncio.run(fns["generate_image"]("a cat", "16:9")) == {

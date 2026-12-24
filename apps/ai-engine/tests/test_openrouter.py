@@ -3,12 +3,13 @@ import json
 import os
 import sys
 import urllib.error
+from email.message import Message
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
-import openrouter  # noqa: E402
+import app as engine
+import openrouter
 
 FREE = "google/gemma-4-31b-it:free"
 
@@ -86,7 +87,7 @@ def test_reasoning_mode_streams_thinking(monkeypatch, owner):
 @pytest.mark.parametrize("code", [429, 402])
 def test_rate_limit_is_friendly(monkeypatch, owner, code):
     def opener(request, timeout=None):
-        raise urllib.error.HTTPError(request.full_url, code, "secret upstream detail", {}, io.BytesIO(b"{}"))
+        raise urllib.error.HTTPError(request.full_url, code, "secret upstream detail", Message(), io.BytesIO(b"{}"))
     monkeypatch.setattr(openrouter.urllib.request, "urlopen", opener)
     evs = events(post(BODY))
     assert evs[-1]["type"] == "error" and evs[-1]["status"] == 429
