@@ -257,3 +257,63 @@ test('web chat forwards allowlisted structured error fields and falls back on no
  assert.equal(nonJsonRes.headers.get('cache-control'), 'no-store');
  assert.deepEqual(await nonJsonRes.json(), { error: 'Reply failed. Try again.', code: 'upstream_error', retryable: true });
 });
+
+test('web chat applies agentDeadlineMs for mode=agent and chatDeadlineMs for auto and reasoning', async () => {
+ const origTimeout=AbortSignal.timeout;
+ const seen=[];
+ AbortSignal.timeout=ms=>{seen.push(ms);return new AbortController().signal;};
+ try{
+  for(const mode of ['agent','auto','reasoning']){
+   const res=await run(rawReq(JSON.stringify({mode,messages:[{role:'user',text:'hi'}]})),mockFetch(sseResponse([sse({type:'done'},'done')])));
+   assert.equal(res.status,200);await res.text();
+  }
+  assert.deepEqual(seen,[700_000,280_000,280_000]);
+  seen.length=0;
+  for(const mode of ['agent','auto','reasoning']){
+   const res=await run(rawReq(JSON.stringify({mode,messages:[{role:'user',text:'hi'}]})),mockFetch(sseResponse([sse({type:'done'},'done')])),{DUA_AGENT_DEADLINE_SECONDS:'500',DUA_CHAT_DEADLINE_SECONDS:'120'});
+   assert.equal(res.status,200);await res.text();
+  }
+  assert.deepEqual(seen,[500_000,120_000,120_000]);
+ }finally{AbortSignal.timeout=origTimeout;}
+});
+
+test('web chat returns 504 on TimeoutError, AbortError, client abort and deadline abort, keeping access headers', async () => {
+ const refreshed=Response.json({access_token:'new-access',refresh_token:'new-refresh',expires_in:3600,user:{id:'11111111-1111-4111-8111-111111111111',email:'owner@example.com'}});
+ const timeoutFetcher=mockFetch(Response.json({error:'expired'},{status:401}),refreshed,Response.json({allowed:true,used:1,resetAt:Math.floor(Date.now()/1000)+3600}),()=>{throw new DOMException('internal timeout https://engine.test','TimeoutError');});
+ const timeoutRes=await run(req(),timeoutFetcher,quotaEnv);
+ assert.equal(timeoutRes.status,504);
+ assert.equal(timeoutRes.headers.get('cache-control'),'no-store');
+ assert.equal(timeoutRes.headers.get('x-dua-requests-remaining'),'4');
+ assert.ok(timeoutRes.headers.getSetCookie().some(c=>c.startsWith('dua_access=new-access')));
+ const timeoutJson=await timeoutRes.json();
+ assert.match(timeoutJson.error,/stopped or timed out/i);
+ assert.doesNotMatch(timeoutJson.error,/engine\.test/);
+
+ const abortRes=await run(req(),mockFetch(()=>{throw new DOMException('aborted','AbortError');}));
+ assert.equal(abortRes.status,504);
+ assert.equal(abortRes.headers.get('cache-control'),'no-store');
+
+ const clientController=new AbortController();
+ const clientReq=new Request(origin+'/api/web/chat',{method:'POST',signal:clientController.signal,headers:{'content-type':'application/json',origin,'sec-fetch-site':'same-origin',cookie:'dua_access=fake-access'},body:JSON.stringify(body)});
+ const clientRes=await run(clientReq,mockFetch(()=>{clientController.abort();throw new Error('client closed');}));
+ assert.equal(clientRes.status,504);
+ assert.equal(clientRes.headers.get('cache-control'),'no-store');
+
+ const origTimeout=AbortSignal.timeout;
+ const deadlineController=new AbortController();
+ AbortSignal.timeout=()=>deadlineController.signal;
+ try{
+  const deadlineRes=await run(req(),mockFetch(()=>{deadlineController.abort(new DOMException('deadline','TimeoutError'));throw new Error('deadline hit');}));
+  assert.equal(deadlineRes.status,504);
+  assert.equal(deadlineRes.headers.get('cache-control'),'no-store');
+ }finally{AbortSignal.timeout=origTimeout;}
+});
+
+test('web chat returns 502 on non-abort network errors without leaking details, keeping access headers', async () => {
+ const fetcher=mockFetch(user(),Response.json({allowed:true,used:1,resetAt:Math.floor(Date.now()/1000)+3600}),()=>{throw new TypeError('ECONNREFUSED https://engine.test:8443');});
+ const response=await run(req(),fetcher,quotaEnv);
+ assert.equal(response.status,502);
+ assert.equal(response.headers.get('cache-control'),'no-store');
+ assert.equal(response.headers.get('x-dua-requests-remaining'),'4');
+ assert.deepEqual(await response.json(),{error:'Chat engine is not reachable. Try again.'});
+});

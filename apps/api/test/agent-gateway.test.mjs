@@ -215,3 +215,71 @@ test('connectors list refuses a friend before the engine (Dua AI is owner-only)'
   assert.equal(response.status, 403);
   assert.ok(!fetcher.calls.some(c => new URL(c.url).origin === 'https://engine.test'));
 });
+
+test('agent gateway applies agentDeadlineMs for mode=agent and chatDeadlineMs for non-agent modes', async () => {
+  const origTimeout = AbortSignal.timeout;
+  const seen = [];
+  AbortSignal.timeout = ms => { seen.push(ms); return new AbortController().signal; };
+  try {
+    for (const mode of ['agent', 'auto', 'reasoning']) {
+      const res = await run(req({ ...body, mode }), mockFetch(done()));
+      assert.equal(res.status, 200);
+      await res.text();
+    }
+    assert.deepEqual(seen, [700_000, 280_000, 280_000]);
+    seen.length = 0;
+    for (const mode of ['agent', 'auto', 'reasoning']) {
+      const res = await run(req({ ...body, mode }), mockFetch(done()), { ...env, DUA_AGENT_DEADLINE_SECONDS: '500', DUA_CHAT_DEADLINE_SECONDS: '120' });
+      assert.equal(res.status, 200);
+      await res.text();
+    }
+    assert.deepEqual(seen, [500_000, 120_000, 120_000]);
+  } finally {
+    AbortSignal.timeout = origTimeout;
+  }
+});
+
+test('agent gateway returns 504 on TimeoutError, AbortError, client abort and deadline abort, keeping access headers', async () => {
+  const timeoutFetcher = mockFetch(user('owner@example.com'), usage(3), Response.json([]), () => { throw new DOMException('internal timeout https://engine.test', 'TimeoutError'); });
+  const timeoutRes = await run(req(), timeoutFetcher, { ...quotaEnv, DUA_DAILY_REQUEST_LIMIT: '50' });
+  assert.equal(timeoutRes.status, 504);
+  assert.equal(timeoutRes.headers.get('cache-control'), 'no-store');
+  assert.equal(timeoutRes.headers.get('x-dua-requests-remaining'), '47');
+  const timeoutJson = await timeoutRes.json();
+  assert.match(timeoutJson.error, /stopped or timed out/i);
+  assert.doesNotMatch(timeoutJson.error, /engine\.test/);
+
+  const abortRes = await run(req(), mockFetch(() => { throw new DOMException('aborted', 'AbortError'); }));
+  assert.equal(abortRes.status, 504);
+  assert.equal(abortRes.headers.get('cache-control'), 'no-store');
+
+  const clientController = new AbortController();
+  const clientReq = new Request(origin + '/api/agent/chat', {
+    method: 'POST', signal: clientController.signal,
+    headers: { 'content-type': 'application/json', authorization: 'Bearer user.token', 'x-dua-native': '1' },
+    body: JSON.stringify(body),
+  });
+  const clientRes = await run(clientReq, mockFetch(() => { clientController.abort(); throw new Error('client closed'); }));
+  assert.equal(clientRes.status, 504);
+  assert.equal(clientRes.headers.get('cache-control'), 'no-store');
+
+  const origTimeout = AbortSignal.timeout;
+  const deadlineController = new AbortController();
+  AbortSignal.timeout = () => deadlineController.signal;
+  try {
+    const deadlineRes = await run(req(), mockFetch(() => { deadlineController.abort(new DOMException('deadline', 'TimeoutError')); throw new Error('deadline hit'); }));
+    assert.equal(deadlineRes.status, 504);
+    assert.equal(deadlineRes.headers.get('cache-control'), 'no-store');
+  } finally {
+    AbortSignal.timeout = origTimeout;
+  }
+});
+
+test('agent gateway returns 502 on non-abort network errors without leaking details, keeping access headers', async () => {
+  const fetcher = mockFetch(user('owner@example.com'), usage(3), Response.json([]), () => { throw new TypeError('ECONNREFUSED https://engine.test:8443'); });
+  const response = await run(req(), fetcher, { ...quotaEnv, DUA_DAILY_REQUEST_LIMIT: '50' });
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('x-dua-requests-remaining'), '47');
+  assert.deepEqual(await response.json(), { error: 'Chat engine is not reachable. Try again.' });
+});
