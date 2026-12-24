@@ -67,10 +67,36 @@ test('website HTML drops active content and keeps only safe anchor links', () =>
   assert.equal(/\ssrc\s*=/i.test(out), false);
   assert.equal(/href="javascript:/i.test(out), false);
   assert.equal(/<(iframe|form|meta)\b/i.test(out), false);
-  assert.match(out, /href="https:\/\/example\.com" rel="noopener noreferrer" target="_blank"/);
-  assert.match(out, /href="#section" rel="noopener noreferrer" target="_blank"/);
+  assert.match(out, /<a href="https:\/\/example\.com" rel="noopener noreferrer" target="_blank">secure<\/a>/);
+  assert.match(out, /<a href="#section">jump<\/a>/);
   assert.match(out, /Body text https:\/\/example\.com\/visible/);
   assert.doesNotMatch(out, /@import|url\s*\(|expression|alert\(1\)/i);
+});
+
+test('website HTML keeps hash anchors in-page while external https links open in a new tab', () => {
+  const input = wrap(
+    '<a href="#main">Skip to content</a>' +
+    '<a href="#">Back to top</a>' +
+    '<a href="#main" target="_blank" rel="opener">Stripped target</a>' +
+    '<a href="  #details  " target="_blank">Trimmed hash</a>' +
+    '<a href="HTTPS://example.com/docs">Uppercase external</a>' +
+    '<a href="#first" href="https://example.com/ignored">Duplicate hash first</a>' +
+    '<a href="https://example.com/kept" href="#ignored">Duplicate external first</a>',
+  );
+
+  const out = sanitizeWebsiteHtml(input);
+  assert.match(out, /<a href="#main">Skip to content<\/a>/);
+  assert.match(out, /<a href="#">Back to top<\/a>/);
+  assert.match(out, /<a href="#main">Stripped target<\/a>/);
+  assert.match(out, /<a href="  #details  ">Trimmed hash<\/a>/);
+  assert.match(out, /<a href="HTTPS:\/\/example\.com\/docs" rel="noopener noreferrer" target="_blank">Uppercase external<\/a>/);
+  assert.match(out, /<a href="#first">Duplicate hash first<\/a>/);
+  assert.match(out, /<a href="https:\/\/example\.com\/kept" rel="noopener noreferrer" target="_blank">Duplicate external first<\/a>/);
+  assert.equal(sanitizeWebsiteHtml(out), out);
+
+  const prepared = prepareWebsiteHtml(input);
+  assert.match(prepared, /<a href="#main">Skip to content<\/a>/);
+  assert.match(prepared, /<a href="HTTPS:\/\/example\.com\/docs" rel="noopener noreferrer" target="_blank">Uppercase external<\/a>/);
 });
 
 test('sourceless img tags are dropped with escaped alt fallback while safe inline data:image/ images are kept', () => {
