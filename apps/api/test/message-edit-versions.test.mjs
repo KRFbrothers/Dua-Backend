@@ -165,8 +165,10 @@ function database() {
   return { conversations, messages, versions, feedback, routes, addConversation, addMessage, addVersion };
 }
 
+const GEMINI_URL = 'https://generativelanguage.googleapis.com/';
+
 const geminiJsonRoute = text => [
-  url => url.includes('generativelanguage.googleapis.com'),
+  GEMINI_URL,
   () => Response.json({
     candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }],
     usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 20, totalTokenCount: 30 },
@@ -174,7 +176,7 @@ const geminiJsonRoute = text => [
 ];
 
 const geminiStreamRoute = text => [
-  url => url.includes('generativelanguage.googleapis.com'),
+  GEMINI_URL,
   () => sseResponse([
     sse({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }], usageMetadata: { totalTokenCount: 42 } }),
   ]),
