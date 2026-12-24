@@ -771,7 +771,7 @@ RUN_ID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
 
 
 def _stoppable_producer(ended):
-    def agent_producer(messages, attachments, system, owner, cancelled=None):
+    def agent_producer(messages, attachments, system, owner, cancelled=lambda: False):
         def run(enqueue):
             enqueue("event", {"type": "text", "delta": "Halfway answer"})
             for _ in range(500):
@@ -828,5 +828,5 @@ def test_run_stopped_reads_the_owners_row_and_only_a_missing_column_ends_the_wat
     assert ask(MemoryOpener([{"stopped_run_id": None}])) is False
     assert ask(MemoryOpener([])) is False
     assert ask(MemoryOpener(error=TimeoutError())) is False
-    assert ask(MemoryOpener(error=agent_context.HTTPError("u", 503, "", {}, None))) is False
-    assert ask(MemoryOpener(error=agent_context.HTTPError("u", 400, "", {}, None))) is None
+    assert ask(MemoryOpener(error=_HTTPError("u", 503, "", _Message(), None))) is False
+    assert ask(MemoryOpener(error=_HTTPError("u", 400, "", _Message(), None))) is None
