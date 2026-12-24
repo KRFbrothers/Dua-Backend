@@ -554,7 +554,12 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
     return json({ error: `${provider.name} connection or response failed. Retry.` }, 502);
   }
   const contextEvent = covered ? { summary, covered } : null;
-  const notice = [reasoning && !provider.reasoning ? `${provider.name} has no visible thinking in Dua yet, so it answered normally.` : null, searchNotice, codeNotice, contextNotice].filter(Boolean).join(' ') || null;
+  const omitted = stored.omittedFiles || [];
+  const filesNotice = !omitted.length ? null
+    : omitted.length === 1 ? `Earlier attachment "${omitted[0]}" was not re-sent in this turn.`
+      : omitted.length <= 3 ? `Earlier attachments (${omitted.map(name => `"${name}"`).join(', ')}) were not re-sent in this turn.`
+        : `Earlier attachments (${omitted.slice(0, 3).map(name => `"${name}"`).join(', ')}, and ${omitted.length - 3} more) were not re-sent in this turn.`;
+  const notice = [reasoning && !provider.reasoning ? `${provider.name} has no visible thinking in Dua yet, so it answered normally.` : null, searchNotice, codeNotice, contextNotice, filesNotice].filter(Boolean).join(' ') || null;
   if (data.stream === true) {
     if (contextEvent) sendEvent({ type: 'context', ...contextEvent });
     if (stored.transcripts.length) sendEvent({ type: 'files', files: stored.transcripts });

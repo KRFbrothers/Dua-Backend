@@ -38,6 +38,8 @@ export const OWNED_TABLES = Object.freeze([
   'dua_team_runs',
   // 202701020001: a channel marks one of A's conversations; its rules point at that channel (composite FKs).
   'dua_chat_channels', 'dua_chat_channel_rules',
+  // 202701060001: original filename metadata for stored files (composite PK owner_id, path; owner-only RLS).
+  'dua_file_metadata',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -136,6 +138,7 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_morning_briefs': return { text: 'rls-cross-tenant', status: 'ok', slot_day: '2026-12-14' };
     case 'dua_chat_channels': return { conversation_id: parentId, group_name: 'rls', subtitle: 'rls-cross-tenant' };
     case 'dua_chat_channel_rules': return { conversation_id: parentId.dua_chat_channels, rule: 'rls-cross-tenant' };
+    case 'dua_file_metadata': return { path: `${ownerId}/${randomUUID()}.txt`, original_name: 'rls-cross-tenant.txt', mime_type: 'text/plain', size_bytes: 12 };
     default: return null;
   }
 }
@@ -159,6 +162,7 @@ function rowFilter(table, row) {
     case 'dua_workflow_automation': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_morning_briefs': return `owner_id=eq.${encodeURIComponent(row.owner_id)}`;
     case 'dua_chat_channels': return `conversation_id=eq.${encodeURIComponent(row.conversation_id)}`;
+    case 'dua_file_metadata': return `path=eq.${encodeURIComponent(row.path)}`;
     default: return `id=eq.${encodeURIComponent(row.id)}`;
   }
 }

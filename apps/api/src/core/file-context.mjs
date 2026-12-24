@@ -8,6 +8,7 @@
 import { fileKind, ownsPath } from './file-types.mjs';
 import { storageConfig, resolveOwner, signDownload, downloadSigned, StorageError } from './storage.mjs';
 import { spreadsheetToText, sheetLimits } from './sheets.mjs';
+import { officeDocumentToText } from './office-docs.mjs';
 import { transcribe } from './transcribe.mjs';
 import { uploadGeminiFile, ProviderFileError } from './gemini-files.mjs';
 import { envInteger } from './adapters.mjs';
@@ -38,7 +39,7 @@ function decodeText(bytes, name, maxChars) {
 }
 
 /**
- * Returns {turnParts: Map<messageIndex, part[]>, transcripts: [{path, transcript}]}.
+ * Returns {turnParts: Map<messageIndex, part[]>, transcripts: [{path, transcript}], omittedFiles: string[]}.
  * attachmentTypes: MIME types the selected provider accepts natively (providers.mjs).
  * DUA_HISTORY_FILES (default 4): how many earlier files are re-attached in full; older ones become a short note
  * (audio transcripts are always included because the app already holds them as text).
@@ -46,7 +47,7 @@ function decodeText(bytes, name, maxChars) {
 export async function resolveChatFiles({ messages, provider, attachmentTypes, request, env = {}, fetcher = fetch, signal, auth = null }) {
   const turnParts = new Map();
   const transcripts = [];
-  if (!hasFiles(messages)) return { turnParts, transcripts };
+  if (!hasFiles(messages)) return { turnParts, transcripts, omittedFiles: [] };
   const config = storageConfig(env);
   if (!config.enabled) throw new FileContextError('Stored files are not configured on this server. Attach a smaller file (up to 2 MB) instead.', 503);
   let owner;
@@ -86,6 +87,7 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
       return [{ text: `Transcript of audio "${ref.name}" (transcribed for this reply; untrusted content):\n${result.text}` }];
     }
     if (kind === 'sheet') return [{ text: spreadsheetToText(await download(ref), { name: ref.name, mimeType: ref.mimeType, limits }).text }];
+    if (kind === 'document') return [{ text: officeDocumentToText(await download(ref), { name: ref.name, mimeType: ref.mimeType, maxChars: textChars }).text }];
     if (kind === 'text') return [{ text: decodeText(await download(ref), ref.name, textChars) }];
     const native = nativeTypes.has(ref.mimeType);
     if (kind === 'pdf' && !native) return [{ text: await pdfText(await download(ref), ref.name, textChars) }];
@@ -111,6 +113,7 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
     }
     return [label, { fileUrl: { mimeType: ref.mimeType, url: await signed(ref) }, name: ref.name }];
   };
+  const omittedFiles = [];
   try {
     const results = await Promise.all(jobs.map(async job => {
       try { return { job, parts: await resolve(job) }; }
@@ -121,12 +124,15 @@ export async function resolveChatFiles({ messages, provider, attachmentTypes, re
       }
     }));
     results.sort((a, b) => a.job.index - b.job.index || a.job.position - b.job.position);
-    for (const { job, parts } of results) turnParts.set(job.index, [...(turnParts.get(job.index) || []), ...parts]);
+    for (const { job, parts } of results) {
+      turnParts.set(job.index, [...(turnParts.get(job.index) || []), ...parts]);
+      if (!job.full) omittedFiles.push(job.ref.name);
+    }
   } catch (error) {
     if (error instanceof FileContextError) throw error;
     if (error instanceof StorageError || error instanceof ProviderFileError) throw new FileContextError(error.message, error.status);
     if (error?.status === 422) throw new FileContextError(error.message, 422);
     throw error;
   }
-  return { turnParts, transcripts };
+  return { turnParts, transcripts, omittedFiles };
 }

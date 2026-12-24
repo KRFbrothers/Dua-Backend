@@ -17,6 +17,71 @@ import { ProviderFileError } from './gemini-files.mjs';
 
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 export const PREVIEW_URL_SECONDS = 600;
+const METADATA_TIMEOUT_MS = 10000;
+const metadataSignal = signal => AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(METADATA_TIMEOUT_MS)]);
+
+/** Best-effort metadata write on sign; non-fatal if the migration is not applied yet or PostgREST is unavailable. */
+async function saveFileMetadata(config, token, { ownerId, path, originalName, mimeType, sizeBytes }, { fetcher = fetch, signal } = {}) {
+  try {
+    const response = await fetcher(`${config.url}/rest/v1/dua_file_metadata`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: metadataSignal(signal),
+      headers: { apikey: config.key, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({ owner_id: ownerId, path, original_name: originalName, mime_type: mimeType, size_bytes: sizeBytes }),
+    });
+    await response.body?.cancel();
+  } catch {}
+}
+
+/** Loads saved filename metadata for the owner. Returns an empty Map on failure so legacy listing still works. */
+async function loadFileMetadata(config, token, ownerId, { fetcher = fetch, signal } = {}) {
+  const map = new Map();
+  try {
+    const response = await fetcher(`${config.url}/rest/v1/dua_file_metadata?select=path,original_name,mime_type&owner_id=eq.${encodeURIComponent(ownerId)}&limit=10000`, {
+      method: 'GET',
+      redirect: 'error',
+      signal: metadataSignal(signal),
+      headers: { apikey: config.key, Authorization: 'Bearer ' + token, Accept: 'application/json' },
+    });
+    if (!response.ok) { await response.body?.cancel(); return map; }
+    const rows = await readJsonLimited(response, 8 * 1024 * 1024);
+    if (!Array.isArray(rows)) return map;
+    for (const row of rows) {
+      if (typeof row?.path === 'string' && typeof row?.original_name === 'string' && row.original_name.trim()) {
+        map.set(row.path, { originalName: row.original_name.trim(), mimeType: typeof row.mime_type === 'string' ? row.mime_type : null });
+      }
+    }
+  } catch {}
+  return map;
+}
+
+/** Best-effort metadata cleanup after storage deletion. */
+async function deleteFileMetadata(config, token, ownerId, paths, { fetcher = fetch, signal } = {}) {
+  try {
+    if (paths === null) {
+      const response = await fetcher(`${config.url}/rest/v1/dua_file_metadata?owner_id=eq.${encodeURIComponent(ownerId)}`, {
+        method: 'DELETE',
+        redirect: 'error',
+        signal: metadataSignal(signal),
+        headers: { apikey: config.key, Authorization: 'Bearer ' + token },
+      });
+      await response.body?.cancel();
+      return;
+    }
+    for (let index = 0; index < paths.length; index += 100) {
+      const chunk = paths.slice(index, index + 100);
+      const filter = chunk.map(p => `"${p}"`).join(',');
+      const response = await fetcher(`${config.url}/rest/v1/dua_file_metadata?owner_id=eq.${encodeURIComponent(ownerId)}&path=in.(${encodeURIComponent(filter)})`, {
+        method: 'DELETE',
+        redirect: 'error',
+        signal: metadataSignal(signal),
+        headers: { apikey: config.key, Authorization: 'Bearer ' + token },
+      });
+      await response.body?.cancel();
+    }
+  } catch {}
+}
 
 /** Public capability summary for /api/config (no secrets). */
 export function filesConfiguration(env = {}) {
@@ -31,7 +96,7 @@ export function validateUploadRequest(body, maxBytes) {
   if (!Number.isSafeInteger(body.size) || body.size <= 0) throw new StorageError('Invalid file size.', 400);
   if (body.size > maxBytes) throw new StorageError(`File is larger than ${Math.floor(maxBytes / 1048576)} MB. Choose a smaller file.`, 413);
   const mimeType = storedType(body.mimeType, body.name);
-  if (!mimeType) throw new StorageError('Choose an image (JPEG, PNG, WebP), PDF, spreadsheet (XLSX, XLS, ODS, CSV), text (TXT, MD, JSON) or audio (M4A, AAC, MP3, WAV, OGG, OPUS, WEBM, FLAC) file.', 415);
+  if (!mimeType) throw new StorageError('Choose an image (JPEG, PNG, WebP), PDF, document (DOCX, PPTX), spreadsheet (XLSX, XLS, ODS, CSV), text/code (TXT, MD, JSON, XML, YAML, TOML, HTML, CSS, JS, PY, JAVA, KT, C, CPP, GO, RS, SWIFT, SQL, SH, LOG) or audio (M4A, AAC, MP3, WAV, OGG, OPUS, WEBM, FLAC) file.', 415);
   return { mimeType, kind: fileKind(mimeType), ext: STORED_TYPES[mimeType].ext };
 }
 
@@ -64,8 +129,10 @@ export async function handleFiles(request, { env = process.env, fetcher = fetch 
     }
     if (action === 'sign') {
       const { mimeType, kind, ext } = validateUploadRequest(body, config.maxBytes);
-      const path = `${user.id.toLowerCase()}/${randomUUID()}.${ext}`;
+      const ownerId = user.id.toLowerCase();
+      const path = `${ownerId}/${randomUUID()}.${ext}`;
       const signed = await signUpload(config, token, path, { fetcher, signal });
+      await saveFileMetadata(config, token, { ownerId, path, originalName: body.name.trim(), mimeType, sizeBytes: body.size }, { fetcher, signal });
       // The phone uploads with: PUT uploadUrl, body = raw bytes, these headers. The anon key is public by design.
       return json({ path, uploadUrl: signed.uploadUrl, headers: { 'Content-Type': mimeType, 'x-upsert': 'false', apikey: config.key }, expiresIn: 7200, maxBytes: config.maxBytes, kind, mimeType });
     }
@@ -110,14 +177,28 @@ export async function handleFiles(request, { env = process.env, fetcher = fetch 
       const removable = requested.filter(path => !referenced.has(path));
       const retained = requested.length - removable.length;
       const deleted = removable.length ? await removeFiles(config, token, removable, { fetcher, signal }) : 0;
+      if (removable.length) await deleteFileMetadata(config, token, user.id.toLowerCase(), removable, { fetcher, signal });
       return json({ deleted, ...(retained ? { retained } : {}) });
     }
-    if (action === 'delete-all') return json({ deleted: await removeOwnerFiles(config, token, user.id.toLowerCase(), { fetcher, signal }) });
-    const files = await listOwnerFiles(config, token, user.id.toLowerCase(), { fetcher, signal, requireComplete: action === 'usage' });
-    if (action === 'list') return json({ files: files.filter(file => ownsPath(file.path, user.id)).map(file => {
-      const name = file.path.slice(file.path.lastIndexOf('/') + 1);
-      return { path: file.path, name, mimeType: storedType('application/octet-stream', name) || 'application/octet-stream', size: Math.max(0, file.size) };
-    }), truncated: files.length >= 10000 });
+    if (action === 'delete-all') {
+      const ownerId = user.id.toLowerCase();
+      const deleted = await removeOwnerFiles(config, token, ownerId, { fetcher, signal });
+      await deleteFileMetadata(config, token, ownerId, null, { fetcher, signal });
+      return json({ deleted });
+    }
+    const ownerId = user.id.toLowerCase();
+    const files = await listOwnerFiles(config, token, ownerId, { fetcher, signal, requireComplete: action === 'usage' });
+    if (action === 'list') {
+      const owned = files.filter(file => ownsPath(file.path, user.id));
+      const metadata = owned.length ? await loadFileMetadata(config, token, ownerId, { fetcher, signal }) : new Map();
+      return json({ files: owned.map(file => {
+        const basename = file.path.slice(file.path.lastIndexOf('/') + 1);
+        const meta = metadata.get(file.path);
+        const name = meta?.originalName || basename;
+        const mimeType = (meta?.mimeType && STORED_TYPES[meta.mimeType] ? meta.mimeType : null) || storedType('application/octet-stream', basename) || 'application/octet-stream';
+        return { path: file.path, name, mimeType, size: Math.max(0, file.size) };
+      }), truncated: files.length >= 10000 });
+    }
     return json({ files: files.length, bytes: files.reduce((sum, file) => sum + file.size, 0), maxBytes: config.maxBytes, bucket: config.bucket });
   } catch (error) {
     if (error instanceof StorageError || error instanceof ProviderFileError) return json({ error: error.message }, error.status);
