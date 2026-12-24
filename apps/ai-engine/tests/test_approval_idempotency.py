@@ -17,12 +17,16 @@ def make_store(now):
     return agent_safety.PendingStore(clock=lambda: now[0], seconds=300)
 
 
-def test_default_approval_window_is_five_minutes(monkeypatch):
+def test_default_approval_window_is_sixty_minutes(monkeypatch):
     monkeypatch.delenv("AGENT_APPROVAL_SECONDS", raising=False)
     try:
-        assert importlib.reload(agent_safety).APPROVAL_SECONDS == 300
-        assert "5 minutes" in agent_safety.pending_text([{"title": "Save a note"}])
+        assert importlib.reload(agent_safety).APPROVAL_SECONDS == 3600
+        assert "60 minutes" in agent_safety.pending_text([{"title": "Save a note"}])
+        monkeypatch.setenv("AGENT_APPROVAL_SECONDS", "600")
+        assert importlib.reload(agent_safety).APPROVAL_SECONDS == 600
+        assert "10 minutes" in agent_safety.pending_text([{"title": "Save a note"}])
     finally:
+        monkeypatch.delenv("AGENT_APPROVAL_SECONDS", raising=False)
         importlib.reload(agent_safety)
 
 

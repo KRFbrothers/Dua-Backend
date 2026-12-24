@@ -79,7 +79,7 @@ async def run_agent_async(adk, agent, message, max_calls, on_thought=None, cance
         from dua_engine.agent.agent_policy import Redactor
         redactor = Redactor()
         try:
-            if session_options:
+            if session_options and not session_options.get("lease_held"):
                 from dua_engine.agent import agent_store
                 lease = await asyncio.to_thread(
                     agent_store.acquire, session_options["owner"], session_options["id"],
@@ -103,11 +103,20 @@ async def run_agent_async(adk, agent, message, max_calls, on_thought=None, cance
             if on_text is not None and hasattr(adk, "StreamingMode"):
                 config["streaming_mode"] = adk.StreamingMode.SSE
             resume = bool(session_options and session_options.get("resume"))
-            invocation = next((e.invocation_id for e in reversed(session.events) if e.invocation_id), None) if resume else None
-            if resume and not invocation:
-                raise ValueError("This session has no interrupted invocation to resume")
-            invoke_options = {"invocation_id": invocation} if resume else {}
-            stream = runner.run_async(user_id=user_id, session_id=session.id, new_message=None if resume else content,
+            approval_message = session_options.get("approval_message") if session_options else None
+            if resume and approval_message:
+                invoke_options = {}
+                new_message = adk.types.Content(role="user", parts=[adk.types.Part(text=str(approval_message))])
+            elif resume:
+                invocation = next((e.invocation_id for e in reversed(session.events) if e.invocation_id), None)
+                if not invocation:
+                    raise ValueError("This session has no interrupted invocation to resume")
+                invoke_options = {"invocation_id": invocation}
+                new_message = None
+            else:
+                invoke_options = {}
+                new_message = content
+            stream = runner.run_async(user_id=user_id, session_id=session.id, new_message=new_message,
                                       run_config=adk.RunConfig(**config), **invoke_options)
             emitted = ""
             events = []
@@ -145,6 +154,23 @@ async def run_agent_async(adk, agent, message, max_calls, on_thought=None, cance
                 safe = redactor.feed(final=True)
                 if safe and on_text(safe) is False:
                     raise agent_tools.Cancelled()
+            if session_options and database is not None:
+                awaiting_fn = session_options.get("is_awaiting_approval")
+                awaiting = bool(awaiting_fn()) if callable(awaiting_fn) else False
+                session_state = getattr(session, "state", None) or {}
+                if awaiting or session_state.get("dua_awaiting_approval"):
+                    from google.adk.events import Event, EventActions
+                    latest = await database.get_session(app_name="dua-agent", user_id=user_id, session_id=session.id)
+                    if latest is not None:
+                        state_delta: dict[str, Any] = (
+                            {"dua_awaiting_approval": True, "dua_answer": None}
+                            if awaiting else {"dua_awaiting_approval": False}
+                        )
+                        await database.append_event(
+                            latest,
+                            Event(invocation_id=str(uuid.uuid4()), author="system",
+                                  actions=EventActions(state_delta=state_delta)),
+                        )
             return events
         finally:
             try:
@@ -422,9 +448,9 @@ def _attach_helper_task(adk, cb, task_text, sub_spec):
     return wrapped
 
 
-async def _run_direct_lane(ctx):
+async def _run_direct_lane(ctx, saved=None):
     """ADK direct lane: one LlmAgent with the allowed tools and every guard, no controller/merger call."""
-    from dua_engine.agent import agent_models, agent_safety, agent_verify
+    from dua_engine.agent import agent_models, agent_safety, agent_store, agent_verify
     adk, env, shared = ctx["adk"], ctx["env"], ctx["shared"]
     allowed, selected_tools, registry = ctx["allowed"], ctx["selected_tools"], ctx["registry"]
     progress, thinking = env["progress"], env["thinking"]
@@ -454,9 +480,25 @@ async def _run_direct_lane(ctx):
             adk, ctx["cancelled"], DIRECT_STEPS, on_limit, limit_text=DIRECT_LIMIT_TEXT)))),
         after_model_callback=ctx["after_cb"], after_tool_callback=ctx["tool_guard"], tools=tools)
     live = ctx["stream_text"] if env.get("stream_text") is not None and not agent_verify.enabled() else None
+    session_options = None
+    if agent_store.database_url() and env.get("owner_id"):
+        env.setdefault("adk_run_id", str(uuid.uuid4()))
+        session_options = {
+            "id": env["adk_run_id"],
+            "owner": env["owner_id"],
+            "resume": saved is not None,
+            "state": {"dua_schema": 1, "dua_plan": [], "dua_lane": "direct", "dua_request": env.get("adk_request", {})},
+            "is_awaiting_approval": lambda: bool(shared.pending),
+        }
+        if env.get("adk_lease_held"):
+            session_options["lease_held"] = True
+        if env.get("adk_approval_message"):
+            session_options["approval_message"] = env["adk_approval_message"]
+        env["enqueue"]("event", {"type": "agent_session", "runId": env["adk_run_id"], "resumable": True})
     lane_started = time.monotonic()
     events = await _invoke_agent(adk, agent, ctx["request_text"], DIRECT_STEPS + 1, on_thought=thinking,
-                                 cancelled=ctx["cancelled"], on_text=live, stream_author="dua_direct", observer=shared.trace)
+                                 cancelled=ctx["cancelled"], on_text=live, stream_author="dua_direct",
+                                 observer=shared.trace, session_options=session_options)
     ctx["log"](f"[dua-agent] adk direct {time.monotonic() - lane_started:.1f}s")
     if shared.steps:
         progress(CHIPS[0], "Dua: done", "done")
@@ -471,7 +513,7 @@ async def _restore_resumed_task(env, shared):
         saved = await agent_store.get_task(env["owner_id"], env["adk_run_id"])
     if saved is None or saved.state.get("dua_schema") != 1:
         raise ValueError("Compatible owned task not found")
-    if saved.state.get("dua_answer"):
+    if saved.state.get("dua_answer") and not saved.state.get("dua_awaiting_approval"):
         return saved, str(saved.state["dua_answer"])
     for event in getattr(saved, "events", None) or ():
         for part in getattr(getattr(event, "content", None), "parts", None) or []:
@@ -632,7 +674,7 @@ async def _run_pipeline_async(ctx):
         ctx["lane"] = "direct"
         return await _run_direct_lane(ctx)
     if saved is not None:
-        subtasks = saved.state["dua_plan"]
+        subtasks = saved.state.get("dua_plan") or []
     elif len([k for k in allowed if k != "actions"]) < 2 or _facade().is_simple_direct_prompt(request_text, allowed):
         subtasks = []
     else:
@@ -650,6 +692,9 @@ async def _run_pipeline_async(ctx):
         subtasks = parse_plan(final_text(plan_events, "controller"), allowed)
         ctx["log"](f"[dua-agent] adk plan {time.monotonic() - plan_started:.1f}s")
     if not subtasks:
+        if saved is not None:
+            ctx["lane"] = "direct"
+            return await _run_direct_lane(ctx, saved=saved)
         if ctx["legacy"]:
             return None
         ctx["lane"] = "direct"
@@ -671,7 +716,12 @@ async def _run_pipeline_async(ctx):
         session_options = {
             "id": env["adk_run_id"], "owner": env["owner_id"], "resume": saved is not None,
             "state": {"dua_schema": 1, "dua_plan": subtasks, "dua_request": env.get("adk_request", {})},
+            "is_awaiting_approval": lambda: bool(shared.pending),
         }
+        if env.get("adk_lease_held"):
+            session_options["lease_held"] = True
+        if env.get("adk_approval_message"):
+            session_options["approval_message"] = env["adk_approval_message"]
         env["enqueue"]("event", {"type": "agent_session", "runId": env["adk_run_id"], "resumable": True})
     stage_marks["helpers"] = time.monotonic()
     sub_steps = _facade().SUB_STEPS

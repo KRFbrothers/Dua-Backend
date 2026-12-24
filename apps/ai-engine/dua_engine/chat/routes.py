@@ -66,7 +66,7 @@ def register_chat_routes(app):
                 saved = asyncio.run(agent_store.get_task(g.owner_id, resume_id))
                 if saved is None or saved.state.get("dua_schema") != 1 or not saved.state.get("dua_request"):
                     return engine.no_store(jsonify({"error": "Owned task not found."}), 404)
-                if saved.state.get("dua_answer"):
+                if saved.state.get("dua_answer") and not saved.state.get("dua_awaiting_approval"):
                     return engine.no_store(jsonify({"error": "This task already completed. No work was repeated."}), 409)
                 data = {**saved.state["dua_request"], "mode": "agent", "stream": True}
             except (ValueError, TypeError):
