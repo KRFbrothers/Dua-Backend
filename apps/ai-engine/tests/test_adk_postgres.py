@@ -147,6 +147,10 @@ def test_private_schema_is_used_when_pooler_overrides_search_path(monkeypatch):
                 assert loaded.state['probe']==1
             finally:await store.close()
         asyncio.run(initialize())
+        from sqlalchemy import event
+        connect_events=[]
+        db=agent_store.engine()
+        event.listen(db,'connect',lambda *_args:connect_events.append(1))
         assert agent_store.status()['ready']
         class Embed:
             space='offline:pgvector:2'
@@ -154,10 +158,15 @@ def test_private_schema_is_used_when_pooler_overrides_search_path(monkeypatch):
         docs=agent_documents.Documents('owner-a',Embed())
         doc=docs.add('Probe','Pooler search path probe')
         assert docs.search('probe')[0]['id']==doc['id']
+        task_id=str(uuid.uuid4())
+        lease=agent_store.acquire('owner-a',task_id)
+        agent_store.release('owner-a',task_id,lease)
+        assert len(connect_events)==1, f'expected 1 pooled connect event across consecutive ops, got {len(connect_events)}'
         with psycopg.connect(target) as con:
             assert not con.execute("SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tableowner=%s",(role,)).fetchone()[0]
             assert con.execute("SELECT count(*) FROM pg_tables WHERE schemaname='dua_adk' AND tablename IN ('sessions','events','dua_agent_chunks')").fetchone()[0]==3
     finally:
+        agent_store.dispose_engine()
         with psycopg.connect(admin_url,autocommit=True) as con:
             con.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(name)))
             con.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(role)))

@@ -38,7 +38,7 @@ export const OWNED_TABLES = Object.freeze([
   'dua_team_runs',
   // 202701020001: a channel marks one of A's conversations; its rules point at that channel (composite FKs).
   'dua_chat_channels', 'dua_chat_channel_rules',
-  // 202701060001: original filename metadata for stored files (composite PK owner_id, path; owner-only RLS).
+  // 202701070001: original filename metadata for stored files (composite PK owner_id, path; owner-only RLS).
   'dua_file_metadata',
 ]);
 

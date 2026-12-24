@@ -1,4 +1,4 @@
--- Rollback of 202701060001_dua_files_types_and_metadata.sql.
+-- Rollback of 202701070001_dua_files_types_and_metadata.sql.
 -- Lossy for saved original filenames in public.dua_file_metadata (GET /api/files/list falls back to
 -- UUID basenames). Existing files in storage.objects stay untouched, but new uploads of the removed
 -- MIME types will be rejected by Supabase Storage until re-applied.

@@ -4,7 +4,7 @@
 -- Additive only: existing bucket objects, UUID storage paths, and storage.objects policies stay unchanged.
 -- Order: apply 202610080001_dua_files_storage.sql first, then this file, then deploy the API code.
 -- Apply by the owner, one file at a time, in the Supabase SQL Editor (AGENTS.md 4.12).
--- Rollback: supabase/rollbacks/202701060001_dua_files_types_and_metadata.rollback.sql.
+-- Rollback: supabase/rollbacks/202701070001_dua_files_types_and_metadata.rollback.sql.
 
 begin;
 set local lock_timeout = '10s';

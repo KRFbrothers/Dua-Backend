@@ -21,6 +21,8 @@ const AGENTS = {
   checker: [],
   writer: [],
 };
+const ALLOWED_TOOLS = new Set(['search']);
+const RESERVED_INPUT_KEYS = new Set(['memory', 'memories', 'files', 'file', 'email', 'payment', 'delete']);
 const EXPECTED = [
   ['research', 'research', []],
   ['check', 'checker', ['research']],
@@ -163,7 +165,7 @@ async function createTask(request, db, owner, env, fetcher, log) {
       signal: AbortSignal.timeout(20000),
     });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) return noStore(clean(body.error, 300) || 'Dua AI could not make a plan.', response.status === 503 ? 503 : 502);
+    if (!response.ok) return noStore(clean(body.error, 300) || 'Dua AI could not make a plan.', response.status === 400 ? 400 : response.status === 503 ? 503 : 502);
     plan = validPlan(body, prompt, team);
   } catch {
     return noStore('Dua AI\'s AI engine is not reachable. Try again.', 502);
@@ -306,10 +308,18 @@ async function continueTask(db, taskId, env, fetcher, token, log) {
   try {
     // Inside the try: a missing identity token (DUA_ENGINE_IAM_AUTH on) fails this step closed, like an unreachable engine.
     const headers = await resolveEngineHeaders(env, token, { fetcher });
+    const agentSpec = Array.isArray(current.plan?.agents)
+      ? current.plan.agents.find(item => item && item.id === step.agent) || null
+      : null;
     const response = await fetcher(target, {
       method: 'POST', redirect: 'error',
       headers,
-      body: JSON.stringify({ agent: step.agent, prompt: current.prompt, inputs: inputsFor(step, steps) }),
+      body: JSON.stringify({
+        agent: step.agent,
+        prompt: current.prompt,
+        inputs: inputsFor(step, steps),
+        ...(agentSpec ? { agentSpec } : {}),
+      }),
       signal: AbortSignal.timeout(40000),
     });
     result = await response.json().catch(() => ({}));
@@ -337,7 +347,7 @@ async function continueTask(db, taskId, env, fetcher, token, log) {
   await log(taskId, currentStep.status === 'completed' ? 'step_completed' : 'step_failed', {
     stepId: step.id, stepIndex: step.id, runCount: Number(fresh.run_count) + 1, status: currentStep.status,
   });
-  const artifact = status === 'completed' ? { title: fresh.title, text: updated.find(item => item.id === 'document').output, mime: 'text/markdown' } : fresh.artifact;
+  const artifact = status === 'completed' ? { title: fresh.title, text: artifactText(updated), mime: 'text/markdown' } : fresh.artifact;
   const now = Date.now();
   const saved = await write(db, `?task_id=eq.${taskId}&status=eq.running`, 'PATCH', {
     steps: updated,
@@ -412,7 +422,21 @@ function inputsFor(step, steps) {
   const byId = Object.fromEntries(steps.map(item => [item.id, item]));
   if (step.agent === 'checker') return { research: byId.research?.output || '' };
   if (step.agent === 'writer') return { research: byId.research?.output || '', check: byId.check?.output || '' };
-  return {};
+  const inputs = {};
+  for (const depId of step.dependsOn || []) {
+    if (typeof depId !== 'string' || !depId) continue;
+    if (Object.hasOwn(byId, depId)) inputs[depId] = byId[depId]?.output || '';
+  }
+  return inputs;
+}
+
+function artifactText(steps) {
+  const doc = steps.find(item => item.id === 'document' && item.status === 'completed');
+  if (doc) return doc.output;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (steps[i].status === 'completed' && steps[i].output) return steps[i].output;
+  }
+  return '';
 }
 
 function outcome(steps) {
@@ -509,15 +533,45 @@ function validPlan(plan, prompt, team = null) {
     }
     return { title: clean(plan.title, 80) || clean(prompt, 80), agents: plan.agents.map(agent => ({ id: agent.id, name: clean(agent.name, 40), tools: agent.tools, can: clean(agent.can, 200), cannot: clean(agent.cannot, 200) })), steps };
   }
-  if (plan.steps.length === 0 || plan.steps.length > MAX_STEPS) return null;
-  const steps = [];
-  for (const step of plan.steps) {
-    if (!step || !step.id || !step.agent) return null;
-    const spec = plan.agents.find(item => item && item.id === step.agent);
-    if (!spec) return null;
-    steps.push({ id: clean(step.id, 40), agent: clean(step.agent, 40), title: clean(step.title, 80) || spec.name, dependsOn: Array.isArray(step.dependsOn) ? step.dependsOn : [] });
+  if (plan.steps.length === 0 || plan.steps.length > MAX_STEPS || plan.agents.length === 0 || plan.agents.length > MAX_STEPS) return null;
+  const validatedAgents = [];
+  const seenAgentIds = new Set();
+  for (const agent of plan.agents) {
+    if (!agent || typeof agent !== 'object') return null;
+    const id = clean(agent.id, 40);
+    const name = clean(agent.name, 40);
+    const can = clean(agent.can, 200);
+    const cannot = clean(agent.cannot, 200);
+    if (!id || !name || !can || !cannot || RESERVED_INPUT_KEYS.has(id.toLowerCase()) || seenAgentIds.has(id)) return null;
+    if (agent.tools !== undefined && !Array.isArray(agent.tools)) return null;
+    const tools = [];
+    for (const tool of agent.tools || []) {
+      if (typeof tool !== 'string' || !ALLOWED_TOOLS.has(tool)) return null;
+      if (!tools.includes(tool)) tools.push(tool);
+    }
+    seenAgentIds.add(id);
+    validatedAgents.push({ id, name, tools, can, cannot });
   }
-  return { title: clean(plan.title, 80) || clean(prompt, 80), agents: plan.agents.map(agent => ({ id: clean(agent.id, 40), name: clean(agent.name, 40), tools: Array.isArray(agent.tools) ? agent.tools : [], can: clean(agent.can, 200), cannot: clean(agent.cannot, 200) })), steps };
+  const steps = [];
+  const seenStepIds = new Set();
+  for (const step of plan.steps) {
+    if (!step || typeof step !== 'object') return null;
+    const id = clean(step.id, 40);
+    const agent = clean(step.agent, 40);
+    if (!id || !agent || RESERVED_INPUT_KEYS.has(id.toLowerCase()) || seenStepIds.has(id)) return null;
+    const spec = validatedAgents.find(item => item.id === agent);
+    if (!spec) return null;
+    if (step.dependsOn !== undefined && !Array.isArray(step.dependsOn)) return null;
+    const dependsOn = [];
+    for (const dep of step.dependsOn || []) {
+      const cleanDep = clean(dep, 40);
+      if (!cleanDep) return null;
+      dependsOn.push(cleanDep);
+    }
+    seenStepIds.add(id);
+    steps.push({ id, agent, title: clean(step.title, 80) || spec.name, dependsOn });
+  }
+  return { title: clean(plan.title, 80) || clean(prompt, 80), agents: validatedAgents, steps };
 }
 
 function present(row) {

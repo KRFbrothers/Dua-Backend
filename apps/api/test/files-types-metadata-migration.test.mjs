@@ -4,8 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { MIGRATIONS, migrationTables } from './migration-tables.mjs';
 import { TEXT_TYPES } from '../src/core/attachments.mjs';
 
-const MIG = MIGRATIONS + '202701060001_dua_files_types_and_metadata.sql';
-const ROLLBACK = MIGRATIONS + '../rollbacks/202701060001_dua_files_types_and_metadata.rollback.sql';
+const MIG = MIGRATIONS + '202701070001_dua_files_types_and_metadata.sql';
+const ROLLBACK = MIGRATIONS + '../rollbacks/202701070001_dua_files_types_and_metadata.rollback.sql';
 const strip = sql => sql.replace(/^\s*--.*$/gm, '');
 
 const ADDED_MIMES = [
@@ -14,7 +14,7 @@ const ADDED_MIMES = [
   ...TEXT_TYPES.filter(t => !['text/plain', 'text/csv', 'text/markdown', 'application/json'].includes(t)),
 ];
 
-test('202701060001 appends expanded MIME types to dua-files bucket and creates owner-scoped dua_file_metadata', async () => {
+test('202701070001 appends expanded MIME types to dua-files bucket and creates owner-scoped dua_file_metadata', async () => {
   const sql = strip(await readFile(MIG, 'utf8'));
   assert.match(sql, /^\s*begin;[\s\S]*commit;\s*$/i);
   assert.match(sql, /set local lock_timeout = '10s';/i);
@@ -40,7 +40,7 @@ test('202701060001 appends expanded MIME types to dua-files bucket and creates o
   assert.ok(tables.has('dua_file_metadata'));
 });
 
-test('202701060001 rollback drops dua_file_metadata and removes added MIME types idempotently', async () => {
+test('202701070001 rollback drops dua_file_metadata and removes added MIME types idempotently', async () => {
   const rollback = strip(await readFile(ROLLBACK, 'utf8'));
   assert.match(rollback, /^\s*begin;[\s\S]*commit;\s*$/i);
   assert.match(rollback, /set local lock_timeout = '10s';/i);
