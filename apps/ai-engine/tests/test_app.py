@@ -664,7 +664,7 @@ def test_plain_chat_in_a_channel_follows_the_rules_without_the_tool(client, fake
     assert "- Skip ads" in fake.systems[-1] and "save_channel_rule" not in fake.systems[-1]
 
 
-# --- Partial reply persistence with status metadata (202701060001) ------------------------------------------
+# --- Partial reply persistence with status metadata (202701070001) ------------------------------------------
 def test_disconnect_mid_stream_persists_partial_reply_and_skips_artifact_autosave(client, fake, memories, monkeypatch):
     artifact_calls = []
     monkeypatch.setattr(agent_context, "save_chat_artifact", lambda *a, **k: artifact_calls.append(a))

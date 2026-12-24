@@ -6,35 +6,35 @@ The rollback scripts themselves live in `supabase/rollbacks/`, not beside the fo
 directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
-`supabase/rollbacks/` for every migration. The current inventory has 69 migrations, with rollback
-files for 44; each migration's rollback status is listed in its row below.
+`supabase/rollbacks/` for every migration. The current inventory has 70 migrations, with rollback
+files for 45; each migration's rollback status is listed in its row below.
 
 ## Summary
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 69 |
-| Rollback possible (YES) | 63 |
+| Total migrations | 70 |
+| Rollback possible (YES) | 64 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 44 |
+| Rollback file present | 45 |
 
-Read the counts as: 63 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 44 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+Read the counts as: 64 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 45 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
 ## How this was produced
 
 The 62 migrations already in this inventory were read end to end (1859 lines total). Row 63 is
-checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, row 68 by `apps/api/test/search-hot-indexes-migration.test.mjs`, and row 69 by `apps/api/test/messages-status-migration.test.mjs`; this task does not run or apply SQL.
+checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, row 68 by `apps/api/test/search-hot-indexes-migration.test.mjs`, row 69 by `apps/api/test/tasks-reap-running-index-migration.test.mjs`, and row 70 by `apps/api/test/messages-status-migration.test.mjs`; this task does not run or apply SQL.
 No existing migration file was edited, renamed or deleted to produce this document.
 
 ## Naming convention
 
 Forward migrations stay in `supabase/migrations/` and are the only `.sql` files there.
 Rollback scripts live in `supabase/rollbacks/` with the same timestamp and a `.rollback.sql`
-suffix. The 44 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
+suffix. The 45 files that exist today are referenced in their inventory rows below. There is no `down/` directory and
 no `supabase migration` down step in any workflow. Apply a rollback by hand against staging.
 Do not use `supabase db push` to run one.
 
@@ -119,7 +119,8 @@ into `supabase/rollbacks/`.
 | 66 | `202701030001_dua_computer_reads.sql` | Computers Phase 2 (read shared folders): creates `dua_computer_reads` (one short-lived list or read request for a linked computer: `owner_id` FK to `auth.users` and `computer_id` FK to `dua_computers` with `on delete cascade`, kind, folder name, relative path, status, result text up to 256 KB, error) and two indexes. RLS on with zero policies; `service_role` only | YES | `supabase/rollbacks/202701030001_dua_computer_reads.rollback.sql`: drops the table; safe to run twice | Lossy only for reads still waiting; results are deleted after each read anyway. Roll back the API first, or `/api/computers/:id/files` and `/api/computers/reads*` answer `502` |
 | 67 | `202701040001_dua_task_event_append_rpc.sql` | Task event append RPC and running-task index: adds `public.dua_task_events_append(uuid, text, text, text, jsonb)` (`security invoker`, `set search_path = ''`, per-task advisory transaction lock, granted to `authenticated` and `service_role`; keeps `dua_task_events_next_seq` intact) and partial index `dua_tasks_owner_running_started` on `public.dua_tasks (owner_id, started_at_ms) where status = 'running'` | YES | `supabase/rollbacks/202701040001_dua_task_event_append_rpc.rollback.sql`: drops the function and partial index; safe to run twice | No data loss. `createTaskEventWriter` falls back to `dua_task_events_next_seq` + `POST /rest/v1/dua_task_events` on `404`, so rolling back does not break event logging |
 | 68 | `202701050001_dua_search_and_hot_indexes.sql` | Search and hot-path indexes plus `agent_notes` RLS initplan fix: enables `pg_trgm`, adds partial GIN trigram indexes on `dua_artifacts` (`title`, `tags_text`) and `dua_memories` (`title`, `topic`, `summary`, `tags_text`), a GIN trigram index on `dua_conversations` (`title`), a partial GIN index on `dua_memories` (`tags`), B-tree indexes on `dua_workflow_executions` (`owner_id, updated_at desc`), `dua_memories` (`owner_id, source_conversation_id, created_at desc` for `space_autolink_chat`), and `dua_memories` (`owner_id, memory_id` for `unreadCount`), and recreates `agent_notes_select`, `agent_notes_insert`, and `agent_notes_delete` using `owner_id = (select auth.uid())` | YES | `supabase/rollbacks/202701050001_dua_search_and_hot_indexes.rollback.sql`: drops all 11 indexes with `if exists` and restores the 202610160001 `agent_notes` policies; keeps `pg_trgm` installed; safe to run twice | No data loss. Search, workflow history, auto-link, and unread-count queries fall back to sequential scans and `agent_notes` RLS evaluates `auth.uid()` per row again |
-| 69 | `202701060001_dua_messages_status.sql` | Partial reply persistence metadata: adds `dua_messages.status` (`text not null default 'completed'`, check `dua_messages_status_check` in `'completed'` / `'partial'`) and grants `authenticated` column-level `insert (status)` on `public.dua_messages` without changing RLS or adding `update` grants | YES | `supabase/rollbacks/202701060001_dua_messages_status.rollback.sql`: drops `dua_messages_status_check` and `status` with `if exists` and reloads PostgREST schema; safe to run twice | Lossy: every `partial` vs `completed` status marker is removed. Message text stays intact. Roll back the Node API first so `GET /api/conversations/:id/messages` no longer selects `status` (writes fall back on `400`/`403`) |
+| 69 | `202701060001_dua_tasks_reap_running_index.sql` | Cross-owner running-task reaper index: adds partial index `dua_tasks_running_started_idx` on `public.dua_tasks (started_at_ms) where status = 'running'` for `dua_tasks_reap` with a `pg_indexes.indexdef` shape guard | YES | `supabase/rollbacks/202701060001_dua_tasks_reap_running_index.rollback.sql`: drops `public.dua_tasks_running_started_idx` with `if exists`; safe to run twice | No data loss. `dua_tasks_reap` falls back to scanning `dua_tasks_owner_running_started` or `dua_tasks` |
+| 70 | `202701070001_dua_messages_status.sql` | Partial reply persistence metadata: adds `dua_messages.status` (`text not null default 'completed'`, check `dua_messages_status_check` in `'completed'` / `'partial'`) and grants `authenticated` column-level `insert (status)` on `public.dua_messages` without changing RLS or adding `update` grants | YES | `supabase/rollbacks/202701070001_dua_messages_status.rollback.sql`: drops `dua_messages_status_check` and `status` with `if exists` and reloads PostgREST schema; safe to run twice | Lossy: every `partial` vs `completed` status marker is removed. Message text stays intact. Roll back the Node API first so `GET /api/conversations/:id/messages` no longer selects `status` (writes fall back on `400`/`403`) |
 
 ## The six that cannot be rolled back
 

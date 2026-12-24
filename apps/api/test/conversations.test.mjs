@@ -229,10 +229,15 @@ test('the list query is owner-filtered, ordered pinned then recent, and pages wi
   assert.equal(query.get('limit'), '3', 'one extra row decides hasMore');
   assert.equal(query.get('offset'), '4');
 
-  for (const bad of ['limit=0', 'limit=101', 'limit=abc', 'offset=-1', 'offset=10001', 'limit=1.5']) {
+  for (const bad of ['limit=0', 'limit=101', 'limit=abc', 'offset=-1', 'offset=10001', 'limit=1.5', 'kind=dm', 'kind=other']) {
     const response = await handleService(call('GET', '/api/conversations?' + bad), { env, fetcher });
     assert.equal(response.status, 400, bad);
+    if (bad.startsWith('kind=')) assert.deepEqual(await response.json(), { error: 'Invalid kind.' }, bad);
   }
+
+  const chatKind = await handleService(call('GET', '/api/conversations?kind=chat'), { env, fetcher });
+  assert.equal(chatKind.status, 200);
+  assert.equal((await chatKind.json()).conversations.length, 5);
 });
 
 test('q searches titles literally: %, _ and \\ are escaped and * is dropped', async () => {

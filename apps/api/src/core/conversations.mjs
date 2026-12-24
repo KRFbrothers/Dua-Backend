@@ -42,8 +42,8 @@ const AVAILABLE_AGENTS_LIMIT = 200;
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at';
 export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,status,created_at';
 const MAX_GROUP_MESSAGE = 4000;
-// Old apps may still send ?kind=chat or ?kind=dm; DMs no longer exist, so kind=dm lists nothing.
-const KINDS = ['chat', 'dm'];
+// Only 'chat' is valid when kind is provided (DMs were removed on 2026-12-15).
+const KINDS = ['chat'];
 const FEATURE = 'Conversations';
 
 // The second argument (the caller's id) is kept for callers; every row read here is the caller's own.
@@ -165,8 +165,6 @@ export async function handleConversations(request, { env = process.env, fetcher 
       if (offset === null) return noStore('Invalid offset.', 400);
       const kind = params.get('kind');
       if (kind !== null && !KINDS.includes(kind)) return noStore('Invalid kind.', 400);
-      // DMs were removed with the friends part (2026-12-15): kind=dm lists nothing, kind=chat lists everything.
-      if (kind === 'dm') return ok({ conversations: [], limit, offset, hasMore: false });
       const search = pattern ? `&title=ilike.${encodeURIComponent(pattern)}` : '';
       const response = await db('dua_conversations',
         `?select=${CONVERSATION_COLUMNS}&${ownerFilter}${search}&order=pinned.desc,last_message_at.desc,id.desc&limit=${limit + 1}&offset=${offset}`,
@@ -810,7 +808,7 @@ export async function prepareConversationChat(request, data, { env = process.env
       });
       let saveRes = await postAssistantRow(assistantRow);
       // Pre-migration fallback: if dua_messages.status is missing (400) or lacks its insert grant (403),
-      // retry once without status so replies are never dropped before 202701060001 is applied.
+      // retry once without status so replies are never dropped before 202701070001 is applied.
       if (saveRes.status === 400 || saveRes.status === 403) {
         const { status: _omittedStatus, ...fallbackRow } = assistantRow;
         saveRes = await postAssistantRow(fallbackRow);
