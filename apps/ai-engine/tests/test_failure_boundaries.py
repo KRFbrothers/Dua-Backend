@@ -59,5 +59,8 @@ def test_terminal_with_custom_spawn_is_closed_on_an_unexpected_start_error(monke
     process.expect_exact.side_effect = UnlistedError("no prompt")
     with pytest.raises(ValueError, match="Terminal could not start"):
         automation_terminal.Session("owner", "python", "python@sha256:" + "a" * 64, spawn=Mock(return_value=process))
-    assert removed.call_args.args[0][:3] == ["docker", "rm", "-f"]
+    cmd = removed.call_args.args[0]
+    assert cmd[:3] == ["docker", "--host=unix:///var/run/docker.sock", "--config"]
+    assert cmd[4:6] == ["rm", "-f"] and cmd[6].startswith("dua-auto-")
+    assert not Path(cmd[3]).exists()
     process.close.assert_called_once_with(force=True)
