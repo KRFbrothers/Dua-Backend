@@ -763,3 +763,70 @@ def test_save_conversation_message_falls_back_without_status_before_migration(me
     assert bodies[0]["status"] == "partial" and bodies[0]["trace_id"] == trace_id
     assert "status" not in bodies[1] and bodies[1]["trace_id"] == trace_id
 
+
+
+# --- The owner's Stop, read from dua_conversations.stopped_run_id ---------------------------------------
+
+RUN_ID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+
+
+def _stoppable_producer(ended):
+    def agent_producer(messages, attachments, system, owner, cancelled=lambda: False):
+        def run(enqueue):
+            enqueue("event", {"type": "text", "delta": "Halfway answer"})
+            for _ in range(500):
+                if cancelled():
+                    ended.append("stopped")
+                    return
+                engine.threading.Event().wait(0.01)
+            ended.append("finished")
+            enqueue("done")
+        return run
+    return agent_producer
+
+
+def test_owner_stop_ends_a_run_whose_connection_is_still_open(client, fake, memories, monkeypatch):
+    from dua_engine.chat import routes
+    ended, asked = [], []
+    monkeypatch.setattr(routes, "STOP_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(agent_context, "run_stopped", lambda *a, **k: asked.append(a) or len(asked) > 2)
+    monkeypatch.setattr(engine, "agent_producer", _stoppable_producer(ended))
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={
+        "model": "Dua", "mode": "agent", "stream": True, "messages": HISTORY, "conversationId": CONV_ID,
+        "runId": RUN_ID.upper()})
+    assert r.status_code == 200
+    ev = events(r)
+    assert ended == ["stopped"]
+    assert asked[0] == ("verified-owner", "owner-token-xyz", CONV_ID, RUN_ID)
+    assert not any(e["type"] in ("done", "error") for e in ev)
+    rows = _posted_rows(memories)
+    assert [(row["role"], row.get("status")) for row in rows] == [("user", None), ("assistant", "partial")]
+
+
+def test_a_chat_without_run_id_never_asks_for_stop_and_a_bad_one_is_400(client, fake, memories, monkeypatch):
+    from dua_engine.chat import routes
+    asked = []
+    monkeypatch.setattr(routes, "STOP_POLL_SECONDS", 0.0)
+    monkeypatch.setattr(agent_context, "run_stopped", lambda *a, **k: asked.append(a))
+    body = {"model": "Dua", "messages": HISTORY, "stream": True, "conversation_id": CONV_ID}
+    assert events(client.post("/api/chat", headers=OWNER_HEADERS, json=body))[-1] == {"type": "done"}
+    assert asked == []
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={**body, "runId": "not-a-uuid"})
+    assert r.status_code == 400 and r.get_json() == {"error": "Invalid runId."}
+
+
+def test_run_stopped_reads_the_owners_row_and_only_a_missing_column_ends_the_watch(memories):
+    def ask(opener):
+        return agent_context.run_stopped("verified-owner", "owner-token-xyz", CONV_ID, RUN_ID, opener=opener)
+
+    stopped = MemoryOpener([{"stopped_run_id": RUN_ID}])
+    assert ask(stopped) is True
+    [request] = stopped.requests
+    assert f"id=eq.{CONV_ID}" in request.full_url and "owner_id=eq.verified-owner" in request.full_url
+    assert request.get_header("Authorization") == "Bearer owner-token-xyz"
+    assert ask(MemoryOpener([{"stopped_run_id": CONV_ID}])) is False  # an older run was stopped, not this one
+    assert ask(MemoryOpener([{"stopped_run_id": None}])) is False
+    assert ask(MemoryOpener([])) is False
+    assert ask(MemoryOpener(error=TimeoutError())) is False
+    assert ask(MemoryOpener(error=_HTTPError("u", 503, "", _Message(), None))) is False
+    assert ask(MemoryOpener(error=_HTTPError("u", 400, "", _Message(), None))) is None

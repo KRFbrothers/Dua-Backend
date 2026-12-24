@@ -94,7 +94,7 @@ export const MAX_HISTORY_BYTES = 2.5 * 1024 * 1024;
 export const MAX_MESSAGES = 400;
 export const MAX_FILES_PER_MESSAGE = 10;
 const MAX_FILE_REFS = 400;
-const CHAT_KEYS = ['model', 'messages', 'attachments', 'memory', 'web', 'stream', 'mode', 'context', 'xSearch', 'code', 'repository', 'projectId', 'persistence', 'personality', 'conversation_id', 'conversationId', 'agent_id', 'agentId', 'temporary', 'useMemory', 'rerun_message_id', 'rerunMessageId', 'regenerate_message_id', 'regenerateMessageId'];
+const CHAT_KEYS = ['model', 'messages', 'attachments', 'memory', 'web', 'stream', 'mode', 'context', 'xSearch', 'code', 'repository', 'projectId', 'persistence', 'personality', 'conversation_id', 'conversationId', 'agent_id', 'agentId', 'temporary', 'useMemory', 'rerun_message_id', 'rerunMessageId', 'regenerate_message_id', 'regenerateMessageId', 'runId'];
 export function validateChat(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).some(key => !CHAT_KEYS.includes(key))) return ['Invalid request.', 400];
   if (!definitions.some(provider => provider.name === data.model)) return ['Select a supported AI model.', 400];
@@ -127,6 +127,10 @@ export function validateChat(data) {
     if (typeof convId !== 'string' || !UUID.test(convId)) return ['Invalid conversation_id.', 400];
     if (data.persistence) return ['Choose conversation_id or persistence, not both.', 400];
     data.conversation_id = convId.toLowerCase();
+  }
+  if (data.runId !== undefined) {
+    if (typeof data.runId !== 'string' || !UUID.test(data.runId)) return ['Invalid runId.', 400];
+    data.runId = data.runId.toLowerCase();
   }
   const rerunId = data.rerun_message_id ?? data.rerunMessageId;
   if (rerunId !== undefined) {
@@ -341,6 +345,13 @@ export async function handleChat(request, { env = process.env, fetcher = fetch, 
   return generateValidatedChat(request, data, { env, fetcher, pageReader, startedAt, conversationChat, role, auth });
 }
 
+// Ends a streamed reply when the owner presses Stop, for a client that named the run (`runId`).
+const stoppable = (run, conversationChat, runId) => !conversationChat || !runId ? run : async (send, streamSignal) => {
+  const watch = conversationChat.watchStop(runId);
+  try { await run(send, AbortSignal.any([streamSignal, watch.signal])); }
+  finally { watch.end(); }
+};
+
 const withAgentPersonality = (data, agent) => {
   const personality = [agent?.systemPrompt, data.personality].filter(Boolean).join('\n\n');
   return personality ? { ...data, personality } : data;
@@ -507,7 +518,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   if (canUseTeamRun(data, { env, conversationChat, role })) {
     if (data.stream === true) {
       // The team run must be inside the response stream so engine text is relayed as it arrives.
-      return eventStreamResponse(async (send, streamSignal) => {
+      return eventStreamResponse(stoppable(async (send, streamSignal) => {
         const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: streamSignal, send, commitReply });
         if (teamResponse !== null) return;
         if (!hasEnvKey(env[provider.key]) || !model) {
@@ -517,7 +528,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         }
         const userTurnPromise = saveConversationUserTurn(conversationChat, streamSignal);
         await runProviderStream(send, streamSignal, userTurnPromise);
-      }, { signal: request.signal, onUnexpected: error => console.error('[dua-chat] stream failed', error?.name) });
+      }, conversationChat, data.runId), { signal: request.signal, onUnexpected: error => console.error('[dua-chat] stream failed', error?.name) });
     }
     const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: request.signal, commitReply });
     if (teamResponse !== null) return teamResponse;
@@ -530,10 +541,10 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   if (data.stream === true) {
     // Flush headers and keep the socket alive BEFORE user turn persistence, web/file preparation, or provider headers arrive.
     // Overlap user-turn persistence with web/summary/file preparation, awaiting it before sending the provider request.
-    return eventStreamResponse(async (send, streamSignal) => {
+    return eventStreamResponse(stoppable(async (send, streamSignal) => {
       const userTurnPromise = saveConversationUserTurn(conversationChat, streamSignal);
       await runProviderStream(send, streamSignal, userTurnPromise);
-    }, { signal: request.signal, onUnexpected: error => console.error('[dua-chat] stream failed', error?.name) });
+    }, conversationChat, data.runId), { signal: request.signal, onUnexpected: error => console.error('[dua-chat] stream failed', error?.name) });
   }
   const userTurnFailed = await saveConversationUserTurn(conversationChat, request.signal);
   if (userTurnFailed) return userTurnFailed;
@@ -824,7 +835,7 @@ async function handleBuildChat(request, data, provider, { env, fetcher, startedA
   };
   const start = { repository: prepared.repository, branch: prepared.branch, files: [], rounds: 0, searches: 0 };
   if (data.stream === true) {
-    return eventStreamResponse(async (send, streamSignal) => {
+    return eventStreamResponse(stoppable(async (send, streamSignal) => {
       let assistantText = '';
       let streamFailed = false;
       let doneEvent = null;
@@ -867,7 +878,7 @@ async function handleBuildChat(request, data, provider, { env, fetcher, startedA
         if (saveNotice) send({ type: 'notice', message: saveNotice });
       }
       if (doneEvent) send(doneEvent);
-    }, { signal, onUnexpected: error => console.error('[dua-build] stream failed', error?.name) });
+    }, conversationChat, data.runId), { signal, onUnexpected: error => console.error('[dua-build] stream failed', error?.name) });
   }
   try {
     const result = await run(signal);
