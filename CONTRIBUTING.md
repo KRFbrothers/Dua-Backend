@@ -35,8 +35,9 @@ GitHub Actions when you open a pull request (`AGENTS.md` rule 4.17).
 Node floor is 24 (`.nvmrc`, `engines` in `apps/api/package.json`). The only runtime dependencies are
 `unpdf` and `cfb`.
 
-There is no build step, no linter, no formatter and no type checker. Do not write "lint passed" in a
-pull request, because there is nothing to pass.
+There is no build step and no formatter. Lint and type checks (Ruff, Pyright, `node --check`, and
+pinned ESLint) run only in CI, in the `guardrails` job of `.github/workflows/checks.yml`: never write
+"lint passed" in a pull request without reading that job's result.
 
 ---
 
@@ -52,18 +53,27 @@ pull request, because there is nothing to pass.
 
 ## 4. What CI runs
 
-`.github/workflows/checks.yml` runs on every pull request and on push to `main`:
+`.github/workflows/checks.yml` (`Project checks`) runs on every pull request, on push to `main`, and on manual dispatch:
 
 | Job | Command |
 |---|---|
 | `google-cloud` | `pytest` on `apps/ai-engine/tests`, mocked and then with the real ADK SDK |
 | `backend` | `npm run test:ci` in `apps/api` |
+| `guardrails` | `node scripts/check-duplicate-files.mjs`, Gitleaks secret scan, Ruff, Pyright on changed files, report-only `pip-audit`, `node --check` across all JS directories (`apps/api/src`, `apps/api/test`, `apps/api/scripts`, `apps/dua-helper`, `scripts`), and pinned ESLint (`eslint@9.39.5`) on changed `.mjs` files across those directories on PRs and pushes to `main` |
+| `docker` | Path-filtered Docker Buildx builds (`push: false`) for `apps/api` and `apps/ai-engine` on PRs; builds both on `main` and manual dispatch |
 
-`.github/workflows/duplicate-files.yml` runs on the same triggers and fails when the same fact gets a
-second home: a file name that appears twice, two byte-identical files, a second doc claiming a topic
-that already has a canonical file, or two `.md` files that are mostly the same lines. Run it locally
-with `node scripts/check-duplicate-files.mjs` (`--verbose` shows the allowlisted cases and why each
-one is allowed).
+To verify container builds locally before pushing:
+
+```bash
+docker build --tag dua-api:local apps/api
+docker build --tag dua-ai-engine:local apps/ai-engine
+```
+
+The duplicate-file check in `guardrails` fails when the same fact gets a second home: a file name that
+appears twice, two byte-identical files, a second doc claiming a topic that already has a canonical
+file, or two `.md` files that are mostly the same lines. Run it locally with
+`node scripts/check-duplicate-files.mjs` (`--verbose` shows the allowlisted cases and why each one is
+allowed).
 
 Two checks are manual and never run in CI, because both need a live Supabase project:
 
