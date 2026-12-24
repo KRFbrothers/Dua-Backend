@@ -2,6 +2,7 @@
 
 import logging
 import re
+from email.message import Message
 from io import BytesIO
 from urllib.error import HTTPError
 
@@ -82,7 +83,7 @@ def test_imagine_missing_migration_hides_doc_reference_and_logs_diagnostic(monke
     monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "service-key")
 
     def fake_call(_request, limit=65536):
-        raise HTTPError("https://example.supabase.co/rest/v1/rpc/dua_consume_imagine", 404, "Not Found", {}, BytesIO(b"{}"))
+        raise HTTPError("https://example.supabase.co/rest/v1/rpc/dua_consume_imagine", 404, "Not Found", Message(), BytesIO(b"{}"))
 
     monkeypatch.setattr(imagine, "_call", fake_call)
 
