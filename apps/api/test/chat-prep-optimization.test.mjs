@@ -3,9 +3,14 @@ import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { handleService } from '../src/server/service-handler.mjs';
 import { guardChatAccess } from '../src/core/access-policy.mjs';
+import { resetFileContextCache } from '../src/core/file-context.mjs';
 import { initOwnerSupabase } from '../src/core/supabase-handler.mjs';
 import { readEvents, sse, sseResponse } from './helpers.mjs';
 import { filesEnv, path as storagePath, SUPA, UID } from './files-helpers.mjs';
+
+test.beforeEach(() => {
+  resetFileContextCache();
+});
 
 const OWNER_EMAIL = 'owner@example.com';
 const CID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';

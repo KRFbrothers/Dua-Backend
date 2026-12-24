@@ -23,18 +23,17 @@ export function router(routes, { email = 'owner@example.com' } = {}) {
   fetcher.find = prefix => calls.filter(call => call.url.startsWith(prefix));
   return fetcher;
 }
-/** Storage routes: signed download URLs (POST /object/sign batch and single) + byte downloads (GET ?token=) for {path: Buffer}. */
+/** Storage routes: batch + single signed download URLs (POST /object/sign) + byte downloads (GET ?token=) for {path: Buffer}. */
 export function storageRoutes(objects) {
   const batchUrl = SUPA + '/storage/v1/object/sign/dua-files';
   const prefix = batchUrl + '/';
   return [
-    [(url, init) => init.method === 'POST' && url === batchUrl, (_url, _init, call) => Response.json(
-      (call.json?.paths || []).map(objectPath => (
-        objects[objectPath]
-          ? { path: objectPath, signedURL: `/object/sign/dua-files/${objectPath}?token=signed-${objectPath.split('/')[1]}` }
-          : { path: objectPath, error: 'Object not found', signedURL: null }
-      ))
-    )],
+    [(url, init) => init.method === 'POST' && url === batchUrl, (url, init) => {
+      const { paths = [] } = JSON.parse(init.body || '{}');
+      return Response.json(paths.map(objectPath => objects[objectPath]
+        ? { path: objectPath, signedURL: `/object/sign/dua-files/${objectPath}?token=signed-${objectPath.split('/')[1]}` }
+        : { path: objectPath, error: 'Object not found' }));
+    }],
     [(url, init) => init.method === 'POST' && url.startsWith(prefix), url => {
       const objectPath = decodeURIComponent(url.slice(prefix.length));
       return objects[objectPath] ? Response.json({ signedURL: `/object/sign/dua-files/${objectPath}?token=signed-${objectPath.split('/')[1]}` }) : Response.json({ statusCode: '404', error: 'not_found', message: 'Object not found' }, { status: 400 });
