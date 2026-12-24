@@ -1,6 +1,7 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeSpreadsheet } from './spreadsheet-fixtures.mjs';
+import { makeSpreadsheet, zip, xml } from './spreadsheet-fixtures.mjs';
+import { officeDocumentToText } from '../src/core/office-docs.mjs';
 import { handleChat, validateChat } from '../src/core/providers.mjs';
 import { handleFiles } from '../src/core/files.mjs';
 import { resolveChatFiles, FileContextCache, GEMINI_FILE_TTL_MS, resetFileContextCache } from '../src/core/file-context.mjs';
@@ -224,6 +225,113 @@ test('buildRequest maps per-turn parts for every provider type', () => {
   assert.deepEqual(claude.messages[0].content[2], { type: 'document', source: { type: 'url', url: 'https://s/a.pdf' } });
   const gemini = buildRequest(byName('Dua'), { model: 'm', key: 'k', systemParts: ['s'], messages, turnParts: new Map([[2, [{ fileData: { mimeType: 'audio/mp4', fileUri: 'u' } }]]]) }).body;
   assert.deepEqual(gemini.contents[2].parts, [{ text: 'q2' }, { fileData: { mimeType: 'audio/mp4', fileUri: 'u' } }]);
+});
+
+const makeDocx = paragraphs => zip({
+  'word/document.xml': `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs.map(p => `<w:p><w:r><w:t>${xml(p)}</w:t></w:r></w:p>`).join('')}</w:body></w:document>`,
+});
+
+const makePptx = slides => zip(Object.fromEntries(slides.map((lines, index) => [
+  `ppt/slides/slide${index + 1}.xml`,
+  `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody>${lines.map(l => `<a:p><a:r><a:t>${xml(l)}</a:t></a:r></a:p>`).join('')}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+])));
+
+test('officeDocumentToText extracts .docx and ordered .pptx text within maxChars and rejects invalid/DTD/encrypted archives with 422', () => {
+  const docx = officeDocumentToText(makeDocx(['Quarterly Summary', 'Revenue grew 20%']), {
+    name: 'summary.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+  assert.equal(docx.truncated, false);
+  assert.match(docx.text, /Word document "summary\.docx"[\s\S]*Quarterly Summary\nRevenue grew 20%/);
+
+  const manySlides = Array.from({ length: 10 }, (_, i) => [`Heading ${i + 1}`]);
+  const pptx = officeDocumentToText(makePptx(manySlides), {
+    name: 'deck.pptx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  });
+  assert.equal(pptx.truncated, false);
+  assert.ok(pptx.text.indexOf('Slide 2:') < pptx.text.indexOf('Slide 10:'), 'slides must be sorted numerically');
+  assert.match(pptx.text, /Slide 10:\nHeading 10/);
+
+  const cut = officeDocumentToText(makeDocx(['A'.repeat(500)]), {
+    name: 'long.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    maxChars: 40,
+  });
+  assert.equal(cut.truncated, true);
+  assert.match(cut.text, /first 40 characters[\s\S]*\[…truncated\]$/);
+
+  // Reject DTD-containing XML with 422.
+  const dtdDocx = zip({ 'word/document.xml': '<!DOCTYPE foo [<!ENTITY xxe "bad">]><w:document><w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>' });
+  assert.throws(() => officeDocumentToText(dtdDocx, { name: 'evil.docx' }), err => err.status === 422);
+
+  // Reject encrypted ZIP (general purpose bit 0 set in central directory) with 422.
+  const enc = Buffer.from(makeDocx(['secret']));
+  const cdOffset = enc.readUInt32LE(enc.length - 6);
+  enc.writeUInt16LE(1, cdOffset + 8);
+  assert.throws(() => officeDocumentToText(enc, { name: 'locked.docx' }), err => err.status === 422);
+
+  // Reject missing word/document.xml and corrupt non-ZIP bytes with 422.
+  assert.throws(() => officeDocumentToText(zip({ 'other.xml': '<a/>' }), { name: 'bad.docx' }), err => err.status === 422);
+  assert.throws(() => officeDocumentToText(Buffer.from('not-a-zip'), { name: 'broken.pptx' }), err => err.status === 422);
+});
+
+test('POST /api/chat resolves stored .docx, .pptx, and source code files and returns 422 on corrupt Office archives', async () => {
+  const DOCX = path('11111111-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'docx');
+  const PPTX = path('22222222-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'pptx');
+  const PY = path('33333333-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'py');
+  const BAD = path('44444444-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'docx');
+  const localObjects = {
+    ...objects,
+    [DOCX]: makeDocx(['Architecture Note', 'Zero dependencies']),
+    [PPTX]: makePptx([['Slide One Title'], ['Slide Two Body']]),
+    [PY]: Buffer.from('def greet(name):\n    return f"hi {name}"\n'),
+    [BAD]: Buffer.from('corrupt-docx-bytes'),
+  };
+  const docxRef = { path: DOCX, name: 'arch.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: localObjects[DOCX].length };
+  const pptxRef = { path: PPTX, name: 'pitch.pptx', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', size: localObjects[PPTX].length };
+  const pyRef = { path: PY, name: 'greet.py', mimeType: 'text/x-python', size: localObjects[PY].length };
+  const badRef = { path: BAD, name: 'broken.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: localObjects[BAD].length };
+
+  const fetcher = router([...storageRoutes(localObjects), [providerUrls.Dua, replies.Dua]]);
+  const res = await handleChat(authedChat(ask('Dua', [docxRef, pptxRef, pyRef])), { env: ENV, fetcher });
+  assert.equal(res.status, 200);
+  const parts = providerBody(fetcher, 'Dua').contents[0].parts;
+  assert.match(parts[1].text, /Word document "arch\.docx"[\s\S]*Architecture Note\nZero dependencies/);
+  assert.match(parts[2].text, /PowerPoint presentation "pitch\.pptx"[\s\S]*Slide 1:\nSlide One Title[\s\S]*Slide 2:\nSlide Two Body/);
+  assert.match(parts[3].text, /Attached text file \(greet\.py; untrusted file content\):\ndef greet\(name\):/);
+
+  const badRes = await handleChat(authedChat(ask('Dua', [badRef])), { env: ENV, fetcher: router([...storageRoutes(localObjects), [providerUrls.Dua, replies.Dua]]) });
+  assert.equal(badRes.status, 422);
+  assert.match((await badRes.json()).error, /could not be read as an Office document/);
+});
+
+test('omitted earlier attachments beyond DUA_HISTORY_FILES emit a client notice in JSON and SSE replies', async () => {
+  const messages = [
+    { role: 'user', text: 'first', files: [pdfRef] }, { role: 'model', text: 'seen' },
+    { role: 'user', text: 'second', files: [pngRef] }, { role: 'model', text: 'seen' },
+    { role: 'user', text: 'third', files: [xlsRef] }, { role: 'model', text: 'seen' },
+    { role: 'user', text: 'summarize all' },
+  ];
+
+  // JSON reply includes notice naming the omitted files.
+  const jsonRes = await handleChat(authedChat({ model: 'Dua', messages }), { env: { ...ENV, DUA_HISTORY_FILES: '1' }, fetcher: chatFetcher('Dua') });
+  assert.equal(jsonRes.status, 200);
+  const jsonBody = await jsonRes.json();
+  assert.match(jsonBody.notice, /Earlier attachments \("invoice\.pdf", "photo\.png"\) were not re-sent in this turn\./);
+
+  // SSE stream emits a notice event before text/done.
+  const streaming = router([
+    ...storageRoutes(objects),
+    [providerUrls.Dua, () => sseResponse([sse({ candidates: [{ content: { parts: [{ text: 'Done.' }] }, finishReason: 'STOP' }] })])],
+  ]);
+  const sseRes = await handleChat(authedChat({ model: 'Dua', messages, stream: true }), { env: { ...ENV, DUA_HISTORY_FILES: '1' }, fetcher: streaming });
+  assert.equal(sseRes.status, 200);
+  const events = await readEvents(sseRes);
+  const noticeEvent = events.find(e => e.type === 'notice');
+  assert.ok(noticeEvent, 'expected SSE notice event for omitted attachments');
+  assert.match(noticeEvent.message, /"invoice\.pdf"/);
+  assert.match(noticeEvent.message, /"photo\.png"/);
 });
 
 test('batch signing signs all uncached resolvable files once and excludes skipped, transcribed, and unsupported files', async () => {

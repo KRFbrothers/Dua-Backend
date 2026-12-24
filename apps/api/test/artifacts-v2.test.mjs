@@ -241,15 +241,31 @@ test('auto-save writes one chat artifact plus version 1 with the owner token, ne
   assert.equal(artifact.body.conversation_id, CONV);
   assert.equal(artifact.body.agent_id, 'ui-critic');
   assert.equal(artifact.body.owner_id, UID);
-  assert.equal(artifact.body.size_bytes, Buffer.byteLength(page));
+  const expectedPage = page
+    .replace(/^<!doctype html>/i, '<!DOCTYPE html>')
+    .replace('<html>', '<html lang="en">');
+  assert.equal(artifact.body.size_bytes, Buffer.byteLength(expectedPage, 'utf8'));
   assert.match(artifact.body.artifact_id, /^art_[0-9a-f]{20}$/);
   assert.equal(version.body.artifact_id, artifact.body.artifact_id);
   assert.equal(version.body.version_num, 1);
-  assert.equal(version.body.content, page.replace(/^<!doctype html>/i, '<!DOCTYPE html>'));
+  assert.equal(version.body.content, expectedPage);
   for (const c of calls) {
     assert.equal(c.headers.get('authorization'), 'Bearer user-token');
     assert.equal(c.headers.get('apikey'), env.SUPABASE_ANON_KEY);
   }
+});
+
+test('auto-save injects lang and detected title into an untitled website page', async () => {
+  const { calls, fetcher, finished } = autosaveFetcher();
+  const untitledPage = `<!doctype html><html><body><h1>Cafe Menu</h1>${'<p>Fresh coffee.</p>'.repeat(20)}</body></html>`;
+  triggerArtifactAutoSave({
+    assistantText: '```html\n' + untitledPage + '\n```',
+    userText: 'Make a cafe menu',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await finished;
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].body.content, /<html lang="en"><head><title>Cafe Menu<\/title><\/head>/);
 });
 
 test('auto-save sanitizes a website page before storing the artifact and version', async () => {
@@ -274,6 +290,40 @@ test('auto-save writes nothing when website sanitization leaves no page', async 
   const hiddenPage = '<script><html><body>' + 'hidden page content. '.repeat(20) + '</body></html></script>';
   triggerArtifactAutoSave({
     assistantText: '```html\n' + hiddenPage + '\n```',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls, []);
+});
+
+test('auto-save sanitizes inline SVG blocks before storing the artifact and version', async () => {
+  const { calls, fetcher, finished } = autosaveFetcher();
+  const dirtySvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">'
+    + '<title>Logo</title><circle cx="50" cy="50" r="40" fill="url(#g1)"/>'
+    + '<foreignObject><iframe srcdoc="inert-marker"></iframe></foreignObject>'
+    + '<script>alert(1)</script><use href="https://evil.example/sprite.svg#a"/>'
+    + '<set attributeName="href" to="javascript:alert(1)"/></svg>';
+  triggerArtifactAutoSave({
+    assistantText: 'Here is the logo:\n```svg\n' + dirtySvg + '\n```',
+    owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
+  });
+  await finished;
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].body.kind, 'image');
+  assert.equal(calls[0].body.size_bytes, Buffer.byteLength(calls[1].body.content, 'utf8'));
+  const saved = calls[1].body.content;
+  assert.doesNotMatch(saved, /foreignObject|iframe|srcdoc|inert-marker|script|onload|evil\.example|javascript:/i);
+  assert.match(saved, /<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 100 100">/);
+  assert.match(saved, /<circle cx="50" cy="50" r="40" fill="url\(#g1\)"\/>/);
+});
+
+test('auto-save skips saving when inline SVG sanitization yields empty content', async () => {
+  const calls = [];
+  const fetcher = async (url, init) => { calls.push({ url: String(url), body: JSON.parse(init.body) }); return new Response(null, { status: 201 }); };
+  const brokenSvg = '<svg><script>alert(1)</svg>';
+  triggerArtifactAutoSave({
+    assistantText: '```svg\n' + brokenSvg + '\n```',
     owner: { user: { id: UID }, token: 'user-token' }, env, fetcher,
   });
   await new Promise(resolve => setTimeout(resolve, 20));

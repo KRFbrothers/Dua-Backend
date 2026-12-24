@@ -580,7 +580,8 @@ def test_save_chat_artifact_writes_a_chat_row_and_version_one_with_the_owner_tok
     assert row["size_bytes"] == len(ARTIFACT_PAGE.encode()) and row["title"] == "Bakery Landing"
     assert row["preview"] and "<" not in row["preview"] and len(row["preview"]) <= agent_context.ARTIFACT_PREVIEW_MAX
     assert version == {"owner_id": "verified-owner", "artifact_id": artifact_id, "version_num": 1,
-                       "content": ARTIFACT_PAGE, "prompt_note": "Saved from chat"}
+                       "content": ARTIFACT_PAGE.replace("<!doctype html>", "<!DOCTYPE html>", 1),
+                       "prompt_note": "Saved from chat"}
     assert all(p.get_header("Authorization") == "Bearer owner-token-xyz" for p in posts)
     assert "service-role-must-not-leak" not in str([p.header_items() for p in posts])
 

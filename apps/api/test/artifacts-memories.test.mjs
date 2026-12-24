@@ -523,18 +523,18 @@ test('Phase 4B: revise returns 503 when Gemini is not configured', async () => {
 
 test('Phase 4B: revise does not save placeholder text when the model returns nothing', async () => {
   const cases = [
-    ['empty text', () => Response.json({ candidates: [{ content: { parts: [{ text: '   ' }] } }] })],
-    ['non-OK', () => Response.json({ error: 'unavailable' }, { status: 503 })],
-    ['thrown request', () => { throw new Error('gemini down'); }],
+    ['empty text', () => Response.json({ candidates: [{ content: { parts: [{ text: '   ' }] } }] }), 'Artifact revision failed. Retry.'],
+    ['non-OK', () => Response.json({ error: 'unavailable' }, { status: 503 }), 'Gemini service abhi unavailable hai (HTTP 503). Thodi der baad retry karein.'],
+    ['thrown request', () => { throw new Error('gemini down'); }, 'Artifact revision failed. Retry.'],
   ];
-  for (const [label, gemini] of cases) {
+  for (const [label, gemini, expectedError] of cases) {
     const { artifacts, versions, routes } = studioStore();
     const fetcher = router([...routes, [url => url.includes(':generateContent'), gemini]]);
     artifacts.push({ owner_id: UID, artifact_id: 'art_doc_3', title: 'Notes', type: 'Code', timestamp: 'Today', size_bytes: 10, url: null, created_at_ms: 1000, updated_at_ms: 1000 });
 
     const res = await handleService(call('POST', '/api/artifacts/art_doc_3/revise', { instruction: 'Rewrite the introduction' }), { env, fetcher });
     assert.equal(res.status, 502, label);
-    assert.equal((await res.json()).error, 'Artifact revision failed. Retry.', label);
+    assert.equal((await res.json()).error, expectedError, label);
     assert.equal(versions.length, 0, label);
     assert.equal(artifacts[0].size_bytes, 10, label);
     assert.equal(artifacts[0].updated_at_ms, 1000, label);
@@ -637,6 +637,29 @@ test('a website artifact saves one HTML page and drops scripts that load an outs
   assert.equal(Buffer.byteLength(json.version.content, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
 });
 
+test('website generate and AI revise pass artifact title and normalize metadata', async () => {
+  const { artifacts, versions, routes } = studioStore();
+  const fetcher = router([
+    ...routes,
+    [PAGE_URL, () => Response.json({ html: '<!DOCTYPE html><html><body><h1>Cafe</h1><img src="https://evil.example/hero.png" alt="Hero photo"></body></html>' })],
+    [url => url.includes(':generateContent'), () => Response.json({ candidates: [{ content: { parts: [{ text: '<!DOCTYPE html><html><head></head><body><h1>Cafe v2</h1></body></html>' }] } }] })],
+  ]);
+  artifacts.push(websiteArtifact('web_meta'));
+
+  const genRes = await handleService(call('POST', '/api/artifacts/web_meta/revise', { instruction: 'Make a cafe site' }), { env: websiteEnv, fetcher });
+  assert.equal(genRes.status, 201);
+  const genHtml = (await genRes.json()).version.content;
+  assert.match(genHtml, /<html lang="en"><head><title>Cafe page<\/title><\/head>/);
+  assert.equal(/<img\b/i.test(genHtml), false);
+  assert.match(genHtml, /Hero photo/);
+
+  const revRes = await handleService(call('POST', '/api/artifacts/web_meta/revise', { instruction: 'Update heading' }), { env: websiteEnv, fetcher });
+  assert.equal(revRes.status, 201);
+  const revHtml = (await revRes.json()).version.content;
+  assert.match(revHtml, /<html lang="en"><head><title>Cafe page<\/title><\/head>/);
+  assert.equal(versions.length, 2);
+});
+
 test('website HTML allows up to 100 KB intact after sanitization and rejects oversized HTML without slicing', () => {
   assert.equal(WEBSITE_HTML_MAX_BYTES, 100 * 1024);
   const outside = '<script src="https://evil.example/track.js">bad()</script>';
@@ -648,12 +671,12 @@ test('website HTML allows up to 100 KB intact after sanitization and rejects ove
   assert.match(saved, /^<!DOCTYPE html>/);
   assert.match(saved, /<\/body><\/html>$/);
 
-  const shell = '<!DOCTYPE html><html><body></body></html>';
-  const exactLimit = `<!DOCTYPE html><html><body>${'b'.repeat(WEBSITE_HTML_MAX_BYTES - Buffer.byteLength(shell, 'utf8'))}</body></html>`;
+  const shell = '<!DOCTYPE html><html lang="en"><head><title>Page</title></head><body></body></html>';
+  const exactLimit = `<!DOCTYPE html><html lang="en"><head><title>Page</title></head><body>${'b'.repeat(WEBSITE_HTML_MAX_BYTES - Buffer.byteLength(shell, 'utf8'))}</body></html>`;
   assert.equal(Buffer.byteLength(exactLimit, 'utf8'), WEBSITE_HTML_MAX_BYTES);
   assert.equal(prepareWebsiteHtml(exactLimit), exactLimit);
 
-  const oversized = `<!DOCTYPE html><html><body>${'b'.repeat(WEBSITE_HTML_MAX_BYTES - Buffer.byteLength(shell, 'utf8') + 1)}</body></html>`;
+  const oversized = `<!DOCTYPE html><html lang="en"><head><title>Page</title></head><body>${'b'.repeat(WEBSITE_HTML_MAX_BYTES - Buffer.byteLength(shell, 'utf8') + 1)}</body></html>`;
   assert.equal(prepareWebsiteHtml(oversized), '');
 
   const multiByteOversized = `<!DOCTYPE html><html><body>${'अ'.repeat(35_000)}</body></html>`;
@@ -815,7 +838,7 @@ test('Phase 2C: POST /api/artifacts/:id/edit saves manual edit and POST /api/art
   assert.equal(restoreRes.status, 201);
   const restoreBody = await restoreRes.json();
   assert.equal(restoreBody.version.versionNum, 3);
-  assert.equal(restoreBody.version.content, '<!DOCTYPE html><html><body><h1>V1</h1></body></html>');
+  assert.equal(restoreBody.version.content, '<!DOCTYPE html><html lang="en"><head><title>Landing Page</title></head><body><h1>V1</h1></body></html>');
   assert.equal(restoreBody.version.promptNote, 'Restored v1');
 
   const badRestore = await handleService(call('POST', '/api/artifacts/art_edit_1/restore', { versionId: '99999999-0000-4000-8000-000000000999' }), { env, fetcher });
@@ -1026,4 +1049,27 @@ test('paged memory list runs unreadCount in parallel and does not mask list fail
   const failed = await handleService(call('GET', '/api/memories?limit=10'), { env, fetcher: failFetcher });
   assert.equal(failed.status, 429);
 });
+
+test('prepareWebsiteHtml normalizes lang, escaped title, drops sourceless img, and stays idempotent within cap', () => {
+  const raw = '<!DOCTYPE html><html><head><title>   </title></head><body><h1>Menu</h1><img src="https://evil.example/a.png" alt="Cafe interior"><img src="data:image/png;base64,AAAA" alt="Logo"></body></html>';
+  const out = prepareWebsiteHtml(raw, { title: 'Cafe & <Menu>' });
+  assert.match(out, /<html lang="en">/);
+  assert.match(out, /<head><title>Cafe &amp; &lt;Menu&gt;<\/title><\/head>/);
+  assert.match(out, /Cafe interior/);
+  assert.match(out, /<img src="data:image\/png;base64,AAAA" alt="Logo">/);
+  assert.equal((out.match(/<img\b/gi) || []).length, 1);
+  assert.equal(prepareWebsiteHtml(out, { title: 'Cafe & <Menu>' }), out);
+
+  const spanish = prepareWebsiteHtml('<!DOCTYPE html><html lang="es"><body><h1>Hola</h1></body></html>', { title: 'Cafe Menu' });
+  assert.match(spanish, /<html lang="es"><head><title>Cafe Menu<\/title><\/head>/);
+
+  const huge = `<!DOCTYPE html><html><body>${'a'.repeat(WEBSITE_HTML_MAX_BYTES + 1000)}</body></html>`;
+  assert.equal(prepareWebsiteHtml(huge, { title: 'Huge Page' }), '');
+
+  const rawShell = '<!DOCTYPE html><html><body></body></html>';
+  const nearLimit = `<!DOCTYPE html><html><body>${'a'.repeat(WEBSITE_HTML_MAX_BYTES - Buffer.byteLength(rawShell, 'utf8') - 5)}</body></html>`;
+  assert.equal(Buffer.byteLength(nearLimit, 'utf8') <= WEBSITE_HTML_MAX_BYTES, true);
+  assert.equal(prepareWebsiteHtml(nearLimit, { title: 'Too Big After Metadata' }), '');
+});
+
 
