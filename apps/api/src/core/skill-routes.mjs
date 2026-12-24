@@ -1,21 +1,29 @@
 // Focused HTTP sub-handler for /api/skills and /api/skills/:id CRUD.
 import {
-  LIST_LIMIT,
   OFFICIAL_AGENT_ID,
   SKILL_COLUMNS,
+  SKILL_SUMMARY_COLUMNS,
   SLUG_REGEX,
   isObject,
   noStore,
   ok,
+  parseListLimit,
+  parseSummaryFields,
   presentSkill,
   readBody,
   upstreamFailure,
 } from './agent-shared.mjs';
 
-export async function handleSkillRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, starters, starterMap }) {
+export async function handleSkillRoutes(request, { url = new URL(request.url), parts, sub, db, rowsOf, ownerFilter, owner, starters, starterMap }) {
   // GET /api/skills
   if (parts.length === 2 && request.method === 'GET') {
-    const response = await db('dua_agent_skills', `?select=${SKILL_COLUMNS}&${ownerFilter}&order=updated_at.desc,id.asc&limit=${LIST_LIMIT}`, { method: 'GET' });
+    const parsedLimit = parseListLimit(url.searchParams.get('limit'));
+    if (parsedLimit.error) return noStore(parsedLimit.error, 400);
+    const parsedFields = parseSummaryFields(url.searchParams.get('fields'));
+    if (parsedFields.error) return noStore(parsedFields.error, 400);
+
+    const selectColumns = parsedFields.summary ? SKILL_SUMMARY_COLUMNS : SKILL_COLUMNS;
+    const response = await db('dua_agent_skills', `?select=${selectColumns}&${ownerFilter}&order=updated_at.desc,id.asc&limit=${parsedLimit.value}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status, 'Skills');
     const rows = await rowsOf(response);
     if (!rows) return noStore('Skills returned an invalid list.', 502);
@@ -23,21 +31,29 @@ export async function handleSkillRoutes(request, { parts, sub, db, rowsOf, owner
     const overrideMap = new Map(rows.map(r => [r.id, r]));
     const mergedStarters = starters.map(starter => {
       const override = overrideMap.get(starter.id);
-      if (!override) return { ...starter, agentId: OFFICIAL_AGENT_ID, enabled: true, isStarter: true, createdAt: null, updatedAt: null };
-      return {
-        id: starter.id,
-        agentId: override.agent_id || OFFICIAL_AGENT_ID,
-        title: override.title || starter.title,
-        summary: override.summary !== undefined ? override.summary : starter.summary,
-        body: override.body !== undefined ? override.body : starter.body,
-        enabled: override.enabled !== false,
-        isStarter: true,
-        createdAt: override.created_at,
-        updatedAt: override.updated_at,
-      };
+      const item = !override
+        ? { ...starter, agentId: OFFICIAL_AGENT_ID, enabled: true, isStarter: true, createdAt: null, updatedAt: null }
+        : {
+            id: starter.id,
+            agentId: override.agent_id || OFFICIAL_AGENT_ID,
+            title: override.title || starter.title,
+            summary: override.summary !== undefined ? override.summary : starter.summary,
+            body: override.body !== undefined ? override.body : starter.body,
+            enabled: override.enabled !== false,
+            isStarter: true,
+            createdAt: override.created_at,
+            updatedAt: override.updated_at,
+          };
+      if (parsedFields.summary) {
+        const { body: _body, ...rest } = item;
+        return rest;
+      }
+      return item;
     });
 
-    const customSkills = rows.filter(r => !starterMap.has(r.id)).map(r => presentSkill(r, false));
+    const customSkills = rows
+      .filter(r => !starterMap.has(r.id))
+      .map(r => presentSkill(r, false, { summary: parsedFields.summary }));
     return ok({ skills: [...mergedStarters, ...customSkills] });
   }
 

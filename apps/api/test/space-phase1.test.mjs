@@ -385,3 +385,80 @@ test('202612240001 rollback drops only what the forward file added and removes s
   const memoriesDrop = rollback.slice(rollback.indexOf('alter table public.dua_memories\n'));
   assert.doesNotMatch(memoriesDrop, /drop column if exists tags,/);
 });
+
+test('GET /api/memories supports fields=summary, avoids select=*, and starts unreadCount concurrently', async () => {
+  const bigBody = 'M'.repeat(15000);
+  const mem = spaceStore('dua_memories', 'memory_id', [
+    memoryRow('mem_big', { created_at: at(2), body: bigBody }),
+    memoryRow('mem_small', { created_at: at(1), body: 'short', read_at: at(1) }),
+  ]);
+  const fetcher = router([mem.route]);
+
+  const fullRes = await send(fetcher, 'GET', '/api/memories?limit=20');
+  assert.equal(fullRes.status, 200);
+  const fullText = await fullRes.text();
+  const fullSelect = new URL(dataCalls(fetcher).find(c => c.url.includes('order=created_at')).url).searchParams.get('select');
+  assert.notEqual(fullSelect, '*');
+  assert.ok(fullSelect.split(',').includes('body'));
+  assert.ok(!fullSelect.split(',').includes('tags_text'));
+  assert.equal(JSON.parse(fullText).memories[0].body, bigBody);
+
+  // Paged ?fields=summary omits body from PostgREST select= and from JSON items.
+  const pagedSummaryRes = await send(fetcher, 'GET', '/api/memories?limit=20&fields=summary');
+  assert.equal(pagedSummaryRes.status, 200);
+  const pagedSummaryCall = dataCalls(fetcher).filter(c => c.url.includes('order=created_at')).at(-1);
+  const summaryCols = new URL(pagedSummaryCall.url).searchParams.get('select').split(',');
+  assert.ok(!summaryCols.includes('body'));
+  assert.ok(!summaryCols.includes('tags_text'));
+  const pagedSummaryText = await pagedSummaryRes.text();
+  assert.ok(Buffer.byteLength(pagedSummaryText) < Buffer.byteLength(fullText), 'summary payload is smaller');
+  const pagedSummaryBody = JSON.parse(pagedSummaryText);
+  assert.equal(pagedSummaryBody.unread_count, 1);
+  assert.ok(pagedSummaryBody.memories.every(m => !Object.hasOwn(m, 'body')));
+
+  // Unpaged ?fields=summary also omits body.
+  const unpagedSummaryRes = await send(fetcher, 'GET', '/api/memories?fields=summary');
+  assert.equal(unpagedSummaryRes.status, 200);
+  const unpagedSummaryBody = await unpagedSummaryRes.json();
+  assert.ok(unpagedSummaryBody.memories.every(m => !Object.hasOwn(m, 'body')));
+
+  // Unknown fields value is rejected with 400 before calling Supabase.
+  const before = dataCalls(fetcher).length;
+  const badRes = await send(fetcher, 'GET', '/api/memories?limit=20&fields=verbose');
+  assert.equal(badRes.status, 400);
+  assert.equal(dataCalls(fetcher).length, before);
+
+  // Paged GET /api/memories starts unreadCount before the list query resolves.
+  let resolveList;
+  let resolveUnread;
+  const listDeferred = new Promise(resolve => { resolveList = resolve; });
+  const unreadDeferred = new Promise(resolve => { resolveUnread = resolve; });
+  let listStarted = false;
+  let unreadStarted = false;
+  const parallelFetcher = router([
+    [url => url.startsWith(`${SUPA}/rest/v1/dua_memories`), (_url, init) => {
+      const prefer = new Headers(init.headers).get('prefer') || '';
+      if (prefer.includes('count=exact')) {
+        unreadStarted = true;
+        return unreadDeferred;
+      }
+      listStarted = true;
+      return listDeferred;
+    }],
+  ]);
+  const pending = send(parallelFetcher, 'GET', '/api/memories?limit=10&fields=summary');
+  for (let i = 0; i < 20 && !(listStarted && unreadStarted); i++) await new Promise(r => setTimeout(r, 5));
+  assert.equal(listStarted, true);
+  assert.equal(unreadStarted, true, 'unreadCount must start before list query resolves');
+
+  resolveUnread(new Response(JSON.stringify([{ memory_id: 'mem_big' }]), {
+    status: 200,
+    headers: { 'content-type': 'application/json', 'content-range': '0-0/1' },
+  }));
+  resolveList(Response.json([memoryRow('mem_big', { created_at: at(2), body: bigBody })]));
+  const parallelRes = await pending;
+  assert.equal(parallelRes.status, 200);
+  const parallelBody = await parallelRes.json();
+  assert.equal(parallelBody.unread_count, 1);
+  assert.equal(Object.hasOwn(parallelBody.memories[0], 'body'), false);
+});
