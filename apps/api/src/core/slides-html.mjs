@@ -186,11 +186,23 @@ function unwrapHtmlFence(text) {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
+/** Validates and sanitizes slides HTML, returning `{ html }` or `{ html: '', error }`. */
+export function validateSlidesHtml(raw) {
+  const cleaned = sanitizeSlidesHtml(unwrapHtmlFence(raw)).trim();
+  if (!/<html[\s>]|<body[\s>]/i.test(cleaned)) {
+    return { html: '', error: 'Slides HTML must include <html> or <body> document tags.' };
+  }
+  if (Buffer.byteLength(cleaned, 'utf8') > SLIDES_HTML_MAX_BYTES) {
+    return { html: '', error: `Slides HTML exceeds the ${Math.round(SLIDES_HTML_MAX_BYTES / 1024)} KB size limit.` };
+  }
+  const slides = (cleaned.match(/<section[\s>]/gi) || []).length;
+  if (slides < SLIDES_MIN || slides > SLIDES_MAX) {
+    return { html: '', error: `Slides HTML must contain between ${SLIDES_MIN} and ${SLIDES_MAX} <section> slides (found ${slides}).` };
+  }
+  return { html: cleaned };
+}
+
 /** Fence off, cleaned, 5 to 10 slides, at most SLIDES_HTML_MAX_BYTES. '' means nothing may be saved. */
 export function prepareSlidesHtml(raw) {
-  const cleaned = sanitizeSlidesHtml(unwrapHtmlFence(raw)).trim();
-  if (!/<html[\s>]|<body[\s>]/i.test(cleaned)) return '';
-  if (Buffer.byteLength(cleaned, 'utf8') > SLIDES_HTML_MAX_BYTES) return '';
-  const slides = (cleaned.match(/<section[\s>]/gi) || []).length;
-  return slides >= SLIDES_MIN && slides <= SLIDES_MAX ? cleaned : '';
+  return validateSlidesHtml(raw).html;
 }

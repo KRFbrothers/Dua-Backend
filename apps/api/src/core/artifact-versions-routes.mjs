@@ -3,8 +3,9 @@ import { readJsonLimited } from './limited-json.mjs';
 import { StorageError, storageConfig, signDownload } from './storage.mjs';
 import { guardChatAccess } from './access-policy.mjs';
 import { artifactPreview } from './artifact-autosave.mjs';
-import { prepareSlidesHtml } from './slides-html.mjs';
-import { geminiModel } from './gemini.mjs';
+import { validateSlidesHtml } from './slides-html.mjs';
+import { validateWebsiteHtml } from './website-html.mjs';
+import { geminiModel, geminiUpstreamError } from './gemini.mjs';
 import {
   LIVE,
   MAX_BODY,
@@ -184,24 +185,50 @@ export async function handleArtifactSubAction(request, { id, action, base, heade
     const model = geminiModel(env);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const prompt = `You are an AI artifact editor in a collaborative studio.\n\nCurrent Content:\n${currentContent}\n\nRevision Instruction: ${instruction}\n\nGenerate the complete revised content for this artifact. Return ONLY the revised content without any introductory or conversational remarks.`;
+    const reviseSignal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
+    const isAbortError = error => error?.name === 'TimeoutError' || error?.name === 'AbortError' || reviseSignal.aborted;
+    let geminiRes;
     try {
-      const geminiRes = await fetcher(url, {
+      geminiRes = await fetcher(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
           generationConfig: { maxOutputTokens: 8192, temperature: 0.3 },
         }),
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(30000)]),
+        signal: reviseSignal,
       });
-      if (geminiRes.ok) {
-        const gJson = await geminiRes.json().catch(() => null);
-        revisedContent = gJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    } catch (error) {
+      if (isAbortError(error)) return withAccessHeaders(noStore('Artifact revision timed out. Retry.', 504), access);
+      return withAccessHeaders(noStore('Artifact revision failed. Retry.', 502), access);
+    }
+    if (!geminiRes.ok) {
+      try {
+        return withAccessHeaders(await geminiUpstreamError(geminiRes, reviseSignal), access);
+      } catch (error) {
+        if (isAbortError(error)) return withAccessHeaders(noStore('Artifact revision timed out. Retry.', 504), access);
+        return withAccessHeaders(noStore('Artifact revision failed. Retry.', 502), access);
       }
-    } catch {}
-    if (kind === 'website') revisedContent = prepareWebsiteHtml(revisedContent);
-    if (kind === 'slides') revisedContent = prepareSlidesHtml(revisedContent);
-    if (!revisedContent.trim()) return noStore('Artifact revision failed. Retry.', 502);
+    }
+    let gJson;
+    try {
+      gJson = await geminiRes.json();
+    } catch (error) {
+      if (isAbortError(error)) return withAccessHeaders(noStore('Artifact revision timed out. Retry.', 504), access);
+      return withAccessHeaders(noStore('Artifact revision failed. Retry.', 502), access);
+    }
+    revisedContent = gJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    if (!revisedContent.trim()) return withAccessHeaders(noStore('Artifact revision failed. Retry.', 502), access);
+    if (kind === 'website') {
+      const validated = validateWebsiteHtml(revisedContent);
+      if (!validated.html) return withAccessHeaders(noStore(validated.error, 422), access);
+      revisedContent = validated.html;
+    }
+    if (kind === 'slides') {
+      const validated = validateSlidesHtml(revisedContent);
+      if (!validated.html) return withAccessHeaders(noStore(validated.error, 422), access);
+      revisedContent = validated.html;
+    }
 
     const saved = await saveArtifactVersion(revisedContent, instruction);
     if (saved.errorResponse) return saved.errorResponse;

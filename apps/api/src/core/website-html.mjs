@@ -22,10 +22,20 @@ function capUtf8(text, maxBytes) {
   return last > 0 ? cut.slice(0, last + 1) : cut;
 }
 
+/** Validates and sanitizes website HTML, returning `{ html }` or `{ html: '', error }`. */
+export function validateWebsiteHtml(raw) {
+  const cleaned = sanitizeWebsiteHtml(unwrapHtmlFence(raw)).trim();
+  if (!/<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(cleaned)) {
+    return { html: '', error: 'Website HTML must include <!DOCTYPE html>, <html>, or <body> document tags.' };
+  }
+  const capped = capUtf8(cleaned, WEBSITE_HTML_MAX_BYTES).trim();
+  if (!/<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(capped)) {
+    return { html: '', error: 'Website HTML must include <!DOCTYPE html>, <html>, or <body> document tags.' };
+  }
+  return { html: capped };
+}
+
 /** Fence off, sanitize, then cap at WEBSITE_HTML_MAX_BYTES. Empty when it is not an HTML page. */
 export function prepareWebsiteHtml(raw) {
-  const cleaned = sanitizeWebsiteHtml(unwrapHtmlFence(raw)).trim();
-  if (!/<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(cleaned)) return '';
-  const capped = capUtf8(cleaned, WEBSITE_HTML_MAX_BYTES).trim();
-  return /<!doctype\s+html\b|<html[\s>]|<body[\s>]/i.test(capped) ? capped : '';
+  return validateWebsiteHtml(raw).html;
 }

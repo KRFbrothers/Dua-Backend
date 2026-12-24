@@ -341,6 +341,8 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
             type: 'error',
             message: body.error || `${agent.name} failed to reply.`,
             status: failed.status,
+            ...(Number.isInteger(body.upstreamStatus) ? { upstreamStatus: body.upstreamStatus } : {}),
+            ...(body.retryAfterSeconds ? { retryAfterSeconds: body.retryAfterSeconds } : {}),
             agentId: agent.id,
             agentName: agent.name,
           });
@@ -381,10 +383,15 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
 
     const failed = await reply(streamSignal, conversationChat ? trackedSend : send);
     if (failed) {
-      const body = await failed.json();
-      send({ type: 'error', message: body.error, status: failed.status,
+      const body = await failed.json().catch(() => ({}));
+      send({
+        type: 'error',
+        message: body.error || `${provider.name} failed to reply.`,
+        status: failed.status,
         ...(Number.isInteger(body.upstreamStatus) ? { upstreamStatus: body.upstreamStatus } : {}),
-        ...(body.retryAfterSeconds ? { retryAfterSeconds: body.retryAfterSeconds } : {}) });
+        ...(body.retryAfterSeconds ? { retryAfterSeconds: body.retryAfterSeconds } : {}),
+        ...(label || {}),
+      });
       return;
     }
     if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
@@ -436,34 +443,109 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   }
   const userTurnFailed = await saveConversationUserTurn(conversationChat, request.signal);
   if (userTurnFailed) return userTurnFailed;
+  if (conversationChat?.isMultiAgent) {
+    const agents = conversationChat.targetAgents;
+    const settled = await Promise.allSettled(agents.map(async agent => {
+      const agentData = withAgentPersonality(data, agent);
+      const agentRes = await generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: request.signal, auth });
+      if (!agentRes.ok) {
+        const errBody = await agentRes.json().catch(() => ({}));
+        return {
+          ok: false,
+          error: {
+            agentId: agent.id,
+            agentName: agent.name,
+            status: agentRes.status,
+            message: errBody.error || `${agent.name} failed to reply.`,
+            ...(Number.isInteger(errBody.upstreamStatus) ? { upstreamStatus: errBody.upstreamStatus } : {}),
+            ...(errBody.retryAfterSeconds ? { retryAfterSeconds: errBody.retryAfterSeconds } : {}),
+          },
+        };
+      }
+      const agentBody = await agentRes.json().catch(() => null);
+      if (!agentBody?.text) {
+        return {
+          ok: false,
+          error: {
+            agentId: agent.id,
+            agentName: agent.name,
+            status: 422,
+            message: `${agent.name} did not return a usable text response. Retry.`,
+          },
+        };
+      }
+      return { ok: true, agent, res: agentRes, body: agentBody };
+    }));
+
+    const replies = [];
+    const errors = [];
+    let primaryRes = null;
+    let primaryBody = null;
+    let saveFailed = false;
+
+    for (let index = 0; index < settled.length; index += 1) {
+      const outcome = settled[index];
+      const agent = agents[index];
+      if (outcome.status === 'rejected') {
+        errors.push({
+          agentId: agent.id,
+          agentName: agent.name,
+          status: aborted(outcome.reason, request.signal) ? 504 : 502,
+          message: aborted(outcome.reason, request.signal)
+            ? `${agent.name} response stopped or timed out. Retry.`
+            : `${agent.name} failed to reply.`,
+        });
+        continue;
+      }
+      if (!outcome.value.ok) {
+        errors.push(outcome.value.error);
+        continue;
+      }
+      const { res: agentRes, body: agentBody } = outcome.value;
+      if (!primaryBody) {
+        primaryRes = agentRes;
+        primaryBody = agentBody;
+      }
+      const agentNotice = await commitReply(conversationChat, { text: agentBody.text, agentId: agent.id, model, usage: agentBody.usage }, request.signal);
+      if (agentNotice) saveFailed = true;
+      replies.push({
+        agentId: agent.id,
+        agentName: agent.name,
+        text: agentBody.text,
+        usage: agentBody.usage,
+        ...(agentNotice ? { notice: agentNotice } : {}),
+      });
+    }
+
+    if (!replies.length) {
+      const firstError = errors[0] || { status: 502, message: 'All agents failed to reply. Retry.' };
+      return json(
+        {
+          error: firstError.message,
+          errors,
+          ...(Number.isInteger(firstError.upstreamStatus) ? { upstreamStatus: firstError.upstreamStatus } : {}),
+          ...(firstError.retryAfterSeconds ? { retryAfterSeconds: firstError.retryAfterSeconds } : {}),
+        },
+        firstError.status || 502,
+        firstError.retryAfterSeconds ? { 'Retry-After': String(firstError.retryAfterSeconds) } : {},
+      );
+    }
+
+    const errorNotice = errors.length
+      ? (errors.length === 1
+        ? `${errors[0].agentName} could not reply: ${errors[0].message}`
+        : `${errors.map(item => item.agentName).join(', ')} could not reply.`)
+      : null;
+    const groupNotice = joinNotice(primaryBody.notice, saveFailed ? SAVE_FAILED_NOTICE : null, errorNotice);
+    return json(
+      { ...primaryBody, ...(groupNotice ? { notice: groupNotice } : {}), replies, ...(errors.length ? { errors } : {}) },
+      primaryRes.status,
+      Object.fromEntries(primaryRes.headers.entries()),
+    );
+  }
   const res = await reply(request.signal);
   if (conversationChat && res.ok) {
     const body = await res.json();
-    if (conversationChat.isMultiAgent) {
-      const remainingAgents = conversationChat.targetAgents.slice(1);
-      const usage = body.usage;
-      const first = conversationChat.targetAgents[0];
-      const firstNotice = await commitReply(conversationChat, { text: body.text, agentId: first.id, model, usage }, request.signal);
-
-      const replies = [{ agentId: first.id, agentName: first.name, text: body.text, usage, ...(firstNotice ? { notice: firstNotice } : {}) }];
-      let saveFailed = Boolean(firstNotice);
-
-      await Promise.allSettled(remainingAgents.map(async agent => {
-        const agentData = withAgentPersonality(data, agent);
-        const extraRes = await generateChatReply(request, agentData, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal: request.signal, auth });
-        if (!extraRes.ok) return;
-        const extraBody = await extraRes.json().catch(() => null);
-        if (!extraBody?.text) return;
-        const u = extraBody.usage;
-        const extraNotice = await commitReply(conversationChat, { text: extraBody.text, agentId: agent.id, model, usage: u }, request.signal);
-        if (extraNotice) saveFailed = true;
-        replies.push({ agentId: agent.id, agentName: agent.name, text: extraBody.text, usage: u, ...(extraNotice ? { notice: extraNotice } : {}) });
-      }));
-
-      const groupNotice = joinNotice(body.notice, saveFailed ? SAVE_FAILED_NOTICE : null);
-      return json({ ...body, ...(groupNotice ? { notice: groupNotice } : {}), replies }, res.status, Object.fromEntries(res.headers.entries()));
-    }
-
     const saveNotice = await commitReply(conversationChat, { text: body.text, agentId: conversationChat.agentId, model, usage: body.usage }, request.signal);
     const replyNotice = joinNotice(body.notice, saveNotice);
     return json({ ...body, ...(replyNotice ? { notice: replyNotice } : {}) }, res.status, Object.fromEntries(res.headers.entries()));
