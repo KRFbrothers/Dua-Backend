@@ -9,6 +9,7 @@ import io
 import ipaddress
 import re
 import socket
+from typing import ClassVar
 from urllib.parse import urlsplit
 
 
@@ -103,7 +104,7 @@ class Desktop:
 
 
 class Android:
-    KEYCODES = {"enter": 66, "tab": 61, "escape": 111, "backspace": 67, "delete": 112, "space": 62,
+    KEYCODES: ClassVar[dict[str, int]] = {"enter": 66, "tab": 61, "escape": 111, "backspace": 67, "delete": 112, "space": 62,
                 "up": 19, "down": 20, "left": 21, "right": 22, "home": 3, "end": 123,
                 "pageup": 92, "pagedown": 93, "back": 4}
 

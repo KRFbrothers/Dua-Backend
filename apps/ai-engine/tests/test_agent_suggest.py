@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app as engine  # noqa: E402
-import dua_engine.agent.agent_suggest as agent_suggest  # noqa: E402
+import app as engine
+from dua_engine.agent import agent_suggest
 
 AGENTS = [{"id": "writer", "name": "Writer", "about": "Blog posts and captions"},
           {"id": "coach", "name": "Coach", "about": "Fitness plans"}]

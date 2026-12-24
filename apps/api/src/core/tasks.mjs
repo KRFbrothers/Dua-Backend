@@ -1,7 +1,7 @@
 // Dua AI tasks (/api/tasks, table dua_tasks) share the owner's Supabase login. Dua chat is a different route.
 // The engine plans and runs one step. This API saves the task so a closed app can resume it.
 import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { createUpstreamFailure, initOwnerSupabase } from './supabase-handler.mjs';
 import { EngineAuthError, engineEndpoint, resolveEngineHeaders } from './engine-client.mjs';
 import { createTaskEventWriter, readTaskEvents } from './task-events.mjs';
 
@@ -39,19 +39,15 @@ export async function handleTasks(request, { env = process.env, fetcher = fetch 
   if (parts.length === 4 && action === 'events' && request.method !== 'GET') return noStore('Method not allowed.', 405);
   if (parts.length === 4 && action !== 'events' && request.method !== 'POST') return noStore('Method not allowed.', 405);
 
-  let owner;
-  try { owner = await resolveOwner(request, { env, fetcher, feature: 'Dua AI' }); }
-  catch (error) { return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503); }
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore('Dua AI task storage is not configured.', 503);
-  const endpoint = `${base}/rest/v1/dua_tasks`;
-  const headers = { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json' };
-  const db = (path, init) => fetcher(endpoint + path, { redirect: 'error', ...init, headers: { ...headers, ...(init.headers || {}) }, signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });
-  // The event log lives in its own table, so it needs its own base path.
-  // task-events.mjs builds full /rest/v1/... paths, so this caller only adds the origin.
-  const eventsDb = (path, init) => fetcher(`${base}${path}`, { redirect: 'error', ...init, headers: { ...headers, ...(init.headers || {}) }, signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });
+  const ctx = await initOwnerSupabase(request, {
+    env,
+    fetcher,
+    feature: 'Dua AI',
+    configError: 'Dua AI task storage is not configured.',
+  });
+  if (ctx.response) return ctx.response;
+  const { owner, fetchPath: eventsDb } = ctx;
+  const db = (path, init) => ctx.db('dua_tasks', path, init);
   const log = (taskId, event, detail) => createTaskEventWriter({ db: eventsDb, ownerId: owner.user.id, taskId, signal: request.signal })(event, detail);
 
   const lockKey = `${owner.user.id}:${taskId || 'list'}`;
@@ -539,8 +535,11 @@ function engineUrl(env, path) {
   return engineEndpoint(env, path)?.href ?? null;
 }
 
-function upstreamFailure(status) {
-  if (status === 401 || status === 403) return noStore('Session expired. Sign in again to use Dua AI.', status);
-  if (status === 404 || status === 400) return noStore('Dua AI task storage is not installed. Apply the dua_tasks migration.', 503);
-  return noStore('Dua AI is temporarily unavailable. Retry.', 502);
-}
+const upstreamFailure = createUpstreamFailure({
+  unauthorized: 'Session expired. Sign in again to use Dua AI.',
+  forbidden: 'Session expired. Sign in again to use Dua AI.',
+  notFound: 'Dua AI task storage is not installed. Apply the dua_tasks migration.',
+  notFoundIncludesBadRequest: true,
+  rateLimited: null,
+  fallback: 'Dua AI is temporarily unavailable. Retry.',
+});

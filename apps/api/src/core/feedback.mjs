@@ -11,7 +11,7 @@
 // the anon key, so RLS (dua_feedback_events_*_own, dua_messages_select_own) and the composite foreign key
 // keep a row on the owner's own message. Only ids and statuses are logged, never message text.
 import { readJsonLimited } from './limited-json.mjs';
-import { resolveOwner, StorageError } from './storage.mjs';
+import { initOwnerSupabase } from './supabase-handler.mjs';
 import { isAiOwner } from './account.mjs';
 import { RequestRateLimiter } from './request-rate-limit.mjs';
 
@@ -58,26 +58,20 @@ export async function handleFeedback(request, { env = process.env, fetcher = fet
   if (!messageId) return noStore('Not found.', 404);
   if (!['GET', 'POST'].includes(request.method)) return noStore('Method not allowed.', 405);
 
-  let owner;
-  try {
-    owner = await resolveOwner(request, { env, fetcher, feature: FEATURE });
-  } catch (error) {
-    return noStore(error instanceof StorageError ? error.message : 'Account verification is unavailable. Retry.', error.status || 503);
-  }
-  if (!isAiOwner(owner.user, env)) return noStore('Only the Dua AI owner can rate replies.', 403);
-  const limited = rateLimiter.consume(owner.user.id, MINUTE_LIMIT);
-  if (!limited.allowed) return noStore('Too many requests. Retry shortly.', 429, { 'Retry-After': String(limited.retryAfterSeconds) });
-
-  const base = String(env.SUPABASE_URL || '').replace(/\/$/, '');
-  const key = String(env.SUPABASE_ANON_KEY || '');
-  if (!base.startsWith('https://') || !key || key.startsWith('sb_secret_')) return noStore('Feedback storage is not configured.', 503);
-  const db = (path, init = {}) => fetcher(`${base}/rest/v1/${path}`, {
-    redirect: 'error',
-    ...init,
-    headers: { apikey: key, Authorization: `Bearer ${owner.token}`, Accept: 'application/json', ...(init.headers || {}) },
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+  const ctx = await initOwnerSupabase(request, {
+    env,
+    fetcher,
+    feature: FEATURE,
+    configError: 'Feedback storage is not configured.',
+    afterOwner: owner => {
+      if (!isAiOwner(owner.user, env)) return noStore('Only the Dua AI owner can rate replies.', 403);
+      const limited = rateLimiter.consume(owner.user.id, MINUTE_LIMIT);
+      if (!limited.allowed) return noStore('Too many requests. Retry shortly.', 429, { 'Retry-After': String(limited.retryAfterSeconds) });
+      return null;
+    },
   });
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(owner.user.id)}`;
+  if (ctx.response) return ctx.response;
+  const { owner, rest: db, ownerFilter } = ctx;
 
   let body = null;
   if (request.method === 'POST') {

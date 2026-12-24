@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import threading
+from typing import Any
 
 import dua_engine.coding.coding_agent as coding
 
@@ -24,7 +25,8 @@ class Workspace:
     def __init__(self, github):
         self.github = github
         self.base_sha = None
-        self.tree_sha, self.pr_target = None, None
+        self.tree_sha = None
+        self.pr_target: dict[str, Any] | None = None
         self.entries = {}
         self.originals = {}
         self.staged = {}
@@ -67,7 +69,7 @@ class Workspace:
         workspace = cls(github)
         workspace.start(record["base_sha"])
         if record.get("pr_target") is not None:
-            import dua_engine.coding.coding_pr as coding_pr
+            from dua_engine.coding import coding_pr
             workspace.pr_target = coding_pr.clean_target(record["pr_target"], workspace.base_sha)
         for item in record["files"]:
             workspace.check_path(item["path"], write=True)
@@ -124,6 +126,8 @@ class Workspace:
         result, size = [], 0
         for name in self.instruction_paths(path):
             text = self.original(name)
+            if text is None:
+                raise coding.CodingError("Scoped AGENTS.md guidance could not be read.")
             size += len(text.encode("utf-8"))
             if size > MAX_INSTRUCTION_BYTES:
                 raise coding.CodingError("Scoped AGENTS.md guidance exceeds the workspace limit; narrow the task.")
@@ -131,8 +135,7 @@ class Workspace:
         return result
 
     def status(self, path=""):
-        import dua_engine.coding.coding_terminal as coding_terminal
-        import dua_engine.coding.coding_checkpoints as coding_checkpoints
+        from dua_engine.coding import coding_checkpoints, coding_terminal
         instructions = self.instructions(path)
         self.instructions_seen.update(item["path"] for item in instructions)
         return {"repository": self.github.repo, "base_sha": self.base_sha,
@@ -260,7 +263,7 @@ class Workspace:
                 if any(p not in self.instructions_seen for p in self.instruction_paths(item["path"])):
                     raise coding.CodingError("Read scoped AGENTS.md before proposing changes to this file.")
             result.update(files=files, base_sha=self.base_sha, repository=self.github.repo)
-            if repair:
+            if repair and self.pr_target is not None:  # checked above when repair is set
                 result["pr_target"] = dict(self.pr_target)
             return result
 

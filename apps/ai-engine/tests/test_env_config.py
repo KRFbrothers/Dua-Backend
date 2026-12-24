@@ -3,7 +3,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from env_config import env_int  # noqa: E402
+from env_config import env_int
 
 
 def test_env_int_reads_valid_and_falls_back(monkeypatch, capsys):
@@ -22,8 +22,8 @@ def test_bad_values_do_not_break_engine_imports(monkeypatch):
     for name in ("AGENT_MAX_STEPS", "AGENT_STEP_TOKENS", "CODING_MAX_STEPS", "AGENT_ANSWER_TOKENS", "CHAT_MAX_OUTPUT_TOKENS", "TITLE_TOKENS"):
         monkeypatch.setenv(name, "oops")
     monkeypatch.setenv("AGENT_MODEL", "")
-    import dua_engine.agent.agent_tools as agent_tools
-    import dua_engine.coding.coding_agent as coding_agent
+    from dua_engine.agent import agent_tools
+    from dua_engine.coding import coding_agent
     try:
         tools = importlib.reload(agent_tools)
         coding = importlib.reload(coding_agent)
@@ -37,7 +37,6 @@ def test_bad_values_do_not_break_engine_imports(monkeypatch):
 
 def test_daily_limits_fall_back_to_zero(monkeypatch):
     import app
-    import dua_engine.coding.coding_agent as coding_agent
     monkeypatch.setenv("AGENT_DAILY_TOKEN_LIMIT", "x")
     assert app.daily_token_limit() == 0
     monkeypatch.setenv("AGENT_DAILY_TOKEN_LIMIT", "-5")
@@ -47,7 +46,7 @@ def test_daily_limits_fall_back_to_zero(monkeypatch):
 def test_bad_values_do_not_break_agent_adk_import(monkeypatch):
     monkeypatch.setenv("AGENT_SUB_STEPS", "oops")
     monkeypatch.setenv("AGENT_ADK_SECONDS", "")
-    import dua_engine.agent.agent_adk as agent_adk
+    from dua_engine.agent import agent_adk
     try:
         adk = importlib.reload(agent_adk)
         assert adk.SUB_STEPS == 5 and adk.TOTAL_SECONDS == 300
@@ -59,8 +58,8 @@ def test_bad_values_do_not_break_agent_adk_import(monkeypatch):
 def test_output_caps_defaults_and_clamps(monkeypatch):
     # Separate imports keep the rest of the suite's app globals untouched.
     import json
-    from pathlib import Path
     import subprocess
+    from pathlib import Path
     root = Path(__file__).resolve().parents[1]
     cases = [(None, [0, 8192]), ("", [0, 8192]), ("oops", [0, 8192]),
              ("-5", [0, 1]), ("0", [0, 1]), ("64", [64, 64]),

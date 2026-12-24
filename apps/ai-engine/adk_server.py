@@ -52,6 +52,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except Exception as error:  # noqa: BLE001 - top-level startup boundary
+    except Exception as error:  # noqa: BLE001 - top-level startup boundary must never leak config or DB URLs
         print('ADK startup failed (' + type(error).__name__ + '); check server configuration.', file=sys.stderr)
         raise SystemExit(1)
