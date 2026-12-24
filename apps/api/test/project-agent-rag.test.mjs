@@ -106,7 +106,7 @@ test('POST /api/agent/chat rejects client projectInstructions/projectMemory and 
   });
   const missingRes = await handleService(missingReq, { env, fetcher: missingFetcher, logWriter: () => {} });
   assert.equal(missingRes.status, 409);
-  assert.ok(!missingFetcher.calls.some(c => c.url.startsWith(ENGINE)));
+  assert.ok(!missingFetcher.calls.some(c => new URL(c.url).origin === ENGINE));
 });
 
 test('POST /api/web/chat resolves server project context and forwards projectId to engine', async () => {
