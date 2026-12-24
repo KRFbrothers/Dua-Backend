@@ -18,7 +18,7 @@ const req = (payload = body, headers = {}, method = 'POST') => new Request(origi
   body: method === 'POST' ? (typeof payload === 'string' ? payload : JSON.stringify(payload)) : undefined
 });
 const run = (request, fetcher, extra = env) => handleService(request, { env: extra, fetcher, logWriter: () => {} });
-const user = email => Response.json({ id: '11111111-1111-4111-8111-111111111111', email });
+const user = email => Response.json({ id: '11111111-1111-4111-8111-111111111111', email, email_confirmed_at: '2026-01-01T00:00:00Z' });
 const usage = (used = 1) => Response.json({ allowed: true, used, resetAt: Math.floor(Date.now() / 1000) + 3600 });
 const done = () => sseResponse([sse({ type: 'text', delta: 'Hi' }, 'text'), sse({ type: 'done' }, 'done')]);
 

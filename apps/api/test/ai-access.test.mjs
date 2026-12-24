@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
 import { aiOwnerProblem, isAiOwner } from '../src/core/account.mjs';
 import { guardChatAccess } from '../src/core/access-policy.mjs';
+import { resolveOwner, StorageError } from '../src/core/storage.mjs';
 import { RequestRateLimiter } from '../src/core/request-rate-limit.mjs';
-import { filesEnv, router, UID } from './files-helpers.mjs';
+import { filesEnv, router, SUPA, UID } from './files-helpers.mjs';
 
 const OWNER = 'owner@example.com';
 const FRIEND = 'friend@example.com';
@@ -19,15 +20,19 @@ const aiAccess = async (env, fetcher) => {
   return (await response.json()).ai_access;
 };
 
-test('isAiOwner: every configured identifier must match; nothing configured or malformed is false', () => {
-  const owner = { id: UID, email: 'Owner@Example.com' };
+test('isAiOwner: every configured identifier must match; nothing configured, malformed, unconfirmed, or anonymous is false', () => {
+  const owner = { id: UID, email: 'Owner@Example.com', email_confirmed_at: '2026-01-01T00:00:00Z', is_anonymous: false };
   assert.equal(isAiOwner(owner, { DUA_ALLOWED_EMAIL: ` ${OWNER.toUpperCase()} ` }), true);
   assert.equal(isAiOwner(owner, { DUA_AI_OWNER_USER_ID: ` ${UID.toUpperCase()} ` }), true);
   assert.equal(isAiOwner(owner, { DUA_ALLOWED_EMAIL: OWNER, DUA_AI_OWNER_USER_ID: UID }), true);
   assert.equal(isAiOwner(owner, { allowedEmail: OWNER, aiOwnerUserId: UID }), true);
   assert.equal(isAiOwner({ ...owner, id: OTHER_ID }, { DUA_ALLOWED_EMAIL: OWNER, DUA_AI_OWNER_USER_ID: UID }), false);
   assert.equal(isAiOwner({ ...owner, email: FRIEND }, { DUA_ALLOWED_EMAIL: OWNER, DUA_AI_OWNER_USER_ID: UID }), false);
-  assert.equal(isAiOwner({ id: UID, email: FRIEND }, { DUA_ALLOWED_EMAIL: OWNER }), false);
+  assert.equal(isAiOwner({ id: UID, email: FRIEND, email_confirmed_at: '2026-01-01T00:00:00Z' }, { DUA_ALLOWED_EMAIL: OWNER }), false);
+  assert.equal(isAiOwner({ ...owner, email_confirmed_at: null }, { DUA_ALLOWED_EMAIL: OWNER, DUA_AI_OWNER_USER_ID: UID }), false);
+  assert.equal(isAiOwner({ ...owner, email_confirmed_at: '   ' }, { DUA_ALLOWED_EMAIL: OWNER, DUA_AI_OWNER_USER_ID: UID }), false);
+  assert.equal(isAiOwner({ id: UID, email: OWNER }, { DUA_ALLOWED_EMAIL: OWNER, DUA_AI_OWNER_USER_ID: UID }), false);
+  assert.equal(isAiOwner({ ...owner, is_anonymous: true }, { DUA_ALLOWED_EMAIL: OWNER, DUA_AI_OWNER_USER_ID: UID }), false);
   assert.equal(isAiOwner(owner, {}), false);
   assert.equal(isAiOwner(owner, { DUA_ALLOWED_EMAIL: 'not-an-email' }), false);
   assert.equal(isAiOwner(owner, { DUA_ALLOWED_EMAIL: OWNER, DUA_AI_OWNER_USER_ID: 'not-a-uuid' }), false);
@@ -72,4 +77,85 @@ test('the AI gate agrees with ai_access: owner passes, friend and member get 403
   assert.equal(member.calls.some(call => call.url.includes('/rest/v1/dua_members')), false, 'membership is never consulted for AI');
   const bad = await gate({ ...filesEnv, DUA_AI_OWNER_USER_ID: 'not-a-uuid' }, router([]));
   assert.equal(bad.response.status, 503);
+  assert.equal((await gate({ ...filesEnv, DUA_AI_OWNER_USER_ID: UID }, router([], { emailConfirmedAt: null }))).response.status, 403);
+  assert.equal((await gate({ ...filesEnv, DUA_AI_OWNER_USER_ID: UID }, router([], { isAnonymous: true }))).response.status, 403);
+});
+
+test('session: ai_access is false for unconfirmed or anonymous accounts and public user payload omits internal fields', async () => {
+  const env = { ...filesEnv, DUA_AI_OWNER_USER_ID: UID };
+  const confirmedRes = await handleService(session(), { env, fetcher: router([]) });
+  assert.equal(confirmedRes.status, 200);
+  const confirmedBody = await confirmedRes.json();
+  assert.equal(confirmedBody.ai_access, true);
+  assert.equal(Object.hasOwn(confirmedBody.user, 'email_confirmed_at'), false);
+  assert.equal(Object.hasOwn(confirmedBody.user, 'is_anonymous'), false);
+
+  assert.equal(await aiAccess(env, router([], { emailConfirmedAt: null })), false);
+  assert.equal(await aiAccess(env, router([], { emailConfirmedAt: '   ' })), false);
+  assert.equal(await aiAccess(env, router([], { isAnonymous: true })), false);
+});
+
+test('resolveOwner and GET /api/conversations enforce DUA_AI_OWNER_USER_ID, email_confirmed_at, and is_anonymous', async () => {
+  const env = { ...filesEnv, DUA_AI_OWNER_USER_ID: UID };
+  const convReq = () => new Request('https://dua.test/api/conversations', { headers: { authorization: 'Bearer user-token', 'x-dua-native': '1' } });
+
+  // Confirmed owner with matching email and UUID -> 200
+  const okFetcher = router([[`${SUPA}/rest/v1/dua_conversations`, () => Response.json([])]]);
+  const okRes = await handleService(convReq(), { env, fetcher: okFetcher });
+  assert.equal(okRes.status, 200);
+
+  // Case 1: Matching email but mismatched UUID -> 403 before any DB call
+  const mismatchFetcher = router([], { id: OTHER_ID, email: OWNER });
+  const mismatchRes = await handleService(convReq(), { env, fetcher: mismatchFetcher });
+  assert.equal(mismatchRes.status, 403);
+  assert.equal(mismatchFetcher.find(`${SUPA}/rest/v1/`).length, 0);
+
+  // Case 2: Null email_confirmed_at -> 403 before any DB call
+  const unconfirmedFetcher = router([], { id: UID, email: OWNER, emailConfirmedAt: null });
+  const unconfirmedRes = await handleService(convReq(), { env, fetcher: unconfirmedFetcher });
+  assert.equal(unconfirmedRes.status, 403);
+  assert.equal(unconfirmedFetcher.find(`${SUPA}/rest/v1/`).length, 0);
+
+  // Case 3: Blank email_confirmed_at -> 403
+  const blankFetcher = router([], { id: UID, email: OWNER, emailConfirmedAt: '   ' });
+  const blankRes = await handleService(convReq(), { env, fetcher: blankFetcher });
+  assert.equal(blankRes.status, 403);
+
+  // Case 4: is_anonymous: true -> 403 before any DB call
+  const anonFetcher = router([], { id: UID, email: OWNER, isAnonymous: true });
+  const anonRes = await handleService(convReq(), { env, fetcher: anonFetcher });
+  assert.equal(anonRes.status, 403);
+  assert.equal(anonFetcher.find(`${SUPA}/rest/v1/`).length, 0);
+
+  // Case 5: Malformed DUA_AI_OWNER_USER_ID -> 503 before calling Supabase at all
+  const badEnvFetcher = router([]);
+  const badEnvRes = await handleService(convReq(), { env: { ...filesEnv, DUA_AI_OWNER_USER_ID: 'not-a-uuid' }, fetcher: badEnvFetcher });
+  assert.equal(badEnvRes.status, 503);
+  assert.equal(badEnvFetcher.calls.length, 0);
+
+  // Reused auth path in resolveOwner also rejects mismatched UUID, unconfirmed email, and anonymous user
+  await assert.rejects(
+    resolveOwner(convReq(), {
+      env,
+      fetcher: router([]),
+      auth: { user: { id: OTHER_ID, email: OWNER, email_confirmed_at: '2026-01-01T00:00:00Z', is_anonymous: false }, token: 'user-token', url: SUPA },
+    }),
+    err => err instanceof StorageError && err.status === 403,
+  );
+  await assert.rejects(
+    resolveOwner(convReq(), {
+      env,
+      fetcher: router([]),
+      auth: { user: { id: UID, email: OWNER, email_confirmed_at: null, is_anonymous: false }, token: 'user-token', url: SUPA },
+    }),
+    err => err instanceof StorageError && err.status === 403,
+  );
+  await assert.rejects(
+    resolveOwner(convReq(), {
+      env,
+      fetcher: router([]),
+      auth: { user: { id: UID, email: OWNER, email_confirmed_at: '2026-01-01T00:00:00Z', is_anonymous: true }, token: 'user-token', url: SUPA },
+    }),
+    err => err instanceof StorageError && err.status === 403,
+  );
 });

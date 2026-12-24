@@ -68,7 +68,7 @@ export async function guardChatAccess(request, { env = {}, fetcher = env.fetcher
     token = reused.token;
     refreshed = Boolean(reused.refreshed);
   } else {
-    const session = await handleAccount(new Request(new URL('/api/account/session', request.url), { headers: request.headers, signal: request.signal }), { ...settings, allowTokenCache: true });
+    const session = await handleAccount(new Request(new URL('/api/account/session', request.url), { headers: request.headers, signal: request.signal }), { ...settings, allowTokenCache: true, includeVerificationFields: true });
     const setCookies = session.headers.getSetCookie?.() || [];
     for (const cookie of setCookies) headers.append('Set-Cookie', cookie);
     let details;

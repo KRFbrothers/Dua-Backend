@@ -8,9 +8,9 @@ export const filesEnv = { ...env, SUPABASE_URL: SUPA, SUPABASE_ANON_KEY: 'sb_pub
 export const path = (name = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', ext = 'pdf', uid = UID) => `${uid}/${name}.${ext}`;
 
 /** routes: [[predicate(url, init) | string prefix, handler(url, init, call)]]. Records {url, method, headers, body, json}. */
-export function router(routes, { email = 'owner@example.com' } = {}) {
+export function router(routes, { email = 'owner@example.com', id = UID, emailConfirmedAt = '2026-01-01T00:00:00Z', isAnonymous = false } = {}) {
   const calls = [];
-  const all = [[url => url === SUPA + '/auth/v1/user', () => Response.json({ id: UID, email })], ...routes];
+  const all = [[url => url === SUPA + '/auth/v1/user', () => Response.json({ id, email, email_confirmed_at: emailConfirmedAt, is_anonymous: isAnonymous })], ...routes];
   const fetcher = async (url, init = {}) => {
     url = String(url);
     const call = { url, method: init.method || 'GET', headers: new Headers(init.headers), body: init.body };
