@@ -5,12 +5,26 @@ import { requestOriginAllowed, allowedWebOrigins, configuredPublicOrigin } from 
 import { authRateLimiter } from './request-rate-limit.mjs';
 import { getRequestAuth, setRequestAuth } from './request-logging.mjs';
 const cookieNames={access:'dua_access',refresh:'dua_refresh'};
-export const TOKEN_CACHE_TTL_MS=30_000;
+export const DEFAULT_TOKEN_CACHE_TTL_SECONDS=60;
+export const MAX_TOKEN_CACHE_TTL_SECONDS=300;
+export const TOKEN_CACHE_TTL_MS=DEFAULT_TOKEN_CACHE_TTL_SECONDS*1000;
+export const TOKEN_CACHE_EXP_SAFETY_MARGIN_MS=5_000;
 export const TOKEN_CACHE_MAX_ENTRIES=64;
+export function authCacheTtlMs(env=process.env){
+ const raw=env?.DUA_AUTH_CACHE_TTL_SECONDS;
+ if(raw===undefined||raw===null||String(raw).trim()===''){
+  return DEFAULT_TOKEN_CACHE_TTL_SECONDS*1000;
+ }
+ const parsed=Number(raw);
+ if(!Number.isFinite(parsed))return DEFAULT_TOKEN_CACHE_TTL_SECONDS*1000;
+ const clamped=Math.min(Math.max(0,Math.trunc(parsed)),MAX_TOKEN_CACHE_TTL_SECONDS);
+ return clamped*1000;
+}
 // Isolated per fetcher function so custom test mock fetchers never leak state across tests or into global fetch.
 const tokenCaches=new WeakMap();
+const tokenInFlight=new WeakMap();
 function tokenCacheKey(url,token){
- return createHash('sha256').update(url).update('\0').update(token).digest('hex');
+ return createHash('sha256').update(String(url).trim().replace(/\/$/,'')).update('\0').update(token).digest('hex');
 }
 // Unverified JWT exp decode used ONLY to clamp a 200 OK /auth/v1/user cache entry downward; never used for auth decisions.
 function jwtExpMs(token){
@@ -25,6 +39,18 @@ function jwtExpMs(token){
 function cloneCachedUser(user){
  return {...user,tags:[...(user.tags||[])]};
 }
+function awaitWithSignal(promise,signal){
+ if(!signal)return promise;
+ if(signal.aborted)return Promise.reject(signal.reason||new DOMException('The operation was aborted.','AbortError'));
+ return new Promise((resolve,reject)=>{
+  const onAbort=()=>{reject(signal.reason||new DOMException('The operation was aborted.','AbortError'));};
+  signal.addEventListener('abort',onAbort,{once:true});
+  promise.then(
+   value=>{signal.removeEventListener('abort',onAbort);resolve(value);},
+   err=>{signal.removeEventListener('abort',onAbort);reject(err);}
+  );
+ });
+}
 function readCachedUser(fetcher,url,token,now=Date.now()){
  if(!url||!token)return null;
  const store=tokenCaches.get(fetcher);
@@ -37,11 +63,11 @@ function readCachedUser(fetcher,url,token,now=Date.now()){
  store.set(key,entry);
  return cloneCachedUser(entry.user);
 }
-function writeCachedUser(fetcher,url,token,user,now=Date.now()){
- if(!url||!token||!user)return;
- const maxExpiry=now+TOKEN_CACHE_TTL_MS;
+function writeCachedUser(fetcher,url,token,user,ttlMs=TOKEN_CACHE_TTL_MS,now=Date.now()){
+ if(!url||!token||!user||ttlMs<=0)return;
+ const maxExpiry=now+ttlMs;
  const expMs=jwtExpMs(token);
- const expiresAt=expMs!==null?Math.min(maxExpiry,expMs):maxExpiry;
+ const expiresAt=expMs!==null?Math.min(maxExpiry,expMs-TOKEN_CACHE_EXP_SAFETY_MARGIN_MS):maxExpiry;
  if(expiresAt<=now)return;
  let store=tokenCaches.get(fetcher);
  if(!store){store=new Map();tokenCaches.set(fetcher,store);}
@@ -55,9 +81,20 @@ function writeCachedUser(fetcher,url,token,user,now=Date.now()){
 }
 export function evictCachedToken(fetcher,url,token){
  if(!url||!token)return;
+ const key=tokenCacheKey(url,token);
  const store=tokenCaches.get(fetcher||fetch);
- if(!store)return;
- store.delete(tokenCacheKey(String(url).trim().replace(/\/$/,''),token));
+ if(store)store.delete(key);
+ const inFlight=tokenInFlight.get(fetcher||fetch);
+ const pending=inFlight?.get(key);
+ if(pending){pending.evicted=true;inFlight.delete(key);}
+}
+export function resetTokenCache(fetcher=fetch){
+ tokenCaches.delete(fetcher);
+ const inFlight=tokenInFlight.get(fetcher);
+ if(inFlight){
+  for(const pending of inFlight.values())pending.evicted=true;
+  tokenInFlight.delete(fetcher);
+ }
 }
 export function extractRequestToken(req){
  const bearer=req?.headers?.get('authorization')?.match(/^Bearer ([A-Za-z0-9._-]+)$/)?.[1];
@@ -183,7 +220,7 @@ export async function handleAccount(req,env={}){
  if(!requestOriginAllowed(req,url,env))return json({error:'Request origin is not allowed.'},403);
  if(!config)return url.pathname==='/api/account/session'?json({configured:false,user:null,ai_access:false}):json({error:'Supabase account setup is not configured.'},503);
  const headers=token=>({'apikey':config.key,'Authorization':'Bearer '+(token||config.key),'Content-Type':'application/json'});
- async function request(path,method,body,token){const response=await fetcher(config.url+path,{method,headers:headers(token),...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.any([req.signal,AbortSignal.timeout(15000)]),redirect:'error'});let data=null;if(response.status!==204){const text=await response.text();if(Buffer.byteLength(text)>5*1024*1024)throw Error('Response too large');try{data=JSON.parse(text);}catch{}}return {response,data};}
+ async function request(path,method,body,token,signal=AbortSignal.any([req.signal,AbortSignal.timeout(15000)])){const response=await fetcher(config.url+path,{method,headers:headers(token),...(body===undefined?{}:{body:JSON.stringify(body)}),signal,redirect:'error'});let data=null;if(response.status!==204){const text=await response.text();if(Buffer.byteLength(text)>5*1024*1024)throw Error('Response too large');try{data=JSON.parse(text);}catch{}}return {response,data};}
  function deliver(session){validSession(session);const user=publicUser(session.user);const expiresAt=Math.floor(Date.now()/1000)+(session.expires_in||3600);
   // Only a client with no Origin (the Android app) receives the refresh token in JSON.
   if(native)return {configured:true,user,session:{accessToken:session.access_token,refreshToken:session.refresh_token,expiresAt}};
@@ -204,22 +241,52 @@ export async function handleAccount(req,env={}){
   if(stored[cookieNames.access]&&stored[cookieNames.access]!==token)evictCachedToken(fetcher,config.url,stored[cookieNames.access]);
   setRequestAuth(null);
  };
+ const ttlMs=authCacheTtlMs(env);
  async function authenticated(useCache=false){
   if(token){
-   if(useCache&&!env.bypassTokenCache){
+   const cacheEnabled=useCache&&!env.bypassTokenCache&&ttlMs>0;
+   if(cacheEnabled){
     const cached=readCachedUser(fetcher,config.url,token);
     if(cached)return cached;
+    let inFlight=tokenInFlight.get(fetcher);
+    if(!inFlight){inFlight=new Map();tokenInFlight.set(fetcher,inFlight);}
+    const key=tokenCacheKey(config.url,token);
+    let pending=inFlight.get(key);
+    if(!pending){
+     const entry={evicted:false,promise:null};
+     entry.promise=(async()=>{
+      const result=await request('/auth/v1/user','GET',undefined,token,AbortSignal.timeout(15000));
+      if(result.response.ok){
+       const verified=publicUser(result.data);
+       if(!entry.evicted)writeCachedUser(fetcher,config.url,token,verified,ttlMs);
+       return {ok:true,user:verified};
+      }
+      if(result.response.status===401||result.response.status===403){
+       evictCachedToken(fetcher,config.url,token);
+       return {ok:false};
+      }
+      throw Error('Account unavailable');
+     })().finally(()=>{
+      if(inFlight.get(key)===entry)inFlight.delete(key);
+     });
+     entry.promise.catch(()=>{});
+     inFlight.set(key,entry);
+     pending=entry;
+    }
+    const outcome=await awaitWithSignal(pending.promise,req.signal);
+    if(outcome.ok)return cloneCachedUser(outcome.user);
+   }else{
+    const result=await request('/auth/v1/user','GET',undefined,token);
+    if(result.response.ok){
+     const verified=publicUser(result.data);
+     if(!env.bypassTokenCache&&ttlMs>0)writeCachedUser(fetcher,config.url,token,verified,ttlMs);
+     return verified;
+    }
+    if(result.response.status===401||result.response.status===403)evictCachedToken(fetcher,config.url,token);
+    else throw Error('Account unavailable');
    }
-   const result=await request('/auth/v1/user','GET',undefined,token);
-   if(result.response.ok){
-    const verified=publicUser(result.data);
-    if(!env.bypassTokenCache)writeCachedUser(fetcher,config.url,token,verified);
-    return verified;
-   }
-   if(result.response.status===401||result.response.status===403)evictCachedToken(fetcher,config.url,token);
-   else throw Error('Account unavailable');
   }
-  if(!native&&stored[cookieNames.refresh]){const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:stored[cookieNames.refresh]});if(result.response.ok){const session=validSession(result.data);token=session.access_token;extraCookies=web?[webRefreshCookie(session)]:sessionCookies(session);const verified=publicUser(session.user);if(!env.bypassTokenCache)writeCachedUser(fetcher,config.url,token,verified);return verified;}}
+  if(!native&&stored[cookieNames.refresh]){const result=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:stored[cookieNames.refresh]});if(result.response.ok){const session=validSession(result.data);token=session.access_token;extraCookies=web?[webRefreshCookie(session)]:sessionCookies(session);const verified=publicUser(session.user);if(!env.bypassTokenCache&&ttlMs>0)writeCachedUser(fetcher,config.url,token,verified,ttlMs);return verified;}}
   return null;
  }
  try{
@@ -268,34 +335,28 @@ export async function handleAccount(req,env={}){
    }
    return json({ok:true,message:'Password reset email sent.'});
   }
-  const emailAction=['/api/account/email-login','/api/account/email-signup','/api/account/password'].includes(url.pathname);
+  const emailAction=['/api/account/email-login','/api/account/password'].includes(url.pathname);
   if(emailAction){
    // The Dua AI website (served by dua-api itself) may sign in with email + password: only a
    // same-origin browser request (Origin equals this server's https origin; other origins were
-   // rejected above). Sign-up and password changes stay Android-only.
+   // rejected above). Password changes stay Android-only.
    const sameOriginWeb=!native&&req.headers.get('origin')===url.origin&&['','same-origin'].includes(req.headers.get('sec-fetch-site')||'');
    if(!native&&!web&&!(sameOriginWeb&&url.pathname==='/api/account/email-login'))return json({error:'Email authentication is only available from the Android app.'},400);
    if(!owner)return json({error:'Configure the owner email before using email authentication.'},503);
    if(req.method!==(url.pathname==='/api/account/password'?'PUT':'POST'))return json({error:'Method not allowed.'},405);
   }
-  if(['/api/account/email-login','/api/account/email-signup'].includes(url.pathname)&&req.method==='POST'){
+  if(url.pathname==='/api/account/email-login'&&req.method==='POST'){
    const limited=limitAuth(body);if(limited)return limited;
    const email=typeof body.email==='string'?body.email.trim().toLowerCase():'';
    if(!email||email.length>254||ownerEmail(email)!==email)return json({error:'Enter a valid email address.'},400);
-   const signup=url.pathname.endsWith('email-signup');
    if(email!==owner)return ownerDenied();
-   if(typeof body.password!=='string'||!body.password.trim()||body.password.length<(signup?8:1)||body.password.length>128)
-    return json({error:signup?'Use a password with 8\u2013128 characters.':'Enter your password (up to 128 characters).'},400);
+   if(typeof body.password!=='string'||!body.password.trim()||body.password.length<1||body.password.length>128)
+    return json({error:'Enter your password (up to 128 characters).'},400);
    const setting=await request('/auth/v1/settings','GET');
    if(!setting.response.ok||setting.data?.external?.email!==true||setting.data?.mailer_autoconfirm!==false)
     return json({error:'Enable Email auth and Confirm email in Supabase before using email authentication.'},503);
-   const result=await request(signup?'/auth/v1/signup':'/auth/v1/token?grant_type=password','POST',{email,password:body.password});
-   if(!result.response.ok)return json({error:signup?'Account setup failed. Check email/password settings. If you already use Google, sign in with Google and set an email password in Account.':'Email sign-in failed. Check your credentials and confirm your email. Existing Google accounts can set an email password from Account.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
-   if(signup&&result.data?.access_token==null){
-    const registered=publicUser(result.data?.user||result.data);
-    const refused=await ownerOrDeny(registered);if(refused)return refused;
-    return json({configured:true,confirmationRequired:true,message:'Check your email to confirm the account, then return here to sign in. If this account already uses Google, sign in with Google and set an email password in Account.'});
-   }
+   const result=await request('/auth/v1/token?grant_type=password','POST',{email,password:body.password});
+   if(!result.response.ok)return json({error:'Email sign-in failed. Check your credentials and confirm your email. Existing Google accounts can set an email password from Account.',retryAfter:result.response.status===429?60:undefined},result.response.status===429?429:400);
    const signedIn=validSession(result.data);
    const refused=signedIn.user.email_confirmed_at?await ownerOrDeny(publicUser(signedIn.user)):json({error:'Only the confirmed owner account can sign in.'},403);
    if(refused){
@@ -326,7 +387,7 @@ export async function handleAccount(req,env={}){
    let revoked=false;try{if(token){const result=await request('/auth/v1/logout?scope=local','POST',{},token);revoked=result.response.ok;}}catch{}
    if(!native)extraCookies=web?[webRefreshCookie(null,true)]:sessionCookies(null,true);return json({user:null,revoked,message:revoked?'Signed out on this device.':'Signed out locally; server revocation could not be confirmed.'});
   }
-  const user=await authenticated(url.pathname!=='/api/account/delete');if(!user)return json({error:'Sign in from Profile to continue.'},401);if(!await accountAllowed(user))return ownerDenied();
+  const user=await authenticated(url.pathname!=='/api/account/delete'&&url.pathname!=='/api/account/password');if(!user)return json({error:'Sign in from Profile to continue.'},401);if(!await accountAllowed(user))return ownerDenied();
   if(url.pathname==='/api/account/phone'){
    if(req.method!=='PUT')return json({error:'Method not allowed.'},405);
    if(!owner)return json({error:'Configure the owner email before editing the phone number.'},503);
