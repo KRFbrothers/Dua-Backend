@@ -455,8 +455,8 @@ test('POST /api/brief/retry enforces owner auth, regenerates after a failed brie
     const headers = new Headers(init.headers);
     if (url === SUPA + '/auth/v1/user') {
       const tok = headers.get('authorization');
-      if (tok === 'Bearer owner-token') return Response.json({ id: UID, email: 'owner@example.com' });
-      if (tok === 'Bearer other-token') return Response.json({ id: OTHER, email: 'friend@example.com' });
+      if (tok === 'Bearer owner-token') return Response.json({ id: UID, email: 'owner@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
+      if (tok === 'Bearer other-token') return Response.json({ id: OTHER, email: 'friend@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' });
       return new Response(null, { status: 401 });
     }
     if (url.startsWith(SUPA + '/rest/v1/dua_agent_triggers?select=')) return Response.json([]);
