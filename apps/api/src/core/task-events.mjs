@@ -8,8 +8,11 @@
 // - Never throws into the caller. A failed event write must not fail the task itself.
 // - Never stores prompt text, step output or provider payloads. Only ids, counts and
 //   short machine-readable detail, matching the privacy rule in request-logging.mjs.
-// - Sequence numbers come from the database (dua_task_events_next_seq) so concurrent
-//   writers cannot collide on the unique (owner_id, task_id, seq) constraint.
+// - Sequence allocation and insert happen atomically in the database
+//   (dua_task_events_append) under a per-task transaction advisory lock so concurrent
+//   writers cannot collide on the unique (owner_id, task_id, seq) constraint. If the
+//   RPC is not installed yet (404), createTaskEventWriter falls back to
+//   dua_task_events_next_seq + POST /rest/v1/dua_task_events.
 
 const EVENTS = new Set([
   'created', 'started', 'step_started', 'step_completed', 'step_failed',
@@ -59,9 +62,31 @@ export function createTaskEventWriter({ db, ownerId, taskId, signal }) {
     if (!EVENTS.has(event)) return false;
     if (typeof ownerId !== 'string' || !ownerId) return false;
     if (typeof taskId !== 'string' || taskId.length < 8) return false;
+    const stepId = typeof detail?.stepId === 'string' ? detail.stepId.slice(0, 40) : null;
+    const filteredDetail = safeDetail(detail);
     try {
-      // Ask the database for the next sequence. A local counter would drift after a
-      // restart or a second writer, and the unique constraint would then reject rows.
+      const rpcResponse = await db('/rest/v1/rpc/dua_task_events_append', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          p_owner: ownerId,
+          p_task: taskId,
+          p_event: event,
+          p_step_id: stepId,
+          p_detail: filteredDetail,
+        }),
+        signal,
+      });
+      if (rpcResponse.ok) {
+        const seq = Number(await rpcResponse.json());
+        if (!Number.isInteger(seq) || seq < 1) return false;
+        lastSeq = Math.max(lastSeq, seq);
+        return true;
+      }
+      if (rpcResponse.status !== 404) return false;
+
+      // Fallback before 202701040001_dua_task_event_append_rpc.sql is applied:
+      // ask the database for the next sequence, then insert the row.
       const seqResponse = await db('/rest/v1/rpc/dua_task_events_next_seq', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -77,8 +102,8 @@ export function createTaskEventWriter({ db, ownerId, taskId, signal }) {
         task_id: taskId,
         seq,
         event,
-        step_id: typeof detail?.stepId === 'string' ? detail.stepId.slice(0, 40) : null,
-        detail: safeDetail(detail),
+        step_id: stepId,
+        detail: filteredDetail,
       };
       const response = await db('/rest/v1/dua_task_events', {
         method: 'POST',

@@ -1199,3 +1199,50 @@ test('202612190001 adds only the dua_agents.avatar column and its size check, an
   assert.match(rollback, /drop constraint if exists dua_agents_avatar_check/);
   assert.match(rollback, /drop column if exists avatar/);
 });
+
+test('agents, skills, instructions, triggers and loadTeamAgents send explicit select columns and limit=200', async () => {
+  const db = database();
+  const ownerEnv = { ...env, DUA_AI_OWNER_USER_ID: UID };
+  const fetcher = router(db.routes);
+
+  assert.equal((await handleService(call('GET', '/api/agents'), { env: ownerEnv, fetcher })).status, 200);
+  const agentsQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agents`).at(-1).url).searchParams;
+  assert.equal(agentsQuery.get('limit'), '200');
+  assert.notEqual(agentsQuery.get('select'), '*');
+  assert.ok(agentsQuery.get('select').split(',').includes('avatar'));
+  assert.ok(!agentsQuery.get('select').split(',').includes('owner_id'));
+
+  assert.equal((await handleService(call('GET', '/api/skills'), { env: ownerEnv, fetcher })).status, 200);
+  const skillsQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agent_skills`).at(-1).url).searchParams;
+  assert.equal(skillsQuery.get('limit'), '200');
+  assert.notEqual(skillsQuery.get('select'), '*');
+  assert.ok(skillsQuery.get('select').split(',').includes('body'));
+  assert.ok(!skillsQuery.get('select').split(',').includes('owner_id'));
+
+  assert.equal((await handleService(call('GET', '/api/agents/dua-ai/instructions'), { env: ownerEnv, fetcher })).status, 200);
+  const instrQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agent_instructions`).at(-1).url).searchParams;
+  assert.equal(instrQuery.get('limit'), '200');
+  assert.notEqual(instrQuery.get('select'), '*');
+  assert.ok(instrQuery.get('select').split(',').includes('instruction'));
+  assert.ok(!instrQuery.get('select').split(',').includes('owner_id'));
+
+  assert.equal((await handleService(call('GET', '/api/agents/dua-ai/triggers'), { env: ownerEnv, fetcher })).status, 200);
+  const trigQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_agent_triggers`).at(-1).url).searchParams;
+  assert.equal(trigQuery.get('limit'), '200');
+  assert.notEqual(trigQuery.get('select'), '*');
+  assert.ok(trigQuery.get('select').split(',').includes('cron_expr'));
+  assert.ok(!trigQuery.get('select').split(',').includes('owner_id'));
+
+  const { loadTeamAgents } = await import('../src/core/agents-skills.mjs');
+  let teamUrl = '';
+  const teamFetcher = async url => {
+    teamUrl = String(url);
+    return Response.json([]);
+  };
+  await loadTeamAgents({ env: { ...env, DUA_AI_OWNER_USER_ID: OTHER }, fetcher: teamFetcher });
+  const teamQuery = new URL(teamUrl).searchParams;
+  assert.equal(teamQuery.get('select'), 'id,owner_id,name,mode,system_prompt,kind');
+  assert.equal(teamQuery.get('limit'), '200');
+  assert.ok(!teamQuery.get('select').split(',').includes('avatar'));
+});
+

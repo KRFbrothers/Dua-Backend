@@ -1,7 +1,9 @@
 // Focused HTTP sub-handler for /api/agents and /api/agents/:id CRUD.
 // Enforces isDuaAiOwner at entry for official Dua AI customization and team agent creation/sharing.
 import {
+  AGENT_COLUMNS,
   AGENT_KINDS,
+  LIST_LIMIT,
   MODES,
   OFFICIAL_AGENTS,
   SLUG_REGEX,
@@ -23,7 +25,7 @@ export async function handleAgentRoutes(request, { parts, sub, db, rowsOf, owner
 
   // GET /api/agents
   if (parts.length === 2 && request.method === 'GET') {
-    const response = await db('dua_agents', `?select=*&${ownerFilter}&order=pinned.desc,updated_at.desc,id.asc`, { method: 'GET' });
+    const response = await db('dua_agents', `?select=${AGENT_COLUMNS}&${ownerFilter}&order=pinned.desc,updated_at.desc,id.asc&limit=${LIST_LIMIT}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status, 'Agents');
     const rows = await rowsOf(response);
     if (!rows) return noStore('Agents returned an invalid list.', 502);

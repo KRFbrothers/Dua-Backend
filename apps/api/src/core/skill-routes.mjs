@@ -1,6 +1,8 @@
 // Focused HTTP sub-handler for /api/skills and /api/skills/:id CRUD.
 import {
+  LIST_LIMIT,
   OFFICIAL_AGENT_ID,
+  SKILL_COLUMNS,
   SLUG_REGEX,
   isObject,
   noStore,
@@ -13,7 +15,7 @@ import {
 export async function handleSkillRoutes(request, { parts, sub, db, rowsOf, ownerFilter, owner, starters, starterMap }) {
   // GET /api/skills
   if (parts.length === 2 && request.method === 'GET') {
-    const response = await db('dua_agent_skills', `?select=*&${ownerFilter}&order=updated_at.desc,id.asc`, { method: 'GET' });
+    const response = await db('dua_agent_skills', `?select=${SKILL_COLUMNS}&${ownerFilter}&order=updated_at.desc,id.asc&limit=${LIST_LIMIT}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status, 'Skills');
     const rows = await rowsOf(response);
     if (!rows) return noStore('Skills returned an invalid list.', 502);

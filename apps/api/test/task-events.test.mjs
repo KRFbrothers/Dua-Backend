@@ -5,11 +5,27 @@ import { createTaskEventWriter, readTaskEvents, TASK_EVENTS } from '../src/core/
 const OWNER = '11111111-2222-4333-8444-555555555555';
 const TASK = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 
-/** A fake PostgREST that serves the seq RPC and records inserts. */
-function fakeDb({ seqFails = false, insertFails = false } = {}) {
+/** A fake PostgREST that serves the atomic append RPC (or 404 fallback) and records inserts. */
+function fakeDb({ appendStatus = 200, seqFails = false, insertFails = false } = {}) {
   const inserts = [];
+  const calls = [];
   let seq = 0;
   const db = async (path, init = {}) => {
+    calls.push({ path, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+    if (path.endsWith('/rpc/dua_task_events_append')) {
+      if (appendStatus !== 200) return Response.json({ error: 'rpc status ' + appendStatus }, { status: appendStatus });
+      const body = JSON.parse(init.body);
+      seq += 1;
+      inserts.push({
+        owner_id: body.p_owner,
+        task_id: body.p_task,
+        seq,
+        event: body.p_event,
+        step_id: body.p_step_id,
+        detail: body.p_detail,
+      });
+      return Response.json(seq);
+    }
     if (path.endsWith('/rpc/dua_task_events_next_seq')) {
       if (seqFails) return Response.json({ error: 'boom' }, { status: 500 });
       seq += 1;
@@ -26,14 +42,34 @@ function fakeDb({ seqFails = false, insertFails = false } = {}) {
     throw new Error('unexpected ' + path);
   };
   db.inserts = inserts;
+  db.calls = calls;
   return db;
 }
 
-test('an event is written with a database-assigned sequence', async () => {
+test('an event is written atomically with one RPC call and a database-assigned sequence', async () => {
   const db = fakeDb();
   const append = createTaskEventWriter({ db, ownerId: OWNER, taskId: TASK });
   assert.equal(await append('created', { status: 'waiting' }), true);
-  assert.equal(await append('started', { fromStatus: 'waiting', toStatus: 'running' }), true);
+  assert.equal(await append('started', { fromStatus: 'waiting', toStatus: 'running', stepId: 'research' }), true);
+  assert.equal(db.calls.length, 2);
+  assert.deepEqual(db.calls.map(c => c.path), [
+    '/rest/v1/rpc/dua_task_events_append',
+    '/rest/v1/rpc/dua_task_events_append',
+  ]);
+  assert.deepEqual(db.calls[0].body, {
+    p_owner: OWNER,
+    p_task: TASK,
+    p_event: 'created',
+    p_step_id: null,
+    p_detail: { status: 'waiting' },
+  });
+  assert.deepEqual(db.calls[1].body, {
+    p_owner: OWNER,
+    p_task: TASK,
+    p_event: 'started',
+    p_step_id: 'research',
+    p_detail: { fromStatus: 'waiting', toStatus: 'running', stepId: 'research' },
+  });
   assert.deepEqual(db.inserts.map(r => r.seq), [1, 2]);
   assert.equal(db.inserts[0].owner_id, OWNER);
   assert.equal(db.inserts[0].task_id, TASK);
@@ -106,13 +142,38 @@ test('a lineage value longer than 200 characters is dropped, not truncated', asy
   assert.deepEqual(Object.keys(detail), ['parent_task_id']);
 });
 
-test('a failed sequence call or insert returns false and never throws', async () => {
-  const seqDb = fakeDb({ seqFails: true });
+test('a failed append RPC, fallback sequence call, or insert returns false and never throws', async () => {
+  const rpcDb = fakeDb({ appendStatus: 500 });
+  assert.equal(await createTaskEventWriter({ db: rpcDb, ownerId: OWNER, taskId: TASK })('created'), false);
+  // Non-404 RPC failures do not fall back to the legacy two-call path.
+  assert.deepEqual(rpcDb.calls.map(c => c.path), ['/rest/v1/rpc/dua_task_events_append']);
+
+  const seqDb = fakeDb({ appendStatus: 404, seqFails: true });
   assert.equal(await createTaskEventWriter({ db: seqDb, ownerId: OWNER, taskId: TASK })('created'), false);
-  const insertDb = fakeDb({ insertFails: true });
+  const insertDb = fakeDb({ appendStatus: 404, insertFails: true });
   assert.equal(await createTaskEventWriter({ db: insertDb, ownerId: OWNER, taskId: TASK })('created'), false);
   const throwing = async () => { throw new Error('network'); };
   assert.equal(await createTaskEventWriter({ db: throwing, ownerId: OWNER, taskId: TASK })('created'), false);
+});
+
+test('when dua_task_events_append returns 404, writer falls back to dua_task_events_next_seq + POST', async () => {
+  const db = fakeDb({ appendStatus: 404 });
+  const append = createTaskEventWriter({ db, ownerId: OWNER, taskId: TASK });
+  assert.equal(await append('created', { status: 'waiting', prompt: 'secret' }), true);
+  assert.deepEqual(db.calls.map(c => c.path), [
+    '/rest/v1/rpc/dua_task_events_append',
+    '/rest/v1/rpc/dua_task_events_next_seq',
+    '/rest/v1/dua_task_events',
+  ]);
+  assert.equal(db.inserts.length, 1);
+  assert.deepEqual(db.inserts[0], {
+    owner_id: OWNER,
+    task_id: TASK,
+    seq: 1,
+    event: 'created',
+    step_id: null,
+    detail: { status: 'waiting' },
+  });
 });
 
 test('a missing owner or a too-short task id is refused', async () => {

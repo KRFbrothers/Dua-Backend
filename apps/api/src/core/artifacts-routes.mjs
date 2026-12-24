@@ -29,6 +29,7 @@ import {
 import { handleArtifactSubAction } from './artifact-versions-routes.mjs';
 
 const THUMBNAIL_URL_SECONDS = 3600;
+const ARTIFACT_LIST_COLUMNS = 'artifact_id,title,type,timestamp,size_bytes,url,kind,saved,source,conversation_id,agent_id,file_path,mime_type,preview,tags,opened_at,created_at,updated_at';
 // ?source=: the stored values are 'chat' and 'manual'; 'agent' and 'user' are the Space names for them.
 const SPACE_SOURCES = Object.freeze({ chat: 'chat', agent: 'chat', manual: 'manual', user: 'manual' });
 
@@ -236,7 +237,7 @@ export async function handleArtifactsRoute(request, { parts, id, action, base, h
     else if (groups.length > 1) filter += `&and=${encodeURIComponent(`(${groups.map(group => `or(${group})`).join(',')})`)}`;
     filter += paged ? `&order=created_at.desc,artifact_id.desc&limit=${limit + 1}` : `&order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
 
-    const response = await db(`?select=*&${filter}`, { method: 'GET' });
+    const response = await db(`?select=${ARTIFACT_LIST_COLUMNS}&${filter}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status);
     const rows = await response.json();
     if (!Array.isArray(rows)) return noStore('Artifacts returned an invalid list.', 502);
