@@ -1,4 +1,4 @@
--- Rollback for 202701060001_dua_message_versions_edit.sql.
+-- Rollback for 202701070001_dua_message_versions_edit.sql.
 -- Safe to run twice. Does not delete messages or remove pinned/pinned_at grants or policies.
 begin;
 set local lock_timeout = '10s';

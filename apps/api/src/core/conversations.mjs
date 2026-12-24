@@ -47,8 +47,8 @@ export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,t
 export const MAX_MESSAGE_VERSIONS = 20;
 const MESSAGE_VERSION_COLUMNS = 'id,message_id,version_number,content,model,token_count,usage,created_at';
 const MAX_GROUP_MESSAGE = 4000;
-// Old apps may still send ?kind=chat or ?kind=dm; DMs no longer exist, so kind=dm lists nothing.
-const KINDS = ['chat', 'dm'];
+// Only 'chat' is valid when kind is provided (DMs were removed on 2026-12-15).
+const KINDS = ['chat'];
 const FEATURE = 'Conversations';
 
 // The second argument (the caller's id) is kept for callers; every row read here is the caller's own.
@@ -187,8 +187,6 @@ export async function handleConversations(request, { env = process.env, fetcher 
       if (offset === null) return noStore('Invalid offset.', 400);
       const kind = params.get('kind');
       if (kind !== null && !KINDS.includes(kind)) return noStore('Invalid kind.', 400);
-      // DMs were removed with the friends part (2026-12-15): kind=dm lists nothing, kind=chat lists everything.
-      if (kind === 'dm') return ok({ conversations: [], limit, offset, hasMore: false });
       const search = pattern ? `&title=ilike.${encodeURIComponent(pattern)}` : '';
       const response = await db('dua_conversations',
         `?select=${CONVERSATION_COLUMNS}&${ownerFilter}${search}&order=pinned.desc,last_message_at.desc,id.desc&limit=${limit + 1}&offset=${offset}`,
@@ -264,7 +262,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
         `?select=${MESSAGE_VERSION_COLUMNS}&id=eq.${encodeURIComponent(verId)}&message_id=eq.${encodeURIComponent(msgId)}&${ownerFilter}&limit=1`,
         { method: 'GET' });
       if (verRes.status === 404) {
-        return noStore('Message versions are not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+        return noStore('Message versions are not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
       }
       if (!verRes.ok) return upstreamFailure(verRes.status);
       const verRows = await rowsOf(verRes);
@@ -284,7 +282,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
           }),
         });
       if (patchRes.status === 400 || patchRes.status === 404) {
-        return noStore('Message versions are not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+        return noStore('Message versions are not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
       }
       if (!patchRes.ok) return upstreamFailure(patchRes.status);
       const updatedRows = await rowsOf(patchRes);
@@ -306,7 +304,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
         `?select=${MESSAGE_VERSION_COLUMNS}&message_id=eq.${encodeURIComponent(msgId)}&${ownerFilter}&order=version_number.asc&limit=${MAX_MESSAGE_VERSIONS}`,
         { method: 'GET' });
       if (verRes.status === 404) {
-        return noStore('Message versions are not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+        return noStore('Message versions are not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
       }
       if (!verRes.ok) return upstreamFailure(verRes.status);
       const verRows = await rowsOf(verRes);
@@ -355,7 +353,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
         `?select=${MESSAGE_COLUMNS},edited_at&id=eq.${encodeURIComponent(msgId)}&conversation_id=eq.${encodeURIComponent(convId)}&${ownerFilter}&limit=1`,
         { method: 'GET' });
       if (targetRes.status === 400 || targetRes.status === 404) {
-        return noStore('Message editing is not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+        return noStore('Message editing is not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
       }
       if (!targetRes.ok) return upstreamFailure(targetRes.status);
       const targetRows = await rowsOf(targetRes);
@@ -372,7 +370,7 @@ export async function handleConversations(request, { env = process.env, fetcher 
           body: JSON.stringify({ content, edited_at: editedAt }),
         });
       if (updateRes.status === 400 || updateRes.status === 404) {
-        return noStore('Message editing is not set up. Apply the 202701060001_dua_message_versions_edit migration.', 503);
+        return noStore('Message editing is not set up. Apply the 202701070001_dua_message_versions_edit migration.', 503);
       }
       if (!updateRes.ok) return upstreamFailure(updateRes.status);
       const updatedRows = await rowsOf(updateRes);

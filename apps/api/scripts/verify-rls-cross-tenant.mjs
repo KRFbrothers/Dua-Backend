@@ -38,7 +38,7 @@ export const OWNED_TABLES = Object.freeze([
   'dua_team_runs',
   // 202701020001: a channel marks one of A's conversations; its rules point at that channel (composite FKs).
   'dua_chat_channels', 'dua_chat_channel_rules',
-  // 202701060001: versioned assistant replies point at A's own message (composite FK on message_id, owner_id).
+  // 202701070001: versioned assistant replies point at A's own message (composite FK on message_id, owner_id).
   'dua_message_versions',
 ]);
 
