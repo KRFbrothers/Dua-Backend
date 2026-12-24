@@ -36,7 +36,7 @@ export function withAccessHeaders(response, access) {
  * One engine call for the first version of a website or slides artifact (`kind`, the same POST /api/page).
  * A failure returns an error response and the caller saves nothing. There is no second call and no Gemini fallback.
  */
-export async function generateWebsitePage(topic, ownerToken, { env, fetcher, signal, incoming, kind = 'website' }) {
+export async function generateWebsitePage(topic, ownerToken, { env, fetcher, signal, incoming, kind = 'website', title = '' }) {
   const target = engineEndpoint(env, '/api/page');
   if (!target) return { error: noStore('The page engine is not configured on this server.', 503) };
   let headers;
@@ -67,9 +67,9 @@ export async function generateWebsitePage(topic, ownerToken, { env, fetcher, sig
   let oversized = false;
   if (response.ok && typeof body?.html === 'string') {
     if (kind === 'slides') {
-      html = prepareSlidesHtml(body.html);
+      html = prepareSlidesHtml(body.html, { title: title || topic });
     } else {
-      const prepared = prepareWebsiteHtmlResult(body.html);
+      const prepared = prepareWebsiteHtmlResult(body.html, { title: title || topic });
       html = prepared.html;
       oversized = prepared.oversized;
     }

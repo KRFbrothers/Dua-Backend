@@ -42,6 +42,13 @@ test('eventStreamResponse turns an unexpected throw into a final error event', a
   assert.match(events[1].message, /Partial reply kept/);
 });
 
+test('eventStreamResponse omits Partial reply kept when throwing before any text arrives', async () => {
+  const response = eventStreamResponse(async () => { throw new Error('boom'); }, { onUnexpected() {} });
+  const events = await readEvents(response);
+  assert.deepEqual(events.map(e => e.type), ['error']);
+  assert.doesNotMatch(events[0].message, /Partial reply kept/);
+});
+
 test('cancelling the stream aborts the producer signal', async () => {
   let seen;
   const response = eventStreamResponse(async (send, signal) => {
