@@ -22,7 +22,7 @@
 // service_role only, so every database call here uses SUPABASE_SERVICE_ROLE_KEY and always filters by
 // the verified owner id or by a hash.
 import { createHash, randomBytes } from 'node:crypto';
-import { readJsonLimited } from './limited-json.mjs';
+import { isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { isAiOwner } from './account.mjs';
 import { memberStore, newInviteCode, normalizeInviteCode, storeCall } from './members.mjs';
@@ -92,12 +92,12 @@ export function cleanPath(value) {
 
 /** The helper's answer, shaped and capped for its kind, or null when it does not fit. */
 export function cleanResult(kind, value) {
-  if (!isObject(value)) return null;
+  if (!isPlainObject(value)) return null;
   if (kind === 'list') {
     if (!Array.isArray(value.entries) || value.entries.length > MAX_ENTRIES) return null;
     const entries = [];
     for (const entry of value.entries) {
-      if (!isObject(entry)) return null;
+      if (!isPlainObject(entry)) return null;
       const name = cleanLabel(entry.name, 255);
       const type = entry.type === 'folder' ? 'folder' : entry.type === 'file' ? 'file' : null;
       if (!name || !type) return null;
@@ -131,12 +131,6 @@ export function presentComputer(row, now = Date.now()) {
   };
 }
 
-async function readBody(request, limit = MAX_BODY) {
-  try { return { data: await readJsonLimited(request, limit) }; }
-  catch (error) { return { response: reply({ error: error.status === 413 ? 'This request is too large.' : 'Invalid request.' }, error.status || 400) }; }
-}
-
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const COLUMNS = 'id,name,platform,folders,paired_at,last_seen_at';
 
 export async function handleComputers(request, { env = process.env, fetcher = fetch } = {}) {
@@ -217,9 +211,9 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
 }
 
 async function pair(request, call) {
-  const { data, response: invalid } = await readBody(request);
+  const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
-  if (!isObject(data)) return reply({ error: 'Invalid request.' }, 400);
+  if (!isPlainObject(data)) return reply({ error: 'Invalid request.' }, 400);
   const code = normalizeInviteCode(data.code);
   if (!code) return reply({ error: 'That code is not valid. Make a new one in the app.' }, 400);
   const name = cleanLabel(data.name, 80);
@@ -243,9 +237,9 @@ async function heartbeat(request, call) {
   const header = request.headers.get('authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
   if (!TOKEN.test(token)) return reply({ error: 'This computer is not linked. Pair it again.' }, 401);
-  const { data, response: invalid } = await readBody(request);
+  const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
-  if (!isObject(data)) return reply({ error: 'Invalid request.' }, 400);
+  if (!isPlainObject(data)) return reply({ error: 'Invalid request.' }, 400);
   const folders = cleanFolders(data.folders ?? []);
   if (!folders) return reply({ error: `Send up to ${MAX_FOLDERS} folder names (not paths), each up to 100 characters.` }, 400);
   const { response, data: rows } = await call(`/rest/v1/dua_computers?token_hash=eq.${tokenHash(token)}&select=${COLUMNS}`, {
@@ -277,9 +271,9 @@ const wait = (ms, signal) => new Promise(done => {
  * Queues one dua_computer_reads row, waits for the helper's answer and deletes the row again.
  */
 async function readFiles(request, call, ownerId, computerId) {
-  const { data, response: invalid } = await readBody(request);
+  const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
-  if (!isObject(data)) return reply({ error: 'Invalid request.' }, 400);
+  if (!isPlainObject(data)) return reply({ error: 'Invalid request.' }, 400);
   const kind = data.action === 'list' ? 'list' : data.action === 'read' ? 'read' : null;
   if (!kind) return reply({ error: 'Action must be list or read.' }, 400);
   const folder = cleanLabel(data.folder, 100);
@@ -347,9 +341,9 @@ async function nextReads(request, call) {
 async function saveRead(request, call, id) {
   const { computer, response: refused } = await computerForToken(request, call);
   if (refused) return refused;
-  const { data, response: invalid } = await readBody(request, MAX_RESULT_BODY);
+  const { data, response: invalid } = await readJsonBody(request, MAX_RESULT_BODY);
   if (invalid) return invalid;
-  if (!isObject(data)) return reply({ error: 'Invalid request.' }, 400);
+  if (!isPlainObject(data)) return reply({ error: 'Invalid request.' }, 400);
   const found = await call(`/rest/v1/dua_computer_reads?select=kind&id=eq.${id}&computer_id=eq.${computer.id}&status=eq.sent`);
   if (!found.response.ok || !Array.isArray(found.data)) return failed();
   if (!found.data.length) return reply({ error: 'Nobody is waiting for this read any more.' }, 404);

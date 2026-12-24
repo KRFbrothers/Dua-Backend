@@ -1,8 +1,10 @@
 """Verify the existing Supabase session before allowing private Vertex chat."""
+import io
 import json
 import os
 import re
 import uuid
+from email.message import Message
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request
@@ -13,8 +15,16 @@ from dua_engine.http_config import (
     supabase_public_config,
 )
 
+try:
+    import httpx
+except ImportError:  # pragma: no cover - minimal mocked-tests venv without httpx
+    httpx = None  # type: ignore[assignment]
+
 AUTH_TIMEOUT_SECONDS = 10
 MAX_USER_RESPONSE_BYTES = 64 * 1024
+POOL_MAX_CONNECTIONS = 32
+POOL_MAX_KEEPALIVE_CONNECTIONS = 16
+POOL_KEEPALIVE_EXPIRY_SECONDS = 30.0
 
 
 class OwnerAuthError(Exception):
@@ -25,7 +35,112 @@ class OwnerAuthError(Exception):
 
 
 NoAuthRedirects = NoRedirectHandler
-auth_opener = DEFAULT_NO_REDIRECT_OPENER
+
+
+class _PooledResponse:
+    """File-like urllib response adapter over a streaming httpx.Response."""
+
+    def __init__(self, response):
+        self._response = response
+        self._iter = response.iter_bytes()
+        self._buf = bytearray()
+        self._eof = False
+        self.status = response.status_code
+        self.code = response.status_code
+        self.headers = response.headers
+        self.closed = False
+
+    def read(self, amt=None):
+        if self.closed:
+            return b""
+        if amt is None or amt < 0:
+            chunks = [bytes(self._buf)] if self._buf else []
+            self._buf.clear()
+            if not self._eof:
+                chunks.extend(self._iter)
+                self._eof = True
+            return b"".join(chunks)
+        while not self._eof and len(self._buf) < amt:
+            try:
+                self._buf.extend(next(self._iter))
+            except StopIteration:
+                self._eof = True
+                break
+        out = bytes(self._buf[:amt])
+        del self._buf[:amt]
+        return out
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self._response.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+class PooledAuthOpener:
+    """Thread-safe pooled HTTP opener preserving the urllib .open(request, timeout=...) contract.
+
+    Redirects are never followed so bearer tokens are never forwarded to another destination.
+    Non-2xx responses (including 3xx redirects) are mapped to urllib.error.HTTPError without
+    retaining or exposing upstream response bodies.
+    """
+
+    def __init__(self, client=None):
+        if client is not None:
+            self._client = client
+        else:
+            if httpx is None:
+                raise RuntimeError("httpx is required for PooledAuthOpener")
+            self._client = httpx.Client(
+                follow_redirects=False,
+                limits=httpx.Limits(
+                    max_connections=POOL_MAX_CONNECTIONS,
+                    max_keepalive_connections=POOL_MAX_KEEPALIVE_CONNECTIONS,
+                    keepalive_expiry=POOL_KEEPALIVE_EXPIRY_SECONDS,
+                ),
+            )
+
+    def open(self, fullurl, data=None, timeout: float | None = AUTH_TIMEOUT_SECONDS):
+        if isinstance(fullurl, Request):
+            url = fullurl.full_url
+            method = fullurl.get_method()
+            headers = dict(fullurl.header_items())
+            raw_content = fullurl.data if data is None else data
+        else:
+            url = str(fullurl)
+            method = "POST" if data is not None else "GET"
+            headers = {}
+            raw_content = data
+        if raw_content is None or isinstance(raw_content, (bytes, str)):
+            content = raw_content
+        else:
+            content = bytes(raw_content)  # pyright: ignore[reportArgumentType]
+        req_timeout = float(timeout) if isinstance(timeout, (int, float)) else float(AUTH_TIMEOUT_SECONDS)
+        request = self._client.build_request(
+            method, url, headers=headers, content=content, timeout=req_timeout
+        )
+        response = self._client.send(request, stream=True, follow_redirects=False)
+        if not (200 <= response.status_code < 300):
+            status = response.status_code
+            reason = response.reason_phrase or ""
+            msg_headers = Message()
+            for k, v in response.headers.items():
+                msg_headers[k] = v
+            response.close()
+            raise HTTPError(url, status, reason, msg_headers, io.BytesIO(b""))
+        return _PooledResponse(response)
+
+    def close(self):
+        self._client.close()
+
+
+auth_opener = PooledAuthOpener() if httpx is not None else DEFAULT_NO_REDIRECT_OPENER
 
 
 def owner_identity():
