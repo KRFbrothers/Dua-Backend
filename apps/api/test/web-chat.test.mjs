@@ -219,3 +219,41 @@ test('website chat proxy sends the Android-native engine headers via the shared 
  assert.equal(init.headers.Accept,'text/event-stream, application/json');
  assert.equal(init.headers['X-Dua-App-Token'],'fake-app-token');
 });
+
+test('web chat forwards allowlisted structured error fields and falls back on non-JSON', async () => {
+ const structured = mockFetch(Response.json({
+  error: 'Rate limited. '.repeat(30),
+  code: 'rate_limited',
+  retryable: true,
+  retryAfterSeconds: 25,
+  tools: ['google_search', 42],
+  maintenance: false,
+  paused: 'agent',
+  secret: 'never-forward',
+ }, { status: 429 }));
+ const res = await run(req(), structured);
+ assert.equal(res.status, 429);
+ assert.equal(res.headers.get('cache-control'), 'no-store');
+ assert.equal(res.headers.get('retry-after'), '25');
+ const payload = await res.json();
+ assert.equal(payload.error.length, 300);
+ assert.equal(payload.code, 'rate_limited');
+ assert.equal(payload.retryable, true);
+ assert.equal(payload.retryAfterSeconds, 25);
+ assert.deepEqual(payload.tools, ['google_search']);
+ assert.equal(payload.maintenance, false);
+ assert.equal(payload.paused, 'agent');
+ assert.equal(Object.hasOwn(payload, 'secret'), false);
+
+ // Invalid field types are dropped and non-JSON falls back safely.
+ const badTypes = mockFetch(Response.json({ error: 'Oops', code: 123, retryable: 'yes', retryAfterSeconds: -1, tools: 'bad', maintenance: 'no', paused: 7 }, { status: 502 }));
+ const badRes = await run(req(), badTypes);
+ assert.equal(badRes.status, 502);
+ assert.deepEqual(await badRes.json(), { error: 'Oops' });
+
+ const nonJson = mockFetch(new Response('upstream html error', { status: 502, headers: { 'content-type': 'text/plain' } }));
+ const nonJsonRes = await run(req(), nonJson);
+ assert.equal(nonJsonRes.status, 502);
+ assert.equal(nonJsonRes.headers.get('cache-control'), 'no-store');
+ assert.deepEqual(await nonJsonRes.json(), { error: 'Reply failed. Try again.', code: 'upstream_error', retryable: true });
+});

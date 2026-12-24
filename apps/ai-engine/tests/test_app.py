@@ -95,7 +95,7 @@ def test_unsupported_model_gets_notice(client, fake):
 def test_errors_do_not_leak(client, fake):
     fake.fail = True
     r = client.post("/api/chat", json={"messages": HISTORY, "stream": True})
-    assert events(r) == [{"type": "error", "message": engine.GENERIC_ERROR, "status": 502}]
+    assert events(r) == [{"type": "error", "message": engine.GENERIC_ERROR, "status": 502, "code": "upstream_error", "retryable": True}]
     assert "secret" not in r.get_data(as_text=True)
 
 
@@ -197,7 +197,10 @@ def test_vertex_error_after_partial_text_keeps_text_and_does_not_emit_done(clien
         return chunks()
     monkeypatch.setattr(fake, "generate_content", generate)
     response = client.post("/api/chat", json={"messages": HISTORY, "stream": True})
-    assert events(response) == [{"type": "text", "delta": "Partial"}, {"type": "error", "message": engine.GENERIC_ERROR, "status": 502}]
+    assert events(response) == [
+        {"type": "text", "delta": "Partial"},
+        {"type": "error", "message": engine.GENERIC_ERROR, "status": 502, "code": "upstream_error", "retryable": True},
+    ]
     assert "secret Vertex detail" not in response.get_data(as_text=True)
 
 

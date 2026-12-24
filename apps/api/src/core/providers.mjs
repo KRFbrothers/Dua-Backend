@@ -8,7 +8,7 @@ import { citationSources, nativeSearchProviders, preferBrave, searchPlan, xSearc
 import { searchConfiguration } from './search.mjs';
 import { contextBudget, MAX_SUMMARY_CHARS, planContext, promptCacheKey, SUMMARY_INSTRUCTIONS, summaryChunks, summaryContext, summaryPrompt, validContext } from './context.mjs';
 import { buildRequest, extractReply, parseStreamRecord, MAX_REPLY_CHARS, MAX_THINKING_CHARS } from './adapters.mjs';
-import { eventStreamResponse, readSse } from './sse.mjs';
+import { classifyUpstreamStatus, eventStreamResponse, readSse, sseErrorEvent } from './sse.mjs';
 import { validFileRef } from './file-types.mjs';
 import { resolveChatFiles, FileContextError } from './file-context.mjs';
 import { filesConfiguration } from './files.mjs';
@@ -139,7 +139,8 @@ function upstreamError(provider, response, reasoning) {
   const retry = response.headers.get('retry-after');
   const seconds = status === 429 && /^\d+$/.test(retry || '') && Number(retry) > 0 && Number(retry) <= 604800 ? Number(retry) : undefined;
   const reasoningHint = reasoning && status === 400 ? ' Reasoning mode needs a reasoning-capable model.' : '';
-  return json({ error: `${provider.name} ${hint}.${reasoningHint} Check hosting settings and retry.`, upstreamStatus: status, ...(seconds ? { retryAfterSeconds: seconds } : {}) }, status === 429 ? 429 : 502, seconds ? { 'Retry-After': String(seconds) } : {});
+  const { code, retryable } = classifyUpstreamStatus(status);
+  return json({ error: `${provider.name} ${hint}.${reasoningHint} Check hosting settings and retry.`, code, retryable, upstreamStatus: status, ...(seconds ? { retryAfterSeconds: seconds } : {}) }, status === 429 ? 429 : 502, seconds ? { 'Retry-After': String(seconds) } : {});
 }
 
 const BASE_PROMPT = 'You are Dua, a helpful AI assistant. Reply in the language the user uses. Be clear and concise.';
@@ -216,16 +217,22 @@ export async function relayStream({ provider, response, sources = [], reasoning,
       }
     }
   } catch (error) {
-    if (error?.tooLong) { send({ type: 'error', message: 'Reply is too long. Partial reply kept; ask for a shorter answer.', status: 422 }); return; }
+    if (error?.tooLong) { send(sseErrorEvent({ message: 'Reply is too long. Partial reply kept; ask for a shorter answer.', status: 422, code: 'reply_too_long', retryable: false })); return; }
     if (aborted(error, signal)) {
-      send({ type: 'error', message: timedOut(signal) ? `${provider.name} reply hit the server time limit. Partial reply kept; retry or ask for less.` : 'Reply stopped.', status: 504 });
+      const isTimeout = timedOut(signal);
+      send(sseErrorEvent({
+        message: isTimeout ? `${provider.name} reply hit the server time limit. Partial reply kept; retry or ask for less.` : 'Reply stopped.',
+        status: 504,
+        code: isTimeout ? 'timeout' : 'aborted',
+        retryable: isTimeout,
+      }));
       return;
     }
-    send({ type: 'error', message: `${provider.name} connection dropped mid-reply. Partial reply kept; retry.`, status: 502 });
+    send(sseErrorEvent({ message: `${provider.name} connection dropped mid-reply. Partial reply kept; retry.`, status: 502, code: 'stream_interrupted', retryable: true }));
     return;
   }
-  if (state.error) { send({ type: 'error', message: `${provider.name} stopped mid-reply. Partial reply kept; retry.`, status: 502 }); return; }
-  if (!text.trim()) { send({ type: 'error', message: `${provider.name} did not return a usable text response. Retry.`, status: 422 }); return; }
+  if (state.error) { send(sseErrorEvent({ message: `${provider.name} stopped mid-reply. Partial reply kept; retry.`, status: 502, code: 'stream_interrupted', retryable: true })); return; }
+  if (!text.trim()) { send(sseErrorEvent({ message: `${provider.name} did not return a usable text response. Retry.`, status: 422, code: 'empty_reply', retryable: true })); return; }
   // Provider-native search: citations arrive with the answer, so sources follow the text.
   if (!brave && state.citations?.length) { sources = citationSources(state.citations); send({ type: 'sources', sources }); }
   const footer = sourcesFooter(sources);
@@ -337,13 +344,16 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         const failed = await agentReply(streamSignal, agentSend);
         if (failed) {
           const body = await failed.json().catch(() => ({}));
-          send({
-            type: 'error',
+          send(sseErrorEvent({
             message: body.error || `${agent.name} failed to reply.`,
             status: failed.status,
+            code: body.code,
+            retryable: body.retryable,
+            upstreamStatus: body.upstreamStatus,
+            retryAfterSeconds: body.retryAfterSeconds,
             agentId: agent.id,
             agentName: agent.name,
-          });
+          }));
           return;
         }
 
@@ -381,10 +391,15 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
 
     const failed = await reply(streamSignal, conversationChat ? trackedSend : send);
     if (failed) {
-      const body = await failed.json();
-      send({ type: 'error', message: body.error, status: failed.status,
-        ...(Number.isInteger(body.upstreamStatus) ? { upstreamStatus: body.upstreamStatus } : {}),
-        ...(body.retryAfterSeconds ? { retryAfterSeconds: body.retryAfterSeconds } : {}) });
+      const body = await failed.json().catch(() => ({}));
+      send(sseErrorEvent({
+        message: body.error || `${provider.name} connection or response failed. Retry.`,
+        status: failed.status,
+        code: body.code,
+        retryable: body.retryable,
+        upstreamStatus: body.upstreamStatus,
+        retryAfterSeconds: body.retryAfterSeconds,
+      }));
       return;
     }
     if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
@@ -404,13 +419,13 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: streamSignal, send, commitReply });
         if (teamResponse !== null) return;
         if (!hasEnvKey(env[provider.key]) || !model) {
-          send({ type: 'error', message: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.`, status: 503 });
+          send(sseErrorEvent({ message: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.`, status: 503, code: 'provider_not_configured', retryable: false }));
           return;
         }
         const failed = await saveConversationUserTurn(conversationChat, streamSignal);
         if (failed) {
           const body = await failed.json().catch(() => ({}));
-          send({ type: 'error', message: body.error || 'Conversations storage is temporarily unavailable. Retry.', status: failed.status });
+          send(sseErrorEvent({ message: body.error || 'Conversations storage is temporarily unavailable. Retry.', status: failed.status, code: body.code, retryable: body.retryable }));
           return;
         }
         await runProviderStream(send, streamSignal);
@@ -428,7 +443,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       const userTurnFailed = await saveConversationUserTurn(conversationChat, streamSignal);
       if (userTurnFailed) {
         const body = await userTurnFailed.json().catch(() => ({}));
-        send({ type: 'error', message: body.error || 'Conversations storage is temporarily unavailable. Retry.', status: userTurnFailed.status });
+        send(sseErrorEvent({ message: body.error || 'Conversations storage is temporarily unavailable. Retry.', status: userTurnFailed.status, code: body.code, retryable: body.retryable }));
         return;
       }
       await runProviderStream(send, streamSignal);
@@ -550,8 +565,11 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
     }
     if (!response.ok) return provider.type === 'gemini' ? await geminiUpstreamError(response, signal) : upstreamError(provider, response, reasoning);
   } catch (error) {
-    if (aborted(error, signal)) return json({ error: `${provider.name} response stopped or timed out. Retry.` }, 504);
-    return json({ error: `${provider.name} connection or response failed. Retry.` }, 502);
+    if (aborted(error, signal)) {
+      const isTimeout = timedOut(signal);
+      return json({ error: `${provider.name} response stopped or timed out. Retry.`, code: isTimeout ? 'timeout' : 'aborted', retryable: isTimeout }, 504);
+    }
+    return json({ error: `${provider.name} connection or response failed. Retry.`, code: 'upstream_error', retryable: true }, 502);
   }
   const contextEvent = covered ? { summary, covered } : null;
   const notice = [reasoning && !provider.reasoning ? `${provider.name} has no visible thinking in Dua yet, so it answered normally.` : null, searchNotice, codeNotice, contextNotice].filter(Boolean).join(' ') || null;
@@ -640,9 +658,16 @@ async function handleBuildChat(request, data, provider, { env, fetcher, startedA
         activeSend({ type: 'done', truncated: Boolean(result.truncated || result.text.length > MAX_REPLY_CHARS), ...(result.usage ? { usage: result.usage } : {}) });
       } catch (error) {
         let failed;
-        try { failed = await failure(error, streamSignal); } catch { failed = json({ error: 'Build mode stopped or timed out. Retry.' }, 504); }
+        try { failed = await failure(error, streamSignal); } catch { failed = json({ error: 'Build mode stopped or timed out. Retry.', code: 'timeout', retryable: true }, 504); }
         const body = await failed.json().catch(() => ({}));
-        activeSend({ type: 'error', message: body.error || 'Build mode failed. Retry.', status: failed.status });
+        activeSend(sseErrorEvent({
+          message: body.error || 'Build mode failed. Retry.',
+          status: failed.status,
+          code: body.code,
+          retryable: body.retryable,
+          upstreamStatus: body.upstreamStatus,
+          retryAfterSeconds: body.retryAfterSeconds,
+        }));
       }
       if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
         const saveNotice = await commitReply(conversationChat, { text: assistantText, model, usage: doneEvent.usage }, streamSignal);

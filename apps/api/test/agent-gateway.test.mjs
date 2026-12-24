@@ -109,11 +109,45 @@ test('agent gateway validates size and shape before the quota', async () => {
   assert.equal(fetcher.calls.length, 0);
 });
 
-test('agent gateway passes engine JSON errors with their status and only the error text', async () => {
-  const fetcher = mockFetch(Response.json({ code: 'tool_unavailable', error: 'One or more selected tools are owner-only.', detail: 'x' }, { status: 422 }));
+test('agent gateway passes engine JSON errors with allowlisted structured fields only', async () => {
+  const fetcher = mockFetch(Response.json({
+    code: 'tool_unavailable',
+    error: 'One or more selected tools are owner-only.',
+    retryable: false,
+    tools: ['write_file'],
+    detail: 'x',
+  }, { status: 422 }));
   const response = await run(req(), fetcher);
   assert.equal(response.status, 422);
-  assert.deepEqual(await response.json(), { error: 'One or more selected tools are owner-only.' });
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), {
+    error: 'One or more selected tools are owner-only.',
+    code: 'tool_unavailable',
+    retryable: false,
+    tools: ['write_file'],
+  });
+  const rateLimited = await run(req(), mockFetch(Response.json({
+    error: 'Too many requests',
+    code: 'rate_limited',
+    retryable: true,
+    retryAfterSeconds: 15,
+    maintenance: false,
+    paused: 'agent',
+    extra: 'drop-me',
+  }, { status: 429 })));
+  assert.equal(rateLimited.status, 429);
+  assert.equal(rateLimited.headers.get('retry-after'), '15');
+  assert.deepEqual(await rateLimited.json(), {
+    error: 'Too many requests',
+    code: 'rate_limited',
+    retryable: true,
+    retryAfterSeconds: 15,
+    maintenance: false,
+    paused: 'agent',
+  });
+  const nonJson = await run(req(), mockFetch(new Response('bad gateway', { status: 502 })));
+  assert.equal(nonJson.status, 502);
+  assert.deepEqual(await nonJson.json(), { error: 'Reply failed. Try again.', code: 'upstream_error', retryable: true });
   const json = await run(req({ ...body, stream: false, mode: 'auto' }), mockFetch(Response.json({ text: 'ok' })));
   assert.equal(json.status, 200);
   assert.deepEqual(await json.json(), { text: 'ok' });
