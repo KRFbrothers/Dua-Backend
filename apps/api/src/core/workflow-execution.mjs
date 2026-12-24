@@ -15,7 +15,13 @@ const reply = (body, status = 200) => Response.json(body, { status, headers: { '
 const str = (v, max) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
 const ownerToken = token => typeof token === 'string' && /^[A-Za-z0-9._-]{1,10000}$/.test(token);
 export class WorkflowError extends Error {
-  constructor(message, status = 503) { super(message); this.status = status; }
+  constructor(message, status = 503, { code, retryable, retryAfterSeconds } = {}) {
+    super(message);
+    this.status = status;
+    if (typeof code === 'string' && code) this.code = code;
+    if (typeof retryable === 'boolean') this.retryable = retryable;
+    if (Number.isInteger(retryAfterSeconds) && retryAfterSeconds > 0 && retryAfterSeconds <= 604800) this.retryAfterSeconds = retryAfterSeconds;
+  }
 }
 
 export function executionConfig(env) {
