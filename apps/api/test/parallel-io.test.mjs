@@ -290,6 +290,7 @@ test('generateChatReply starts prepareChatWeb, summariseTurns, and resolveChatFi
     ...baseEnv,
     BRAVE_SEARCH_API_KEY: 'brave-key',
     DUA_NATIVE_SEARCH: '0',
+    DUA_DISABLE_QUERY_REWRITE: '1',
     GEMINI_CONTEXT_CHARS: '20000',
   };
 
@@ -348,6 +349,7 @@ test('generateChatReply preserves non-abort summary notice and returns 504 on ab
     ...baseEnv,
     BRAVE_SEARCH_API_KEY: 'brave-key',
     DUA_NATIVE_SEARCH: '0',
+    DUA_DISABLE_QUERY_REWRITE: '1',
     GEMINI_CONTEXT_CHARS: '20000',
   };
   const longMessages = [

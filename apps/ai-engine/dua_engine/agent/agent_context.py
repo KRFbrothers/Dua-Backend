@@ -313,15 +313,83 @@ MAX_MESSAGE_CHARS = 200000  # dua_messages.content check (char_length <= 200000)
 
 
 TRACE_ID = re.compile(r"[0-9a-f]{32}")  # dua_messages_trace_id_check (migration 202612220001)
+MAX_STORED_SOURCES_BYTES = 65536  # dua_messages_sources_check (migration 202701060001)
+
+
+def _normalize_stored_sources(payload):
+    """Normalize and size-cap structured `{sources, queries, citations}` for `dua_messages.sources`."""
+    if not isinstance(payload, dict):
+        return None
+    raw_sources = payload.get("sources")
+    if not isinstance(raw_sources, list) or not raw_sources:
+        return None
+    clean = lambda value, limit: " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", value).split())[:limit] if isinstance(value, str) else ""
+    sources = []
+    for index, item in enumerate(raw_sources[:12]):
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or not url.startswith("https://") or len(url) > 2048:
+            continue
+        domain = clean(item.get("domain"), 253)
+        title = clean(item.get("title"), 200) or domain or "Source"
+        raw_id = item.get("id")
+        source_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0 else index + 1
+        entry = {"id": source_id, "title": title, "url": url, "domain": domain}
+        snippet = clean(item.get("snippet"), 400)
+        if snippet:
+            entry["snippet"] = snippet
+        sources.append(entry)
+    if not sources:
+        return None
+    valid_ids = {s["id"] for s in sources}
+    queries = []
+    raw_queries = payload.get("queries")
+    for raw_q in (raw_queries if isinstance(raw_queries, list) else []):
+        cleaned = clean(raw_q, 200)
+        if cleaned and cleaned not in queries and len(queries) < 5:
+            queries.append(cleaned)
+    citations = []
+    raw_citations = payload.get("citations")
+    for span in (raw_citations if isinstance(raw_citations, list) else []):
+        if len(citations) >= 50 or not isinstance(span, dict):
+            continue
+        start = span.get("start")
+        end = span.get("end")
+        if (not isinstance(start, int) or isinstance(start, bool) or start < 0
+                or not isinstance(end, int) or isinstance(end, bool) or end < start):
+            continue
+        raw_ids = span.get("sourceIds")
+        id_list = raw_ids if isinstance(raw_ids, list) else []
+        source_ids = sorted({sid for sid in id_list if isinstance(sid, int) and not isinstance(sid, bool) and sid in valid_ids})
+        if not source_ids:
+            continue
+        entry = {"start": start, "end": end, "sourceIds": source_ids}
+        text = clean(span.get("text"), 300)
+        if text:
+            entry["text"] = text
+        citations.append(entry)
+    result = {"sources": sources, "queries": queries, "citations": citations}
+    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= MAX_STORED_SOURCES_BYTES:
+        return result
+    without_spans = {"sources": sources, "queries": queries, "citations": []}
+    if len(json.dumps(without_spans, ensure_ascii=False).encode("utf-8")) <= MAX_STORED_SOURCES_BYTES:
+        return without_spans
+    compact = {"sources": [{k: v for k, v in s.items() if k != "snippet"} for s in sources], "queries": queries, "citations": []}
+    if len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) <= MAX_STORED_SOURCES_BYTES:
+        return compact
+    return None
 
 
 def save_conversation_message(owner_id, owner_token, conversation_id, role, content, agent_id=None,
-                              timeout=5.0, opener=None, trace_id=None):
+                              timeout=5.0, opener=None, trace_id=None, sources=None):
     """Insert one dua_messages row for the owner's conversation. Returns True when the row was stored.
 
-    trace_id (32 lowercase hex, assistant rows only) links the reply to its engine trace for feedback. When
-    the insert with it is refused with 400 (the column is not migrated yet) or 403 (no column grant), the
-    row is written once more without it, so a missing migration never loses a reply.
+    trace_id (32 lowercase hex, assistant rows only) links the reply to its engine trace for feedback, and
+    sources (`{sources, queries, citations}`, assistant rows only) stores structured web citation metadata.
+    When an insert with either optional column is refused with 400 (column not migrated yet) or 403
+    (missing column grant), the row is retried without `sources` first and then without `trace_id`, so an
+    unmigrated environment never loses a reply.
 
     Written with the anon/publishable key plus the owner's own bearer token, so RLS
     (dua_messages_insert_own) only accepts the owner's own rows, and the (conversation_id, owner_id)
@@ -344,6 +412,10 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
         row["agent_id"] = agent_id
     if role == "assistant" and isinstance(trace_id, str) and TRACE_ID.fullmatch(trace_id):
         row["trace_id"] = trace_id
+    if role == "assistant":
+        normalized_sources = _normalize_stored_sources(sources)
+        if normalized_sources is not None:
+            row["sources"] = normalized_sources
 
     def insert(body):
         request = Request(url + "/rest/v1/dua_messages", data=json.dumps(body).encode(), method="POST", headers={
@@ -352,17 +424,20 @@ def save_conversation_message(owner_id, owner_token, conversation_id, role, cont
         with (opener or auth_opener).open(request, timeout=timeout) as response:
             return getattr(response, "status", 201) in (200, 201, 204)
 
-    try:
-        return insert(row)
-    except HTTPError as error:
-        if error.code not in (400, 403) or "trace_id" not in row:
+    current = dict(row)
+    for drop_key in (None, "sources", "trace_id"):
+        if drop_key is not None:
+            if drop_key not in current:
+                continue
+            current = {k: v for k, v in current.items() if k != drop_key}
+        try:
+            return insert(current)
+        except HTTPError as error:
+            if error.code not in (400, 403):
+                return False
+        except Exception:  # noqa: BLE001
             return False
-    except Exception:  # noqa: BLE001
-        return False
-    try:
-        return insert({k: v for k, v in row.items() if k != "trace_id"})
-    except Exception:  # noqa: BLE001
-        return False
+    return False
 
 
 # Artifacts v2: the same rules as apps/api/src/core/artifact-autosave.mjs (detectArtifact). Change both together.

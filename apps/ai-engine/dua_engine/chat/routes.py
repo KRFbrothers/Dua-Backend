@@ -212,7 +212,8 @@ def register_chat_routes(app):
                         raise
                     response = chat_model.generate_content(contents, **chat_config)  # pyright: ignore[reportOptionalMemberAccess]
                 text = engine.chat_chunk_text(response, include_code)
-                sources = engine.grounding_sources(response)
+                grounding = engine.grounding_metadata(response)
+                sources = grounding["sources"]
             except Exception:
                 app.logger.exception("api chat failed")
                 return jsonify({"error": engine.GENERIC_ERROR}), 502
@@ -221,6 +222,10 @@ def register_chat_routes(app):
             result = {"text": text + engine.sources_footer(sources)}
             if sources:
                 result["sources"] = sources
+                if grounding["queries"]:
+                    result["queries"] = grounding["queries"]
+                if grounding["citations"]:
+                    result["citations"] = grounding["citations"]
             notice = engine.unsupported_notice(data)
             if notice:
                 result["notice"] = notice
@@ -302,7 +307,7 @@ def register_chat_routes(app):
             reply_agent = "dua-ai" if agent else None
             reply_trace = trace_context.get("trace_id") if agent else None
 
-            def save_reply(text):
+            def save_reply(text, sources=None):
                 try:
                     user_saved = bool(user_save_future.result(timeout=USER_SAVE_SYNC_TIMEOUT))
                 except Exception:  # noqa: BLE001 - fail open if user-turn save timed out or failed
@@ -310,9 +315,10 @@ def register_chat_routes(app):
                 if not user_saved:
                     return
                 author = auto_agent[0] if auto_agent else reply_agent
+                extra = {"sources": sources} if sources is not None else {}
                 if agent_context.save_conversation_message(save_owner[0], save_owner[1], conversation_id,
                                                            "assistant", text, agent_id=author,
-                                                           trace_id=reply_trace) and not space_artifact_saved:
+                                                           trace_id=reply_trace, **extra) and not space_artifact_saved:
                     # Artifacts v2: a page, image or long document in the reply goes into the library,
                     # unless save_space_artifact already saved it in this request (no second copy).
                     agent_context.save_chat_artifact(save_owner[0], save_owner[1], conversation_id, text,
@@ -376,7 +382,8 @@ def register_chat_routes(app):
             worker.start()
             truncated = False
             sent = False
-            plain_sources = []
+            plain_grounding = {"sources": [], "queries": [], "citations": []}
+            emitted_sources = None
             reply_parts = []
             stream_done = False
 
@@ -414,6 +421,12 @@ def register_chat_routes(app):
                             auto_agent.append(chunk["agentId"])
                         if chunk.get("type") == "space_artifact_saved":
                             space_artifact_saved.append(True)
+                        if chunk.get("type") == "sources" and isinstance(chunk.get("sources"), list) and chunk["sources"]:
+                            emitted_sources = {
+                                "sources": chunk["sources"],
+                                "queries": chunk.get("queries") if isinstance(chunk.get("queries"), list) else [],
+                                "citations": chunk.get("citations") if isinstance(chunk.get("citations"), list) else [],
+                            }
                         if chunk.get("type") == "text" and isinstance(chunk.get("delta"), str):
                             reply_parts.append(chunk["delta"])
                         yield engine.sse(chunk)
@@ -421,7 +434,7 @@ def register_chat_routes(app):
                     truncated = truncated or engine.finish_truncated(chunk)
                     thought = ""
                     if not agent and not use_free:
-                        engine.merge_chat_sources(plain_sources, chunk)
+                        engine.merge_chat_grounding(plain_grounding, chunk)
                         thought = engine.chunk_thoughts(chunk) if engine.CHAT_THINKING_EVENTS != "0" else ""
                         if thought:
                             yield engine.sse({"type": "thinking", "delta": thought})
@@ -436,9 +449,19 @@ def register_chat_routes(app):
                 if not sent and not truncated:
                     yield engine.sse({"type": "error", "message": engine.GENERIC_ERROR, "status": 502})
                     return
-                if plain_sources:
-                    yield engine.sse({"type": "sources", "sources": plain_sources})
-                    footer = engine.sources_footer(plain_sources)
+                if plain_grounding["sources"]:
+                    sources_event = {"type": "sources", "sources": plain_grounding["sources"]}
+                    if plain_grounding["queries"]:
+                        sources_event["queries"] = plain_grounding["queries"]
+                    if plain_grounding["citations"]:
+                        sources_event["citations"] = plain_grounding["citations"]
+                    emitted_sources = {
+                        "sources": plain_grounding["sources"],
+                        "queries": plain_grounding["queries"],
+                        "citations": plain_grounding["citations"],
+                    }
+                    yield engine.sse(sources_event)
+                    footer = engine.sources_footer(plain_grounding["sources"])
                     reply_parts.append(footer)
                     yield engine.sse({"type": "text", "delta": footer})
                 if truncated:
@@ -454,7 +477,7 @@ def register_chat_routes(app):
                 # never skips Supabase persistence.
                 if stream_done and save_reply is not None and reply_parts:
                     try:
-                        save_reply("".join(reply_parts))
+                        save_reply("".join(reply_parts), sources=emitted_sources)
                     except Exception:
                         app.logger.exception("post-done save_reply failed")
                 elif stream_done and user_save_future is not None:

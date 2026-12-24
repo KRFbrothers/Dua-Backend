@@ -25,6 +25,7 @@ import { loadPrivacySafeMemories, formatMemories, triggerMemoryAutoExtraction } 
 import { triggerArtifactAutoSave } from './artifact-autosave.mjs';
 import { OFFICIAL_AGENT_ID, OFFICIAL_AGENT_NAME, OFFICIAL_AGENTS, duaAiOwnerId, isTeamAgentId, loadTeamAgents } from './agents-skills.mjs';
 import { mentionsDisabled } from './kill-switches.mjs';
+import { normalizeStoredSources } from './native-search.mjs';
 
 const noStore = (error, status) => Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 const ok = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -40,7 +41,7 @@ const MESSAGES = { default: 200, max: 500 };
 const PINS_LIMIT = 100;
 const AVAILABLE_AGENTS_LIMIT = 200;
 export const CONVERSATION_COLUMNS = 'id,owner_id,agent_id,title,pinned,last_message_preview,last_message_at,created_at';
-export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,created_at';
+export const MESSAGE_COLUMNS = 'id,conversation_id,agent_id,role,content,model,token_count,usage,sources,created_at';
 const MAX_GROUP_MESSAGE = 4000;
 // Old apps may still send ?kind=chat or ?kind=dm; DMs no longer exist, so kind=dm lists nothing.
 const KINDS = ['chat', 'dm'];
@@ -70,6 +71,7 @@ const presentMessage = row => ({
   model: row.model ?? null,
   tokenCount: row.token_count ?? null,
   usage: row.usage ?? null,
+  sources: row.sources ?? null,
   createdAt: row.created_at,
   // Constant for old apps: every message is the owner's or an agent's (shared groups were removed).
   senderId: null,
@@ -773,10 +775,11 @@ export async function prepareConversationChat(request, data, { env = process.env
     // An @mentioned agent's reply carries its name, so a mention inside a Dua AI chat shows who answered.
     labelReplies: mentionedAgents.length > 0,
     saveUserMessage,
-    async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null }, signal) {
+    async commitAssistantMessage({ text, model, usage = null, agentId: messageAgentId = null, sources = null }, signal) {
       await saveUserMessage(signal);
       const rowAgentId = messageAgentId || agentId;
       const tokenCount = usageTokenCount(usage);
+      const storedSources = normalizeStoredSources(sources);
       const assistantRow = {
         conversation_id: conversationId,
         owner_id: convOwnerId,
@@ -786,18 +789,25 @@ export async function prepareConversationChat(request, data, { env = process.env
         model: model ? String(model).slice(0, 120) : null,
         token_count: tokenCount,
         usage: usage && typeof usage === 'object' ? usage : null,
+        ...(storedSources ? { sources: storedSources } : {}),
       };
-      const saveRes = await fetcher(`${base}/rest/v1/dua_messages`, {
+      const postMessage = row => fetcher(`${base}/rest/v1/dua_messages`, {
         method: 'POST',
         headers: {
           ...headers,
           'Content-Type': 'application/json',
           Prefer: 'return=representation',
         },
-        body: JSON.stringify(assistantRow),
+        body: JSON.stringify(row),
         redirect: 'error',
         signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(15000)]),
       });
+      let saveRes = await postMessage(assistantRow);
+      // Unmigrated environment fallback: retry without `sources` on HTTP 400 (unknown column) or 403 (missing grant).
+      if (!saveRes.ok && (saveRes.status === 400 || saveRes.status === 403) && assistantRow.sources) {
+        const { sources: _dropped, ...fallbackRow } = assistantRow;
+        saveRes = await postMessage(fallbackRow);
+      }
       if (!saveRes.ok) {
         const failure = upstreamFailure(saveRes.status);
         const body = await failure.json().catch(() => ({}));

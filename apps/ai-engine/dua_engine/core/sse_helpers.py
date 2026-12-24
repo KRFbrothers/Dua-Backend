@@ -77,6 +77,53 @@ def merge_chat_sources(sources, response):
             sources.append({**source, "id": len(sources) + 1})
 
 
+def merge_chat_grounding(state, response):
+    """Accumulate `sources`, `queries`, and `citations` across streamed Vertex chunks."""
+    engine = _engine()
+    meta = engine.grounding_metadata(response)
+    sources = state["sources"]
+    queries = state["queries"]
+    citations = state["citations"]
+
+    url_to_id = {source["url"]: source["id"] for source in sources}
+    local_id_to_global = {}
+    for source in meta["sources"]:
+        url = source["url"]
+        if url in url_to_id:
+            local_id_to_global[source["id"]] = url_to_id[url]
+            continue
+        if len(sources) >= engine.AGENT_MAX_SOURCES:
+            continue
+        new_id = len(sources) + 1
+        url_to_id[url] = new_id
+        local_id_to_global[source["id"]] = new_id
+        sources.append({**source, "id": new_id})
+
+    for query in meta["queries"]:
+        if query not in queries and len(queries) < 5:
+            queries.append(query)
+
+    span_by_key = {(c["start"], c["end"]): c for c in citations}
+    for span in meta["citations"]:
+        mapped_ids = sorted({local_id_to_global[sid] for sid in span["sourceIds"] if sid in local_id_to_global})
+        if not mapped_ids:
+            continue
+        key = (span["start"], span["end"])
+        existing = span_by_key.get(key)
+        if existing is not None:
+            existing["sourceIds"] = sorted(set(existing["sourceIds"]) | set(mapped_ids))
+            if not existing.get("text") and span.get("text"):
+                existing["text"] = span["text"]
+            continue
+        if len(citations) >= 50:
+            continue
+        entry = {"start": span["start"], "end": span["end"], "sourceIds": mapped_ids}
+        if span.get("text"):
+            entry["text"] = span["text"]
+        span_by_key[key] = entry
+        citations.append(entry)
+
+
 def chunk_thoughts(chunk):
     """Thought-summary text from a Gemini stream chunk (parts with thought=True); never part of the answer."""
     try:

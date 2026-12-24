@@ -4,7 +4,7 @@ import { readJsonLimited } from './limited-json.mjs';
 import { geminiUpstreamError, GEMINI_SYSTEM_PROMPT } from './gemini.mjs';
 import { attachmentParts, MAX_REQUEST_BYTES, providerType } from './attachments.mjs';
 import { chatWebConfiguration, prepareChatWeb, sourcesFooter, WebContextError, withWebSources } from './chat-web.mjs';
-import { citationSources, nativeSearchProviders, preferBrave, searchPlan, xSearchAvailable } from './native-search.mjs';
+import { nativeSearchProviders, preferBrave, resolveCitations, searchPlan, xSearchAvailable } from './native-search.mjs';
 import { searchConfiguration } from './search.mjs';
 import { contextBudget, MAX_SUMMARY_CHARS, planContext, promptCacheKey, SUMMARY_INSTRUCTIONS, summaryChunks, summaryContext, summaryPrompt, validContext } from './context.mjs';
 import { buildRequest, extractReply, parseStreamRecord, MAX_REPLY_CHARS, MAX_THINKING_CHARS } from './adapters.mjs';
@@ -207,6 +207,9 @@ export async function relayStream({ provider, response, sources = [], reasoning,
         if (run.output !== undefined || run.outcome) send({ type: 'code', index, output: run.output ?? '', ...(run.outcome ? { outcome: run.outcome } : {}) });
       });
       if (reply.codeImages) state.codeImages = reply.codeImages;
+      if (reply.citations) state.citations = reply.citations;
+      if (reply.queries) state.queries = reply.queries;
+      if (reply.citationSpans) state.citationSpans = reply.citationSpans;
       if (reply.text) emit({ type: 'text', delta: reply.text });
       Object.assign(state, { done: true, truncated: reply.truncated, usage: reply.usage });
     } else {
@@ -227,7 +230,16 @@ export async function relayStream({ provider, response, sources = [], reasoning,
   if (state.error) { send({ type: 'error', message: `${provider.name} stopped mid-reply. Partial reply kept; retry.`, status: 502 }); return; }
   if (!text.trim()) { send({ type: 'error', message: `${provider.name} did not return a usable text response. Retry.`, status: 422 }); return; }
   // Provider-native search: citations arrive with the answer, so sources follow the text.
-  if (!brave && state.citations?.length) { sources = citationSources(state.citations); send({ type: 'sources', sources }); }
+  if (!brave && state.citations?.length) {
+    const resolved = resolveCitations(state);
+    sources = resolved.sources;
+    send({
+      type: 'sources',
+      sources,
+      ...(resolved.queries.length ? { queries: resolved.queries } : {}),
+      ...(resolved.citations.length ? { citations: resolved.citations } : {}),
+    });
+  }
   const footer = sourcesFooter(sources);
   if (footer) send({ type: 'text', delta: footer });
   if (state.codeImages) send({ type: 'notice', message: CHART_NOTICE });
@@ -315,11 +327,15 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         let agentText = '';
         let agentFailed = false;
         let agentDone = null;
+        let agentSources = null;
 
         const agentData = withAgentPersonality(data, agent);
 
         const agentSend = event => {
           if (event.type === 'text') agentText += event.delta;
+          if (event.type === 'sources' && Array.isArray(event.sources) && event.sources.length) {
+            agentSources = { sources: event.sources, queries: event.queries || [], citations: event.citations || [] };
+          }
           if (event.type === 'error') agentFailed = true;
           if (event.type === 'done') {
             agentDone = event;
@@ -348,7 +364,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         }
 
         if (agentDone && !agentFailed && agentText.trim()) {
-          const saveNotice = await commitReply(conversationChat, { text: agentText, agentId: agent.id, model, usage: agentDone.usage }, streamSignal);
+          const saveNotice = await commitReply(conversationChat, { text: agentText, agentId: agent.id, model, usage: agentDone.usage, sources: agentSources }, streamSignal);
           if (saveNotice) send({ type: 'notice', message: saveNotice, agentId: agent.id, agentName: agent.name });
         }
 
@@ -367,10 +383,14 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
     let assistantText = '';
     let streamFailed = false;
     let doneEvent = null;
+    let assistantSources = null;
 
     const label = conversationChat?.labelReplies && firstAgent ? { agentId: firstAgent.id, agentName: firstAgent.name } : null;
     const trackedSend = event => {
       if (event.type === 'text') assistantText += event.delta;
+      if (event.type === 'sources' && Array.isArray(event.sources) && event.sources.length) {
+        assistantSources = { sources: event.sources, queries: event.queries || [], citations: event.citations || [] };
+      }
       if (event.type === 'error') streamFailed = true;
       if (event.type === 'done') {
         doneEvent = event;
@@ -388,7 +408,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       return;
     }
     if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
-      const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model, usage: doneEvent.usage }, streamSignal);
+      const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model, usage: doneEvent.usage, sources: assistantSources }, streamSignal);
       if (saveNotice) send({ type: 'notice', message: saveNotice, ...label });
     }
     if (label && doneEvent) send({ type: 'agent_done', ...label, usage: doneEvent.usage || null });
@@ -439,11 +459,14 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   const res = await reply(request.signal);
   if (conversationChat && res.ok) {
     const body = await res.json();
+    const sourcesOf = item => Array.isArray(item?.sources) && item.sources.length
+      ? { sources: item.sources, queries: item.queries || [], citations: item.citations || [] }
+      : null;
     if (conversationChat.isMultiAgent) {
       const remainingAgents = conversationChat.targetAgents.slice(1);
       const usage = body.usage;
       const first = conversationChat.targetAgents[0];
-      const firstNotice = await commitReply(conversationChat, { text: body.text, agentId: first.id, model, usage }, request.signal);
+      const firstNotice = await commitReply(conversationChat, { text: body.text, agentId: first.id, model, usage, sources: sourcesOf(body) }, request.signal);
 
       const replies = [{ agentId: first.id, agentName: first.name, text: body.text, usage, ...(firstNotice ? { notice: firstNotice } : {}) }];
       let saveFailed = Boolean(firstNotice);
@@ -455,7 +478,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         const extraBody = await extraRes.json().catch(() => null);
         if (!extraBody?.text) return;
         const u = extraBody.usage;
-        const extraNotice = await commitReply(conversationChat, { text: extraBody.text, agentId: agent.id, model, usage: u }, request.signal);
+        const extraNotice = await commitReply(conversationChat, { text: extraBody.text, agentId: agent.id, model, usage: u, sources: sourcesOf(extraBody) }, request.signal);
         if (extraNotice) saveFailed = true;
         replies.push({ agentId: agent.id, agentName: agent.name, text: extraBody.text, usage: u, ...(extraNotice ? { notice: extraNotice } : {}) });
       }));
@@ -464,7 +487,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       return json({ ...body, ...(groupNotice ? { notice: groupNotice } : {}), replies }, res.status, Object.fromEntries(res.headers.entries()));
     }
 
-    const saveNotice = await commitReply(conversationChat, { text: body.text, agentId: conversationChat.agentId, model, usage: body.usage }, request.signal);
+    const saveNotice = await commitReply(conversationChat, { text: body.text, agentId: conversationChat.agentId, model, usage: body.usage, sources: sourcesOf(body) }, request.signal);
     const replyNotice = joinNotice(body.notice, saveNotice);
     return json({ ...body, ...(replyNotice ? { notice: replyNotice } : {}) }, res.status, Object.fromEntries(res.headers.entries()));
   }
@@ -558,7 +581,7 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
   if (data.stream === true) {
     if (contextEvent) sendEvent({ type: 'context', ...contextEvent });
     if (stored.transcripts.length) sendEvent({ type: 'files', files: stored.transcripts });
-    if (web.sources.length) sendEvent({ type: 'sources', sources: web.sources });
+    if (web.sources.length) sendEvent({ type: 'sources', sources: web.sources, ...(web.queries?.length ? { queries: web.queries } : {}) });
     if (notice) sendEvent({ type: 'notice', message: notice });
     await relayStream({ provider, response, sources: web.sources, reasoning, signal, send: sendEvent });
     return null;
@@ -569,9 +592,21 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
     const text = reply.text.trim();
     if (!text || text.length > MAX_REPLY_CHARS) return json({ error: `${provider.name} did not return a usable text response. Retry.` }, 422);
     const thinking = reasoning && reply.thinking ? reply.thinking.slice(0, MAX_THINKING_CHARS) : null;
-    const sources = web.sources.length ? web.sources : citationSources(reply.citations || []);
+    const resolved = web.sources.length
+      ? { sources: web.sources, queries: web.queries || [], citations: [] }
+      : resolveCitations(reply);
     const replyNotice = [notice, reply.codeImages ? CHART_NOTICE : null].filter(Boolean).join(' ') || null;
-    return json({ ...withWebSources(text, sources), ...(thinking ? { thinking } : {}), ...(reply.code?.length ? { code: reply.code } : {}), ...(reply.truncated ? { truncated: true } : {}), ...(replyNotice ? { notice: replyNotice } : {}), ...(stored.transcripts.length ? { files: stored.transcripts } : {}), ...(contextEvent ? { context: contextEvent } : {}) });
+    return json({
+      ...withWebSources(text, resolved.sources),
+      ...(resolved.sources.length && resolved.queries.length ? { queries: resolved.queries } : {}),
+      ...(resolved.sources.length && resolved.citations.length ? { citations: resolved.citations } : {}),
+      ...(thinking ? { thinking } : {}),
+      ...(reply.code?.length ? { code: reply.code } : {}),
+      ...(reply.truncated ? { truncated: true } : {}),
+      ...(replyNotice ? { notice: replyNotice } : {}),
+      ...(stored.transcripts.length ? { files: stored.transcripts } : {}),
+      ...(contextEvent ? { context: contextEvent } : {}),
+    });
   } catch (error) {
     if (error instanceof WebContextError) return json({ error: error.message }, error.status);
     if (aborted(error, signal)) return json({ error: `${provider.name} response stopped or timed out. Retry.` }, 504);

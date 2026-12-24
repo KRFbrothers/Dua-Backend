@@ -13,6 +13,7 @@ model call per message, only for a client that sends `agentAuto`). The first fou
 DUA_DISABLE_AUTO_AGENT are engine-only; DUA_DISABLE_CHANNEL_RULES is shared (the API worker also leaves channel rules out of scheduled runs).
 DUA_DISABLE_VOICE belongs to the API only; this engine does not implement it.
 DUA_DISABLE_MENTIONS belongs to the API only; it disables mention parsing for the exact value "1".
+DUA_DISABLE_QUERY_REWRITE belongs to the API only; it disables multi-turn Brave query rewriting for the exact value "1".
 All switches default off. Each service reads its own Cloud Run environment;
 shared names/messages do not synchronize service configuration automatically.
 """
