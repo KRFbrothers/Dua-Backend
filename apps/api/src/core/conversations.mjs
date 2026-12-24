@@ -476,17 +476,19 @@ export function parseMentions(text, candidates = []) {
  */
 export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = null, teamAgents = [], includePrompt = true, fetcher = fetch, signal = null }) {
   // Team agents (rows from loadTeamAgents) join every list; the owner's own agent with the same id wins.
-  const team = (Array.isArray(teamAgents) ? teamAgents : [])
-    .filter(r => r && r.id && r.id !== OFFICIAL_AGENT_ID)
-    .map(r => ({ id: r.id, name: r.name, mode: r.mode || 'auto', systemPrompt: r.system_prompt || '', kind: 'team' }));
-  const withTeam = list => {
+  // Await teamAgents only when merging so callers can run loadTeamAgents and dua_agents concurrently.
+  const withTeam = async list => {
+    const resolved = await Promise.resolve(teamAgents).catch(() => []);
+    const team = (Array.isArray(resolved) ? resolved : [])
+      .filter(r => r && r.id && r.id !== OFFICIAL_AGENT_ID)
+      .map(r => ({ id: r.id, name: r.name, mode: r.mode || 'auto', systemPrompt: r.system_prompt || '', kind: 'team' }));
     for (const t of team) if (!list.some(a => a.id === t.id)) list.push(t);
     return list;
   };
   const official = [
     { id: OFFICIAL_AGENT_ID, name: OFFICIAL_AGENT_NAME, mode: 'agent', systemPrompt: '' },
   ];
-  const officialOnly = () => Object.defineProperty(withTeam([...official]), 'customUnavailable', { value: true });
+  const officialOnly = async () => Object.defineProperty(await withTeam([...official]), 'customUnavailable', { value: true });
   if (!base || !headers || !ownerId) return officialOnly();
 
   const select = includePrompt ? 'id,name,mode,system_prompt' : 'id,name,mode';
@@ -514,7 +516,7 @@ export async function loadAvailableAgents({ base, headers, ownerId, aiOwnerId = 
       if (idx >= 0) { if (customizesOfficial) merged[idx] = { ...merged[idx], ...c }; }
       else merged.push(c);
     }
-    return withTeam(merged);
+    return await withTeam(merged);
   } catch {
     return officialOnly();
   }
@@ -580,65 +582,88 @@ export async function prepareConversationChat(request, data, { env = process.env
   if (ctx.response) {
     throw Object.assign(new Error(ctx.error.message), { status: ctx.error.status });
   }
-  const { owner, base, key, headers, db } = ctx;
+  const { owner, base, headers, db } = ctx;
 
   const me = owner.user.id.toLowerCase();
+  // Every read and write below is the caller's own (owner filter, caller's token).
+  const convOwnerId = me;
+  const ownerFilter = `owner_id=eq.${encodeURIComponent(convOwnerId)}`;
+  const lastUserTurn = data.messages?.at(-1);
+  const userContent = lastUserTurn?.text || '';
+  const aiOwnerId = duaAiOwnerId(env);
+  const secondaryController = new AbortController();
+  const secondarySignal = request.signal
+    ? AbortSignal.any([request.signal, secondaryController.signal])
+    : secondaryController.signal;
+
+  // Start all independent PostgREST reads concurrently after owner verification succeeds.
   // Only the caller's own conversation: anything else is 404 (shared groups were removed on 2026-12-15).
-  const found = await db('dua_conversations', `?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
+  const convPromise = db('dua_conversations', `?select=id,owner_id,agent_id,title&id=eq.${encodeURIComponent(conversationId)}&owner_id=eq.${encodeURIComponent(me)}&limit=1`, {
     method: 'GET',
   });
+  // Phase 3: privacy-safe memories ('global' + 'group:<conversationId>' only; never leaks other threads).
+  const memoriesPromise = loadPrivacySafeMemories({
+    base, headers, ownerId: convOwnerId, conversationId, fetcher,
+    signal: secondarySignal, limit: 10, query: userContent,
+  });
+  // Phase 4A + Phase 5: assigned group agents for this conversation.
+  const assignedAgentsPromise = (async () => {
+    try {
+      const membershipFilter = `conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
+      const agentPath = `/rest/v1/dua_conversation_agents?select=agent_id&${membershipFilter}&order=added_at.asc`;
+      const groupRes = await fetcher(`${base}${agentPath}`, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.any([secondarySignal, AbortSignal.timeout(5000)]),
+      });
+      if (!groupRes.ok) return [];
+      const gRows = await groupRes.json().catch(() => []);
+      return Array.isArray(gRows) ? gRows.map(r => r.agent_id) : [];
+    } catch {
+      return [];
+    }
+  })();
+  // Team agents (A3): only the Dua AI owner skips the read: their own rows already hold them.
+  const teamAgentsPromise = aiOwnerId && aiOwnerId !== convOwnerId
+    ? loadTeamAgents({ env, fetcher, signal: secondarySignal })
+    : [];
+  const availableAgentsPromise = loadAvailableAgents({
+    base, headers, ownerId: convOwnerId, aiOwnerId, teamAgents: teamAgentsPromise, includePrompt: false, fetcher, signal: secondarySignal,
+  });
+
+  // Fail closed on conversation lookup first; discard and cancel secondary reads on failure or 404.
+  let found;
+  try {
+    found = await convPromise;
+  } catch (error) {
+    secondaryController.abort();
+    throw error;
+  }
   if (!found.ok) {
+    secondaryController.abort();
     const failure = upstreamFailure(found.status);
     const body = await failure.json().catch(() => ({}));
     throw Object.assign(new Error(body.error || `${FEATURE} are temporarily unavailable. Retry.`), { status: failure.status });
   }
   const convRows = await found.json().catch(() => null);
   if (!Array.isArray(convRows) || convRows.length === 0) {
+    secondaryController.abort();
     throw Object.assign(new Error('That conversation was not found.'), { status: 404 });
   }
   const conv = convRows[0];
-  // Every read and write below is the caller's own (owner filter, caller's token).
-  const convOwnerId = me;
-  const ownerFilter = `owner_id=eq.${encodeURIComponent(convOwnerId)}`;
   const requestedAgentId = data.agent_id || data.agentId || null;
   const primaryFallbackAgentId = requestedAgentId || conv.agent_id || OFFICIAL_AGENT_ID;
 
-  const lastUserTurn = data.messages?.at(-1);
-  const userContent = lastUserTurn?.text || '';
-
-  // Phase 3: inject privacy-safe memories into data.memory for context using topic/tag graph relevance.
-  // Every conversation loads 'global' + 'group:<conversationId>' memories; never leaks other threads.
-  if (base && key) {
-    const memRows = await loadPrivacySafeMemories({
-      base, headers, ownerId: convOwnerId, conversationId, fetcher,
-      signal: request.signal, limit: 10, query: userContent,
-    });
-    const memText = formatMemories(memRows);
-    if (memText) {
-      data.memory = data.memory ? `${data.memory}\n\n${memText}` : memText;
-    }
+  const [memRows, assignedAgentIds, availableAgents] = await Promise.all([
+    memoriesPromise,
+    assignedAgentsPromise,
+    availableAgentsPromise,
+  ]);
+  const memText = formatMemories(memRows);
+  if (memText) {
+    data.memory = data.memory ? `${data.memory}\n\n${memText}` : memText;
   }
-
-  // Phase 4A + Phase 5: Multi-Agent Group Chat — resolve assigned group agents & candidate agents
-  let assignedAgentIds = [];
-  try {
-    const membershipFilter = `conversation_id=eq.${encodeURIComponent(conversationId)}&${ownerFilter}`;
-    const agentPath = `/rest/v1/dua_conversation_agents?select=agent_id&${membershipFilter}&order=added_at.asc`;
-    let gRows = null;
-    const groupRes = await fetcher(`${base}${agentPath}`, {
-      method: 'GET',
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
-    });
-    if (groupRes.ok) gRows = await groupRes.json().catch(() => []);
-    if (Array.isArray(gRows)) assignedAgentIds = gRows.map(r => r.agent_id);
-  } catch {}
-
-  // Team agents (A3): only the Dua AI owner skips the read: their own rows already hold them.
-  const aiOwnerId = duaAiOwnerId(env);
-  const teamAgents = aiOwnerId && aiOwnerId !== convOwnerId ? await loadTeamAgents({ env, fetcher, signal: request.signal }) : [];
-  const availableAgents = await loadAvailableAgents({ base, headers, ownerId: convOwnerId, aiOwnerId, teamAgents, includePrompt: false, fetcher, signal: request.signal });
   if (requestedAgentId && !availableAgents.some(agent => agent.id === requestedAgentId)) {
     // A custom agent cannot be confirmed while dua_agents is unreadable: retryable, not the caller's fault.
     if (availableAgents.customUnavailable) {

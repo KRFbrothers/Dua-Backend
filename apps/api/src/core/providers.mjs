@@ -421,13 +421,21 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   }
 
   if (!hasEnvKey(env[provider.key]) || !model) return json({ error: `${provider.name} is not configured. Set ${provider.key} and ${provider.model} in hosting settings.` }, 503);
+  if (data.stream === true) {
+    // Flush headers and keep the socket alive BEFORE user turn persistence, web/file preparation, or provider headers arrive.
+    // The signal combines the service deadline with client cancellation, including these initial waits.
+    return eventStreamResponse(async (send, streamSignal) => {
+      const userTurnFailed = await saveConversationUserTurn(conversationChat, streamSignal);
+      if (userTurnFailed) {
+        const body = await userTurnFailed.json().catch(() => ({}));
+        send({ type: 'error', message: body.error || 'Conversations storage is temporarily unavailable. Retry.', status: userTurnFailed.status });
+        return;
+      }
+      await runProviderStream(send, streamSignal);
+    }, { signal: request.signal, onUnexpected: error => console.error('[dua-chat] stream failed', error?.name) });
+  }
   const userTurnFailed = await saveConversationUserTurn(conversationChat, request.signal);
   if (userTurnFailed) return userTurnFailed;
-  if (data.stream === true) {
-    // Flush headers and keep the socket alive BEFORE web/file preparation or provider headers arrive.
-    // The signal combines the service deadline with client cancellation, including these initial waits.
-    return eventStreamResponse(runProviderStream, { signal: request.signal, onUnexpected: error => console.error('[dua-chat] stream failed', error?.name) });
-  }
   const res = await reply(request.signal);
   if (conversationChat && res.ok) {
     const body = await res.json();
@@ -465,33 +473,43 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
 
 /** Slow preparation and provider work: JSON replies retain HTTP errors; open streams send error events. */
 async function generateChatReply(request, data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent }) {
-  let web;
+  // Long context: compute the context window slice up front so web, summary, and file preparation run concurrently.
+  const previousSummary = data.context?.summary?.trim() || '';
+  const { keepFrom } = planContext(data.messages, contextBudget(provider.prefix, env), { summaryChars: previousSummary.length, lowWater: data.context !== undefined });
+  const messages = data.messages.slice(keepFrom);
+  const shouldSummarise = keepFrom > 0 && data.context !== undefined;
   // Native search needs no Brave request; Read link (page) always uses the page reader.
-  try { web = await prepareChatWeb(search.native ? { ...data, web: undefined } : data, { url: request.url, env, fetcher, signal, pageReader }); }
-  catch (error) {
+  const webPromise = prepareChatWeb(search.native ? { ...data, web: undefined } : data, { url: request.url, env, fetcher, signal, pageReader });
+  const summaryPromise = shouldSummarise
+    ? summariseTurns({ provider, model, key: env[provider.key], env, fetcher, signal, previous: previousSummary, turns: data.messages.slice(0, keepFrom) })
+    : Promise.resolve(previousSummary);
+  const filesPromise = resolveChatFiles({ messages, provider, attachmentTypes: storedFileTypes(provider, env), request, env, fetcher, signal });
+  const [webResult, summaryResult, filesResult] = await Promise.allSettled([webPromise, summaryPromise, filesPromise]);
+
+  if (webResult.status === 'rejected') {
+    const error = webResult.reason;
     if (aborted(error, signal)) return json({ error: 'Web request stopped or timed out. Retry.' }, 504);
     return json({ error: error instanceof WebContextError ? error.message : 'Web request failed. Retry or turn Web off.' }, error instanceof WebContextError ? error.status : 502);
   }
-  // Long context: keep the newest turns within the provider budget and summarise the rest.
-  const previousSummary = data.context?.summary?.trim() || '';
-  const { keepFrom } = planContext(data.messages, contextBudget(provider.prefix, env), { summaryChars: previousSummary.length, lowWater: data.context !== undefined });
+  let web = webResult.value;
   let summary = previousSummary;
   let covered = 0;
   let contextNotice = null;
-  if (keepFrom > 0 && data.context !== undefined) {
-    try { summary = await summariseTurns({ provider, model, key: env[provider.key], env, fetcher, signal, previous: previousSummary, turns: data.messages.slice(0, keepFrom) }); covered = keepFrom; }
-    catch (error) {
-      if (aborted(error, signal)) return json({ error: 'Summarising earlier messages stopped or timed out. Retry.' }, 504);
+  if (shouldSummarise) {
+    if (summaryResult.status === 'fulfilled') {
+      summary = summaryResult.value;
+      covered = keepFrom;
+    } else {
+      if (aborted(summaryResult.reason, signal)) return json({ error: 'Summarising earlier messages stopped or timed out. Retry.' }, 504);
       contextNotice = 'Earlier messages could not be summarised, so the oldest were left out of this reply.';
     }
   } else if (keepFrom > 0) contextNotice = 'The oldest messages were left out to fit this model\'s context.';
-  const messages = data.messages.slice(keepFrom);
-  let stored;
-  try { stored = await resolveChatFiles({ messages, provider, attachmentTypes: storedFileTypes(provider, env), request, env, fetcher, signal }); }
-  catch (error) {
+  if (filesResult.status === 'rejected') {
+    const error = filesResult.reason;
     if (aborted(error, signal)) return json({ error: 'File preparation stopped or timed out. Retry.' }, 504);
     return json({ error: error instanceof FileContextError ? error.message : 'Stored files could not be prepared. Retry.' }, error instanceof FileContextError ? error.status : 502);
   }
+  const stored = filesResult.value;
   const cacheKey = provider.flavor === 'xai' && data.context?.id ? promptCacheKey(data.context.id) : undefined;
   // Run code (Phase 5): provider-hosted sandbox; a provider without it answers normally with a notice.
   const codeAllowed = codeExecutionProviders(env, definitions).includes(provider.name);
