@@ -27,9 +27,14 @@ import { isPlainObject, readJsonBody } from './supabase-handler.mjs';
 import { resolveOwner, StorageError } from './storage.mjs';
 import { isAiOwner } from './account.mjs';
 import { memberStore, newInviteCode, normalizeInviteCode, storeCall } from './members.mjs';
-import { RequestRateLimiter } from './request-rate-limit.mjs';
+import { clientKeyFromRequest, RequestRateLimiter } from './request-rate-limit.mjs';
 
 export const PAIR_MINUTES = 10;
+export const DEFAULT_PAIR_MINUTE_LIMIT = 10;
+export const PAIR_MINUTE_LIMIT = DEFAULT_PAIR_MINUTE_LIMIT;
+export const HELPER_MINUTE_LIMIT = 60;
+export const computersRateLimiter = new RequestRateLimiter();
+export const pairRateLimiter = computersRateLimiter;
 export const MAX_COMPUTERS = 10;
 export const MAX_FOLDERS = 20;
 /** A computer counts as on when its last heartbeat is newer than this (covers 20-minute deep-idle check-ins). */
@@ -60,18 +65,6 @@ const BAD_TEXT = /[\u0000-\u001f\u007f/\\]/;
 
 const reply = (value, status = 200, headers = {}) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 const failed = () => reply({ error: 'Computers storage is temporarily unavailable. Retry.' }, 502);
-
-export const pairRateLimiter = new RequestRateLimiter();
-export const DEFAULT_PAIR_MINUTE_LIMIT = 10;
-
-function clientAddress(request) {
-  const hop = String(request.headers.get('x-forwarded-for') || '')
-    .split(',')
-    .map(part => part.trim())
-    .filter(Boolean)
-    .at(-1) || '';
-  return /^[0-9A-Za-z.:]{1,64}$/.test(hop) ? hop : 'unknown';
-}
 
 function resolvePairMinuteLimit(env) {
   const raw = env?.DUA_PAIR_MINUTE_LIMIT !== undefined && env?.DUA_PAIR_MINUTE_LIMIT !== null && String(env.DUA_PAIR_MINUTE_LIMIT).trim() !== ''
@@ -326,29 +319,62 @@ async function probeOfflineComputers(rows, { env, fetcher, call, ownerId, signal
   return presented;
 }
 
-export async function handleComputers(request, { env = process.env, fetcher = fetch, pairRateLimiter: limiterOverride } = {}) {
+export async function handleComputers(request, { env = process.env, fetcher = fetch, limiter: limiterOverride, pairRateLimiter: pairLimiterOverride } = {}) {
   const parts = new URL(request.url).pathname.split('/').filter(Boolean); // ['api', 'computers', action|id?]
   if (parts[0] !== 'api' || parts[1] !== 'computers' || parts.length > 4) return reply({ error: 'Not found.' }, 404);
   const action = parts[2];
   if (parts.length === 4 && action !== 'reads' && parts[3] !== 'files') return reply({ error: 'Not found.' }, 404);
   const store = memberStore({ url: env.SUPABASE_URL, serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetcher });
   const call = (path, options = {}) => storeCall(store, path, { fetcher, signal: request.signal, ...options });
-  const limiter = limiterOverride || env?.pairRateLimiter || pairRateLimiter;
+  const helperLimiter = limiterOverride || env?.computersRateLimiter || computersRateLimiter;
+  const pairLimiter = pairLimiterOverride || limiterOverride || env?.pairRateLimiter || env?.computersRateLimiter || pairRateLimiter;
 
-  // Helper routes: no user session, so they are checked before resolveOwner.
+  // Helper routes: no user session, so they are rate-limited and checked before resolveOwner.
   if (action === 'pair' || action === 'heartbeat' || action === 'disconnect') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
+    const client = clientKeyFromRequest(request);
+    if (action === 'pair') {
+      const limit = resolvePairMinuteLimit(env);
+      if (limit === null) return reply({ error: 'Pair rate limit setup is invalid.' }, 503);
+      const rate = pairLimiter.consume(JSON.stringify(['computers:pair', client]), limit);
+      if (!rate.allowed) {
+        return reply(
+          { error: 'Too many pairing attempts. Wait before trying again.', retryAfter: rate.retryAfterSeconds },
+          429,
+          { 'Retry-After': String(rate.retryAfterSeconds) },
+        );
+      }
+    } else {
+      const rate = helperLimiter.consume(JSON.stringify(['computers:helper', client]), HELPER_MINUTE_LIMIT);
+      if (!rate.allowed) {
+        return reply(
+          { error: 'Too many helper requests. Retry shortly.', retryAfter: rate.retryAfterSeconds },
+          429,
+          { 'Retry-After': String(rate.retryAfterSeconds) },
+        );
+      }
+    }
     if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
-    if (action === 'pair') return pair(request, call, { env, limiter });
+    if (action === 'pair') return pair(request, call);
     if (action === 'heartbeat') return heartbeat(request, call, env);
     return disconnect(request, call);
   }
   if (action === 'reads') {
     if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
+    const isNext = parts[3] === 'next';
+    const isSave = parts.length === 4 && UUID.test(parts[3]);
+    if (!isNext && !isSave) return reply({ error: 'Not found.' }, 404);
+    const rate = helperLimiter.consume(JSON.stringify(['computers:helper', clientKeyFromRequest(request)]), HELPER_MINUTE_LIMIT);
+    if (!rate.allowed) {
+      return reply(
+        { error: 'Too many helper requests. Retry shortly.', retryAfter: rate.retryAfterSeconds },
+        429,
+        { 'Retry-After': String(rate.retryAfterSeconds) },
+      );
+    }
     if (!store) return reply({ error: 'Computers need SUPABASE_SERVICE_ROLE_KEY on the server.' }, 503);
-    if (parts[3] === 'next') return nextReads(request, call);
-    if (parts.length === 4 && UUID.test(parts[3])) return saveRead(request, call, parts[3].toLowerCase());
-    return reply({ error: 'Not found.' }, 404);
+    if (isNext) return nextReads(request, call);
+    return saveRead(request, call, parts[3].toLowerCase());
   }
 
   let owner;
@@ -406,18 +432,7 @@ export async function handleComputers(request, { env = process.env, fetcher = fe
   return reply({ removed: true, id });
 }
 
-async function pair(request, call, { env, limiter }) {
-  const limit = resolvePairMinuteLimit(env);
-  if (limit === null) return reply({ error: 'Pair rate limit setup is invalid.' }, 503);
-  const client = clientAddress(request);
-  const burst = limiter.consume(JSON.stringify(['computers-pair', client]), limit);
-  if (!burst.allowed) {
-    return reply(
-      { error: 'Too many pairing attempts. Wait before trying again.', retryAfter: burst.retryAfterSeconds },
-      429,
-      { 'Retry-After': String(burst.retryAfterSeconds) },
-    );
-  }
+async function pair(request, call) {
   const { data, response: invalid } = await readJsonBody(request, MAX_BODY);
   if (invalid) return invalid;
   if (!isPlainObject(data)) return reply({ error: 'Invalid request.' }, 400);
