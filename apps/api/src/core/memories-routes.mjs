@@ -33,6 +33,7 @@ import {
 /** Earlier memory page versions (202612120001): the trigger keeps the newest 30 per memory. */
 const MEMORY_VERSIONS_MAX = 30;
 const MEMORY_VERSION_COLUMNS = 'id,memory_id,title,summary,body,tags,topic,edited_at_ms,recorded_at';
+const MEMORY_LIST_COLUMNS = 'memory_id,title,summary,timestamp,category,url,scope,source_conversation_id,source_type,source_label,body,tags,topic,created_at_ms,updated_at_ms,importance,read_at,created_at,updated_at,forgotten,forgotten_at';
 
 const presentMemoryVersion = row => ({
   id: Number(row.id) || 0,
@@ -322,13 +323,14 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
     else if (groups.length > 1) filter += `&and=${encodeURIComponent(`(${groups.map(group => `or(${group})`).join(',')})`)}`;
     filter += paged ? `&order=created_at.desc,memory_id.desc&limit=${limit + 1}` : `&order=updated_at_ms.desc&limit=${LIST_LIMIT}`;
 
+    const listPromise = db(`?select=${MEMORY_LIST_COLUMNS}&${filter}`, { method: 'GET' });
     const unreadPromise = paged
       ? unreadCount(db, ownerFilter).then(
           value => ({ ok: true, value }),
-          error => ({ ok: false, error })
+          error => ({ ok: false, error }),
         )
       : null;
-    const response = await db(`?select=*&${filter}`, { method: 'GET' });
+    const response = await listPromise;
     if (!response.ok) return upstreamFailure(response.status);
     const rows = await response.json();
     if (!Array.isArray(rows)) return noStore('Memory returned an invalid list.', 502);
@@ -345,9 +347,9 @@ export async function handleMemoriesRoute(request, { parts, id, action, topicsRo
       }
       nextCursor = encodeCursor(last.created_at, last.memory_id);
     }
-    const unreadResult = await unreadPromise;
-    if (!unreadResult.ok) throw unreadResult.error;
-    return ok({ memories: items, has_more: hasMore, next_cursor: nextCursor, unread_count: unreadResult.value });
+    const unread = await unreadPromise;
+    if (!unread.ok) throw unread.error;
+    return ok({ memories: items, has_more: hasMore, next_cursor: nextCursor, unread_count: unread.value });
   }
 
   if (request.method === 'POST') {

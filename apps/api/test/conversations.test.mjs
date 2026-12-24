@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleService } from '../src/server/service-handler.mjs';
-import { searchPattern, parseMentions, usageTokenCount } from '../src/core/conversations.mjs';
+import { searchPattern, parseMentions, usageTokenCount, loadAvailableAgents, prepareConversationChat } from '../src/core/conversations.mjs';
 import { validateChat } from '../src/core/providers.mjs';
 import { filesEnv, router, SUPA, UID, OTHER } from './files-helpers.mjs';
 import { readEvents, sseResponse, sse } from './helpers.mjs';
@@ -47,7 +47,12 @@ function database() {
   const eq = (query, name) => query.get(name)?.replace(/^eq\./, '');
   const filter = (rows, query, owner) => rows.filter(row => {
     if (row.owner_id !== owner) return false;
-    for (const name of ['id', 'owner_id', 'conversation_id', 'agent_id']) if (query.has(name) && row[name] !== eq(query, name)) return false;
+    for (const name of ['id', 'owner_id', 'conversation_id', 'agent_id']) {
+      const value = query.get(name);
+      if (value?.startsWith('in.(')) {
+        if (!value.slice(4, -1).split(',').includes(row[name])) return false;
+      } else if (query.has(name) && row[name] !== eq(query, name)) return false;
+    }
     if (query.has('pinned') && String(row.pinned === true) !== eq(query, 'pinned')) return false;
     if (query.has('title') && !ilike(query.get('title').replace(/^ilike\./, '')).test(row.title)) return false;
     if (query.has('created_at') && !(row.created_at < query.get('created_at').replace(/^lt\./, ''))) return false;
@@ -1074,4 +1079,131 @@ test('Phase 2C: owner can rename a conversation and persistently clear all messa
   assert.equal(db.messages.filter(m => m.conversation_id === C1).length, 0);
   // Conversation row itself stays intact
   assert.equal(db.conversations.some(c => c.id === C1), true);
+});
+
+test('GET /api/conversations/:id/pins sends limit=100 and loadAvailableAgents bounds rows with optional prompt projection', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Pins test' });
+  db.addMessage(conv, { id: '20000000-0000-4000-8000-000000000021', role: 'assistant', content: 'Pinned reply', pinned: true, pinned_at: '2026-12-20T00:00:00Z' });
+  const fetcher = router(db.routes);
+
+  const pinsRes = await handleService(call('GET', `/api/conversations/${C1}/pins`), { env, fetcher });
+  assert.equal(pinsRes.status, 200);
+  const pinsQuery = new URL(fetcher.find(`${SUPA}/rest/v1/dua_messages`).at(-1).url).searchParams;
+  assert.equal(pinsQuery.get('limit'), '100');
+
+  const urls = [];
+  const agentFetcher = async url => {
+    urls.push(String(url));
+    return Response.json([{ id: 'coder', name: 'Coder', mode: 'build', system_prompt: 'Be concise.' }]);
+  };
+  const withPrompt = await loadAvailableAgents({ base: SUPA, headers: { apikey: 'k' }, ownerId: UID, fetcher: agentFetcher });
+  const withPromptQuery = new URL(urls[0]).searchParams;
+  assert.equal(withPromptQuery.get('select'), 'id,name,mode,system_prompt');
+  assert.equal(withPromptQuery.get('order'), 'pinned.desc,updated_at.desc,id.asc');
+  assert.equal(withPromptQuery.get('limit'), '200');
+  assert.equal(withPrompt.find(a => a.id === 'coder').systemPrompt, 'Be concise.');
+
+  const withoutPrompt = await loadAvailableAgents({ base: SUPA, headers: { apikey: 'k' }, ownerId: UID, includePrompt: false, fetcher: agentFetcher });
+  const withoutPromptQuery = new URL(urls[1]).searchParams;
+  assert.equal(withoutPromptQuery.get('select'), 'id,name,mode');
+  assert.equal(withoutPromptQuery.get('order'), 'pinned.desc,updated_at.desc,id.asc');
+  assert.equal(withoutPromptQuery.get('limit'), '200');
+  assert.equal(withoutPrompt.find(a => a.id === 'coder').systemPrompt, '');
+});
+
+test('prepareConversationChat fetches metadata without prompts first, then lazy-loads system_prompt only for targetAgents', async () => {
+  const db = database();
+  db.addConversation({ id: C1, title: 'Team chat', agent_id: 'dua-ai' });
+  db.customAgents.push(
+    { id: 'frontend-pro', owner_id: UID, name: 'Frontend Pro', mode: 'build', system_prompt: 'You write clean React.' },
+    { id: 'unused-agent', owner_id: UID, name: 'Unused Agent', mode: 'auto', system_prompt: 'Huge unused prompt '.repeat(500) },
+  );
+  const fetcher = router(db.routes);
+
+  const prepared = await prepareConversationChat(
+    call('POST', '/api/chat', { conversation_id: C1, messages: [{ role: 'user', text: '@frontend-pro review this' }] }),
+    { conversation_id: C1, messages: [{ role: 'user', text: '@frontend-pro review this' }] },
+    { env, fetcher },
+  );
+
+  const agentCalls = fetcher.find(`${SUPA}/rest/v1/dua_agents`);
+  assert.equal(agentCalls.length, 2, 'first call lists metadata, second call lazy-loads target prompt');
+
+  const metaQuery = new URL(agentCalls[0].url).searchParams;
+  assert.equal(metaQuery.get('select'), 'id,name,mode');
+  assert.equal(metaQuery.get('limit'), '200');
+
+  const promptQuery = new URL(agentCalls[1].url).searchParams;
+  assert.equal(promptQuery.get('select'), 'id,system_prompt');
+  assert.equal(promptQuery.get('id'), 'in.(frontend-pro)');
+  assert.equal(promptQuery.get('limit'), '3');
+
+  assert.equal(prepared.targetAgents.length, 1);
+  assert.equal(prepared.targetAgents[0].id, 'frontend-pro');
+  assert.equal(prepared.targetAgents[0].systemPrompt, 'You write clean React.');
+
+  // When only default dua-ai is targeted (and caller is not DUA_AI_OWNER_USER_ID), no second dua_agents fetch runs.
+  const fetcher2 = router(db.routes);
+  const defaultPrepared = await prepareConversationChat(
+    call('POST', '/api/chat', { conversation_id: C1, messages: [{ role: 'user', text: 'hello' }] }),
+    { conversation_id: C1, messages: [{ role: 'user', text: 'hello' }] },
+    { env, fetcher: fetcher2 },
+  );
+  assert.equal(fetcher2.find(`${SUPA}/rest/v1/dua_agents`).length, 1);
+  assert.equal(defaultPrepared.targetAgents[0].id, 'dua-ai');
+});
+
+
+test('a failed lazy system_prompt load returns a retryable 503 instead of replying without the custom agent instructions', async () => {
+  const db = database();
+  const conv = db.addConversation({ id: C1, title: 'Prompt failure', agent_id: 'dua-ai' });
+  db.customAgents.push({ id: 'frontend-pro', owner_id: UID, name: 'Frontend Pro', mode: 'build', system_prompt: 'You write clean React.' });
+  const gemini = [url => url.includes(':generateContent'), () => Response.json({ candidates: [{ content: { parts: [{ text: 'Hi.' }] }, finishReason: 'STOP' }] })];
+  const isPromptRead = url => url.startsWith(`${SUPA}/rest/v1/dua_agents`) && new URL(url).searchParams.get('select') === 'id,system_prompt';
+  const body = { model: 'Dua', conversation_id: conv.id, messages: [{ role: 'user', text: '@frontend-pro review this' }] };
+
+  const failures = [
+    ['HTTP 500', () => new Response(null, { status: 500 })],
+    ['HTTP 503', () => Response.json({ message: 'upstream detail' }, { status: 503 })],
+    ['network error', () => { throw new TypeError('fetch failed'); }],
+    ['timeout', () => { throw new DOMException('The operation timed out.', 'TimeoutError'); }],
+    ['malformed JSON', () => new Response('{not json', { status: 200, headers: { 'content-type': 'application/json' } })],
+    ['non-array JSON', () => Response.json({ id: 'frontend-pro', system_prompt: 'You write clean React.' })],
+  ];
+  for (const [label, fail] of failures) {
+    let promptReads = 0;
+    const fetcher = router([[isPromptRead, () => { promptReads++; return fail(); }], ...db.routes, gemini]);
+    const logged = [];
+    const originalError = console.error;
+    console.error = (...args) => logged.push(args.join(' '));
+    let failure = null;
+    try {
+      await prepareConversationChat(call('POST', '/api/chat', body), body, { env, fetcher });
+    } catch (error) {
+      failure = error;
+    } finally {
+      console.error = originalError;
+    }
+    assert.equal(promptReads, 1, `${label}: the lazy system_prompt read ran`);
+    assert.ok(failure, `${label}: preparation fails instead of continuing without the prompt`);
+    assert.equal(failure.status, 503, `${label}: retryable 503`);
+    assert.equal(failure.message, 'Conversations are temporarily unavailable. Retry.', label);
+    assert.equal(db.messages.length, 0, `${label}: nothing written`);
+    assert.equal(logged.some(line => line.includes('agent system_prompt load failed')), true, `${label}: failure logged`);
+    assert.equal(logged.some(line => line.includes(SUPA) || line.includes('user-token')), false, `${label}: log has no URL or token`);
+  }
+
+  // Over HTTP the chat endpoint answers 503 (not a reply) when the lazy prompt read fails.
+  const httpFetcher = router([[isPromptRead, () => new Response(null, { status: 500 })], ...db.routes, gemini]);
+  const res = await handleService(call('POST', '/api/chat', body), { env, fetcher: httpFetcher });
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error, 'Conversations are temporarily unavailable. Retry.');
+  assert.equal(db.messages.length, 0);
+
+  // The same request succeeds once the prompt read is healthy, and the custom instructions are kept.
+  const healthy = router([...db.routes, gemini]);
+  const prepared = await prepareConversationChat(call('POST', '/api/chat', body), body, { env, fetcher: healthy });
+  assert.equal(prepared.targetAgents[0].id, 'frontend-pro');
+  assert.equal(prepared.targetAgents[0].systemPrompt, 'You write clean React.');
 });

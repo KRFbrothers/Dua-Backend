@@ -2,6 +2,7 @@
 
 Runs in the Flask+pytest-only CI venv: no psycopg, sqlalchemy or google SDK is imported here.
 """
+import importlib.util
 import json
 import os
 import sys
@@ -245,3 +246,104 @@ def test_validate_production_config_passes_when_complete(monkeypatch, owner):
 def test_wsgi_calls_the_production_check_before_importing_the_app():
     source = (Path(__file__).resolve().parents[1] / "wsgi.py").read_text()
     assert source.index("validate_production_config()") < source.index("from app import app")
+
+
+# ---------------------------------------------------------------- wsgi preflight checks
+def _fake_sqlalchemy(backend_name):
+    make_url = mock.Mock(return_value=types.SimpleNamespace(get_backend_name=lambda: backend_name))
+    engine_mod = types.SimpleNamespace(make_url=make_url)
+    root_mod = types.SimpleNamespace(engine=engine_mod)
+    return mock.patch.dict(sys.modules, {"sqlalchemy": root_mod, "sqlalchemy.engine": engine_mod}), make_url
+
+
+def _import_wsgi_clean(monkeypatch):
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.delenv("ADK_PRODUCTION", raising=False)
+    monkeypatch.delenv("ADK_MODELS_JSON", raising=False)
+    monkeypatch.delenv("ADK_TOOL_MODULES", raising=False)
+    fake_app_mod = types.SimpleNamespace(app=Flask("wsgi-preflight-test"))
+    with mock.patch.dict(sys.modules, {"app": fake_app_mod}):
+        spec = importlib.util.spec_from_file_location(
+            "_wsgi_preflight_test", Path(__file__).resolve().parents[1] / "wsgi.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+
+def test_wsgi_preflight_validates_adapters_and_tools(monkeypatch):
+    wsgi = _import_wsgi_clean(monkeypatch)
+    from dua_engine.agent import agent_models, agent_store, agent_toolkit
+
+    calls = []
+    monkeypatch.setattr(agent_models, "check_adapters", lambda: calls.append("adapters") or True)
+    monkeypatch.setattr(agent_toolkit, "configured", lambda: calls.append("tools") or object())
+    monkeypatch.setattr(agent_store, "database_url", lambda: "")
+
+    wsgi.validate_engine_preflight()
+    assert calls == ["adapters", "tools"]
+
+
+def test_wsgi_preflight_propagates_adapter_and_tool_errors(monkeypatch):
+    wsgi = _import_wsgi_clean(monkeypatch)
+    from dua_engine.agent import agent_models, agent_toolkit
+
+    monkeypatch.setattr(agent_models, "check_adapters", mock.Mock(side_effect=ValueError("bad adapter")))
+    with pytest.raises(ValueError, match="bad adapter"):
+        wsgi.validate_engine_preflight()
+
+    monkeypatch.setattr(agent_models, "check_adapters", lambda: True)
+    monkeypatch.setattr(agent_toolkit, "configured", mock.Mock(side_effect=ValueError("bad tool")))
+    with pytest.raises(ValueError, match="bad tool"):
+        wsgi.validate_engine_preflight()
+
+
+@pytest.mark.parametrize("prod_env", [{"K_SERVICE": "dua-ai-engine"}, {"ADK_PRODUCTION": "1"}])
+def test_wsgi_preflight_rejects_non_postgresql_in_production(monkeypatch, prod_env):
+    wsgi = _import_wsgi_clean(monkeypatch)
+    from dua_engine.agent import agent_models, agent_store, agent_toolkit
+
+    for key, value in prod_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(agent_models, "check_adapters", lambda: True)
+    monkeypatch.setattr(agent_toolkit, "configured", lambda: object())
+    monkeypatch.setattr(agent_store, "database_url", lambda: "sqlite:///tmp/adk.db")
+
+    patch_sa, make_url = _fake_sqlalchemy("sqlite")
+    with patch_sa, pytest.raises(ValueError, match="PostgreSQL"):
+        wsgi.validate_engine_preflight()
+    make_url.assert_called_once_with("sqlite:///tmp/adk.db")
+
+
+@pytest.mark.parametrize("prod_env", [{"K_SERVICE": "dua-ai-engine"}, {"ADK_PRODUCTION": "1"}])
+def test_wsgi_preflight_rejects_uninitialized_schema_in_production(monkeypatch, prod_env):
+    wsgi = _import_wsgi_clean(monkeypatch)
+    from dua_engine.agent import agent_models, agent_store, agent_toolkit
+
+    for key, value in prod_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(agent_models, "check_adapters", lambda: True)
+    monkeypatch.setattr(agent_toolkit, "configured", lambda: object())
+    monkeypatch.setattr(agent_store, "database_url", lambda: "postgresql://u:p@db.example/app")
+    monkeypatch.setattr(agent_store, "status", lambda: {"configured": True, "ready": False, "reason": "migration_required"})
+
+    patch_sa, _ = _fake_sqlalchemy("postgresql")
+    with patch_sa, pytest.raises(ValueError, match="not initialized"):
+        wsgi.validate_engine_preflight()
+
+
+def test_wsgi_preflight_passes_for_ready_postgresql_in_production(monkeypatch):
+    wsgi = _import_wsgi_clean(monkeypatch)
+    from dua_engine.agent import agent_models, agent_store, agent_toolkit
+
+    monkeypatch.setenv("ADK_PRODUCTION", "1")
+    monkeypatch.setattr(agent_models, "check_adapters", lambda: True)
+    monkeypatch.setattr(agent_toolkit, "configured", lambda: object())
+    monkeypatch.setattr(agent_store, "database_url", lambda: "postgresql://u:p@db.example/app")
+    monkeypatch.setattr(agent_store, "status", lambda: {"configured": True, "ready": True, "reason": "ok"})
+
+    patch_sa, make_url = _fake_sqlalchemy("postgresql")
+    with patch_sa:
+        wsgi.validate_engine_preflight()
+    make_url.assert_called_once_with("postgresql://u:p@db.example/app")

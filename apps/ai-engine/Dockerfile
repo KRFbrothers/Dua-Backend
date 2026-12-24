@@ -1,7 +1,7 @@
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
 ARG DUA_BUILD_SHA=development
 ARG REQUIREMENTS=requirements-adapters-lock.txt
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8080 DUA_BUILD_SHA=$DUA_BUILD_SHA \
+ENV PYTHONUNBUFFERED=1 PORT=8080 DUA_BUILD_SHA=$DUA_BUILD_SHA \
     ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=""
 WORKDIR /app
 COPY requirements*.txt ./
@@ -11,6 +11,8 @@ COPY --chown=dua:dua *.py ./
 COPY --chown=dua:dua dua_engine/ ./dua_engine/
 COPY --chown=dua:dua adk_examples/ ./adk_examples/
 COPY --chown=dua:dua evals/ ./evals/
+RUN python -m compileall -q /app && chown -R dua:dua /app
+ENV PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
 EXPOSE 8080
 # Probe /healthz, not /. `/` answers 200 even when the Supabase or Vertex credentials

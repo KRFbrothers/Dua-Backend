@@ -3,6 +3,8 @@
 import { isAiOwner } from './account.mjs';
 import {
   DUA_AI_INSTRUCTIONS_OWNER_ONLY_ERROR,
+  INSTRUCTION_COLUMNS,
+  LIST_LIMIT,
   OFFICIAL_AGENTS,
   SLUG_REGEX,
   UUID_REGEX,
@@ -31,7 +33,7 @@ export async function handleAgentInstructionsRoutes(request, { parts, sub, db, r
 
   // GET /api/agents/:id/instructions
   if (parts.length === 4 && request.method === 'GET') {
-    const response = await db('dua_agent_instructions', `?select=*&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc`, { method: 'GET' });
+    const response = await db('dua_agent_instructions', `?select=${INSTRUCTION_COLUMNS}&agent_id=eq.${encodeURIComponent(agentId)}&${ownerFilter}&order=created_at.desc&limit=${LIST_LIMIT}`, { method: 'GET' });
     if (!response.ok) return upstreamFailure(response.status, 'Instructions');
     const rows = await rowsOf(response);
     if (!rows) return noStore('Instructions returned an invalid list.', 502);
