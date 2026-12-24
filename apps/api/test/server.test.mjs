@@ -189,8 +189,16 @@ test('local server streams chunks to the client as they are produced', async () 
 test('413 messages match the limit that was hit (audit M-5)', async () => {
   const { requestLimit, requestTooLargeMessage } = await import('../src/server/server.mjs');
   assert.equal(requestLimit('/api/account/avatar'), 65536);
+  assert.equal(requestLimit('/api/computers/pair'), 65536);
+  assert.equal(requestLimit('/api/computers/heartbeat'), 65536);
+  assert.equal(requestLimit('/api/workflow-automation/deliver/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'), 65536);
+  assert.equal(requestLimit('/api/computers/reads/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'), 1024 * 1024);
   assert.equal(requestTooLargeMessage('/api/account/avatar'), 'Request is too large (64 KB max).');
   assert.equal(requestTooLargeMessage('/api/files/upload'), 'Request is too large (64 KB max).');
+  assert.equal(requestTooLargeMessage('/api/computers/pair'), 'Request is too large (64 KB max).');
+  assert.equal(requestTooLargeMessage('/api/computers/heartbeat'), 'Request is too large (64 KB max).');
+  assert.equal(requestTooLargeMessage('/api/workflow-automation/deliver/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'), 'Request is too large (64 KB max).');
+  assert.equal(requestTooLargeMessage('/api/computers/reads/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'), 'Request is too large (1 MB max).');
   assert.equal(requestTooLargeMessage('/api/cloud'), 'Cloud snapshot is too large.');
   assert.equal(requestTooLargeMessage('/api/chat'), 'Message history is too large.');
   assert.ok(requestLimit('/api/cloud') > requestLimit('/api/chat'));
@@ -310,3 +318,102 @@ for (const [label, origin] of [['wildcard', '*'], ['subdomain wildcard', 'https:
     assert.doesNotMatch(stdout, /Dua API ready/);
   });
 }
+
+test('makeServer rejects oversized Content-Length upfront, oversized chunked bodies with 413, and unauthenticated requests with 401 without buffering', async () => {
+  const server = makeServer({
+    env: {
+      SUPABASE_URL: 'https://project.supabase.co',
+      SUPABASE_ANON_KEY: 'public-anon-key',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test',
+      DUA_ALLOWED_EMAIL: 'owner@example.com',
+    },
+    supabaseUrl: 'https://project.supabase.co',
+    supabaseKey: 'public-anon-key',
+    fetcher: () => { throw new Error('no network expected'); },
+  }).listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  try {
+    const port = server.address().port;
+
+    // 1. Upfront Content-Length > 64 KB on /api/computers/pair returns 413 immediately without reading body.
+    const upfront413 = await new Promise((resolve, reject) => {
+      const req = request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/api/computers/pair',
+        headers: { 'content-type': 'application/json', 'content-length': String(70 * 1024) },
+      }, res => {
+        let data = '';
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => {
+          req.destroy();
+          resolve({ status: res.statusCode, body: JSON.parse(data) });
+        });
+      });
+      req.on('error', err => {
+        if (err.code !== 'ECONNRESET') reject(err);
+      });
+      // Intentionally do not write the 70 KB body — server must reject from Content-Length alone.
+      req.flushHeaders();
+    });
+    assert.equal(upfront413.status, 413);
+    assert.equal(upfront413.body.error, 'Request is too large (64 KB max).');
+
+    // 2. Unauthenticated POST /api/computers/heartbeat returns 401 immediately without waiting for or buffering body.
+    const lazy401 = await new Promise((resolve, reject) => {
+      const req = request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/api/computers/heartbeat',
+        headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
+      }, res => {
+        let data = '';
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => {
+          req.destroy();
+          resolve({ status: res.statusCode, body: JSON.parse(data) });
+        });
+      });
+      req.on('error', err => {
+        if (err.code !== 'ECONNRESET') reject(err);
+      });
+      // Send only headers; do not end the request body. If the server buffered eagerly, this would hang.
+      req.flushHeaders();
+    });
+    assert.equal(lazy401.status, 401);
+
+    // 3. Oversized chunked payload (no Content-Length) to /api/account/email-login returns 413 when streamed past 64 KB.
+    const chunked413 = await new Promise((resolve, reject) => {
+      const req = request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/api/account/email-login',
+        headers: {
+          'content-type': 'application/json',
+          'x-dua-native': '1',
+          'transfer-encoding': 'chunked',
+        },
+      }, res => {
+        let data = '';
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+      });
+      req.on('error', err => {
+        if (err.code !== 'ECONNRESET') reject(err);
+      });
+      const chunk = 'a'.repeat(32 * 1024);
+      req.write('{"email":"owner@example.com","password":"');
+      req.write(chunk);
+      req.write(chunk);
+      req.write(chunk);
+      req.end('"}');
+    });
+    assert.equal(chunked413.status, 413);
+    assert.equal(chunked413.body.error, 'Request is too large (64 KB max).');
+  } finally {
+    server.close();
+  }
+});

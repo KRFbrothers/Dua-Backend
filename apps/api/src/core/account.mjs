@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ownsPath } from './file-types.mjs';
 import { validateCloudSnapshot } from './cloud-snapshot.mjs';
 import { requestOriginAllowed, allowedWebOrigins, configuredPublicOrigin } from './cors.mjs';
-import { authRateLimiter } from './request-rate-limit.mjs';
+import { authRateLimiter, clientKeyFromRequest } from './request-rate-limit.mjs';
 import { getRequestAuth, setRequestAuth } from './request-logging.mjs';
 const cookieNames={access:'dua_access',refresh:'dua_refresh'};
 export const DEFAULT_TOKEN_CACHE_TTL_SECONDS=60;
@@ -221,8 +221,7 @@ export async function handleAccount(req,env={}){
   const limit=Number(text);
   if(!Number.isSafeInteger(limit)||limit>100000)return json({error:'Auth rate limit setup is invalid.'},503);
   // Keyed by client address only: an email in the key let random emails fill the limiter and lock everyone out.
-  const hop=String(req.headers.get('x-forwarded-for')||'').split(',').map(part=>part.trim()).filter(Boolean).at(-1)||'';
-  const client=/^[0-9A-Za-z.:]{1,64}$/.test(hop)?hop:'unknown';
+  const client=clientKeyFromRequest(req);
   const burst=(env.authRateLimiter||authRateLimiter).consume(JSON.stringify(['auth',client]),limit);
   if(!burst.allowed)return json({error:'Too many attempts. Wait before trying again.',retryAfter:burst.retryAfterSeconds},429,{'Retry-After':String(burst.retryAfterSeconds)});
   return null;
@@ -536,7 +535,7 @@ export async function handleAccount(req,env={}){
    return deleteChat?json({ownerId:user.id,chatId:body.chatId,revision:result.data.revision,deletedChatIds:[...deleted].sort(),deleted:true}):json({revision:result.data.revision});
   }
   return json({error:'Not found.'},404);
- }catch(error){return json({error:error?.name==='AbortError'||error?.name==='TimeoutError'?'Account request timed out. Retry.':'Account service unavailable. Retry without changing local data.'},502);}
+ }catch(error){if(error?.status===413)return json({error:error.message||'Request too large.'},413);return json({error:error?.name==='AbortError'||error?.name==='TimeoutError'?'Account request timed out. Retry.':'Account service unavailable. Retry without changing local data.'},502);}
 }
 export async function handleCloudRead(req,env={}){
  const url=new URL(req.url);

@@ -6,11 +6,14 @@ import { createWorkflowIdentity } from './workflow-identity.mjs';
 import { browserOriginAllowed } from './cors.mjs';
 import { OFFICIAL_AGENT_ID } from './agents-skills.mjs';
 import { latestCronSlot, MIN_SCHEDULE_GAP_MINUTES, parseCron } from './cron-ist.mjs';
+import { clientKeyFromRequest, RequestRateLimiter } from './request-rate-limit.mjs';
 
 export { latestCronSlot, parseCron } from './cron-ist.mjs';
+export const WEBHOOK_MINUTE_LIMIT = 30;
+export const workflowWebhookRateLimiter = new RequestRateLimiter();
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const reply = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
+const reply = (data, status = 200, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 export function publicAutomation(r) {
   return { id: r.id, workflowId: r.workflow_id, title: r.title, kind: r.kind, enabled: r.enabled, revision: r.revision,
     intervalSeconds: r.interval_seconds, startAt: r.start_at, nextDue: r.next_due, lastEnqueuedAt: r.last_enqueued_at, lastSkippedAt: r.last_skipped_at };
@@ -28,8 +31,24 @@ export async function verifySignedDelivery(request, { key, scope, maxBytes = 819
   return { raw };
 }
 
-async function webhook(request, id, { env, fetcher }) {
+async function webhook(request, id, { env, fetcher, limiter = workflowWebhookRateLimiter }) {
   if (request.method !== 'POST') return reply({ error: 'Method not allowed.' }, 405);
+  const ipRate = limiter.consume(JSON.stringify(['workflow-webhook:ip', clientKeyFromRequest(request)]), WEBHOOK_MINUTE_LIMIT);
+  if (!ipRate.allowed) {
+    return reply(
+      { error: 'Too many webhook deliveries. Retry shortly.', retryAfter: ipRate.retryAfterSeconds },
+      429,
+      { 'Retry-After': String(ipRate.retryAfterSeconds) },
+    );
+  }
+  const triggerRate = limiter.consume(JSON.stringify(['workflow-webhook:trigger', id.toLowerCase()]), WEBHOOK_MINUTE_LIMIT);
+  if (!triggerRate.allowed) {
+    return reply(
+      { error: 'Too many webhook deliveries for this trigger. Retry shortly.', retryAfter: triggerRate.retryAfterSeconds },
+      429,
+      { 'Retry-After': String(triggerRate.retryAfterSeconds) },
+    );
+  }
   requireEnabled(env);
   if (env.DUA_WORKFLOW_EXTERNAL_TRIGGERS_ENABLED !== '1') return reply({ error: 'External workflow triggers are disabled.' }, 503);
   if (!uuid.test(env.DUA_WORKFLOW_OWNER_ID || '')) return reply({ error: 'External trigger owner identity is not configured.' }, 503);
@@ -61,11 +80,11 @@ async function boundedBody(request, limit) {
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 
-export async function handleWorkflowAutomation(request, { env = process.env, fetcher = fetch } = {}) {
+export async function handleWorkflowAutomation(request, { env = process.env, fetcher = fetch, limiter = env?.workflowWebhookRateLimiter || workflowWebhookRateLimiter } = {}) {
   try {
     const url = new URL(request.url), suffix = url.pathname.slice('/api/workflow-automation'.length);
     const delivery = /^\/deliver\/([^/]+)$/.exec(suffix);
-    if (delivery && uuid.test(delivery[1])) return await webhook(request, delivery[1], { env, fetcher });
+    if (delivery && uuid.test(delivery[1])) return await webhook(request, delivery[1], { env, fetcher, limiter });
     if (!browserOriginAllowed(request, url, env)) return reply({ error: 'Request origin is not allowed.' }, 403);
     const owner = await resolveOwner(request, { env, fetcher, feature: 'workflow automation' });
     const opts = { env, fetcher, signal: request.signal, token: owner.token };
