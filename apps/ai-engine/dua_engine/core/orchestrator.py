@@ -83,6 +83,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         "owner_id": owner.get("id"), "owner_token": owner.get("token", ""),
         "conversation_id": owner.get("conversation_id"), "approvals": agent_store.approvals(), "cancelled": cancelled,
         "adk_run_id": owner.get("adk_run_id"), "adk_resume": owner.get("adk_resume", False),
+        "adk_saved_session": owner.get("adk_saved_session"),
         "adk_request": owner.get("adk_request", {}),
         "allowed_tools": owner.get("allowed_tools"),
         "canvas_links": owner.get("canvas_links", False),
