@@ -55,10 +55,92 @@ def test_gunicorn_command_uses_configured_threads(monkeypatch):
 
 
 def test_procfile_uses_the_same_entry_point_as_the_dockerfile():
-    # One source for the thread count: a Procfile with its own gunicorn --threads would drift from adk_server.py.
+    # One source for the thread count and bind settings: both entrypoints share gunicorn.conf.py.
     root = Path(adk_server.__file__).resolve().parent
-    assert (root / 'Procfile').read_text().strip() == 'web: python adk_server.py'
-    assert 'CMD ["python", "adk_server.py"]' in (root / 'Dockerfile').read_text()
+    assert (root / 'Procfile').read_text().strip() == 'web: gunicorn --config gunicorn.conf.py wsgi:app'
+    assert 'CMD ["gunicorn", "--config", "gunicorn.conf.py", "wsgi:app"]' in (root / 'Dockerfile').read_text()
+
+
+@pytest.mark.parametrize('value,expected', [('80', 80), ('8080', 8080), (' 9000 ', 9000), ('65535', 65535)])
+def test_server_port_accepts_valid_ports(value, expected):
+    assert adk_server.server_port({'PORT': value}) == expected
+
+
+def test_server_port_defaults_to_8080():
+    assert adk_server.server_port({}) == 8080
+
+
+@pytest.mark.parametrize('value', ['', '0', '-1', '65536', '08080', 'abc', '80.5', '\u0668'])
+def test_invalid_port_fails_startup(value):
+    with pytest.raises(ValueError, match='Invalid PORT'):
+        adk_server.server_port({'PORT': value})
+
+
+def _exec_gunicorn_conf(env):
+    root = Path(adk_server.__file__).resolve().parent
+    conf_path = root / 'gunicorn.conf.py'
+    probe = textwrap.dedent("""
+        import json
+        import runpy
+        import sys
+
+        ns = runpy.run_path(sys.argv[1])
+        print(json.dumps({
+            'bind': ns['bind'],
+            'workers': ns['workers'],
+            'threads': ns['threads'],
+            'timeout': ns['timeout'],
+        }))
+    """)
+    return subprocess.run(
+        [sys.executable, '-I', '-c', probe, str(conf_path)],
+        cwd=root,
+        env={'PATH': os.defpath, 'PYTHONDONTWRITEBYTECODE': '1', **env},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+
+def test_gunicorn_conf_defaults_and_custom_env():
+    import json
+
+    default_res = _exec_gunicorn_conf({})
+    assert default_res.returncode == 0, default_res.stdout + default_res.stderr
+    assert json.loads(default_res.stdout) == {
+        'bind': ':8080',
+        'workers': 1,
+        'threads': 8 + adk_server.PROBE_HEADROOM_THREADS,
+        'timeout': 0,
+    }
+
+    custom_res = _exec_gunicorn_conf({'PORT': '9090', 'ENGINE_CONCURRENCY': '10'})
+    assert custom_res.returncode == 0, custom_res.stdout + custom_res.stderr
+    assert json.loads(custom_res.stdout) == {
+        'bind': ':9090',
+        'workers': 1,
+        'threads': 10 + adk_server.PROBE_HEADROOM_THREADS,
+        'timeout': 0,
+    }
+
+
+@pytest.mark.parametrize(
+    'env',
+    [
+        {'PORT': '0'},
+        {'PORT': '65536'},
+        {'PORT': 'not-a-port'},
+        {'PORT': ''},
+        {'ENGINE_CONCURRENCY': '0'},
+        {'ENGINE_CONCURRENCY': '1001'},
+        {'ENGINE_CONCURRENCY': 'eight'},
+    ],
+)
+def test_gunicorn_conf_rejects_invalid_env_before_binding(env):
+    result = _exec_gunicorn_conf(env)
+    assert result.returncode != 0
+    assert 'ValueError' in result.stderr
 
 
 def test_adk_server_main_launches_gunicorn_without_importing_agent_modules():
@@ -98,12 +180,13 @@ def test_dockerfile_precompiles_bytecode_before_disabling_bytecode_writes():
     root = Path(adk_server.__file__).resolve().parent
     dockerfile = (root / 'Dockerfile').read_text()
     pip_idx = dockerfile.index('python -m pip install')
+    pkg_compile_idx = dockerfile.index('python -m compileall -q', pip_idx)
     copy_idx = dockerfile.rindex('COPY --chown=dua:dua')
-    compile_idx = dockerfile.index('python -m compileall -q /app')
+    app_compile_idx = dockerfile.index('python -m compileall -q /app')
     bytecode_idx = dockerfile.index('PYTHONDONTWRITEBYTECODE=1')
     user_idx = dockerfile.index('USER 10001:10001')
 
-    assert pip_idx < copy_idx < compile_idx < bytecode_idx < user_idx
-    assert 'chown -R dua:dua /app' in dockerfile[compile_idx:user_idx]
+    assert pip_idx < pkg_compile_idx < copy_idx < app_compile_idx < bytecode_idx < user_idx
+    assert 'chown -R dua:dua /app' in dockerfile[app_compile_idx:user_idx]
     assert 'HEALTHCHECK' in dockerfile and '/healthz' in dockerfile
-    assert 'CMD ["python", "adk_server.py"]' in dockerfile
+    assert 'CMD ["gunicorn", "--config", "gunicorn.conf.py", "wsgi:app"]' in dockerfile

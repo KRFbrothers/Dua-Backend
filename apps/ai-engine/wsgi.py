@@ -29,9 +29,10 @@ validate_engine_preflight()
 from app import app
 
 # Phase 3 items 8.1, 8.2: /healthz (liveness) and /readyz (readiness).
-# Registered here because gunicorn loads `wsgi:app` (adk_server.py execs
-# `gunicorn ... wsgi:app`), so this is the production entry point. `/` is left
-# exactly as it was, because the app reads its capability flags from there.
+# Registered here because gunicorn loads `wsgi:app` directly via
+# `gunicorn --config gunicorn.conf.py wsgi:app`, so this is the production entry
+# point. `/` is left exactly as it was, because the app reads its capability
+# flags from there.
 from dua_engine.health import health as health_blueprint
 from web_cors import CorsMiddleware
 

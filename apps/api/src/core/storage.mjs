@@ -60,7 +60,7 @@ export async function resolveOwner(request, { env = {}, fetcher = fetch, feature
   const token = userToken(request);
   if (!token) throw new StorageError(feature === 'stored files' ? 'Sign in from Profile to upload and use stored files.' : `Sign in from Profile to use ${feature}.`, 401);
   const session = await handleAccount(new Request(new URL('/api/account/session', request.url), { headers: { authorization: 'Bearer ' + token, 'x-dua-native': '1' }, signal: request.signal }),
-    { url: env.SUPABASE_URL, key: env.SUPABASE_ANON_KEY, fetcher, allowTokenCache: !bypassCache, bypassTokenCache: bypassCache, includeVerificationFields: true });
+    { url: env.SUPABASE_URL, key: env.SUPABASE_ANON_KEY, DUA_AUTH_CACHE_TTL_SECONDS: env.DUA_AUTH_CACHE_TTL_SECONDS, fetcher, allowTokenCache: !bypassCache, bypassTokenCache: bypassCache, includeVerificationFields: true });
   let details;
   try { details = await session.json(); } catch { throw new StorageError('Account verification is unavailable. Retry.', 503); }
   if (!session.ok || !details?.configured) throw new StorageError('Account verification is unavailable. Retry.', 503);
