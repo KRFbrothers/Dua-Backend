@@ -42,7 +42,9 @@ from dua_engine.agent.adk_planning import (
     review_enabled,
 )
 from dua_engine.agent.adk_runtime import (
+    HELPER_ERROR_TEXT,
     Result,
+    helper_error_callback,
     helper_model_callback,
     run,
     run_agent,
@@ -94,6 +96,7 @@ __all__ = [
     "DIRECT_PROMPT",
     "DIRECT_STEPS",
     "DIRECT_TOKENS",
+    "HELPER_ERROR_TEXT",
     "MERGE_PROMPT",
     "MERGE_TOKENS",
     "NODE_RETRY_ATTEMPTS",
@@ -117,6 +120,7 @@ __all__ = [
     "context_cache_enabled",
     "enabled",
     "final_text",
+    "helper_error_callback",
     "helper_model_callback",
     "helpers_sequential",
     "is_simple_direct_prompt",
