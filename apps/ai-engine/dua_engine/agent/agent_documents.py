@@ -105,6 +105,27 @@ def vectors(values):
     return result
 
 
+def embedding_usage(result):
+    """Trace.usage metadata for one embed_content response, or None when any token count is missing.
+
+    google-genai has no usage_metadata on EmbedContentResponse: Vertex reports tokens per embedding in
+    `statistics.token_count` (a float). An embedding has no output, cached or thinking tokens, so those are
+    real zeros; an unreported input count stays unknown and must not become a fabricated zero.
+    """
+    embeddings = getattr(result, 'embeddings', None) or []
+    if not embeddings:
+        return None
+    tokens = 0
+    for embedding in embeddings:
+        count = getattr(getattr(embedding, 'statistics', None), 'token_count', None)
+        if isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(count) \
+                or count < 0 or count != int(count):
+            return None
+        tokens += int(count)
+    return {'prompt_token_count': tokens, 'candidates_token_count': 0, 'cached_content_token_count': 0,
+            'thoughts_token_count': 0, 'total_token_count': tokens}
+
+
 class VertexEmbeddings:
     def __init__(self, client, trace=None):
         self.client, self.trace = client, trace
@@ -123,9 +144,7 @@ class VertexEmbeddings:
                     http_options=types.HttpOptions(timeout=30000),
                     task_type='RETRIEVAL_QUERY' if query else 'RETRIEVAL_DOCUMENT'))
             if self.trace:
-                # Some embedding endpoints report characters rather than tokens.
-                # Unknown usage/cost must not become a fabricated zero.
-                self.trace.usage(uuid.uuid4().hex, self.model, getattr(result, 'usage_metadata', None))
+                self.trace.usage(uuid.uuid4().hex, self.model, embedding_usage(result))
                 self.trace.emit('embedding.end', model=self.model, status='ok')
             raw.extend(e.values for e in result.embeddings or [])
         found = vectors(raw)
