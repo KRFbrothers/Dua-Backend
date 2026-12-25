@@ -126,6 +126,37 @@ def test_real_adk_preserves_multimodal_context_and_streams_merger_deltas(monkeyp
     assert original[0].parts[0].text=='Earlier task: compare the attached chart'
 
 
+@pytest.mark.parametrize('split',[True,False])
+def test_real_adk_controller_gets_no_skill_text_but_answering_agents_do(monkeypatch,split):
+    pytest.importorskip('google.adk')
+    from google.adk.models import BaseLlm, LlmResponse
+    from google.genai import types
+    from test_agent_adk import make_env
+
+    from dua_engine.agent import agent_models
+    from dua_engine.agent.dua_agent_skills import compose_dua_agent_instruction
+    systems={}
+    class Offline(BaseLlm):
+        async def generate_content_async(self,llm_request,stream=False):
+            systems.setdefault(self.model,[]).append(str(llm_request.config.system_instruction))
+            text=json.dumps({'split':split,'subtasks':[{'kind':'research','task':'A'},{'kind':'code','task':'B'}]}) \
+                if self.model=='controller' else 'Answer'
+            yield LlmResponse(content=types.Content(role='model',parts=[types.Part(text=text)]))
+    monkeypatch.setattr(agent_models,'resolve',lambda role,default:Offline(model=role))
+    env=make_env([])
+    env.update(adk_contents=[types.Content(role='user',parts=[types.Part(text='Now research A and check notes B')])],
+               adk_system='Owner identity\n\n'+compose_dua_agent_instruction(['code-reviewer'])+'\n\nUser likes tea')
+    answer,_=agent_adk.run(env,'Now research A and check notes B','flash','agent',
+        lambda m,t,json_out=False:types.GenerateContentConfig(max_output_tokens=t),log=lambda m:None)
+    assert answer=='Answer'
+    assert set(systems)==({'controller','helper','merger'} if split else {'controller','direct'})
+    for role,seen in systems.items():
+        for system in seen:
+            assert 'Owner identity' in system and 'User likes tea' in system
+            assert ('# Enabled skill: code-reviewer' in system) is (role!='controller')
+    assert 'controller of Dua AI' in systems['controller'][0]
+
+
 @pytest.fixture
 def sql_store(tmp_path,monkeypatch):
     pytest.importorskip('google.adk')

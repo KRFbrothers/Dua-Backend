@@ -417,9 +417,12 @@ def _resolve_allowed_specialists(env, registry, selected_tools, legacy):
 
 def _make_context_wrapper(env, request_text, shared):
     from dua_engine.agent import agent_context
+    from dua_engine.agent.dua_agent_skills import without_skill_instruction
 
-    def context(callback):
-        base = agent_context.callback(env.get("adk_contents", []), env.get("adk_system", ""),
+    def context(callback, skills=True):
+        """skills=False leaves out the enabled skill bodies (thousands of tokens) for a step that only routes."""
+        system = env.get("adk_system", "")
+        base = agent_context.callback(env.get("adk_contents", []), system if skills else without_skill_instruction(system),
                                       callback, request_text=request_text, observer=shared.trace)
 
         def with_vision(callback_context=None, llm_request=None, **kwargs):
@@ -723,9 +726,12 @@ async def _run_pipeline_async(ctx):
         subtasks = []
     else:
         cfg_plan = ctx["config_for"](agent_models.tier_model("controller", ctx["agent_model"]), PLAN_TOKENS, json_out=True)
+        # The controller only decides whether to split; helpers, merger and the direct lane keep the skill text.
+        plan_extra = {**ctx["extra"], "before_model_callback": ctx["guard_in"](ctx["gate"](ctx["context"](
+            stop_model_callback(adk, ctx["cancelled"]), skills=False)))}
         planner = adk.LlmAgent(
             name="controller", model=_resolve_model(adk, shared, "controller", ctx["agent_model"]),
-            generate_content_config=cfg_plan, **ctx["extra"],
+            generate_content_config=cfg_plan, **plan_extra,
             instruction=lambda _ctx: PLAN_PROMPT.format(
                 code_note="" if "code" in allowed else "; NOT available now",
                 connectors_note="" if "connectors" in allowed else "; NOT available now"))
