@@ -22,6 +22,7 @@ import { resolveProjectContext, validProjectId } from './projects.mjs';
 import { prepareReplySave, savedReplyStream, validateReplySave } from './reply-persistence.mjs';
 import { prepareConversationChat, UUID, AGENT_ID } from './conversations.mjs';
 import { canUseTeamRun, tryTeamRun } from './team-run.mjs';
+import { noteChatMetrics } from './chat-metrics.mjs';
 import { API_ERRORS, logConfigError } from './error-catalog.mjs';
 
 const SAVE_FAILED_NOTICE = 'This reply could not be saved to the conversation. Copy it if you need it, then retry.';
@@ -359,6 +360,7 @@ const withAgentPersonality = (data, agent) => {
 
 async function generateValidatedChat(request, data, { env, fetcher, pageReader, startedAt, conversationChat, role, auth = null }) {
   const provider = definitions.find(item => item.name === data.model);
+  if (data.mode === 'build') noteChatMetrics({ provider: provider.name, model: parseModelId(env[provider.model], null) || undefined, mode: 'build' });
   if (data.mode === 'build') return handleBuildChat(request, data, provider, { env, fetcher, startedAt, conversationChat, auth });
   let parts;
   try { parts = attachmentParts(data.attachments); }
@@ -370,6 +372,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
     : `${provider.name} does not support this file type with its current configuration. Remove it or select Dua/Gemini.` }, 415);
   const model = parseModelId(env[provider.model], null);
   const reasoning = data.mode === 'reasoning';
+  noteChatMetrics({ provider: provider.name, model: model || undefined, mode: typeof data.mode === 'string' ? data.mode : 'chat' });
   if (data.xSearch === true && !xSearchAvailable(env)) return json({ error: 'X search is turned off on this server. Turn X off and retry.' }, 403);
   const search = searchPlan(provider, data, env, definitions);
   const firstAgent = conversationChat?.targetAgents?.[0];
@@ -520,7 +523,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       // The team run must be inside the response stream so engine text is relayed as it arrives.
       return eventStreamResponse(stoppable(async (send, streamSignal) => {
         const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: streamSignal, send, commitReply });
-        if (teamResponse !== null) return;
+        if (teamResponse !== null) { noteChatMetrics({ teamRun: true }); return; }
         if (!hasEnvKey(env[provider.key]) || !model) {
           logConfigError({ code: 'PROVIDER_NOT_CONFIGURED', envVars: [provider.key, provider.model], detail: provider.name });
           send(sseErrorEvent({ message: API_ERRORS.providerNotConfigured(provider.name), status: 503, code: 'provider_not_configured', retryable: false }));
@@ -531,7 +534,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       }, conversationChat, data.runId), { signal: request.signal, onUnexpected: error => console.error('[dua-chat] stream failed', error?.name) });
     }
     const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: request.signal, commitReply });
-    if (teamResponse !== null) return teamResponse;
+    if (teamResponse !== null) { noteChatMetrics({ teamRun: true }); return teamResponse; }
   }
 
   if (!hasEnvKey(env[provider.key]) || !model) {
