@@ -49,8 +49,16 @@ The split is by job, not by process.
 skills, artifacts, memories, files, notifications, quota, and the workflow registry. It is the only
 process that talks to Supabase with the user's JWT for user tables.
 
-**Execution plane (`dua-ai-engine`).** Owns model calls, the ADK agent graph, tool execution, coding
-runs, voice, and Imagine. It is called by `dua-api` over HTTP and never holds the user's session.
+**Execution plane (`dua-ai-engine`).** Owns the ADK agent graph, tool execution and coding runs. It is
+called by `dua-api` over HTTP and never holds the user's session.
+
+Text chat has two paths today. `POST /api/agent/chat` (the official Dua AI thread) is checked by `dua-api`
+and forwarded to the engine (`handleNativeAgentChat` in `service-handler.mjs`). `POST /api/chat` (other
+threads, @mention turns, Build mode) calls the model provider from `dua-api` itself (`handleChat` in
+`providers.mjs`). Voice, TTS, transcribe and Imagine run in `dua-api` (`voice*.mjs`, `transcribe.mjs`,
+`imagine*.mjs`) and stay there. The Dual Provider Path plan moves text model calls to the engine step by
+step, each behind a flag; first, `chat-metrics.mjs` logs one `dua-chat-metrics` line per chat on both
+paths (time, first text time, tokens) so the two can be compared.
 
 `apps/api/src/core/engine-client.mjs` is the only place `dua-api` calls the engine. A new engine
 endpoint is added there, not by a second HTTP client.
@@ -58,16 +66,25 @@ endpoint is added there, not by a second HTTP client.
 ### Request path for a chat turn
 
 ```
-Android app
+Android app, official Dua AI thread
+  -> POST /api/agent/chat      (dua-api, apps/api/src/server/service-handler.mjs)
+     -> access-policy.mjs      owner lock, 403 for any other account
+     -> engine-client.mjs      POST to dua-ai-engine /api/chat
+        -> app.py              Flask route
+        -> dua_engine/agent/   ADK graph, tools, memory
+     -> stream relayed to the client unchanged
+
+Android app, any other thread
   -> POST /api/chat            (dua-api, apps/api/src/server/service-handler.mjs)
      -> access-policy.mjs      owner lock, 403 for any other account
      -> conversations.mjs      load or create the conversation row
-     -> engine-client.mjs      POST to dua-ai-engine
-        -> app.py              Flask route
-        -> dua_engine/agent/   ADK graph, tools, memory
+     -> providers.mjs          call the model provider (Gemini for model "Dua")
      -> reply-persistence.mjs  write the assistant message
      -> sse.mjs                stream deltas back to the client
 ```
+
+Both routes pass through `withChatMetrics` (`chat-metrics.mjs`), which only watches the reply on its way
+out and writes one log line; `DUA_CHAT_METRICS=0` turns it off.
 
 `apps/api/src/server/server.mjs` is 86 lines: it parses the request, enforces the body size limit,
 and hands off to `service-handler.mjs` (247 lines), which routes on `url.pathname`. There is no
@@ -92,7 +109,7 @@ router library and no route table object. A new route is a new branch in `servic
 | Tasks | `tasks.mjs`, `task-events.mjs`, `task-reaper.mjs`, `worker-health.mjs` |
 | Media | `imagine.mjs`, `imagine-jobs.mjs`, `imagine-providers.mjs`, `imagine-usage.mjs`, `voice.mjs`, `voice-live.mjs`, `voice-tts.mjs`, `transcribe.mjs` |
 | Build and code | `build-chat.mjs`, `build-pr.mjs`, `code-execution.mjs`, `projects.mjs` |
-| Ops | `health.mjs`, `kill-switches.mjs`, `request-logging.mjs`, `setup.mjs`, `limited-json.mjs` |
+| Ops | `health.mjs`, `kill-switches.mjs`, `request-logging.mjs`, `chat-metrics.mjs`, `setup.mjs`, `limited-json.mjs` |
 
 `src/server/` holds two files: `server.mjs`, `service-handler.mjs`.
 

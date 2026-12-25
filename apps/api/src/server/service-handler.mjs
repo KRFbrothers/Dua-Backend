@@ -29,6 +29,7 @@ import { handleComputers } from '../core/computers.mjs';
 import { handleBrief } from '../core/morning-brief.mjs';
 import { resolveOwner, StorageError } from '../core/storage.mjs';
 import { withRequestLog, withRequestId } from '../core/request-logging.mjs';
+import { noteChatMetrics, withChatMetrics } from '../core/chat-metrics.mjs';
 import { handleHealth } from '../core/health.mjs';
 import { switchResponse, killSwitches, PAUSED } from '../core/kill-switches.mjs';
 import { applyCors, corsPreflight, requestOriginAllowed } from '../core/cors.mjs';
@@ -71,7 +72,9 @@ export async function handleService(request, options = {}) {
  }
  // Every other route gets a request id (item 8.4). The GitHub stage log keeps its own
  // withRequestLog wrapper inside routeService, unchanged.
- const response = await withRequestId(request, () => withRequestLog(request, () => routeService(request, options), { logWriter: options.logWriter }));
+ // Phase 0 (Dual Provider Path): one timing + token line per chat on /api/chat and /api/agent/chat.
+ // Pass-through for every other route; the reply itself is never changed (chat-metrics.mjs).
+ const response = await withRequestId(request, () => withChatMetrics(request, () => withRequestLog(request, () => routeService(request, options), { logWriter: options.logWriter }), { env: options.env || process.env, ...(options.metricsWriter ? { writer: options.metricsWriter } : {}) }));
  return applySecurityHeaders(applyCors(response, request));
 }
 
@@ -299,6 +302,7 @@ export async function handleNativeAgentChat(request,{env=process.env,fetcher=fet
  if(data.projectId!==undefined&&!validProjectId(data.projectId))return noStore('Invalid projectId.',400);
  // Agent kill switch: refuse before the quota so no daily request is used.
  if(data.mode==='agent'&&killSwitches(env).agent)return Response.json({error:PAUSED.agent,paused:'agent'},{status:503,headers:{'Cache-Control':'no-store'}});
+ noteChatMetrics({mode:data.mode==='agent'?'agent':'chat'});
  const access=await guardChatAccess(request,{env,fetcher});
  if(!access.allowed)return access.response;
  if(data.projectId!==undefined){
