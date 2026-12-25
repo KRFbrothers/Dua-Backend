@@ -38,6 +38,7 @@ def test_usage_deduplicates_reports_and_never_invents_unknown_cost():
 
 @pytest.mark.parametrize('counts,complete', [((7.0, 5.0), True), ((7.0, None), False)])
 def test_embedding_tokens_keep_the_chat_usage_complete(monkeypatch, counts, complete):
+    pytest.importorskip('google.genai')
     from types import SimpleNamespace
 
     from google.genai import types
