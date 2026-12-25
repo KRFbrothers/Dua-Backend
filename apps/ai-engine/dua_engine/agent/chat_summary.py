@@ -255,7 +255,6 @@ def _still_valid(saved, listing):
 
 def _default_generate(prompt):
     import app as engine
-
     from dua_engine.agent import agent_models
     model = engine.GenaiModel(INSTRUCTIONS, agent_models.get_fast_model(), "low", fallback=engine.MODEL_NAME)
     response = model.generate_content(prompt, generation_config={

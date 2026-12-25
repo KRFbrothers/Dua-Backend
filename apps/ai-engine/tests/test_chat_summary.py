@@ -4,8 +4,10 @@ import json
 import re
 import sys
 import threading
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import unquote
 
@@ -47,7 +49,7 @@ class Db:
         self.messages = [{"id": message_id(i), "role": "user" if i % 2 == 0 else "assistant",
                           "content": f"turn {i}", "created_at": f"2026-12-25T10:{i // 60:02d}:{i % 60:02d}+00:00",
                           "edited_at": (edited or {}).get(i)} for i in range(turns)]
-        self.summary = summary
+        self.summary: Any = summary  # None until a row is saved
         self.table = table
         self.calls = []
 
@@ -58,13 +60,15 @@ class Db:
         self.calls.append({"url": url, "method": method, "body": body, "auth": request.get_header("Authorization")})
         if "/dua_conversation_summaries" in url:
             if not self.table:
-                raise HTTPError(url, 404, "missing", {}, None)
+                raise HTTPError(url, 404, "missing", Message(), None)
             if method == "GET":
                 return Reply(json.dumps([self.summary] if self.summary else []).encode())
             if method == "POST":
+                assert body is not None
                 self.summary = {k: v for k, v in body.items() if k not in ("conversation_id", "owner_id")}
                 return Reply(b"", 201)
             if method == "PATCH":
+                assert body is not None
                 self.summary = {**(self.summary or {}), **body}
                 return Reply(b"", 204)
             if method == "DELETE":
@@ -247,10 +251,11 @@ def test_long_backlog_is_capped_at_three_calls(on):
 
 def test_prompt_matches_the_node_summariser():
     node = (ROOT / "apps/api/src/core/context.mjs").read_text()
-    instructions = re.search(r"SUMMARY_INSTRUCTIONS = '([^']+)'", node).group(1)
-    assert chat_summary.INSTRUCTIONS == instructions
-    header = re.search(r"summaryContext = summary => '([^']+)\\n'", node).group(1)
-    assert chat_summary.HEADER == header + "\n"
+    instructions = re.search(r"SUMMARY_INSTRUCTIONS = '([^']+)'", node)
+    header = re.search(r"summaryContext = summary => '([^']+)\\n'", node)
+    assert instructions is not None and header is not None
+    assert chat_summary.INSTRUCTIONS == instructions.group(1)
+    assert chat_summary.HEADER == header.group(1) + "\n"
     assert chat_summary.summary_block({"summary": " Facts "}) == "\n\n" + chat_summary.HEADER + "Facts"
     assert chat_summary.summary_block(None) == "" and chat_summary.summary_block({"summary": ""}) == ""
 
