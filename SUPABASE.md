@@ -419,6 +419,14 @@ Owner decision 2026-12-25: the app sends only its newest turns, so Dua AI keeps 
 - **Run by hand** in the Supabase SQL Editor. One transaction. Never `supabase db push`.
 - Rollback: `supabase/rollbacks/202701110001_dua_conversation_summaries.rollback.sql` drops the table; conversations and messages stay. Turn the switch off first.
 
+## 1zb. Chat token limit (`202701120001`)
+
+Phase 1 of the Dual Provider Path plan: plain chat (`POST /api/chat` on dua-api) gets a daily token limit that shares one count with the engine's Agent limit. `supabase/migrations/202701120001_dua_chat_token_usage_rpcs.sql` adds `dua_chat_tokens_today` and `dua_add_chat_tokens`, two `service_role`-only functions that read and add to the engine's row in `dua_adk.owner_usage` (owner, IST day). No table change.
+
+- **Order:** `202701100001` must already be applied (this file stops with an error otherwise). Apply this file, deploy dua-api, then set `DUA_CHAT_DAILY_TOKEN_LIMIT` on dua-api. Unset, nothing calls these functions.
+- **Run by hand** in the Supabase SQL Editor. One transaction. Never `supabase db push`.
+- Rollback: `supabase/rollbacks/202701120001_dua_chat_token_usage_rpcs.rollback.sql` drops both functions; the counts stay. Unset the variable first.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:

@@ -6,28 +6,28 @@ The rollback scripts themselves live in `supabase/rollbacks/`, not beside the fo
 directory would run as a forward migration or collide on the shared timestamp.
 
 `AGENTS.md` 4.11 and `CONTRIBUTING.md` section 5 both require a rollback file in
-`supabase/rollbacks/` for every migration. The current inventory has 80 migrations, with rollback
-files for 55; each migration's rollback status is listed in its row below.
+`supabase/rollbacks/` for every migration. The current inventory has 81 migrations, with rollback
+files for 56; each migration's rollback status is listed in its row below.
 
 ## Summary
 
 | Metric | Count |
 | --- | --- |
-| Total migrations | 80 |
-| Rollback possible (YES) | 74 |
+| Total migrations | 81 |
+| Rollback possible (YES) | 75 |
 | Rollback not possible (NO) | 6 |
 | Unknown | 0 |
-| Rollback file present | 55 |
+| Rollback file present | 56 |
 
-Read the counts as: 74 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
-exists: 55 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
+Read the counts as: 75 files can be undone (YES) and 6 cannot (NO). YES does not mean a rollback file
+exists: 56 files have one in `supabase/rollbacks/`, and the other 19 YES files are undone by the steps
 written in their row below. A NO file cannot be undone without losing data or without re-applying an
 earlier migration's function bodies. None is unknown, because every file was read in full.
 
 ## How this was produced
 
 The 62 migrations already in this inventory were read end to end (1859 lines total). Row 63 is
-checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, row 68 by `apps/api/test/search-hot-indexes-migration.test.mjs`, row 69 by `apps/api/test/tasks-reap-running-index-migration.test.mjs`, row 70 by `apps/api/test/files-types-metadata-migration.test.mjs`, row 71 by `apps/api/test/messages-status-migration.test.mjs`, row 72 by `apps/api/test/computer-read-claim-rpc-migration.test.mjs`, row 73 by `apps/api/test/message-edit-versions.test.mjs`, row 74 by `apps/api/test/conversation-search-archive-migration.test.mjs`, row 75 by `apps/api/test/citations-query-rewrite.test.mjs`, row 76 by `apps/api/test/agent-documents-project-rag-migration.test.mjs`, row 77 by `apps/api/test/verify-rls-cross-tenant.test.mjs`, row 78 by `apps/ai-engine/tests/test_stopped_run_sql.py`, row 79 by `apps/api/test/adk-owner-usage-migration.test.mjs`, and row 80 by `apps/ai-engine/tests/test_chat_summary.py`; this task does not run or apply SQL.
+checked by `apps/api/test/team-run-record-migration.test.mjs`, row 64 by `apps/api/test/remove-friends-migration.test.mjs`, row 65 by `apps/api/test/chat-channels-migration.test.mjs`, row 66 by `apps/api/test/computer-reads.test.mjs`, row 68 by `apps/api/test/search-hot-indexes-migration.test.mjs`, row 69 by `apps/api/test/tasks-reap-running-index-migration.test.mjs`, row 70 by `apps/api/test/files-types-metadata-migration.test.mjs`, row 71 by `apps/api/test/messages-status-migration.test.mjs`, row 72 by `apps/api/test/computer-read-claim-rpc-migration.test.mjs`, row 73 by `apps/api/test/message-edit-versions.test.mjs`, row 74 by `apps/api/test/conversation-search-archive-migration.test.mjs`, row 75 by `apps/api/test/citations-query-rewrite.test.mjs`, row 76 by `apps/api/test/agent-documents-project-rag-migration.test.mjs`, row 77 by `apps/api/test/verify-rls-cross-tenant.test.mjs`, row 78 by `apps/ai-engine/tests/test_stopped_run_sql.py`, row 79 by `apps/api/test/adk-owner-usage-migration.test.mjs`, row 80 by `apps/ai-engine/tests/test_chat_summary.py`, and row 81 by `apps/api/test/chat-token-limit.test.mjs`; this task does not run or apply SQL.
 No existing migration file was edited, renamed or deleted to produce this document.
 
 ## Naming convention
@@ -131,6 +131,7 @@ into `supabase/rollbacks/`.
 | 78 | `202701090003_dua_conversation_stopped_run.sql` | The owner's Stop: adds nullable `dua_conversations.stopped_run_id` (`uuid`) and `grant update (stopped_run_id)` to `authenticated` | YES | `supabase/rollbacks/202701090003_dua_conversation_stopped_run.rollback.sql` | Loses only the last stopped run id of each conversation; `POST /api/conversations/:id/stop` answers 503 until dua-api is rolled back too |
 | 79 | `202701100001_dua_adk_owner_usage.sql` | Durable daily Agent token count: creates `dua_adk.owner_usage` (`owner`, `day` as `YYYY-MM-DD` text, `tokens`; primary key `(owner, day)`) when schema `dua_adk` exists, with `select`, `insert`, `update` for `dua_adk_runtime` only | YES | `supabase/rollbacks/202701100001_dua_adk_owner_usage.rollback.sql`: drops the table with `if exists`; safe to run twice | Loses only the saved daily token counts. The engine keeps working and counts in memory per instance, so `AGENT_DAILY_TOKEN_LIMIT` no longer holds across restarts |
 | 80 | `202701110001_dua_conversation_summaries.sql` | Chat summary (owner decision 2026-12-25): creates `dua_conversation_summaries` (one row per conversation: `summary` up to 12000 characters, `covered_count`, `covered_until_id`, `covered_until_at`, `model`, `updated_at`), keyed on `conversation_id` and following its conversation through the composite foreign key with `on delete cascade`; owner-only RLS, `update` granted on the summary columns only | YES | `supabase/rollbacks/202701110001_dua_conversation_summaries.rollback.sql`: drops the table; safe to run twice | Lossy: every saved chat summary is deleted; conversations and messages stay. Turn `DUA_ENABLE_CHAT_SUMMARY` off on dua-ai-engine first (with it on and no table the engine fails open) |
+| 81 | `202701120001_dua_chat_token_usage_rpcs.sql` | Phase 1 daily chat token limit: creates `dua_chat_tokens_today(owner uuid)` and `dua_add_chat_tokens(owner uuid, tokens bigint)`, SECURITY DEFINER, `service_role` only, which read and add to the engine's `dua_adk.owner_usage` row for the IST day; stops with an error if that table is missing. No table or data change | YES | `supabase/rollbacks/202701120001_dua_chat_token_usage_rpcs.rollback.sql`: drops both functions; safe to run twice | No data: `dua_adk.owner_usage` and its counts stay. Unset `DUA_CHAT_DAILY_TOKEN_LIMIT` on dua-api first (with it set and no functions, dua-api counts in memory per instance and logs a warning) |
 
 ## The six that cannot be rolled back
 
