@@ -36,6 +36,31 @@ def test_usage_deduplicates_reports_and_never_invents_unknown_cost():
     assert 'prompt' not in json.dumps(rows)
 
 
+@pytest.mark.parametrize('counts,complete', [((7.0, 5.0), True), ((7.0, None), False)])
+def test_embedding_tokens_keep_the_chat_usage_complete(monkeypatch, counts, complete):
+    from types import SimpleNamespace
+
+    from google.genai import types
+
+    from dua_engine.agent.agent_documents import VertexEmbeddings
+    monkeypatch.setenv('ADK_EMBEDDING_MODEL','offline-embedding')
+    monkeypatch.setenv('ADK_EMBEDDING_DIMENSIONS','2')
+    # The SDK's own response type: it has no usage_metadata, only per-embedding statistics.
+    response=types.EmbedContentResponse(embeddings=[types.ContentEmbedding(values=[1.0,0.0],
+        statistics=types.ContentEmbeddingStatistics(token_count=count)) for count in counts])
+    client=SimpleNamespace(models=SimpleNamespace(embed_content=lambda **_:response))
+    trace=Trace(sink=lambda row:None,prices={})
+    trace.usage('chat','offline',{'prompt_token_count':100,'candidates_token_count':20,
+        'cached_content_token_count':0,'thoughts_token_count':5,'total_token_count':125})
+    VertexEmbeddings(client,trace)(['one','two'])
+    report=trace.summary()
+    assert report['calls']==2 and report['usageComplete'] is complete
+    if complete:
+        assert report['tokens']=={'input':112,'output':20,'cached_input':0,'thinking':5,'total':137}
+    else:
+        assert report['tokens']['input'] is None and report['tokens']['total'] is None
+
+
 def test_retries_only_classified_reads_and_stops_on_cancel():
     calls=[]
     def invoke():
