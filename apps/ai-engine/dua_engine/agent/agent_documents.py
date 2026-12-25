@@ -112,12 +112,16 @@ def embedding_usage(result):
     `statistics.token_count` (a float). An embedding has no output, cached or thinking tokens, so those are
     real zeros; an unreported input count stays unknown and must not become a fabricated zero.
     """
-    counts = [getattr(getattr(e, 'statistics', None), 'token_count', None)
-              for e in getattr(result, 'embeddings', None) or []]
-    if not counts or any(isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c) or
-                         c < 0 or c != int(c) for c in counts):
+    embeddings = getattr(result, 'embeddings', None) or []
+    if not embeddings:
         return None
-    tokens = sum(int(c) for c in counts)
+    tokens = 0
+    for embedding in embeddings:
+        count = getattr(getattr(embedding, 'statistics', None), 'token_count', None)
+        if isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(count) \
+                or count < 0 or count != int(count):
+            return None
+        tokens += int(count)
     return {'prompt_token_count': tokens, 'candidates_token_count': 0, 'cached_content_token_count': 0,
             'thoughts_token_count': 0, 'total_token_count': tokens}
 
