@@ -20,6 +20,8 @@ const geminiStream = () => sseResponse([
 ]);
 const geminiJson = () => Response.json({ candidates: [{ content: { parts: [{ text: 'hi there' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 30, candidatesTokenCount: 10 } });
 
+const isGemini = href => new URL(href).hostname === 'generativelanguage.googleapis.com';
+
 /** Answers the two Supabase functions and the Gemini call; records every call. */
 function router({ today = 0, todayStatus = 200, addStatus = 200, gemini = geminiStream } = {}) {
   const calls = [];
@@ -29,11 +31,11 @@ function router({ today = 0, todayStatus = 200, addStatus = 200, gemini = gemini
     calls.push({ url: href, init, body: sent });
     if (href === `${SUPA}/rest/v1/rpc/dua_chat_tokens_today`) return todayStatus === 200 ? Response.json(today) : Response.json({ code: 'PGRST202' }, { status: todayStatus });
     if (href === `${SUPA}/rest/v1/rpc/dua_add_chat_tokens`) return addStatus === 200 ? Response.json(today + sent.tokens) : Response.json({ code: 'PGRST202' }, { status: addStatus });
-    if (href.includes('generativelanguage.googleapis.com')) return gemini();
+    if (isGemini(href)) return gemini();
     throw new Error('Unexpected fetch ' + href);
   };
   const named = name => calls.filter(call => call.url.endsWith('/rpc/' + name));
-  return { fetcher, calls, named, model: () => calls.filter(call => call.url.includes('generativelanguage.googleapis.com')) };
+  return { fetcher, calls, named, model: () => calls.filter(call => isGemini(call.url)) };
 }
 const quiet = () => {
   const lines = [];
