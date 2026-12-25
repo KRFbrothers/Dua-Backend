@@ -72,6 +72,10 @@ does not update or configure the other. There is no cross-service flag polling.
     "DUA_DISABLE_AUTO_AGENT": {
       "kind": "switch", "default": false,
       "implementedBy": ["engine"]
+    },
+    "DUA_ENABLE_CHAT_SUMMARY": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
     }
   },
   "messages": {
@@ -86,7 +90,7 @@ does not update or configure the other. There is no cross-service flag polling.
 
 Shared: Agent, Imagine, maintenance, the optional maintenance message and channel rules.
 API-only: Voice, mention parsing, and follow-up search query rewriting. `DUA_DISABLE_MENTIONS` and `DUA_DISABLE_QUERY_REWRITE` are on only when their value is exactly `1`; unset or any other value leaves them enabled. Neither is published in `/api/config`. When `DUA_DISABLE_QUERY_REWRITE=1`, multi-turn Brave search skips the fast-model rewrite call and searches with the raw last user turn.
-Engine-only: MCP, the legacy loop, the skill router shadow, reply suggestions, computer reads and the auto agent. The engine header
+Engine-only: MCP, the legacy loop, the skill router shadow, reply suggestions, computer reads, the auto agent and the chat summary. The engine header
 documents its complete set and identifies both API-only switches; the API does
 not implement the engine-only switches.
 
@@ -132,6 +136,14 @@ Engine-only switches:
   after the reply works as for clients that do not send it. Off (the default), a
   message from a client that sends `agentAuto: true` costs at most one small model
   call before the reply; other clients never pay it.
+- `DUA_ENABLE_CHAT_SUMMARY` is an opt-in that defaults off: on (and with migration
+  `202701110001_dua_conversation_summaries.sql` applied), a saved chat whose older
+  turns the app no longer sends gets a running summary of them
+  (`dua_engine/agent/chat_summary.py`). Each request reads the summary with the
+  owner's token (no model call) and puts it in the prompt; after the reply is saved,
+  once at least 10 older turns are not in the summary yet, one fast-model call
+  (`FAST_MODEL`) merges them in, in the background. Off, nothing is read, written or
+  called: this is the switch that stops the cost.
 
 Environment values are strings. Regular switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other

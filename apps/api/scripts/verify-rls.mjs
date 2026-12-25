@@ -42,6 +42,8 @@ export const DEFAULT_TABLES = Object.freeze([
   'dua_file_metadata',
   // 202701080001: versioned assistant replies linked to the owner's own dua_messages (owner-only RLS).
   'dua_message_versions',
+  // 202701110001: one running chat summary per conversation of A's (owner-only RLS).
+  'dua_conversation_summaries',
 ]);
 const fail = reason => ({ ok: false, reason });
 function configuration(env) {

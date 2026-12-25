@@ -411,6 +411,14 @@ Owner decision 2026-12-19: channels are topic threads (Design, Email Checker, Da
 - **Run by hand** in the Supabase SQL Editor. One transaction. Never `supabase db push`.
 - Rollback: `supabase/rollbacks/202701020001_dua_chat_channels.rollback.sql` drops both tables (rules first); the conversations and their messages stay as ordinary chats. Roll the API back first.
 
+## 1za. Chat summary (`202701110001`)
+
+Owner decision 2026-12-25: the app sends only its newest turns, so Dua AI keeps a running summary of the older turns of a chat. `supabase/migrations/202701110001_dua_conversation_summaries.sql` creates `dua_conversation_summaries` (one row per conversation: the summary and how far it reaches). It follows its conversation (`on delete cascade`) and is owner-only under RLS. Only the engine reads and writes it (`dua_engine/agent/chat_summary.py`), and only with `DUA_ENABLE_CHAT_SUMMARY` on.
+
+- **Order:** apply this file first, then set `DUA_ENABLE_CHAT_SUMMARY=1` on dua-ai-engine. With the switch on and no table, the engine reads and saves nothing and chat works as before.
+- **Run by hand** in the Supabase SQL Editor. One transaction. Never `supabase db push`.
+- Rollback: `supabase/rollbacks/202701110001_dua_conversation_summaries.rollback.sql` drops the table; conversations and messages stay. Turn the switch off first.
+
 ## 2. Configure the shared backend
 
 Add these as Secret Manager secrets (same names) and re-run `apps/api/deploy-cloudrun.sh`:
