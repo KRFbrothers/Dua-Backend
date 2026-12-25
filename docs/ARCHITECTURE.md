@@ -86,6 +86,11 @@ Android app, any other thread
 Both routes pass through `withChatMetrics` (`chat-metrics.mjs`), which only watches the reply on its way
 out and writes one log line; `DUA_CHAT_METRICS=0` turns it off.
 
+`DUA_CHAT_DAILY_TOKEN_LIMIT` (off by default) caps the tokens of the model calls `providers.mjs` makes for
+`/api/chat` (`chatTokenGuard` in `chat-token-limit.mjs`). It reads and adds to the engine's daily row in
+`dua_adk.owner_usage` through two service_role functions (migration `202701120001`), so plain chat and Agent chat
+share one count per IST day.
+
 `apps/api/src/server/server.mjs` is 86 lines: it parses the request, enforces the body size limit,
 and hands off to `service-handler.mjs` (247 lines), which routes on `url.pathname`. There is no
 router library and no route table object. A new route is a new branch in `service-handler.mjs`.

@@ -23,6 +23,7 @@ import { prepareReplySave, savedReplyStream, validateReplySave } from './reply-p
 import { prepareConversationChat, UUID, AGENT_ID } from './conversations.mjs';
 import { canUseTeamRun, tryTeamRun } from './team-run.mjs';
 import { noteChatMetrics } from './chat-metrics.mjs';
+import { CHAT_TOKEN_LIMIT_CODE, CHAT_TOKEN_LIMIT_MESSAGE, chatTokenGuard } from './chat-token-limit.mjs';
 import { API_ERRORS, logConfigError } from './error-catalog.mjs';
 
 const SAVE_FAILED_NOTICE = 'This reply could not be saved to the conversation. Copy it if you need it, then retry.';
@@ -666,6 +667,10 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
 
 /** Slow preparation and provider work: JSON replies retain HTTP errors; open streams send error events. */
 async function generateChatReply(request, data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent, auth = null, userTurnPromise = null }) {
+  // Phase 1 daily token limit (DUA_CHAT_DAILY_TOKEN_LIMIT, off by default): null when off. The check runs
+  // alongside the preparation below, so it adds no wait before the model call; it never rejects.
+  const tokenGuard = chatTokenGuard(env, auth, { fetcher });
+  const limitReached = tokenGuard ? tokenGuard.check() : Promise.resolve(false);
   // Long context: compute the context window slice up front so user-turn save, web, summary, and file preparation run concurrently.
   const previousSummary = data.context?.summary?.trim() || '';
   const { keepFrom } = planContext(data.messages, contextBudget(provider.prefix, env), { summaryChars: previousSummary.length, lowWater: data.context !== undefined });
@@ -685,6 +690,7 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
   const [userTurnResult, webResult, summaryResult, filesResult] = await Promise.allSettled([trackedUserTurn, webPromise, summaryPromise, filesPromise]);
 
   if (userTurnResult.status === 'fulfilled' && userTurnResult.value) return userTurnResult.value;
+  if (await limitReached) return json({ error: CHAT_TOKEN_LIMIT_MESSAGE, code: CHAT_TOKEN_LIMIT_CODE, retryable: false }, 429);
 
   if (webResult.status === 'rejected') {
     const error = webResult.reason;
@@ -768,11 +774,19 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
     if (stored.transcripts.length) sendEvent({ type: 'files', files: stored.transcripts });
     if (web.sources.length) sendEvent({ type: 'sources', sources: web.sources, ...(web.queries?.length ? { queries: web.queries } : {}) });
     if (notice) sendEvent({ type: 'notice', message: notice });
-    await relayStream({ provider, response, sources: web.sources, reasoning, signal, send: sendEvent });
+    // The reply's tokens are added as soon as its `done` usage arrives, and saved before this reply ends.
+    let counted = null;
+    const relaySend = tokenGuard ? event => {
+      if (event?.type === 'done' && event.usage && !counted) counted = tokenGuard.count(event.usage);
+      sendEvent(event);
+    } : sendEvent;
+    await relayStream({ provider, response, sources: web.sources, reasoning, signal, send: relaySend });
+    if (counted) await counted;
     return null;
   }
   try {
     const reply = extractReply(provider.type, await readJsonLimited(response, 1024 * 1024));
+    if (tokenGuard && reply.usage) await tokenGuard.count(reply.usage);
     signal.throwIfAborted();
     const text = reply.text.trim();
     if (!text || text.length > MAX_REPLY_CHARS) return json({ error: `${provider.name} did not return a usable text response. Retry.` }, 422);
