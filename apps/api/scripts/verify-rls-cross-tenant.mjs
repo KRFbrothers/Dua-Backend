@@ -115,7 +115,6 @@ const NEEDS_PARENT = Object.freeze({
 });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const fail = reason => ({ ok: false, reason });
 const nowMs = () => Date.now();
 
 /** Build the insert body for one table. Every value is a literal, so nothing is guessed at runtime. */
