@@ -17,6 +17,7 @@ _SAVE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dua-msg-save"
 PRE_STREAM_MEMORY_TIMEOUT = 6.0
 PRE_STREAM_CHANNEL_TIMEOUT = 10.0
 PRE_STREAM_PROJECT_TIMEOUT = 6.0
+PRE_STREAM_SUMMARY_TIMEOUT = 4.0
 USER_SAVE_SYNC_TIMEOUT = 6.0
 STOP_POLL_SECONDS = 2.0  # how often a running reply checks for the owner's Stop (STOP_POLL_MS in dua-api)
 
@@ -111,10 +112,13 @@ def register_chat_routes(app):
         memories_future = None
         channel_future = None
         project_future = None
+        summary_future = None
 
         def _cancel_prestream():
             if memories_future is not None:
                 memories_future.cancel()
+            if summary_future is not None:
+                summary_future.cancel()
             if channel_future is not None:
                 channel_future.cancel()
             if project_future is not None:
@@ -138,6 +142,12 @@ def register_chat_routes(app):
                     channel_future = _PRE_STREAM_POOL.submit(
                         agent_context.load_channel_context, owner_id, owner_token, conversation_id
                     )
+                    # Chat summary (DUA_ENABLE_CHAT_SUMMARY, default off): the older turns the app no longer sends.
+                    from dua_engine.agent import chat_summary
+                    if not temporary and chat_summary.enabled():
+                        summary_future = _PRE_STREAM_POOL.submit(
+                            chat_summary.load_summary, owner_id, owner_token, conversation_id
+                        )
                 if project_id and agent_context.supabase_config():
                     chat_ctx_id = data.get("context", {}).get("id") if isinstance(data.get("context"), dict) else None
                     project_future = _PRE_STREAM_POOL.submit(
@@ -274,6 +284,14 @@ def register_chat_routes(app):
                 channel = None
             system += agent_context.channel_block(channel, links=bool(agent) and data.get("channelLinks") is True,
                                                   can_save=bool(agent))
+        if summary_future is not None:
+            from dua_engine.agent import chat_summary
+            try:
+                summary_row = summary_future.result(timeout=PRE_STREAM_SUMMARY_TIMEOUT)
+            except Exception:  # noqa: BLE001 - fail open within timeout: the reply goes on without a summary
+                summary_future.cancel()
+                summary_row = None
+            system += chat_summary.summary_block(summary_row)
         include_code = not agent and not use_free and bool(data.get("code")) and engine.CHAT_CODE_EXECUTION == "1"
         # Plain chat only: Agent (route_agent + tool loop) and OpenRouter free models keep their own models.
         chat_model = None if agent or use_free else engine.get_chat_model(system, data)
@@ -398,6 +416,8 @@ def register_chat_routes(app):
             )
             user_save_future = future
             reply_agent = "dua-ai" if agent else None
+            # The newest saved turns the app sends itself (its messages plus this reply), left out of the summary.
+            summary_window = len(data.get("messages") or []) + 1
             reply_trace = trace_context.get("trace_id") if agent else None
 
             def save_reply(text, status="completed", sources=None):
@@ -417,6 +437,10 @@ def register_chat_routes(app):
                     save_owner[0], save_owner[1], conversation_id, "assistant", text,
                     agent_id=author, trace_id=reply_trace, **extra,
                 )
+                if saved and status != "partial":
+                    # Chat summary (off by default): merge older turns in the background; the reply never waits.
+                    from dua_engine.agent import chat_summary
+                    chat_summary.refresh_later(save_owner[0], save_owner[1], conversation_id, summary_window)
                 if saved and status != "partial" and not space_artifact_saved:
                     # Artifacts v2: a page, image or long document in the reply goes into the library,
                     # unless save_space_artifact already saved it in this request (no second copy).

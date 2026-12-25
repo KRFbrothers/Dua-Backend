@@ -42,6 +42,8 @@ export const OWNED_TABLES = Object.freeze([
   'dua_file_metadata',
   // 202701080001: versioned assistant replies point at A's own message (composite FK on message_id, owner_id).
   'dua_message_versions',
+  // 202701110001: one running chat summary per conversation of A's (owner-only RLS).
+  'dua_conversation_summaries',
 ]);
 
 // Tables that carry owner_id but have zero policies. Access is meant to go through a
@@ -109,6 +111,7 @@ const NEEDS_PARENT = Object.freeze({
   dua_chat_channels: 'dua_conversations',
   // A chain: the channel row is made on A's conversation, and the rule on that channel.
   dua_chat_channel_rules: ['dua_conversations', 'dua_chat_channels'],
+  dua_conversation_summaries: 'dua_conversations',
 });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -146,6 +149,7 @@ function insertBody(table, ownerId, parentId) {
     case 'dua_morning_briefs': return { text: 'rls-cross-tenant', status: 'ok', slot_day: '2026-12-14' };
     case 'dua_chat_channels': return { conversation_id: parentId, group_name: 'rls', subtitle: 'rls-cross-tenant' };
     case 'dua_chat_channel_rules': return { conversation_id: parentId.dua_chat_channels, rule: 'rls-cross-tenant' };
+    case 'dua_conversation_summaries': return { conversation_id: parentId, summary: 'rls-cross-tenant', covered_count: 1, covered_until_id: randomUUID(), covered_until_at: new Date(stamp).toISOString() };
     case 'dua_file_metadata': return { path: `${ownerId}/${randomUUID()}.txt`, original_name: 'rls-cross-tenant.txt', mime_type: 'text/plain', size_bytes: 12 };
     default: return null;
   }
@@ -170,6 +174,7 @@ function rowFilter(table, row) {
     case 'dua_workflow_automation': return `id=eq.${encodeURIComponent(row.id)}`;
     case 'dua_morning_briefs': return `owner_id=eq.${encodeURIComponent(row.owner_id)}`;
     case 'dua_chat_channels': return `conversation_id=eq.${encodeURIComponent(row.conversation_id)}`;
+    case 'dua_conversation_summaries': return `conversation_id=eq.${encodeURIComponent(row.conversation_id)}`;
     case 'dua_file_metadata': return `path=eq.${encodeURIComponent(row.path)}`;
     default: return `id=eq.${encodeURIComponent(row.id)}`;
   }

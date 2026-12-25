@@ -9,8 +9,9 @@ replies under Dua AI's answers (one small model call per answer); DUA_DISABLE_CH
 rules (no channel block in the prompt, no save_channel_rule, no dua://channel links); DUA_DISABLE_COMPUTER_READS
 stops Dua AI reading files on the owner's linked computers (list_computer_files and read_computer_file are not
 offered); DUA_DISABLE_AUTO_AGENT stops the choice of one of the owner's agents before the reply (one small
-model call per message, only for a client that sends `agentAuto`). The first four, DUA_DISABLE_COMPUTER_READS and
-DUA_DISABLE_AUTO_AGENT are engine-only; DUA_DISABLE_CHANNEL_RULES is shared (the API worker also leaves channel rules out of scheduled runs).
+model call per message, only for a client that sends `agentAuto`); DUA_ENABLE_CHAT_SUMMARY turns on the running
+summary of a chat's older turns (one fast-model call per 10 older turns, off by default). The first four,
+DUA_DISABLE_COMPUTER_READS, DUA_DISABLE_AUTO_AGENT and DUA_ENABLE_CHAT_SUMMARY are engine-only; DUA_DISABLE_CHANNEL_RULES is shared (the API worker also leaves channel rules out of scheduled runs).
 DUA_DISABLE_VOICE belongs to the API only; this engine does not implement it.
 DUA_DISABLE_MENTIONS belongs to the API only; it disables mention parsing for the exact value "1".
 DUA_DISABLE_QUERY_REWRITE belongs to the API only; it disables multi-turn Brave query rewriting for the exact value "1".
@@ -64,6 +65,10 @@ def computer_reads_disabled():
 
 def auto_agent_disabled():
     return on("DUA_DISABLE_AUTO_AGENT")
+
+
+def chat_summary_enabled():
+    return on("DUA_ENABLE_CHAT_SUMMARY")
 
 
 def maintenance_message():
