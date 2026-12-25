@@ -62,17 +62,22 @@ async def run_agent_async(adk, agent, message, max_calls, on_thought=None, cance
         database = None
         lease = None
         cache = context_cache_config(adk)
+        from dua_engine.agent import bq_analytics
+        # BigQuery traces (DUA_ENABLE_BQ_TRACES, off by default): [] keeps every runner exactly as before.
+        plugin_list = bq_analytics.plugins() if hasattr(adk, "Runner") else []
+        plugins = {"plugins": plugin_list} if plugin_list else {}
         if session_options:
             from google.adk.apps import App, ResumabilityConfig
 
             from dua_engine.agent import agent_store
             database = agent_store.service()
             runner = adk.Runner(app=App(name="dua-agent", root_agent=agent, context_cache_config=cache,
-                                        resumability_config=ResumabilityConfig(is_resumable=True)),
+                                        resumability_config=ResumabilityConfig(is_resumable=True), **plugins),
                                 session_service=database)
-        elif cache is not None:
+        elif cache is not None or plugins:
             from google.adk.apps import App
-            runner = adk.InMemoryRunner(app=App(name="dua-agent", root_agent=agent, context_cache_config=cache))
+            runner = adk.InMemoryRunner(app=App(name="dua-agent", root_agent=agent, context_cache_config=cache,
+                                                **plugins))
         else:
             runner = adk.InMemoryRunner(agent=agent, app_name="dua-agent")
         stream = None
