@@ -76,6 +76,14 @@ does not update or configure the other. There is no cross-service flag polling.
     "DUA_ENABLE_CHAT_SUMMARY": {
       "kind": "switch", "default": false,
       "implementedBy": ["engine"]
+    },
+    "DUA_ENABLE_BQ_TRACES": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
+    },
+    "DUA_ENABLE_BQ_TRACE_TEXT": {
+      "kind": "switch", "default": false,
+      "implementedBy": ["engine"]
     }
   },
   "messages": {
@@ -144,6 +152,21 @@ Engine-only switches:
   once at least 10 older turns are not in the summary yet, one fast-model call
   (`FAST_MODEL`) merges them in, in the background. Off, nothing is read, written or
   called: this is the switch that stops the cost.
+- `DUA_ENABLE_BQ_TRACES` is an opt-in that defaults off: on (and with `DUA_BQ_DATASET`
+  set), the official ADK BigQuery Agent Analytics plugin writes one row per ADK event
+  (model request and response with tokens, tool start/end/error, agent response,
+  invocation end) to BigQuery (`dua_engine/agent/bq_analytics.py`). No chat text: the
+  `content` column keeps only the tool name, its origin and token counts
+  (`metadata_only`), `content_parts` is left out and session state is not logged.
+  It adds no model call; the cost is BigQuery storage and Storage Write API use. Off,
+  nothing from `google.cloud` is imported and no row is written: this is the switch that
+  stops it.
+- `DUA_ENABLE_BQ_TRACE_TEXT` is an opt-in that defaults off and works only with
+  `DUA_ENABLE_BQ_TRACES`: on, the whole `content` column is kept, so prompts, replies, system
+  prompts and tool arguments and results reach BigQuery, scrubbed by
+  `agent_policy.Redactor` and cut at 20000 characters (images and files never). This is
+  the one place chat text leaves the logs rule in `AGENTS.md` 4.20, by owner decision
+  (2026-12-25). Off (or with the first switch off), no chat text is written.
 
 Environment values are strings. Regular switches accept the listed truthy values after
 native whitespace trimming and case normalization; missing, empty and other

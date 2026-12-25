@@ -44,6 +44,8 @@ class KillSwitchContractTests(unittest.TestCase):
             "DUA_DISABLE_COMPUTER_READS": kill_switches.computer_reads_disabled,
             "DUA_DISABLE_AUTO_AGENT": kill_switches.auto_agent_disabled,
             "DUA_ENABLE_CHAT_SUMMARY": kill_switches.chat_summary_enabled,
+            "DUA_ENABLE_BQ_TRACES": kill_switches.bq_traces_enabled,
+            "DUA_ENABLE_BQ_TRACE_TEXT": kill_switches.bq_trace_text_enabled,
         }
         expected = {name for name, flag in CONTRACT["flags"].items()
                     if flag["kind"] == "switch" and "engine" in flag["implementedBy"]}
