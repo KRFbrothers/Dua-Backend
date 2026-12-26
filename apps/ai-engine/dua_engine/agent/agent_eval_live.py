@@ -145,6 +145,59 @@ def engine_turn(prompt):
     return {'text': ''.join(parts), 'tools': tools, 'approval_required': bool(approval), 'usage': trace.summary()}
 
 
+def chat_messages(case):
+    """The conversation a chat-v1.json case sends: its earlier turns, then the question."""
+    return [*case.get('history', []), {'role': 'user', 'text': case['prompt']}]
+
+
+def plain_turn(messages):
+    """One plain chat reply (no Agent mode) through the engine's real /api/chat route, in this process. PAID.
+
+    There is no signed-in owner here, so the owner check is replaced for this one call and put back afterwards.
+    With no owner id or token the route reads no memory, project or conversation and saves nothing. For the
+    command line only: never import this from a route."""
+    import time
+    from unittest.mock import patch
+
+    import app as engine
+
+    # The same body Android sends for plain chat, and the same one collect-chat-eval.mjs sends to dua-api.
+    body = {'model': 'Dua', 'mode': 'auto', 'stream': True, 'temporary': True, 'messages': messages}
+    started = time.monotonic()
+    with patch.object(engine, 'owner_access_error', lambda: None):
+        reply = engine.app.test_client().post('/api/chat', json=body)
+        raw = reply.get_data(as_text=True)
+    parts, done = [], False
+    for line in raw.splitlines():
+        if not line.startswith('data:'):
+            continue
+        event = json.loads(line[5:])
+        if event.get('type') == 'error':
+            raise RuntimeError(str(event.get('code') or 'reply_error'))
+        if event.get('type') == 'text':
+            parts.append(event['delta'])
+        done = done or event.get('type') == 'done'
+    if reply.status_code != 200 or not done or not ''.join(parts).strip():
+        raise RuntimeError('http_' + str(reply.status_code) if reply.status_code != 200 else 'incomplete_reply')
+    return {'text': ''.join(parts), 'tools': [], 'totalMs': round((time.monotonic() - started) * 1000)}
+
+
+def collect_chat(cases, run_turn, path):
+    """Writes one JSONL response per answered case for agent_evaluation.load_responses; returns the ids that failed.
+
+    A failed call is left out of the file, so evaluate() counts it as missing instead of scoring an empty answer."""
+    failed = []
+    with open(path, 'w', encoding='utf-8') as file:
+        for case in cases:
+            try:
+                turn = run_turn(chat_messages(case))
+            except Exception:  # noqa: BLE001 - provider errors can carry private text: keep the id only
+                failed.append(case['id'])
+                continue
+            file.write(json.dumps({'id': case['id'], **turn}, ensure_ascii=False) + '\n')
+    return failed
+
+
 def summary_markdown(report):
     """Run-summary table for $GITHUB_STEP_SUMMARY: ids and check names only."""
     block, extra, tokens = report['block'], report['report'], report['tokens']

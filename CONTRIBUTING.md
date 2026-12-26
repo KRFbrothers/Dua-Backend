@@ -189,6 +189,23 @@ The deploy job of `deploy.yml` runs two gates before it changes Cloud Run:
    To run it by hand from `apps/ai-engine` (paid): sign in with `gcloud auth application-default login`, set
    `GOOGLE_CLOUD_PROJECT`, then `python adk_cli.py live-eval --output live-eval.json`.
 
+### Plain chat score (paid, by hand)
+
+The gates above test Agent mode. Plain chat (`POST /api/chat` on `dua-api`) has its own 20 questions in
+`apps/ai-engine/evals/chat-v1.json`, so a prompt or model change, or a move of plain chat to the engine, can be compared
+before and after. It never runs in CI or in a deploy; CI tests it with a fake model only.
+
+- **Node path (today's plain chat):** in Cloud Shell, `bash scripts/chat-eval.sh`. It reads the live `GEMINI_*` settings and key
+  of `dua-api`, asks for a typed `yes`, runs this checkout's chat code there and prints the score table. Nothing is
+  deployed or saved to the database, and the daily token limit does not move; the calls are billed to the Gemini key.
+  Pass an earlier `report.json` as the argument to see which questions changed.
+- **Engine path (same questions, no Agent mode):** from `apps/ai-engine`, signed in as for `live-eval` above and with the
+  engine's own `VERTEX_MODEL` and chat settings exported, `python adk_cli.py collect-chat --output responses.jsonl`, then
+  `python adk_cli.py evaluate --cases evals/chat-v1.json --responses responses.jsonl --output report.json --summary score.md --baseline <node report.json>`.
+
+Scoring is the same fixed word and number checks as the other gates, no judge model. Answers vary between runs, so one
+changed question is not proof of a better or worse path; run it again before deciding.
+
 ### Spending and concurrency limits (audits H-1, M3)
 
 Both deploy scripts set a **service-level** max-instances cap with gcloud `--max` (not the revision-level

@@ -1,12 +1,13 @@
 # `apps/api/scripts`
 
-Manual verification scripts. None of these run in CI, because each needs a live Supabase project.
+Manual verification scripts. None of these run in CI, because each needs a live Supabase project or a paid model.
 
 | Script | npm script | Writes rows? | What it proves |
 |---|---|---|---|
 | `verify-rls.mjs` | `npm run verify:rls` | No | Anonymous access is denied or empty on every table |
 | `verify-rls-cross-tenant.mjs` | `npm run verify:rls:cross` | Yes, then deletes them | One owner cannot read, update, delete or re-own another owner's row |
 | `imagine-smoke.mjs` | none | No | The Imagine provider answers |
+| `collect-chat-eval.mjs` | none | No | Paid: plain chat answers to the eval questions, run through `scripts/chat-eval.sh` (`CONTRIBUTING.md`, section 7) |
 
 ## `verify-rls.mjs`
 
