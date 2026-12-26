@@ -249,6 +249,8 @@ class Result:
         self.cancelled = agent.cancelled
         self.status = getattr(agent, "status", "ok")
         self.streamed = getattr(agent, "streamed", False)
+        self.sub_agents = getattr(agent, "sub_agents", [])  # titles of the helpers whose results were merged
+        self.reused_answer = getattr(agent, "reused_answer", False)  # a resumed task's saved answer: nothing ran now
         self.usage = agent.trace.summary() if getattr(agent, "trace", None) is not None else None
 
 
@@ -583,6 +585,7 @@ def _build_helper_waves(ctx, subtasks):
 
     waves = plan_waves(subtasks)
     helpers, wave_helpers, limited = [], [], set()
+    failed = ctx["failed_helpers"] = set()
     chip_index = 0
     for wave in waves:
         current_wave = []
@@ -599,6 +602,7 @@ def _build_helper_waves(ctx, subtasks):
                 progress(CHIPS[index], f"{helper_title}: model call limit reached", "done")
 
             def on_error(error_name, index=i, kind=sub["kind"], helper_title=title):
+                failed.add(kind)
                 progress(CHIPS[index], f"{helper_title}: failed", "done")
                 ctx["log"](f"[dua-agent] adk helper {kind} model error {error_name}")
 
@@ -639,6 +643,9 @@ def _build_merger_stage(ctx, subtasks, limited, stage_marks):
         for i, sub in enumerate(subtasks):
             status = "model call limit reached" if sub["kind"] in limited else "done"
             progress(CHIPS[i], f"{sub['title']}: {status}", "done")
+        # What really ran, for the app's "2 sub-agents" label: a failed or empty helper is left out.
+        shared.sub_agents = [s["title"] for s in subtasks if s["kind"] not in ctx["failed_helpers"]
+                             and call_ctx.state.get(s["kind"] + "_result")]
         progress("merge", "Combining results\u2026")
         results = "\n\n".join(f"## {s['title']}\nTask: {s['task']}\nResult:\n"
                               f"{str(call_ctx.state.get(s['kind'] + '_result') or '(no result)')[:6000]}"
@@ -716,6 +723,7 @@ async def _run_pipeline_async(ctx):
     if env.get("adk_resume"):
         saved, finished_answer = await _restore_resumed_task(env, shared)
         if finished_answer is not None:
+            shared.reused_answer = True
             return finished_answer
     if ctx["direct_only"] and saved is None:
         ctx["lane"] = "direct"

@@ -80,13 +80,14 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Wait before the one automatic resume, so the stopped engine run frees its lock first (tests set 0).
 export const teamResumeTiming = { delayMs: 1500 };
 
-async function relayStream(response, { send, signal, requestSignal, timeout, conversationChat, commitReply, recordTeamRun, resume }) {
+async function relayStream(response, { send, signal, requestSignal, timeout, conversationChat, commitReply, recordTeamRun, resume, labelled = false }) {
   let text = '';
   let textSent = false;
   let route = null;
   let runId = null;
   let resumed = false;
   let planSent = false;
+  const finishedAgents = [];
   const stepsSent = new Set();
   // One automatic resume: only when the engine said this run is saved (TEAM_RUN_RESUME=1), no reply text reached
   // the app yet (so nothing is shown twice), and neither the app nor the 120 s limit stopped the request.
@@ -111,7 +112,9 @@ async function relayStream(response, { send, signal, requestSignal, timeout, con
           const key = `${agentId}:${event.status}`;
           if (!stepsSent.has(key)) {
             stepsSent.add(key);
-            send({ type: 'team_step', agentId, agentName: event.agent_name ?? event.agentName ?? agent?.name, status: event.status });
+            const agentName = event.agent_name ?? event.agentName ?? agent?.name;
+            if (event.status === 'done') finishedAgents.push(agentName || agentId);
+            send({ type: 'team_step', agentId, agentName, status: event.status });
           }
         } else if (event.type === 'text') {
           if (typeof event.delta === 'string') text += event.delta;
@@ -135,6 +138,12 @@ async function relayStream(response, { send, signal, requestSignal, timeout, con
             usage,
           }, signal);
           if (notice) send({ type: 'notice', message: notice });
+          // Only agents that reported "done" count; none (a limit, or a resumed saved answer) means no label.
+          if (labelled && event.code !== 'token_limit' && finishedAgents.length) {
+            send((validRoute(event.route) || route) === 'team'
+              ? { type: 'answered_by', kind: 'sub_agents', agents: finishedAgents }
+              : { type: 'answered_by', kind: 'agent' });
+          }
           send({ type: 'done', usage });
           if (resumed) console.warn('[team-run] resumed run finished');
           return true;
@@ -172,7 +181,7 @@ async function relayStream(response, { send, signal, requestSignal, timeout, con
 }
 
 /** Attempts one engine team run; null means the existing provider path should continue. */
-export async function tryTeamRun({ request, data, env = process.env, fetcher = fetch, conversationChat, role, signal = request.signal, send, commitReply }) {
+export async function tryTeamRun({ request, data, env = process.env, fetcher = fetch, conversationChat, role, signal = request.signal, send, commitReply, labelled = false }) {
   if (!canUseTeamRun(data, { env, conversationChat, role })) return null;
   const target = engineEndpoint(env, '/api/team/run');
   if (!target) return fallback('not_configured');
@@ -280,7 +289,7 @@ export async function tryTeamRun({ request, data, env = process.env, fetcher = f
     return null;
   };
 
-  if (stream) return relayStream(response, { send, signal: upstreamSignal, requestSignal: signal, timeout, conversationChat, commitReply, recordTeamRun, resume });
+  if (stream) return relayStream(response, { send, signal: upstreamSignal, requestSignal: signal, timeout, conversationChat, commitReply, recordTeamRun, resume, labelled });
 
   const result = await responseJson(response, 1024 * 1024);
   if (typeof result?.answer !== 'string') {

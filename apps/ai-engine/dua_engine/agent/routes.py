@@ -74,6 +74,7 @@ def _prepare_approval_resume(engine, owner_id, owner_token, run_id, action, deci
             "resume_agent": stored_req.get("autoAgentId"),
             "reply_suggestions": False,
             "canvas_links": False,
+            "answered_by": False,
             "reply_charts": False,
             "channel": None,
             "channel_rule_events": False,

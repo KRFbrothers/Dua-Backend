@@ -38,9 +38,9 @@ function world(agents = []) {
   return { fetcher, messages, geminiBodies };
 }
 
-const chat = (fetcher, messages) => handleService(new Request('https://dua.test/api/chat', {
+const chat = (fetcher, messages, extraHeaders = {}) => handleService(new Request('https://dua.test/api/chat', {
   method: 'POST',
-  headers: { authorization: 'Bearer user-token', 'content-type': 'application/json' },
+  headers: { authorization: 'Bearer user-token', 'content-type': 'application/json', ...extraHeaders },
   body: JSON.stringify({ model: 'Dua', stream: true, conversation_id: CONV, messages }),
 }), { env: { ...env, DISABLE_MEMORY_EXTRACTION: '1', DISABLE_ARTIFACT_AUTOSAVE: '1' }, fetcher });
 
@@ -74,4 +74,30 @@ test('a Dua AI chat turn without a mention stays untagged', async () => {
   assert.ok(texts.every(e => !('agentName' in e)));
   assert.equal(events.some(e => e.type === 'agent_done'), false);
   assert.equal(db.messages.at(-1).agent_id, 'dua-ai');
+});
+
+const NATIVE = { 'x-dua-native': '1' };
+const answeredBy = events => events.filter(e => e.type === 'answered_by');
+
+test('answered_by: a plain Dua reply is normal, sent just before done, and only to the native app', async () => {
+  const db = world();
+  const events = await readEvents(await chat(db.fetcher, [{ role: 'user', text: 'hello' }], NATIVE));
+  assert.deepEqual(answeredBy(events), [{ type: 'answered_by', kind: 'normal' }]);
+  assert.deepEqual(events.slice(-2).map(e => e.type), ['answered_by', 'done']);
+  const web = await readEvents(await chat(world().fetcher, [{ role: 'user', text: 'hello' }]));
+  assert.deepEqual(answeredBy(web), []);
+});
+
+test('answered_by: an @mentioned own agent is agent, tagged with its id; one without instructions is normal', async () => {
+  const agent = system_prompt => world([{ id: 'code-helper', owner_id: UID, name: 'Code Helper', mode: 'auto', system_prompt }]);
+  const turn = [{ role: 'user', text: '@CodeHelper review karo' }];
+  const label = kind => [{ type: 'answered_by', kind, agentId: 'code-helper', agentName: 'Code Helper' }];
+  assert.deepEqual(answeredBy(await readEvents(await chat(agent('You review code.').fetcher, turn, NATIVE))), label('agent'));
+  assert.deepEqual(answeredBy(await readEvents(await chat(agent('').fetcher, turn, NATIVE))), label('normal'));
+});
+
+test('answered_by: two @mentioned agents each get their own label', async () => {
+  const db = world(['writer', 'coder'].map(id => ({ id, owner_id: UID, name: id, mode: 'auto', system_prompt: `You are ${id}.` })));
+  const events = await readEvents(await chat(db.fetcher, [{ role: 'user', text: '@writer @coder dono batao' }], NATIVE));
+  assert.deepEqual(answeredBy(events).map(e => [e.kind, e.agentId]).sort(), [['agent', 'coder'], ['agent', 'writer']]);
 });

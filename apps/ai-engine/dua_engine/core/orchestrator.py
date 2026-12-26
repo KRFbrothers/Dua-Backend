@@ -42,6 +42,19 @@ def progress_event(step, label, state="active"):
     return {"type": "progress", "step": step, "label": label, "state": state}
 
 
+def answered_by_event(kind, agents=()):
+    """Who wrote this reply, for the app's label: "normal" (one plain model call), "agent" or "sub_agents" (with names)."""
+    return {"type": "answered_by", "kind": kind, **({"agents": list(agents)} if kind == "sub_agents" else {})}
+
+
+def _run_answered_by(run):
+    """The label event of a finished agent run, or None when no complete run wrote the text (error, limit, stop)."""
+    if run is None or getattr(run, "status", "ok") != "ok" or getattr(run, "reused_answer", False):
+        return None
+    sub_agents = getattr(run, "sub_agents", None)
+    return answered_by_event("sub_agents", sub_agents) if sub_agents else answered_by_event("agent")
+
+
 def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cancelled=None):
     from dua_engine.agent import agent_adk, agent_safety, agent_store, agent_tools
     from dua_engine.automation import agent_automation
@@ -188,6 +201,9 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         env["trace"].emit("request.end", status=getattr(run, "status", "ok"), calls=summary["calls"],
                           usage_complete=summary["usageComplete"])
         enqueue("event", {"type": "usage", **summary})
+    answered_by = _run_answered_by(run) if owner.get("answered_by") else None
+    if answered_by and not enqueue("event", answered_by):
+        return
     enqueue("done")
 
 
@@ -334,6 +350,9 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
                 trace.emit("request.end", status="ok", calls=summary["calls"], usage_complete=summary["usageComplete"],
                            thinking_level=level if engine.THINKING_ROUTER != "0" else None, thinking_tokens=thinking_tokens)
                 enqueue("event", {"type": "usage", **summary})
+            # One model call without tools; it counts as an agent only when the user's own agent answers.
+            if current_owner.get("answered_by"):
+                enqueue("event", answered_by_event("agent" if chosen else "normal"))
             enqueue("done")
             return
         if cancelled is not None and cancelled():

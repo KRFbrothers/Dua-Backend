@@ -31,6 +31,9 @@
  *   event: channel_rule_saved    data: {"type":"channel_rule_saved","id":"…","rule":"…","channelId":"<conversation id>"}
  *                    Agent mode saved a rule the owner asked for in a chat channel (engine save_channel_rule), only
  *                    when the client sent channelRules: true; show "Rule saved".
+ *   event: answered_by  data: {"type":"answered_by","kind":"normal|agent|sub_agents","agents"?:["Research","Code"]}
+ *                    who wrote the finished reply (answeredByEvent in providers.mjs); just before agent_done / done, never after a failure.
+ *                    Only for the native app (X-Dua-Native: 1)
  *   event: done      data: {"type":"done","truncated":false,"usage":{...}}  last event of a successful reply
  *   event: saved     owner/chat/message-bound receipt with revision, chat metadata, replyHash and original metadata
  *                    before done, only when persistence was requested (see reply-persistence.mjs)
@@ -44,7 +47,7 @@ export const SSE_HEADERS = Object.freeze({
   'X-Accel-Buffering': 'no',
   'X-Content-Type-Options': 'nosniff'
 });
-const TYPES = new Set(['thinking', 'text', 'sources', 'notice', 'files', 'context', 'code', 'build', 'proposal', 'progress', 'saved', 'done', 'error', 'agent_done', 'team_plan', 'team_step',
+const TYPES = new Set(['thinking', 'text', 'sources', 'notice', 'files', 'context', 'code', 'build', 'proposal', 'progress', 'saved', 'done', 'error', 'agent_done', 'team_plan', 'team_step', 'answered_by',
   // Space Week 3: the engine saved an artifact or memory the owner asked for (chips in chat).
   'space_artifact_saved', 'space_memory_saved',
   // Chat channels: the engine saved a channel rule the owner asked for.
