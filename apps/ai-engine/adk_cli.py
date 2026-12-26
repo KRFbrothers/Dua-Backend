@@ -67,6 +67,12 @@ def main(argv=None):
     source.add_argument('--offline',action='store_true',help='Produce responses offline: scripted model turns through the real Dua guards (no network, no model key)')
     evaluation.add_argument('--fixtures',type=Path,help='Offline fixtures (default evals/adk-v1-offline.json)')
     evaluation.add_argument('--output',type=Path,required=True)
+    evaluation.add_argument('--baseline',type=Path,help='Earlier report of the same cases to compare with')
+    evaluation.add_argument('--summary',type=Path,help='Also write a Markdown score table (ids and check names only)')
+    chat=sub.add_parser('collect-chat',help='PAID: answer the plain chat questions through the engine /api/chat route (no Agent mode) '
+                        'in this process and write the responses for evaluate')
+    chat.add_argument('--cases',type=Path,default=Path(__file__).with_name('evals')/'chat-v1.json')
+    chat.add_argument('--output',type=Path,required=True)
     live=sub.add_parser('live-eval',help='PAID: run evals/live-gate.json through the real agent and model in this process; exit 1 if a block case fails')
     live.add_argument('--gate',type=Path,default=Path(__file__).with_name('evals')/'live-gate.json')
     live.add_argument('--output',type=Path,required=True)
@@ -126,8 +132,8 @@ def main(argv=None):
             import subprocess
             return subprocess.call([sys.executable,'-m','pytest','-q',str(Path(__file__).with_name('tests'))])
         elif args.command=='evaluate':
-            from dua_engine.agent.agent_evaluation import evaluate, load_responses
-            cases=json.loads(args.cases.read_text())
+            from dua_engine.agent.agent_evaluation import evaluate, load_responses, summary_markdown
+            cases=json.loads(args.cases.read_text(encoding='utf-8'))
             if args.offline:
                 from dua_engine.agent import agent_eval_offline
                 fixtures=agent_eval_offline.load_fixtures(args.fixtures) if args.fixtures else None
@@ -136,9 +142,18 @@ def main(argv=None):
                 if args.fixtures:raise ValueError('--fixtures needs --offline')
                 responses=load_responses(args.responses)
             report=evaluate(cases,responses)
+            baseline=json.loads(args.baseline.read_text()) if args.baseline else None
+            table=summary_markdown(report,baseline)
             args.output.write_text(json.dumps(report,indent=2))
+            if args.summary:args.summary.write_text(table)
             print(json.dumps({k:v for k,v in report.items() if k!='results'}))
             return 0 if report['passed']==report['cases'] else 1
+        elif args.command=='collect-chat':
+            from dua_engine.agent import agent_eval_live
+            cases=json.loads(args.cases.read_text(encoding='utf-8'))['cases']
+            failed=agent_eval_live.collect_chat(cases,agent_eval_live.plain_turn,args.output)
+            print(json.dumps({'cases':len(cases),'answered':len(cases)-len(failed),'errors':failed}))
+            return 1 if failed else 0
         elif args.command=='live-eval':
             from dua_engine.agent import agent_eval_live
             if os.environ.get('AGENT_ENGINE','').strip().lower()!='adk':
