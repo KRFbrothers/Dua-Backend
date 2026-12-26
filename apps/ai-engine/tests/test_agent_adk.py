@@ -1388,7 +1388,8 @@ def test_tool_loop_says_who_answered_just_before_done(monkeypatch, run, expected
     result = None if run is None else SimpleNamespace(sources=[], steps=[], **run)
     monkeypatch.setattr(agent_adk, "run", lambda env, last, flash, agent, config: ("answer", result))
     events = []
-    engine.tool_loop([{"role": "user", "text": "x"}], [], "sys", lambda kind, ev=None: events.append((kind, ev)) or True, {})
+    engine.tool_loop([{"role": "user", "text": "x"}], [], "sys", lambda kind, ev=None: events.append((kind, ev)) or True,
+                     {"answered_by": True})
     labels = [ev for kind, ev in events if kind == "event" and ev["type"] == "answered_by"]
     assert labels == expected and events[-1][0] == "done"
     if expected:

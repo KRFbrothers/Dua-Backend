@@ -201,7 +201,7 @@ def tool_loop(messages, attachments, system, enqueue, owner, coding=False, cance
         env["trace"].emit("request.end", status=getattr(run, "status", "ok"), calls=summary["calls"],
                           usage_complete=summary["usageComplete"])
         enqueue("event", {"type": "usage", **summary})
-    answered_by = _run_answered_by(run)
+    answered_by = _run_answered_by(run) if owner.get("answered_by") else None
     if answered_by and not enqueue("event", answered_by):
         return
     enqueue("done")
@@ -351,7 +351,8 @@ def _agent_producer(messages, attachments, system, owner=None, cancelled=None, o
                            thinking_level=level if engine.THINKING_ROUTER != "0" else None, thinking_tokens=thinking_tokens)
                 enqueue("event", {"type": "usage", **summary})
             # One model call without tools; it counts as an agent only when the user's own agent answers.
-            enqueue("event", answered_by_event("agent" if chosen else "normal"))
+            if current_owner.get("answered_by"):
+                enqueue("event", answered_by_event("agent" if chosen else "normal"))
             enqueue("done")
             return
         if cancelled is not None and cancelled():

@@ -679,7 +679,9 @@ def test_agent_mode_decodes_inline_attachments_once_across_casual_adk_and_legacy
     assert suffixed[0] is original[0]
 
 
-def test_a_direct_reply_without_tools_is_labelled_normal(thought_model):
-    r = engine.app.test_client().post("/api/chat", json={**BODY, "agentMode": "instant"})
-    evs = events(r)
+def test_a_direct_reply_without_tools_is_labelled_normal_only_when_asked(thought_model):
+    client = engine.app.test_client()
+    evs = events(client.post("/api/chat", json={**BODY, "agentMode": "instant"}))
+    assert not any(e["type"] == "answered_by" for e in evs)
+    evs = events(client.post("/api/chat", json={**BODY, "agentMode": "instant", "answeredBy": True}))
     assert evs[-2:] == [{"type": "answered_by", "kind": "normal"}, {"type": "done"}]
