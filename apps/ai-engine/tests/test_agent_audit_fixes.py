@@ -128,6 +128,7 @@ def test_token_cap_rejects_after_limit(monkeypatch):
     blocked = run({"id": "o1"})
     assert blocked[0][1].text == engine.TOKEN_LIMIT_MESSAGE and blocked[-1][0] == "done"
     assert "limit" in engine.TOKEN_LIMIT_MESSAGE
+    assert "normal chat" not in engine.TOKEN_LIMIT_MESSAGE.lower()  # plain chat shares the same daily count
     assert run({"id": "o2"})[0][1].text == "hi"  # per owner
 
 

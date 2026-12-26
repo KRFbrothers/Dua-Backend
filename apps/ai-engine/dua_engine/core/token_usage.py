@@ -3,8 +3,9 @@ import time
 
 from env_config import env_int
 
-TOKEN_LIMIT_MESSAGE = ("Aaj ka Agent limit poora ho gaya hai. Kal phir try karein, ya normal chat use karein.\n\n"
-                       "You've reached today's Agent usage limit. Please try again tomorrow or use normal chat.")
+# Never send the owner to plain chat here: it counts into the same daily row (API_CONTRACT.md, "Daily token limit").
+TOKEN_LIMIT_MESSAGE = ("Aaj ka Agent limit poora ho gaya hai. Kal phir try karein.\n\n"
+                       "You've reached today's Agent usage limit. Please try again tomorrow.")
 
 
 _MIGRATION = "202701100001_dua_adk_owner_usage"
