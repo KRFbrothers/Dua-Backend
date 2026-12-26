@@ -92,6 +92,14 @@ def register_chat_routes(app):
             if not agent_context.valid_conversation_id(run_id):
                 return engine.no_store(jsonify({"error": "Invalid runId."}), 400)
             run_id = run_id.lower()
+        # dua-api's plain chat (chat-engine.mjs) saves the chat itself, so it sends no conversation_id; this one is
+        # only read to notice the owner's Stop. Nothing is loaded from it or saved to it.
+        stop_conversation_id = conversation_id
+        if conversation_id is None and data.get("stopConversationId") is not None:
+            from dua_engine.agent import agent_context
+            stop_conversation_id = data["stopConversationId"]
+            if not agent_context.valid_conversation_id(stop_conversation_id):
+                return engine.no_store(jsonify({"error": ENGINE_ERRORS.INVALID_CONVERSATION_ID}), 400)
         if "projectInstructions" in data or "projectMemory" in data:
             return engine.no_store(jsonify({"error": "Invalid project context."}), 400)
         project_id = data.get("projectId")
@@ -511,7 +519,7 @@ def register_chat_routes(app):
                 # process, and the stop request may land on another instance.
                 from dua_engine.agent import agent_context
                 while not stopped.wait(STOP_POLL_SECONDS):
-                    answer = agent_context.run_stopped(owner_id, owner_token, conversation_id, run_id)
+                    answer = agent_context.run_stopped(owner_id, owner_token, stop_conversation_id, run_id)
                     if answer is None:
                         return
                     if answer:
@@ -523,13 +531,16 @@ def register_chat_routes(app):
                             pass
                         return
 
-            if run_id and conversation_id and owner_id and owner_token:
+            if run_id and stop_conversation_id and owner_id and owner_token:
                 engine.threading.Thread(target=watch_stop, name="dua-stop-watch", daemon=True).start()
             user_stopped = False
             truncated = False
             sent = False
             plain_grounding = {"sources": [], "queries": [], "citations": []}
             emitted_sources = None
+            # Plain Gemini chat only, and only for a client that asks (`replyUsage: true`): `done` names the model and its
+            # tokens. The engine does not add them to the daily count; dua-api, which asks, does (chat-token-limit.mjs).
+            reply_usage = {} if data.get("replyUsage") is True and not agent and not use_free else None
             reply_parts = []
             stream_done = False
 
@@ -601,6 +612,8 @@ def register_chat_routes(app):
                     truncated = truncated or engine.finish_truncated(chunk)
                     thought = ""
                     if not agent and not use_free:
+                        if reply_usage is not None:
+                            reply_usage.update(engine.chunk_usage(chunk))
                         engine.merge_chat_grounding(plain_grounding, chunk)
                         thought = engine.chunk_thoughts(chunk) if engine.CHAT_THINKING_EVENTS != "0" else ""
                         if thought:
@@ -641,7 +654,10 @@ def register_chat_routes(app):
                     yield engine.sse({"type": "notice", "message": engine.CONTINUE_HINT,
                                "truncated": True, "hint": engine.CONTINUE_HINT})
                 stream_done = True
-                yield engine.sse({"type": "done", **({"truncated": True} if truncated else {})})
+                done_event = {"type": "done", **({"truncated": True} if truncated else {})}
+                if reply_usage:
+                    done_event.update(usage=reply_usage, model=chat_model.model_name)  # pyright: ignore[reportOptionalMemberAccess]
+                yield engine.sse(done_event)
             finally:
                 # On client disconnect (GeneratorExit at a yield) or normal end: stop enqueuing, close the iterator on its
                 # owning worker, and tell the Agent loop to stop calling the model and tools (stopped.is_set).

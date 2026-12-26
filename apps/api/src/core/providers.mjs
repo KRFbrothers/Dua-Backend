@@ -24,6 +24,7 @@ import { prepareReplySave, savedReplyStream, validateReplySave } from './reply-p
 import { prepareConversationChat, UUID, AGENT_ID } from './conversations.mjs';
 import { canUseTeamRun, tryTeamRun } from './team-run.mjs';
 import { noteChatMetrics } from './chat-metrics.mjs';
+import { chatEngineMode, engineChatBody, isDailyLimitResponse, tryEngineChat } from './chat-engine.mjs';
 import { CHAT_TOKEN_LIMIT_CODE, CHAT_TOKEN_LIMIT_MESSAGE, chatTokenGuard } from './chat-token-limit.mjs';
 import { API_ERRORS, logConfigError } from './error-catalog.mjs';
 
@@ -206,7 +207,7 @@ const aborted = (error, signal) => error?.name === 'TimeoutError' || error?.name
 const timedOut = signal => signal?.reason?.name === 'TimeoutError';
 
 /** Streams one provider reply as Dua events (see sse.mjs). Pure over (response, sources) for tests. */
-export async function relayStream({ provider, response, sources = [], reasoning, signal, send }) {
+export async function relayStream({ provider, response, sources = [], reasoning, signal, send, onModel }) {
   const brave = sources.length > 0;
   const state = { done: false, truncated: false };
   let text = '';
@@ -248,6 +249,8 @@ export async function relayStream({ provider, response, sources = [], reasoning,
         for (const event of parseStreamRecord(provider.type, record, state)) emit(event);
         if (state.error) break;
       }
+      // The engine always ends with `done` or `error`: without either, its connection was cut.
+      if (provider.type === 'engine' && !state.done && !state.error) throw new Error('engine stream ended early');
     }
   } catch (error) {
     const hasText = Boolean(text.trim());
@@ -288,6 +291,7 @@ export async function relayStream({ provider, response, sources = [], reasoning,
       ...(resolved.citations.length ? { citations: resolved.citations } : {}),
     });
   }
+  if (state.model) onModel?.(state.model);
   const footer = sourcesFooter(sources);
   if (footer) send({ type: 'text', delta: footer });
   if (state.codeImages) send({ type: 'notice', message: CHART_NOTICE });
@@ -355,13 +359,15 @@ const stoppable = (run, conversationChat, runId) => !conversationChat || !runId 
   finally { watch.end(); }
 };
 
+/** One of the owner's own or team agents, answering with its own instructions. */
+const isCustomAgent = agent => Boolean(agent && agent.id !== OFFICIAL_AGENT_ID && String(agent.systemPrompt || '').trim());
+
 /**
  * Who wrote a finished reply, for the app's label. Here `agent` is one of the owner's own or team agents whose
  * instructions were used; Dua AI itself on this route is one plain model call, so it is `normal`.
  */
 function answeredByEvent(agent) {
-  const custom = Boolean(agent && agent.id !== OFFICIAL_AGENT_ID && String(agent.systemPrompt || '').trim());
-  return { type: 'answered_by', kind: custom ? 'agent' : 'normal' };
+  return { type: 'answered_by', kind: isCustomAgent(agent) ? 'agent' : 'normal' };
 }
 
 /** Only the native app reads `answered_by`; other clients (and the old `persistence` receipts) keep their exact stream. */
@@ -391,7 +397,12 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   const search = searchPlan(provider, data, env, definitions);
   const firstAgent = conversationChat?.targetAgents?.[0];
   const labelled = wantsAnsweredBy(request, data);
-  const reply = (signal, sendEvent, userTurnPromise = null) => generateChatReply(request, firstAgent ? withAgentPersonality(data, firstAgent) : data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent, auth, userTurnPromise });
+  // The model id saved with the reply: the engine names its own when it answered (chat-engine.mjs).
+  let answeredModel = model;
+  const reply = (signal, sendEvent, userTurnPromise = null) => generateChatReply(request, firstAgent ? withAgentPersonality(data, firstAgent) : data, provider, parts, {
+    env, fetcher, pageReader, model, reasoning, search, signal, sendEvent, auth, userTurnPromise,
+    engineMode: isCustomAgent(firstAgent) ? 'off' : chatEngineMode(env), onModel: value => { answeredModel = value; },
+  });
   const runProviderStream = async (send, streamSignal, userTurnPromise = null) => {
     if (conversationChat?.isMultiAgent) {
       if (userTurnPromise) {
@@ -522,7 +533,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
       }
       if (conversationChat && doneEvent && !streamFailed && assistantText.trim()) {
         committed = true;
-        const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model, usage: doneEvent.usage, status: 'completed', sources: assistantSources }, streamSignal);
+        const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model: answeredModel, usage: doneEvent.usage, status: 'completed', sources: assistantSources }, streamSignal);
         if (saveNotice) send({ type: 'notice', message: saveNotice, ...label });
       }
       if (labelled && conversationChat && doneEvent && !streamFailed) send({ ...answeredByEvent(firstAgent), ...(label || {}) });
@@ -686,7 +697,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
 }
 
 /** Slow preparation and provider work: JSON replies retain HTTP errors; open streams send error events. */
-async function generateChatReply(request, data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent, auth = null, userTurnPromise = null }) {
+async function generateChatReply(request, data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent, auth = null, userTurnPromise = null, engineMode = 'off', onModel }) {
   // Phase 1 daily token limit (DUA_CHAT_DAILY_TOKEN_LIMIT, off by default): null when off. The check runs
   // alongside the preparation below, so it adds no wait before the model call; it never rejects.
   const tokenGuard = chatTokenGuard(env, auth, { fetcher });
@@ -752,7 +763,35 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
     signal.throwIfAborted();
     return result;
   };
+  const contextEvent = covered ? { summary, covered } : null;
+  // The reply's tokens are added as soon as its `done` usage arrives, and saved before this reply ends.
+  let counted = null;
+  const relaySend = tokenGuard ? event => {
+    if (event?.type === 'done' && event.usage && !counted) counted = tokenGuard.count(event.usage);
+    sendEvent(event);
+  } : sendEvent;
+  // Phase 3 (DUA_CHAT_ENGINE, off by default): the engine makes this turn's model call. False: the direct call answers.
+  const engineBody = engineMode === 'off' ? null
+    : engineChatBody({ provider, data, messages, summary, parts, turnParts: stored.turnParts, webContext: web.context, search });
+  const answeredByEngine = async () => {
+    let opened = false;
+    const engineSend = event => {
+      if (!opened) {
+        opened = true;
+        if (contextEvent) sendEvent({ type: 'context', ...contextEvent });
+        if (contextNotice) sendEvent({ type: 'notice', message: contextNotice });
+      }
+      relaySend(event);
+    };
+    const finished = await tryEngineChat({
+      request, provider, body: engineBody, env, fetcher, auth, signal, reasoning, send: engineSend, relay: relayStream,
+      onModel: value => { noteChatMetrics({ model: value }); onModel?.(value); },
+    });
+    if (counted) await counted;
+    return finished;
+  };
   try {
+    if (engineBody && engineMode === 'first' && await answeredByEngine()) return null;
     response = await send(plan);
     // Brave fallback: a model that rejects the native search tool (400) is asked again with Brave results.
     if (!response.ok && response.status === 400 && search.native && searchConfiguration(env).configured) {
@@ -774,7 +813,11 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
       response = await send(plan);
       codeNotice = `${provider.name} could not run code with this model, so it answered without running code.`;
     }
-    if (!response.ok) return provider.type === 'gemini' ? await geminiUpstreamError(response, signal) : upstreamError(provider, response, reasoning);
+    if (!response.ok) {
+      const failed = provider.type === 'gemini' ? await geminiUpstreamError(response, signal) : upstreamError(provider, response, reasoning);
+      if (engineBody && engineMode === 'after_limit' && await isDailyLimitResponse(failed) && await answeredByEngine()) return null;
+      return failed;
+    }
   } catch (error) {
     if (aborted(error, signal)) {
       const isTimeout = timedOut(signal);
@@ -782,7 +825,6 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
     }
     return json({ error: `${provider.name} connection or response failed. Retry.`, code: 'upstream_error', retryable: true }, 502);
   }
-  const contextEvent = covered ? { summary, covered } : null;
   const omitted = stored.omittedFiles || [];
   const filesNotice = !omitted.length ? null
     : omitted.length === 1 ? `Earlier attachment "${omitted[0]}" was not re-sent in this turn.`
@@ -794,12 +836,6 @@ async function generateChatReply(request, data, provider, parts, { env, fetcher,
     if (stored.transcripts.length) sendEvent({ type: 'files', files: stored.transcripts });
     if (web.sources.length) sendEvent({ type: 'sources', sources: web.sources, ...(web.queries?.length ? { queries: web.queries } : {}) });
     if (notice) sendEvent({ type: 'notice', message: notice });
-    // The reply's tokens are added as soon as its `done` usage arrives, and saved before this reply ends.
-    let counted = null;
-    const relaySend = tokenGuard ? event => {
-      if (event?.type === 'done' && event.usage && !counted) counted = tokenGuard.count(event.usage);
-      sendEvent(event);
-    } : sendEvent;
     await relayStream({ provider, response, sources: web.sources, reasoning, signal, send: relaySend });
     if (counted) await counted;
     return null;
