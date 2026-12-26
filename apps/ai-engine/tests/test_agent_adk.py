@@ -149,6 +149,7 @@ def test_parallel_run_streams_chips_sources_and_merges():
     assert "Gemini 4 launched [1]" in runner.merge_prompt and "README.md" in runner.merge_prompt
     assert any(e[0] == "thinking" and e[1].startswith("[A] - google_search") for e in events)
     assert len(result.steps) == 2
+    assert result.sub_agents == ["Research", "Code"]
 
 
 def test_no_split_returns_none_for_old_loop_only_in_legacy_mode(monkeypatch):
@@ -841,10 +842,11 @@ def test_real_adk_one_helper_model_error_keeps_other_helpers_and_merges():
             yield LlmResponse(content=types.Content(role='model', parts=[part]))
 
     model, events, logs = OneFails(model='offline'), [], []
-    text, _ = agent_adk.run(make_env(events), 'news and code', model, model,
-                            lambda m, t, json_out=False: types.GenerateContentConfig(max_output_tokens=t),
-                            log=logs.append)
+    text, result = agent_adk.run(make_env(events), 'news and code', model, model,
+                                 lambda m, t, json_out=False: types.GenerateContentConfig(max_output_tokens=t),
+                                 log=logs.append)
     assert text == 'Code part is done; the research part failed.'
+    assert result.sub_agents == ['Code']  # the failed helper is not counted in the app's label
     assert calls == {'research': 1, 'code': 1, 'merger': 1}
     assert ('sub_a', 'Research: failed', 'done') in events
     assert any('adk helper research model error RuntimeError' in line for line in logs)
@@ -1367,3 +1369,27 @@ def test_agent_context_callback_shares_binary_attachments_and_isolates_lists():
     assert len(req2.contents) == 1
     assert len(req2.contents[0].parts) == 2
     assert len(turn.parts) == 2
+
+
+@pytest.mark.parametrize("run,expected", [
+    ({"sub_agents": ["Research", "Code"]}, [{"type": "answered_by", "kind": "sub_agents", "agents": ["Research", "Code"]}]),
+    ({"sub_agents": []}, [{"type": "answered_by", "kind": "agent"}]),
+    ({"reused_answer": True}, []),
+    ({"status": "deadline"}, []),
+    ({"status": "token_cap", "sub_agents": ["Research"]}, []),
+    (None, []),
+])
+def test_tool_loop_says_who_answered_just_before_done(monkeypatch, run, expected):
+    import app as engine
+    monkeypatch.setenv("AGENT_ENGINE", "adk")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(engine, "get_agent_model", lambda system: "ARGON")
+    monkeypatch.setattr(engine, "build_contents", lambda messages, attachments: [])
+    result = None if run is None else SimpleNamespace(sources=[], steps=[], **run)
+    monkeypatch.setattr(agent_adk, "run", lambda env, last, flash, agent, config: ("answer", result))
+    events = []
+    engine.tool_loop([{"role": "user", "text": "x"}], [], "sys", lambda kind, ev=None: events.append((kind, ev)) or True, {})
+    labels = [ev for kind, ev in events if kind == "event" and ev["type"] == "answered_by"]
+    assert labels == expected and events[-1][0] == "done"
+    if expected:
+        assert events[-2] == ("event", expected[0])

@@ -9,6 +9,7 @@ import { searchConfiguration } from './search.mjs';
 import { contextBudget, MAX_SUMMARY_CHARS, planContext, promptCacheKey, SUMMARY_INSTRUCTIONS, summaryChunks, summaryContext, summaryPrompt, validContext } from './context.mjs';
 import { buildRequest, extractReply, parseStreamRecord, MAX_REPLY_CHARS, MAX_THINKING_CHARS } from './adapters.mjs';
 import { classifyUpstreamStatus, eventStreamResponse, readSse, sseErrorEvent } from './sse.mjs';
+import { OFFICIAL_AGENT_ID } from './agent-shared.mjs';
 import { validFileRef } from './file-types.mjs';
 import { resolveChatFiles, FileContextError } from './file-context.mjs';
 import { filesConfiguration } from './files.mjs';
@@ -354,6 +355,18 @@ const stoppable = (run, conversationChat, runId) => !conversationChat || !runId 
   finally { watch.end(); }
 };
 
+/**
+ * Who wrote a finished reply, for the app's label. Here `agent` is one of the owner's own or team agents whose
+ * instructions were used; Dua AI itself on this route is one plain model call, so it is `normal`.
+ */
+function answeredByEvent(agent) {
+  const custom = Boolean(agent && agent.id !== OFFICIAL_AGENT_ID && String(agent.systemPrompt || '').trim());
+  return { type: 'answered_by', kind: custom ? 'agent' : 'normal' };
+}
+
+/** Only the native app reads `answered_by`; other clients (and the old `persistence` receipts) keep their exact stream. */
+const wantsAnsweredBy = (request, data) => request.headers.get('x-dua-native') === '1' && !data.persistence;
+
 const withAgentPersonality = (data, agent) => {
   const personality = [agent?.systemPrompt, data.personality].filter(Boolean).join('\n\n');
   return personality ? { ...data, personality } : data;
@@ -377,6 +390,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
   if (data.xSearch === true && !xSearchAvailable(env)) return json({ error: 'X search is turned off on this server. Turn X off and retry.' }, 403);
   const search = searchPlan(provider, data, env, definitions);
   const firstAgent = conversationChat?.targetAgents?.[0];
+  const labelled = wantsAnsweredBy(request, data);
   const reply = (signal, sendEvent, userTurnPromise = null) => generateChatReply(request, firstAgent ? withAgentPersonality(data, firstAgent) : data, provider, parts, { env, fetcher, pageReader, model, reasoning, search, signal, sendEvent, auth, userTurnPromise });
   const runProviderStream = async (send, streamSignal, userTurnPromise = null) => {
     if (conversationChat?.isMultiAgent) {
@@ -447,6 +461,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
             if (saveNotice) send({ type: 'notice', message: saveNotice, agentId: agent.id, agentName: agent.name });
           }
 
+          if (labelled && agentDone && !agentFailed && agentText.trim()) send({ ...answeredByEvent(agent), agentId: agent.id, agentName: agent.name });
           send({
             type: 'agent_done',
             agentId: agent.id,
@@ -487,7 +502,11 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
     };
 
     try {
-      const failed = await reply(streamSignal, conversationChat ? trackedSend : send, userTurnPromise);
+      const untrackedSend = event => {
+        if (labelled && event.type === 'done') send(answeredByEvent(null));
+        send(event);
+      };
+      const failed = await reply(streamSignal, conversationChat ? trackedSend : untrackedSend, userTurnPromise);
       if (failed) {
         const body = await failed.json().catch(() => ({}));
         send(sseErrorEvent({
@@ -506,6 +525,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
         const saveNotice = await commitReply(conversationChat, { text: assistantText, agentId: conversationChat.agentId, model, usage: doneEvent.usage, status: 'completed', sources: assistantSources }, streamSignal);
         if (saveNotice) send({ type: 'notice', message: saveNotice, ...label });
       }
+      if (labelled && conversationChat && doneEvent && !streamFailed) send({ ...answeredByEvent(firstAgent), ...(label || {}) });
       if (label && doneEvent) send({ type: 'agent_done', ...label, usage: doneEvent.usage || null });
       if (doneEvent) {
         send(doneEvent);
@@ -523,7 +543,7 @@ async function generateValidatedChat(request, data, { env, fetcher, pageReader, 
     if (data.stream === true) {
       // The team run must be inside the response stream so engine text is relayed as it arrives.
       return eventStreamResponse(stoppable(async (send, streamSignal) => {
-        const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: streamSignal, send, commitReply });
+        const teamResponse = await tryTeamRun({ request, data, env, fetcher, conversationChat, role, signal: streamSignal, send, commitReply, labelled });
         if (teamResponse !== null) { noteChatMetrics({ teamRun: true }); return; }
         if (!hasEnvKey(env[provider.key]) || !model) {
           logConfigError({ code: 'PROVIDER_NOT_CONFIGURED', envVars: [provider.key, provider.model], detail: provider.name });

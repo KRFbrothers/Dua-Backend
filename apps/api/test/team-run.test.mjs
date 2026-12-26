@@ -422,3 +422,31 @@ test('a resume that also stops ends with one error and no third engine call', as
   assert.equal(fx.teamRuns.length, 1);
   assert.equal(fx.teamRuns[0].status, 'failed');
 });
+
+// ---------------------------------------------------------------- answered_by (the app's Agent / N sub-agents label)
+async function labelOf(engineEvents) {
+  const fx = fixture({ assigned: ['agent-a', 'agent-b'], team: sseResponse(engineEvents.map(sse)) });
+  const request = chat(requestBody({ stream: true }));
+  request.headers.set('x-dua-native', '1');
+  const events = await readEvents(await handleChat(request, { env: env({ DUA_TEAM_RUN: '1' }), fetcher: fx.fetcher }));
+  assert.equal(events.at(-1).type, 'done');
+  return events.filter(event => event.type === 'answered_by');
+}
+const plan = route => ({ type: 'plan', route, plan: [
+  { agent_id: 'agent-a', agent_name: 'Agent A', task: 'One.' }, { agent_id: 'agent-b', agent_name: 'Agent B', task: 'Two.' }] });
+const step = (id, status) => ({ type: 'agent_done', agent_id: id, status });
+const text = { type: 'text', delta: 'Answer.' };
+const finished = (route, extra = {}) => ({ type: 'done', route, usage: { total_tokens: 1 }, ...extra });
+
+test('answered_by names only the team agents that finished', async () => {
+  assert.deepEqual(await labelOf([plan('team'), step('agent-a', 'done'), step('agent-b', 'done'), text, finished('team')]),
+    [{ type: 'answered_by', kind: 'sub_agents', agents: ['Agent A', 'Agent B'] }]);
+  assert.deepEqual(await labelOf([plan('team'), step('agent-a', 'done'), step('agent-b', 'failed'), text, finished('team')]),
+    [{ type: 'answered_by', kind: 'sub_agents', agents: ['Agent A'] }]);
+});
+
+test('answered_by is agent for a single route and absent when no agent finished', async () => {
+  assert.deepEqual(await labelOf([plan('single'), text, step('agent-a', 'done'), finished('single')]), [{ type: 'answered_by', kind: 'agent' }]);
+  assert.deepEqual(await labelOf([plan('single'), text, step('agent-a', 'skipped'), finished('single')]), []);
+  assert.deepEqual(await labelOf([text, finished(null, { code: 'token_limit' })]), []);
+});
