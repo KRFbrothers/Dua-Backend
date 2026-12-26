@@ -133,6 +133,15 @@ def chunk_thoughts(chunk):
     return "".join(p.text for p in parts if getattr(p, "thought", False) is True and isinstance(getattr(p, "text", None), str))
 
 
+def chunk_usage(chunk):
+    """Token counts of a Gemini stream chunk under the names dua-api uses; the last chunk holds the whole reply's."""
+    metadata = getattr(chunk, "usage_metadata", None)
+    counts = {"inputTokens": getattr(metadata, "prompt_token_count", None),
+              "outputTokens": getattr(metadata, "candidates_token_count", None),
+              "reasoningTokens": getattr(metadata, "thoughts_token_count", None)}
+    return {name: value for name, value in counts.items() if type(value) is int and value >= 0}
+
+
 def chunk_text(chunk):
     try:
         return chunk.text or ""

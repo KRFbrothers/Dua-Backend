@@ -133,6 +133,20 @@ export function addGroundingCitations(state, metadata) {
   }
 }
 
+/** Records the engine's `sources` event ({sources, queries, citations} with source ids) as provider citations. */
+export function addEngineSources(state, event) {
+  const urls = new Map();
+  for (const source of Array.isArray(event?.sources) ? event.sources : []) {
+    const href = addCitation(state, source?.url, source?.title);
+    if (href) urls.set(source.id, href);
+  }
+  for (const query of Array.isArray(event?.queries) ? event.queries : []) addQuery(state, query);
+  for (const span of Array.isArray(event?.citations) ? event.citations : []) {
+    const ids = Array.isArray(span?.sourceIds) ? span.sourceIds : [];
+    addCitationSpan(state, span?.start, span?.end, ids.map(id => urls.get(id)), clean(span?.text, MAX_CITATION_TEXT_CHARS));
+  }
+}
+
 /**
  * Provider citations -> Dua sources [{id,title,url,domain}]. Gemini returns Google redirect URLs
  * whose title is the site's domain; xAI titles are citation numbers, so the host is used instead.

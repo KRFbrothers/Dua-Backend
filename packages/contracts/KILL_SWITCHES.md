@@ -210,6 +210,19 @@ exact value `1` turns a switch on. Both default to off.
 
 The Space Graph `same_chat` links (migration `202612300001`) are made by a database trigger on the saved row, so they have no switch of their own: a switch above stops the save and therefore the link. Removing the links feature is the rollback file `supabase/rollbacks/202612300001_dua_space_autolink_same_chat.rollback.sql`.
 
+## Plain chat on the engine (outside the JSON contract)
+
+`DUA_CHAT_ENGINE` has three values, not on and off, so it is not in the JSON block and does not appear in
+`/api/config`. Only the API reads it (`chatEngineMode` in `apps/api/src/core/chat-engine.mjs`), on every request.
+
+| Value | Effect |
+| --- | --- |
+| unset, empty or anything else | Off (default): plain chat calls Gemini from the API with `GEMINI_API_KEY`; the engine is not called |
+| `after_limit` | The same, and once Google's daily limit on that key is used up the engine answers (Vertex AI, billed) |
+| `first` | The engine answers (Vertex AI, billed); the direct call is the fallback when it fails before any text |
+
+Removing the variable stops that cost at once. `DUA_CHAT_DAILY_TOKEN_LIMIT` caps it per day.
+
 ## Deploy live eval switch (outside the JSON contract)
 
 `DUA_LIVE_EVAL` is a GitHub repository variable, not a service environment variable, so it is not in the JSON

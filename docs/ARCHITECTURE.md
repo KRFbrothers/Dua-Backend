@@ -91,6 +91,11 @@ out and writes one log line; `DUA_CHAT_METRICS=0` turns it off.
 `dua_adk.owner_usage` through two service_role functions (migration `202701120001`), so plain chat and Agent chat
 share one count per IST day.
 
+`DUA_CHAT_ENGINE` (off by default) moves only the model call of a plain, text-only `/api/chat` turn to the engine
+(`chat-engine.mjs`): `first` always, `after_limit` once Google's daily limit on dua-api's Gemini key is used up. The
+engine gets no conversation id, so dua-api still loads, saves and counts every turn itself. If the engine fails before
+the app saw anything, `providers.mjs` makes the direct call as before.
+
 `apps/api/src/server/server.mjs` is 86 lines: it parses the request, enforces the body size limit,
 and hands off to `service-handler.mjs` (247 lines), which routes on `url.pathname`. There is no
 router library and no route table object. A new route is a new branch in `service-handler.mjs`.
@@ -99,7 +104,7 @@ router library and no route table object. A new route is a new branch in `servic
 
 ## 3. `apps/api` layout
 
-`src/core/` holds 69 `.mjs` files. They are grouped by job, not by layer:
+`src/core/` holds 97 `.mjs` files. They are grouped by job, not by layer:
 
 | Group | Files |
 |---|---|
@@ -108,7 +113,7 @@ router library and no route table object. A new route is a new branch in `servic
 | Agents, skills and teams | `agents-skills.mjs`, `teams.mjs`, `web-agent-action.mjs` |
 | Artifacts and memory | `artifact-autosave.mjs`, `artifact-shares.mjs`, `artifacts-memories.mjs`, `cloud-snapshot.mjs`, `memory-reorganize.mjs` |
 | Files and attachments | `files.mjs`, `attachments.mjs`, `file-context.mjs`, `file-types.mjs`, `storage.mjs` |
-| Models and providers | `providers.mjs`, `gemini.mjs`, `gemini-files.mjs`, `adapters.mjs`, `engine-client.mjs` |
+| Models and providers | `providers.mjs`, `gemini.mjs`, `gemini-files.mjs`, `adapters.mjs`, `engine-client.mjs`, `chat-engine.mjs` |
 | Connectors and search | `github.mjs`, `github-write.mjs`, `github-validation.mjs`, `advanced-integrations.mjs`, `native-search.mjs`, `page-reader.mjs`, `search.mjs`, `sheets.mjs`, `spreadsheet-formats.mjs`, `spreadsheet-xml.mjs` |
 | Workflows | `workflow-runs.mjs`, `workflow-execution.mjs`, `workflow-automation.mjs`, `workflow-identity.mjs`, `workflow-runtime.mjs`, `workflow-worker.mjs` |
 | Tasks | `tasks.mjs`, `task-events.mjs`, `task-reaper.mjs`, `worker-health.mjs` |

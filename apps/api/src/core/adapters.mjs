@@ -1,7 +1,7 @@
 // Provider request builders and response/stream parsers. Pure functions so they can be tested
 // without network access; providers.mjs does validation, fetching and the HTTP response.
 import { isTextType } from './attachments.mjs';
-import { addCitation, addGroundingCitations, addOutputCitations, addUrlCitation } from './native-search.mjs';
+import { addCitation, addEngineSources, addGroundingCitations, addOutputCitations, addUrlCitation } from './native-search.mjs';
 import { addCodeCall, addCodeResult, addInterpreterItem, codeRuns } from './code-execution.mjs';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
@@ -133,7 +133,8 @@ const textOf = value => typeof value === 'string' ? value : '';
 function usageOf(type, raw) {
   if (!raw || typeof raw !== 'object') return undefined;
   const number = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  const usage = type === 'gemini' ? { inputTokens: number(raw.promptTokenCount), outputTokens: number(raw.candidatesTokenCount), reasoningTokens: number(raw.thoughtsTokenCount) }
+  const usage = type === 'engine' ? { inputTokens: number(raw.inputTokens), outputTokens: number(raw.outputTokens), reasoningTokens: number(raw.reasoningTokens) }
+    : type === 'gemini' ? { inputTokens: number(raw.promptTokenCount), outputTokens: number(raw.candidatesTokenCount), reasoningTokens: number(raw.thoughtsTokenCount) }
     : type === 'responses' ? { inputTokens: number(raw.input_tokens), outputTokens: number(raw.output_tokens), reasoningTokens: number(raw.output_tokens_details?.reasoning_tokens) }
     : type === 'anthropic' ? { inputTokens: number(raw.input_tokens), outputTokens: number(raw.output_tokens) }
     : { inputTokens: number(raw.prompt_tokens), outputTokens: number(raw.completion_tokens), reasoningTokens: number(raw.completion_tokens_details?.reasoning_tokens) };
@@ -234,6 +235,21 @@ export function parseStreamRecord(type, record, state) {
     if (data.usageMetadata) state.usage = usageOf(type, data.usageMetadata);
     // Streamed grounding metadata only carries chunks not sent before, so citations accumulate.
     addGroundingCitations(state, candidate?.groundingMetadata);
+    return events;
+  }
+  if (type === 'engine') { // dua-ai-engine's own events (chat-engine.mjs)
+    // A notice before the text means the engine cannot do part of the request (unsupported_notice): not an answer.
+    if (data.type === 'error' || (data.type === 'notice' && data.truncated !== true)) state.error = data;
+    else if (data.type === 'thinking') push('thinking', data.delta);
+    // Its text after `sources` is the plain-text footer, which relayStream writes itself.
+    else if (data.type === 'text' && !state.engineSources) push('text', data.delta);
+    else if (data.type === 'sources') { state.engineSources = true; addEngineSources(state, data); }
+    else if (data.type === 'done') {
+      state.done = true;
+      state.truncated = data.truncated === true;
+      state.usage = usageOf(type, data.usage);
+      state.model = data.model;
+    }
     return events;
   }
   if (type === 'responses') {

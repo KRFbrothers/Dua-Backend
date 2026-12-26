@@ -27,14 +27,14 @@ const elapsed = (started, now = performance.now()) => Math.max(0, Math.round(now
 
 export const chatMetricsEnabled = env => String(env?.DUA_CHAT_METRICS ?? '').trim() !== '0';
 
-/** Adds labels (provider, model, mode, team) to the current chat's metrics line. No-op outside a measured chat. */
+/** Adds labels (provider, model, mode, team, chatEngine: `engine` or `fallback` from chat-engine.mjs) to the current chat's metrics line. No-op outside a measured chat. */
 export function noteChatMetrics(labels = {}) {
   const state = store.getStore();
   if (!state) return;
   for (const [key, value] of Object.entries(labels)) {
     if (key === 'teamRun') { if (value === true) state.labels.teamRun = true; continue; }
     const clean = label(value);
-    if (clean && ['provider', 'model', 'mode'].includes(key)) state.labels[key] = clean;
+    if (clean && ['provider', 'model', 'mode', 'chatEngine'].includes(key)) state.labels[key] = clean;
   }
 }
 

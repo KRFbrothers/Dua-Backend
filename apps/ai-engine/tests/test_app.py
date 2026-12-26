@@ -815,6 +815,54 @@ def test_a_chat_without_run_id_never_asks_for_stop_and_a_bad_one_is_400(client, 
     assert r.status_code == 400 and r.get_json() == {"error": "Invalid runId."}
 
 
+# --- Plain chat asked by dua-api (DUA_CHAT_ENGINE, apps/api/src/core/chat-engine.mjs) --------------------
+
+def test_reply_usage_puts_the_last_token_counts_and_the_model_on_done_only_when_asked(client, fake, monkeypatch):
+    counts = [SimpleNamespace(prompt_token_count=12, candidates_token_count=3, thoughts_token_count=None),
+              SimpleNamespace(prompt_token_count=12, candidates_token_count=9, thoughts_token_count=4)]
+    counted = []
+    monkeypatch.setattr(engine, "add_tokens", lambda *a: counted.append(a))
+    monkeypatch.setattr(fake, "model_name", "gemini-test", raising=False)
+    monkeypatch.setattr(fake, "generate_content", lambda *a, **k: iter(
+        [SimpleNamespace(text="Hi", candidates=[], usage_metadata=item) for item in counts]))
+    body = {"model": "Dua", "messages": HISTORY, "stream": True}
+    assert events(client.post("/api/chat", json={**body, "replyUsage": True}))[-1] == {
+        "type": "done", "usage": {"inputTokens": 12, "outputTokens": 9, "reasoningTokens": 4}, "model": "gemini-test"}
+    assert events(client.post("/api/chat", json=body))[-1] == {"type": "done"}
+    assert events(client.post("/api/chat", json={**body, "replyUsage": "yes"}))[-1] == {"type": "done"}
+    assert counted == []  # dua-api adds these tokens to the shared daily count, never the engine too
+
+
+def test_reply_usage_without_counts_leaves_done_unchanged(client, fake):
+    r = client.post("/api/chat", json={"model": "Dua", "messages": HISTORY, "stream": True, "replyUsage": True})
+    assert events(r)[-1] == {"type": "done"}
+
+
+def test_stop_conversation_id_only_watches_for_stop_and_never_loads_or_saves(client, fake, memories, monkeypatch):
+    from dua_engine.chat import routes
+    asked, closed = [], []
+
+    def endless(*a, **k):
+        try:
+            while True:
+                engine.threading.Event().wait(0.01)
+                yield SimpleNamespace(text="more ", candidates=[])
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(routes, "STOP_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(agent_context, "run_stopped", lambda *a, **k: asked.append(a) or len(asked) > 2)
+    monkeypatch.setattr(fake, "generate_content", endless)
+    body = {"model": "Dua", "messages": HISTORY, "stream": True, "useMemory": False, "runId": RUN_ID}
+    ev = events(client.post("/api/chat", headers=OWNER_HEADERS, json={**body, "stopConversationId": CONV_ID}))
+    assert not any(e["type"] in ("done", "error") for e in ev)
+    assert asked[0] == ("verified-owner", "owner-token-xyz", CONV_ID, RUN_ID)
+    assert closed == [True]  # the model stream was closed, so it stops costing tokens
+    assert memories.requests == []
+    r = client.post("/api/chat", headers=OWNER_HEADERS, json={**body, "stopConversationId": "not-a-uuid"})
+    assert r.status_code == 400 and r.get_json() == {"error": "Invalid conversation ID."}
+
+
 def test_run_stopped_reads_the_owners_row_and_only_a_missing_column_ends_the_watch(memories):
     def ask(opener):
         return agent_context.run_stopped("verified-owner", "owner-token-xyz", CONV_ID, RUN_ID, opener=opener)
