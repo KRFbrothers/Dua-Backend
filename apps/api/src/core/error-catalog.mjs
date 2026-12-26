@@ -38,6 +38,17 @@ export function geminiUpstreamMessage(status, delaySeconds) {
   return GEMINI_STATUS_MESSAGES[status] || `Gemini request failed (HTTP ${status}). Please try again.`;
 }
 
+const IST_CLOCK = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' });
+const IST_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' });
+
+/** Google's daily limit on the Gemini key, not Dua's own token limit. One line under 160 characters, or the app cuts it. */
+export function geminiDailyLimit(reset, now) {
+  const day = IST_DATE.format(reset) === IST_DATE.format(now) ? 'today' : 'tomorrow';
+  // Intl puts a narrow no-break space before AM/PM.
+  const time = IST_CLOCK.format(reset).replace(/\s/g, ' ');
+  return `Google's daily limit for Gemini is used up. You can use it again ${day} at ${time} (India time).`;
+}
+
 export const API_ERRORS = Object.freeze({
   // Attachment validation
   attachmentSupportedHint: 'Choose JPEG, PNG, WebP, PDF, or a UTF-8 text/code file (TXT, CSV, MD, JSON, XML, YAML, LOG, source code).',
@@ -68,6 +79,7 @@ export const API_ERRORS = Object.freeze({
   // Gemini upstream helpers
   geminiWaitText,
   geminiUpstreamMessage,
+  geminiDailyLimit,
 });
 
 /** Returns all static and representative formatted catalog strings for automated copy guardrail checks. */
@@ -96,6 +108,7 @@ export function apiErrorCatalogSamples() {
     geminiUpstreamMessage(429, 120),
     geminiUpstreamMessage(429, 3660),
     geminiUpstreamMessage(418),
+    geminiDailyLimit(Date.UTC(2026, 11, 27, 8), Date.UTC(2026, 11, 26, 20)),
   ];
 }
 

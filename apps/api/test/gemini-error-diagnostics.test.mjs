@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { geminiUpstreamError } from '../src/core/gemini.mjs';
+import { geminiDailyReset, geminiUpstreamError } from '../src/core/gemini.mjs';
+import { handleChat } from '../src/core/providers.mjs';
+import { readSse } from '../src/core/sse.mjs';
 
 test('Gemini service failures identify the actual status while bodies stay private in responses and logs', async t => {
   const log = t.mock.method(console, 'error', () => {});
@@ -61,4 +63,65 @@ test('a cancelled provider error read does not report a normal upstream failure'
   stop.abort(new DOMException('Stopped', 'AbortError'));
   await assert.rejects(geminiUpstreamError(Response.json({ error: {} }, { status: 503 }), stop.signal), { name: 'AbortError' });
   assert.equal(log.mock.callCount(), 0);
+});
+
+const FREE_DAY = 'GenerateRequestsPerDayPerProjectPerModel-FreeTier';
+const PER_MINUTE = 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier';
+const quotaError = (quotaIds, quotaValue = '20') => Response.json({ error: { message: 'private quota details', details: [
+  { '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: quotaIds.map(quotaId => ({ quotaId, quotaValue })) },
+  { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '45s' }] } }, { status: 429 });
+
+test('a used-up daily Gemini limit says when it opens again and offers no retry', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['Date'], now: 0 });
+  for (const [now, when, seconds, quotaIds] of [
+    ['2026-12-26T19:13:00Z', 'today at 1:30 PM', 46_020, [FREE_DAY]], // 12:43 AM IST
+    ['2026-12-27T09:00:00Z', 'tomorrow at 1:30 PM', 82_800, [FREE_DAY]], // 2:30 PM IST
+    ['2027-07-01T20:00:00Z', 'today at 12:30 PM', 39_600, [PER_MINUTE, FREE_DAY]], // US summer time, both limits named
+  ]) {
+    t.mock.timers.setTime(Date.parse(now));
+    const response = await geminiUpstreamError(quotaError(quotaIds));
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('Retry-After'), String(seconds));
+    const body = await response.json();
+    assert.deepEqual(body, {
+      error: `Google's daily limit for Gemini is used up. You can use it again ${when} (India time).`,
+      code: 'token_limit', retryable: false, upstreamStatus: 429, retryAfterSeconds: seconds });
+    assert.ok(body.error.length <= 160, 'the app cuts a longer message');
+  }
+});
+
+test('a per-minute limit and a limit of 0 keep the normal retry', async t => {
+  t.mock.method(console, 'error', () => {});
+  for (const response of [quotaError([PER_MINUTE]), quotaError([FREE_DAY], '0')]) {
+    const body = await (await geminiUpstreamError(response)).json();
+    assert.equal(body.code, 'rate_limited');
+    assert.equal(body.retryable, true);
+    assert.equal(body.retryAfterSeconds, 45);
+  }
+});
+
+test('the daily reset is midnight Pacific time on clock-change days too', () => {
+  for (const [now, reset] of [
+    ['2026-12-27T07:59:59Z', '2026-12-27T08:00:00Z'],
+    ['2026-12-27T08:00:00Z', '2026-12-28T08:00:00Z'],
+    ['2027-03-14T08:00:00Z', '2027-03-15T07:00:00Z'], // US clocks go forward on Mar 14, 2027
+    ['2027-11-07T07:00:00Z', '2027-11-08T08:00:00Z'], // and back on Nov 7, 2027
+  ]) assert.equal(geminiDailyReset(Date.parse(now)), Date.parse(reset), now);
+});
+
+test('streamed plain chat relays the used-up daily limit as one error event', async t => {
+  t.mock.method(console, 'error', () => {});
+  let calls = 0;
+  const response = await handleChat(new Request('http://localhost/api/chat', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'Dua', mode: 'auto', stream: true, messages: [{ role: 'user', text: 'Hi' }] }),
+  }), { env: { GEMINI_API_KEY: 'fake', GEMINI_MODEL: 'gemini-test' }, fetcher: async () => { calls += 1; return quotaError([FREE_DAY]); } });
+  const events = [];
+  for await (const record of readSse(response.body)) events.push(JSON.parse(record.data));
+  assert.equal(calls, 1);
+  assert.equal(events.length, 1);
+  const { type, status, code, retryable, message } = events[0];
+  assert.deepEqual({ type, status, code, retryable }, { type: 'error', status: 429, code: 'token_limit', retryable: false });
+  assert.match(message, /^Google's daily limit for Gemini is used up\. You can use it again (today|tomorrow) at 1?[12]:30 PM \(India time\)\.$/);
 });

@@ -14,6 +14,7 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { handleService } from '../src/server/service-handler.mjs';
 import { readSse } from '../src/core/sse.mjs';
+import { geminiQuota, isDailyQuota } from '../src/core/gemini.mjs';
 
 const DEFAULT_CASES = fileURLToPath(new URL('../../ai-engine/evals/chat-v1.json', import.meta.url));
 const ATTEMPTS = 3; // The first try plus two more, only for errors the server marks retryable.
@@ -32,10 +33,7 @@ export const chatBody = item => ({ model: 'Dua', mode: 'auto', stream: true, tem
 
 /** Google's own name for the limit a 429 hit, for example GenerateRequestsPerDayPerProjectPerModel-FreeTier. */
 export async function quotaOf(response) {
-  const body = await response.clone().json().catch(() => null);
-  const details = Array.isArray(body?.error?.details) ? body.error.details : [];
-  const violation = details.flatMap(item => Array.isArray(item?.violations) ? item.violations : []).find(item => /^[A-Za-z0-9_-]{1,120}$/.test(item?.quotaId || ''));
-  return violation ? { id: violation.quotaId, ...(/^\d{1,15}$/.test(violation.quotaValue || '') ? { limit: Number(violation.quotaValue) } : {}) } : undefined;
+  return geminiQuota(await response.clone().json().catch(() => null));
 }
 
 /** One reply. Returns {text, usage, firstTextMs, totalMs} or {error, retryable, retryAfterSeconds}. */
@@ -78,10 +76,12 @@ export async function collect(cases, { env, fetcher = fetch, saved = [], save = 
       quota = undefined;
       reply = await askNodeChat(item, { env, fetcher: watched });
       // A daily limit does not come back within a minute.
-      if (!reply.error || !reply.retryable || attempt === ATTEMPTS || /PerDay/.test(quota?.id || '')) break;
+      if (!reply.error || !reply.retryable || attempt === ATTEMPTS || isDailyQuota(quota)) break;
       await wait(Math.min(reply.retryAfterSeconds || attempt * 5, MAX_WAIT_SECONDS));
     }
     if (reply.error) {
+      // The app's code for a used-up daily limit; here every Google limit keeps one name.
+      if (isDailyQuota(quota)) reply.error = 'rate_limited';
       errors.push({ id: item.id, error: reply.error, ...(quota ? { quota } : {}) });
       stopped = reply.error === 'rate_limited';
     } else {
