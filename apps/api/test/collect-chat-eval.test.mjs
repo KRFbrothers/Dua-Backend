@@ -64,3 +64,33 @@ test('every committed question is accepted by the plain chat route', async () =>
   assert.deepEqual(result.errors, []);
   assert.equal(result.responses.length, cases.length);
 });
+
+const limited = quotaId => () => Response.json({ error: { message: 'private provider detail', details: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaId, quotaValue: '20' }] }] } }, { status: 429 });
+
+test('a daily limit stops the run at once, names the limit and asks nothing more', async () => {
+  const fetcher = mockFetch(answer('Jaipur'), limited('GenerateRequestsPerDayPerProjectPerModel-FreeTier'));
+  const kept = [];
+  const result = await collect([item, { id: 'chat-b', prompt: 'Hi' }, { id: 'chat-c', prompt: 'Hello' }],
+    { env, fetcher, save: async response => { kept.push(response.id); }, wait: async () => assert.fail('no retry expected') });
+  assert.equal(fetcher.calls.length, 2);
+  assert.deepEqual(kept, ['chat-a']);
+  assert.deepEqual(result.errors, [
+    { id: 'chat-b', error: 'rate_limited', quota: { id: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', limit: 20 } },
+    { id: 'chat-c', error: 'not_asked' }]);
+});
+
+test('a per-minute limit is waited out', async () => {
+  const waits = [];
+  const result = await collect([item], { env, fetcher: mockFetch(limited('GenerateRequestsPerMinutePerProjectPerModel'), answer('Jaipur')), wait: async seconds => { waits.push(seconds); } });
+  assert.equal(result.responses.length, 1);
+  assert.equal(waits.length, 1);
+});
+
+test('saved answers are kept and only the missing question is asked', async () => {
+  const fetcher = mockFetch(answer('Hello'));
+  const saved = [{ id: 'chat-a', text: 'Jaipur.', tools: [], usage: null, firstTextMs: 1, totalMs: 2 }];
+  const result = await collect([item, { id: 'chat-b', prompt: 'Hi' }], { env, fetcher, saved });
+  assert.equal(fetcher.calls.length, 1);
+  assert.deepEqual(result.responses.map(entry => entry.id), ['chat-a', 'chat-b']);
+  assert.deepEqual(result.errors, []);
+});
